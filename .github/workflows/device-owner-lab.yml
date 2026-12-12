@@ -1,0 +1,39 @@
+name: Device Owner LAB debug build
+on:
+  push:
+    branches: ['lab/device-owner-v0.2.0']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Build and lint independent LAB
+        working-directory: device-owner-lab
+        run: gradle :app:assembleDebug :target:assembleDebug :app:lintDebug :target:lintDebug --no-daemon
+      - name: Verify APK signatures
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp device-owner-lab/app/build/outputs/apk/debug/app-debug.apk dist/SUPRA-DO-LAB-0.2.0.apk
+          cp device-owner-lab/target/build/outputs/apk/debug/target-debug.apk dist/LAB-TARGET.apk
+          signer=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          "$signer" verify --verbose dist/SUPRA-DO-LAB-0.2.0.apk
+          "$signer" verify --verbose dist/LAB-TARGET.apk
+          (cd dist && sha256sum *.apk > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SUPRA-DO-LAB-0.2.0
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
