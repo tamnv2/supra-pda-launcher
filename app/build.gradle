@@ -29,6 +29,7 @@ android {
         targetSdk 35
         versionCode versionCodeProp
         versionName versionNameProp
+        testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     }
 
     sourceSets {
@@ -88,4 +89,6 @@ tasks.named('preBuild').configure {
 dependencies {
     implementation 'androidx.core:core:1.15.0'
     implementation 'com.google.zxing:core:3.5.3'
+    androidTestImplementation 'androidx.test:runner:1.6.2'
+    androidTestImplementation 'androidx.test.ext:junit:1.2.1'
 }
