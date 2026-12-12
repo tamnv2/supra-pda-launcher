@@ -44,6 +44,10 @@ impl Store {
           CREATE TABLE IF NOT EXISTS outbox(
             sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
             payload BLOB NOT NULL);
+          CREATE TABLE IF NOT EXISTS sync_meta(id INTEGER PRIMARY KEY CHECK(id=1), state_cursor INTEGER NOT NULL);
+          INSERT OR IGNORE INTO sync_meta VALUES(1,0);
+          CREATE TABLE IF NOT EXISTS device_snapshot(device_key TEXT PRIMARY KEY, state_rev INTEGER NOT NULL, payload TEXT NOT NULL);
+          CREATE INDEX IF NOT EXISTS device_snapshot_revision ON device_snapshot(state_rev);
           CREATE TABLE IF NOT EXISTS global_policy(
             package TEXT PRIMARY KEY, allowed INTEGER NOT NULL CHECK(allowed IN (0,1)));
           CREATE TABLE IF NOT EXISTS device_policy(
@@ -103,6 +107,33 @@ impl Store {
         self.0.execute("DELETE FROM outbox WHERE id=?1",[id])?;
         Ok(())
     }
+    pub fn state_cursor(&self)->rusqlite::Result<i64>{
+        self.0.query_row("SELECT state_cursor FROM sync_meta WHERE id=1",[],|r|r.get(0))
+    }
+    pub fn save_device_page(&mut self,expected:i64,next:i64,devices:&[serde_json::Value])->rusqlite::Result<()>{
+        let t=self.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current:i64=t.query_row("SELECT state_cursor FROM sync_meta WHERE id=1",[],|r|r.get(0))?;
+        if current!=expected||next<current||devices.len()>100{return Err(rusqlite::Error::InvalidQuery);}
+        let mut previous=current;
+        for item in devices{
+            let key=item.get("device_key").and_then(serde_json::Value::as_str).ok_or(rusqlite::Error::InvalidQuery)?;
+            let rev=item.get("state_rev").and_then(serde_json::Value::as_i64).ok_or(rusqlite::Error::InvalidQuery)?;
+            if key.len()!=64||!key.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))||rev<=previous||rev>next||item.get("credential_hash").is_some(){
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            t.execute("INSERT INTO device_snapshot VALUES(?1,?2,?3) ON CONFLICT(device_key) DO UPDATE SET state_rev=excluded.state_rev,payload=excluded.payload WHERE excluded.state_rev>device_snapshot.state_rev",
+                params![key,rev,item.to_string()])?;
+            previous=rev;
+        }
+        t.execute("UPDATE sync_meta SET state_cursor=?1 WHERE id=1",[next])?;
+        t.commit()
+    }
+    pub fn device_page(&self,limit:u32,offset:u32)->rusqlite::Result<Vec<String>>{
+        let mut stmt=self.0.prepare("SELECT payload FROM device_snapshot ORDER BY device_key LIMIT ?1 OFFSET ?2")?;
+        let rows=stmt.query_map(params![limit.min(200),offset],|r|r.get(0))?;
+        rows.collect()
+    }
+
     /// Local policy cache only; caller must validate policy revision/authorship.
     pub fn app_allowed(&self, device: &str, package: &str) -> rusqlite::Result<bool> {
         self.0.query_row("SELECT COALESCE((SELECT allowed FROM device_policy WHERE device=?1 AND package=?2),(SELECT allowed FROM global_policy WHERE package=?2),0)",params![device,package],|r|r.get(0))
@@ -130,6 +161,19 @@ mod tests {
         e.id="event4";e.revision=4;e.session="s3";
         assert_eq!(db.apply_loan(&e).unwrap(),Apply::Conflict);
         assert_eq!(db.0.query_row("SELECT count(*) FROM loan_history",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+    }
+    #[test]
+    fn snapshot_cursor_atomicity() {
+        let mut db=Store::open(":memory:").unwrap();
+        let a=serde_json::json!({"device_key":"a".repeat(64),"state_rev":1,"serial":"SYNTHETIC"});
+        assert!(db.save_device_page(0,1,&[a.clone()]).is_ok());
+        assert_eq!(db.state_cursor().unwrap(),1);
+        assert_eq!(db.device_page(100,0).unwrap().len(),1);
+        let invalid=serde_json::json!({"device_key":"b".repeat(64),"state_rev":2,"credential_hash":"secret"});
+        assert!(db.save_device_page(1,2,&[invalid]).is_err());
+        assert_eq!(db.state_cursor().unwrap(),1);
+        assert!(db.save_device_page(0,2,&[]).is_err());
+        assert!(db.save_device_page(1,2,&[]).is_ok());
     }
     #[test]
     fn outbox_and_policy() {
