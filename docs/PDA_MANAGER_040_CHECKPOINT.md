@@ -5,7 +5,11 @@ Owner decisions, 2026-12-12: use Inventory as temporary employee master (code, n
 ## Implemented on this branch
 - Based on candidate/enterprise-0.3.27, not an assertion of released 0.3.27.
 - Production hostname in update/password/diagnostic/registry clients; old hostname retired according to Inventory ops/project-scope.json.
-- Isolated Java and Rust clock-independent HMAC response primitives with synthetic cross-language test vector; not wired into session flow. CI jobs added. No release approval implied.
+- Isolated Java and Rust clock-independent HMAC response primitives with synthetic cross-language test vector; not wired into session flow. CI jobs added. Owner subsequently approved v0.4.0 ALL OPTIONAL; actual owner workflow dispatch and matching ROOT policy remain required.
+
+- CI for f4180634c315f14c3be8a12fe0a6c6ece2ac0888: Android build and Windows Rust core both PASS, run 48976784167; no end-to-end release.
+- Subsequent source: SQLite WAL local loan projection, revision gap and replay checks, unique open session per device, durable outbox and global/device policy cache with Rust tests. Authenticated relay integration and production data protection are still required.
+- Subsequent source: show launchable APP icons with unapproved icons dimmed and recheck local whitelist at click. Employee-session gating is not yet implemented; no fleet rollout.
 
 ## Required remaining implementation / acceptance gates
 - Authenticated Inventory read-only employee lookup with least privilege; verify actual API and active employee rules. Never reuse load-test session endpoints or embed credentials. No public employee enumeration.
