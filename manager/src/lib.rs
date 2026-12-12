@@ -2,6 +2,7 @@
 //! Callers must authorize operators and protect device secrets before use.
 pub mod store;
 pub mod directory;
+pub mod relay;
 
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
