@@ -1,6 +1,7 @@
 //! Clock-independent response generator; not a complete management application.
 //! Callers must authorize operators and protect device secrets before use.
 pub mod store;
+pub mod directory;
 
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
