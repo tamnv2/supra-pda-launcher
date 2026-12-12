@@ -28,7 +28,7 @@ enum Cmd{
     Vault(Zeroizing<String>),Lock,
     Employee(String),Enroll(String),Pairing(String),Import(String,Zeroizing<String>),
     Otp(String,String,String),Limit(String,u32),Policy(String,String,String,bool,i64),
-    Return(String,String,i64),History(u32),Exit,
+    Return(String,String,i64),History(u32),Backup(PathBuf,Zeroizing<String>),Restore(PathBuf,Zeroizing<String>),Exit,
 }
 struct Update{
     status:String, rows:Option<Vec<Value>>, history:Option<Vec<Value>>,
@@ -145,6 +145,8 @@ impl Worker{
                 self.sync()?;out.rows=Some(self.devices()?);Ok("Đã gửi yêu cầu trả. Chờ PDA xác nhận.".into())
             }
             Cmd::History(offset)=>{out.history=Some(self.store.history_page(200,offset).map_err(|_|"Lỗi lịch sử")?);Ok("Lịch sử local".into())}
+            Cmd::Backup(path,pass)=>{self.vault()?;crate::vault::export_history(&self.store,&path,&pass)?;Ok("Đã sao lưu lịch sử có mã hóa".into())}
+            Cmd::Restore(path,pass)=>{if self.relay.is_some(){return Err("Cần EXE mới chưa đăng nhập".into());}crate::vault::import_history(&mut self.store,&path,&pass)?;Ok("Đã phục hồi. Đăng nhập để đồng bộ tiếp.".into())}
             Cmd::Exit=>Ok(String::new()),
         }
     }
@@ -172,19 +174,19 @@ struct Ui{
     window:nwg::Window,notice:nwg::Notice,status:nwg::Label,header:nwg::Label,
     username:nwg::TextInput,proof:nwg::TextInput,pass:nwg::TextInput,
     device:nwg::TextInput,employee:nwg::TextInput,challenge:nwg::TextInput,limit:nwg::TextInput,
-    pairing_import:nwg::TextInput,output:nwg::TextInput,
+    pairing_import:nwg::TextInput,output:nwg::TextInput,backup_path:nwg::TextInput,backup_pass:nwg::TextInput,
     devices:nwg::ListBox<String>,apps:nwg::ListBox<String>,history:nwg::ListBox<String>,
     login:nwg::Button,logout:nwg::Button,sync:nwg::Button,unlock:nwg::Button,lock:nwg::Button,
     lookup:nwg::Button,enroll:nwg::Button,pair:nwg::Button,import:nwg::Button,otp:nwg::Button,
     limit_btn:nwg::Button,allow:nwg::Button,deny:nwg::Button,global_allow:nwg::Button,global_deny:nwg::Button,
-    returned:nwg::Button,history_btn:nwg::Button,older:nwg::Button,
+    returned:nwg::Button,history_btn:nwg::Button,older:nwg::Button,backup:nwg::Button,restore:nwg::Button,
     rows:RefCell<Vec<Value>>,app_rows:RefCell<Vec<Value>>,history_offset:Cell<u32>,
     policy_rev:Cell<i64>,busy:Cell<bool>,
 }
 impl Ui{
     fn build()->Result<Rc<Self>,nwg::NwgError>{
         let mut u=Self::default();
-        nwg::Window::builder().size((1010,720)).position((80,50)).title("SUPRA PDA Manager — 1.0.0 Candidate").build(&mut u.window)?;
+        nwg::Window::builder().size((1010,760)).position((80,50)).title("SUPRA PDA Manager — 1.0.0 Candidate").build(&mut u.window)?;
         macro_rules! field{($id:ident,$hint:expr,$x:expr,$y:expr,$w:expr,$password:expr)=>{
             nwg::TextInput::builder().position(($x,$y)).size(($w,28)).placeholder_text(Some($hint)).password($password).parent(&u.window).build(&mut u.$id)?;
         }}
@@ -207,7 +209,9 @@ impl Ui{
         button!(global_allow,"Duyệt chung",736,486,110);button!(global_deny,"Khóa chung",854,486,124);
         button!(history_btn,"Lịch sử mới nhất",12,522,130);button!(older,"Trang cũ hơn",150,522,110);
         nwg::ListBox::builder().position((12,558)).size((966,108)).collection(Vec::<String>::new()).parent(&u.window).build(&mut u.history)?;
-        nwg::Label::builder().position((12,674)).size((966,26)).text("Đang mở dữ liệu local").parent(&u.window).build(&mut u.status)?;
+        field!(backup_path,"Đường dẫn file sao lưu .backup",12,674,426,None);field!(backup_pass,"Mật khẩu sao lưu ≥12 ký tự",446,674,250,Some('●'));
+        button!(backup,"Sao lưu",704,674,126);button!(restore,"Phục hồi",838,674,140);
+        nwg::Label::builder().position((12,714)).size((966,26)).text("Đang mở dữ liệu local").parent(&u.window).build(&mut u.status)?;
         nwg::Notice::builder().parent(&u.window).build(&mut u.notice)?;
         Ok(Rc::new(u))
     }
@@ -270,6 +274,10 @@ pub fn run()->Result<(),String>{
         }
         else if handle==eui.history_btn.handle{eui.history_offset.set(0);Some(Cmd::History(0))}
         else if handle==eui.older.handle{let n=eui.history_offset.get().saturating_add(200);eui.history_offset.set(n);Some(Cmd::History(n))}
+        else if handle==eui.backup.handle||handle==eui.restore.handle{
+            let path=PathBuf::from(eui.backup_path.text().trim());let pass=Zeroizing::new(eui.backup_pass.text());eui.backup_pass.set_text("");
+            if path.as_os_str().is_empty(){None}else if handle==eui.backup.handle{Some(Cmd::Backup(path,pass))}else{Some(Cmd::Restore(path,pass))}
+        }
         else{None};
         if let Some(c)=command{
             eui.output.set_text("");eui.busy.set(true);eui.status.set_text("Đang xử lý trên luồng nền");
