@@ -64,6 +64,11 @@ public class MainActivity extends Activity {
     private boolean batteryReceiverRegistered;
     private boolean timeReceiverRegistered;
     private String lastAllowedKey;
+    private Button managedSessionButton;
+    private static final java.util.concurrent.ExecutorService MANAGED_IO =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread t=new Thread(r,"pda-managed-session");t.setDaemon(true);return t;
+            });
 
     private final Runnable clockTick = new Runnable() {
         @Override public void run() {
@@ -114,6 +119,7 @@ public class MainActivity extends Activity {
         Prefs.clearTimeFixSession(this);
         syncEnterprisePolicy();
         loadAllowedApps();
+        refreshManagedSession();
         refreshTimeState();
         updateDeviceIdentityUi();
         updateGuardPauseUi();
@@ -276,6 +282,13 @@ public class MainActivity extends Activity {
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         root.addView(metaRow);
 
+        managedSessionButton = new Button(this);
+        managedSessionButton.setAllCaps(false);
+        managedSessionButton.setTextSize(compact ? 12f : 14f);
+        managedSessionButton.setVisibility(View.GONE);
+        managedSessionButton.setOnClickListener(v -> requestOfflineSession());
+        root.addView(managedSessionButton);
+
         timeWarningCard = new LinearLayout(this);
         timeWarningCard.setOrientation(LinearLayout.VERTICAL);
         timeWarningCard.setPadding(dp(12), dp(10), dp(12), dp(10));
@@ -406,6 +419,92 @@ public class MainActivity extends Activity {
         setContentView(root);
     }
 
+    private void refreshManagedSession() {
+        if (managedSessionButton == null) return;
+        if (!OfflineSessionJournal.enrolled(this)) {
+            managedSessionButton.setVisibility(View.GONE);return;
+        }
+        managedSessionButton.setVisibility(View.VISIBLE);
+        try {
+            OfflineSessionState state=OfflineSessionJournal.current(this);
+            managedSessionButton.setText(state.active() ? "Đang sử dụng • " + state.employee :
+                    "Mở khóa dự phòng bằng OTP");
+            managedSessionButton.setEnabled(!state.active());
+        } catch(Exception e) {
+            managedSessionButton.setText("Lỗi trạng thái quản lý • Liên hệ quản trị");
+            managedSessionButton.setEnabled(false);
+        }
+    }
+    private void requestOfflineSession() {
+        final EditText employee=new EditText(this);
+        employee.setSingleLine(true);
+        employee.setHint("Mã nhân viên");
+        new AlertDialog.Builder(this).setTitle("Mở khóa dự phòng")
+                .setMessage("Yêu cầu quản trị viên cấp OTP trên EXE.")
+                .setView(employee).setNegativeButton("Hủy",null)
+                .setPositiveButton("Tạo yêu cầu",(d,w) -> {
+                    String code=employee.getText().toString().trim();
+                    if(!code.matches("[A-Za-z0-9_-]{1,64}")) {
+                        Toast.makeText(this,"Mã nhân viên không hợp lệ.",Toast.LENGTH_SHORT).show();return;
+                    }
+                    managedSessionButton.setEnabled(false);
+                    MANAGED_IO.execute(() -> {
+                        try {
+                            OfflineSessionState state=OfflineSessionJournal.request(getApplicationContext(),code);
+                            runOnUiThread(() -> {
+                                if(isFinishing()||isDestroyed())return;
+                                refreshManagedSession();
+                                if(state.active()) {loadAllowedApps();return;}
+                                if(state.failures>=OfflineSessionState.MAX_FAILURES) {
+                                    Toast.makeText(this,"Tạm khóa nhập OTP. Thử lại sau.",Toast.LENGTH_LONG).show();return;
+                                }
+                                showOfflineResponse(state.challenge);
+                            });
+                        } catch(Exception e) {managedError();}
+                    });
+                }).show();
+    }
+    private void managedError() {
+        runOnUiThread(() -> {
+            if(isFinishing()||isDestroyed())return;
+            refreshManagedSession();
+            Toast.makeText(this,"Không thể xử lý phiên. Liên hệ quản trị.",Toast.LENGTH_LONG).show();
+        });
+    }
+    private void showOfflineResponse(String challenge) {
+        final EditText otp=new EditText(this);
+        otp.setInputType(InputType.TYPE_CLASS_NUMBER|InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+        otp.setSingleLine(true);otp.setHint("OTP 8 số");
+        otp.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(8)});
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Mã yêu cầu: "+challenge)
+                .setMessage("Gửi mã yêu cầu cho quản trị viên. Nhập OTP được cấp riêng cho PDA này.")
+                .setView(otp).setNegativeButton("Hủy",null).setPositiveButton("Xác thực",null).create();
+        dialog.setOnShowListener(d -> dialog.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String response=otp.getText().toString().trim();
+            if(!response.matches("[0-9]{8}")) {otp.setError("Nhập đủ 8 số");return;}
+            dialog.getButton(DialogInterface.BUTTON_POSITIVE).setEnabled(false);
+            MANAGED_IO.execute(() -> {
+                try {
+                    OfflineSessionState state=OfflineSessionJournal.verify(getApplicationContext(),response);
+                    runOnUiThread(() -> {
+                        if(isFinishing()||isDestroyed())return;
+                        refreshManagedSession();
+                        if(state.active()) {
+                            dialog.dismiss();syncEnterprisePolicy();loadAllowedApps();
+                        } else if(state.failures>=OfflineSessionState.MAX_FAILURES) {
+                            dialog.dismiss();
+                            Toast.makeText(this,"Nhập sai quá giới hạn. Thử lại sau 5 phút.",Toast.LENGTH_LONG).show();
+                        } else {
+                            otp.setText("");otp.setError("OTP không hợp lệ");
+                            if(dialog.isShowing())dialog.getButton(DialogInterface.BUTTON_POSITIVE).setEnabled(true);
+                        }
+                    });
+                } catch(Exception e) {runOnUiThread(() -> {if(!isFinishing()&&!isDestroyed())dialog.dismiss();});managedError();}
+            });
+        }));
+        dialog.show();
+    }
+
     private void loadAllowedApps() {
         if (appArea == null) return;
 
@@ -523,7 +622,7 @@ public class MainActivity extends Activity {
                     Toast.makeText(MainActivity.this, "Ứng dụng đang khóa hoặc chưa được phê duyệt.", Toast.LENGTH_SHORT).show();
                     return;
                 }
-                if (isSystemTimeInvalid()) {
+                if (isSystemTimeInvalid() && !OfflineSessionJournal.active(MainActivity.this)) {
                     refreshTimeState();
                     Toast.makeText(MainActivity.this,
                             "Ngày giờ PDA chưa đúng. Hãy đồng bộ ngày giờ trước.",
