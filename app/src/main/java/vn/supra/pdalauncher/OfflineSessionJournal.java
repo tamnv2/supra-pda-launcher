@@ -144,6 +144,21 @@ final class OfflineSessionJournal {
     static synchronized void markConflict(Context c)throws Exception{
         JSONObject j=read(c);j.put("conflict",true);save(c,j,state(j));
     }
+    static synchronized void discardOfflineVerified(Context c,String session)throws Exception{
+        JSONObject j=read(c);OfflineSessionState before=state(j);
+        JSONArray pending=j.getJSONArray("pending");
+        if(!before.session.equals(session)||pending.length()!=1||
+            !session.equals(pending.getJSONObject(0).getString("session")))
+            throw new IllegalStateException("Conflict discard mismatch");
+        j.put("pending",new JSONArray()).put("discard_ack",session)
+            .put("discarded_wait",true).put("conflict",true);
+        save(c,j,OfflineSessionState.empty(before.deviceKey));
+    }
+    static synchronized void acknowledgeDiscard(Context c,String session)throws Exception{
+        JSONObject j=read(c);
+        if(!session.equals(j.optString("discard_ack")))throw new IllegalStateException("Conflict ACK mismatch");
+        j.remove("discard_ack");save(c,j,state(j));
+    }
     static synchronized void applyServerSession(Context c,JSONObject remote)throws Exception{
         JSONObject j=read(c);OfflineSessionState before=state(j);
         String session=remote.getString("session"), employee=remote.optString("employee_code");
@@ -160,14 +175,18 @@ final class OfflineSessionJournal {
             }
             return;
         }
-        if(j.getJSONArray("pending").length()>0)return;
+        if(j.getJSONArray("pending").length()>0||j.has("discard_ack"))return;
         if(remote.optBoolean("return_pending")&&!session.isEmpty()){
             if(before.active()&&!before.session.equals(session)){
                 j.put("conflict",true);save(c,j,before);return;
             }
             j.put("return_ack",new JSONObject().put("session",session).put("revision",revision));
-            j.put("loan_rev",revision).put("conflict",false);
+            j.remove("discarded_wait");j.put("loan_rev",revision).put("conflict",false);
             save(c,j,OfflineSessionState.empty(before.deviceKey));return;
+        }
+        if(j.optBoolean("discarded_wait")){
+            if(!session.isEmpty()){j.put("conflict",true);save(c,j,before);return;}
+            j.remove("discarded_wait");
         }
         if(before.active()&&!before.session.equals(session)){
             j.put("conflict",true);save(c,j,before);return;
