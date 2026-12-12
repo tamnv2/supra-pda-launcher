@@ -33,7 +33,7 @@ struct WireLoan {
     name:String,contractor:String,at:i64,returned:bool,
 }
 #[derive(Deserialize)]
-struct SyncPage {events:Vec<WireEvent>,devices:Vec<Value>,state_cursor:i64,more:bool}
+struct SyncPage {events:Vec<WireEvent>,devices:Vec<Value>,state_cursor:i64,policy_rev:i64,more:bool}
 impl RelayClient{
     /// Existing privileged Agent login does not replace a Web/PDA session.
     /// Only eligible existing Inventory accounts are accepted by the server.
@@ -81,7 +81,7 @@ impl RelayClient{
     }
     /// Acknowledge only after durable local event application and snapshot commit.
     /// A missing history baseline is not silently skipped.
-    pub fn pull(&self,store:&mut Store)->Result<bool,RelayError>{
+    pub fn pull(&self,store:&mut Store)->Result<(bool,i64),RelayError>{
         let cursor=store.state_cursor().map_err(|_|RelayError::LocalStorage)?;
         let page:SyncPage=serde_json::from_value(self.call("sync",json!({"state_cursor":cursor}))?).map_err(|_|RelayError::Malformed)?;
         if page.events.len()>100||page.devices.len()>100||page.state_cursor<cursor{return Err(RelayError::Malformed);}
@@ -98,6 +98,6 @@ impl RelayClient{
         }
         store.save_device_page(cursor,page.state_cursor,&page.devices).map_err(|_|RelayError::LocalStorage)?;
         if last>0{self.call("ack",json!({"seq":last}))?;}
-        Ok(page.more)
+        Ok((page.more,page.policy_rev))
     }
 }
