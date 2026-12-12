@@ -92,7 +92,9 @@ final class UpdateManager {
                 if (deviceKey != null && deviceKey.matches("[a-fA-F0-9]{64}")) {
                     checkUrl += "?device_key=" + deviceKey.toLowerCase(Locale.US);
                 }
+                long startedElapsed = android.os.SystemClock.elapsedRealtime();
                 connection = (HttpURLConnection) new URL(checkUrl).openConnection();
+                connection.setUseCaches(false);
                 connection.setConnectTimeout(8000);
                 connection.setReadTimeout(10000);
                 connection.setRequestProperty("Accept", "application/json");
@@ -126,6 +128,8 @@ final class UpdateManager {
                         || !apkPath.startsWith("/downloads/launcher/")) {
                     throw new IllegalStateException("Manifest cập nhật không hợp lệ");
                 }
+
+                ManagedNetworkPolicy.observeManifest(activity,connection,startedElapsed);
 
                 if (latestVersionCode > BuildConfig.VERSION_CODE) {
                     final String versionToShow = latestVersion;
