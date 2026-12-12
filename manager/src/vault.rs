@@ -82,9 +82,52 @@ impl Vault{
         Ok(Zeroizing::new(keys))
     }
 }
+const BACKUP_LIMIT:u64=64*1024*1024;
+const BACKUP_MAGIC:&[u8]=b"SUPRA-PDA-HISTORY-V1";
+pub fn export_history(store:&Store,path:&std::path::Path,pass:&str)->Result<(),String>{
+    use std::io::Write;
+    let value=store.export_history().map_err(|_|"Lịch sử chưa đồng bộ hoàn chỉnh")?;
+    let data=Zeroizing::new(serde_json::to_vec(&value).map_err(|_|"Không tạo được bản sao lưu")?);
+    if data.len() as u64>BACKUP_LIMIT{return Err("Bản sao lưu vượt 64 MiB; không cắt bớt lịch sử".into());}
+    let salt=random32();let v=Vault::derive(pass,&salt)?;
+    let cipher=Aes256Gcm::new_from_slice(v.key.as_ref()).map_err(|_|"Khóa lỗi")?;
+    let mut nonce=[0u8;12];OsRng.fill_bytes(&mut nonce);
+    let encrypted=cipher.encrypt(Nonce::from_slice(&nonce),Payload{msg:&data,aad:BACKUP_MAGIC}).map_err(|_|"Mã hóa sao lưu lỗi")?;
+    let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(path).map_err(|_|"Không tạo được file mới; không ghi đè bản sao lưu")?;
+    let result=(||->std::io::Result<()>{
+        file.write_all(BACKUP_MAGIC)?;file.write_all(&salt)?;file.write_all(&nonce)?;file.write_all(&encrypted)?;file.sync_all()
+    })();
+    drop(file);
+    if result.is_err(){let _=std::fs::remove_file(path);return Err("Ghi bản sao lưu thất bại".into());}
+    Ok(())
+}
+pub fn import_history(store:&mut Store,path:&std::path::Path,pass:&str)->Result<(),String>{
+    use std::io::Read;
+    let mut bytes=Vec::new();
+    std::fs::File::open(path).map_err(|_|"Không mở được bản sao lưu")?
+        .take(BACKUP_LIMIT+1024).read_to_end(&mut bytes).map_err(|_|"Không đọc được bản sao lưu")?;
+    let h=BACKUP_MAGIC.len();
+    if bytes.len()<h+60||bytes.len() as u64>=BACKUP_LIMIT+1024||!bytes.starts_with(BACKUP_MAGIC){return Err("Định dạng bản sao lưu không hợp lệ".into());}
+    let v=Vault::derive(pass,&bytes[h..h+32])?;
+    let cipher=Aes256Gcm::new_from_slice(v.key.as_ref()).map_err(|_|"Khóa lỗi")?;
+    let data=Zeroizing::new(cipher.decrypt(Nonce::from_slice(&bytes[h+32..h+44]),Payload{msg:&bytes[h+44..],aad:BACKUP_MAGIC}).map_err(|_|"Sai mật khẩu hoặc bản sao lưu bị sửa")?);
+    let value=serde_json::from_slice(&data).map_err(|_|"Dữ liệu sao lưu lỗi")?;
+    store.import_history(&value).map_err(|_|"Chỉ khôi phục vào EXE mới chưa đăng ký; kiểm tra tính toàn vẹn lịch sử".into())
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn encrypted_history_roundtrip(){
+        let s=Store::open(":memory:").unwrap();
+        let path=std::env::temp_dir().join(format!("supra-history-test-{}.backup",uuid::Uuid::new_v4()));
+        export_history(&s,&path,"synthetic-backup-password").unwrap();
+        let mut t=Store::open(":memory:").unwrap();
+        assert!(import_history(&mut t,&path,"wrong-backup-password").is_err());
+        import_history(&mut t,&path,"synthetic-backup-password").unwrap();
+        assert!(export_history(&s,&path,"synthetic-backup-password").is_err());
+        std::fs::remove_file(path).unwrap();
+    }
     #[test]fn vault_roundtrip(){
         let s=Store::open(":memory:").unwrap();
         let v=Vault::create(&s,"synthetic-test-password").unwrap();
