@@ -19,12 +19,12 @@ public class ManagedJournalInstrumentedTest {
     }
     @Test public void encryptedEnrollmentOfflineLoanReturnAndConflict()throws Exception{
         Context c=InstrumentationRegistry.getInstrumentation().getTargetContext();
-        String device="a".repeat(64),token="c".repeat(64);
+        String device="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",token="cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
         Prefs.markRegistrySuccess(c,device,"synthetic",1,1L);
         assertFalse(OfflineSessionJournal.enrolled(c));
         ManagedCredential.store(c,device,token);
         assertEquals(token,ManagedCredential.load(c,device));
-        try{ManagedCredential.load(c,"b".repeat(64));fail("wrong device accepted");}catch(IllegalStateException expected){}
+        try{ManagedCredential.load(c,"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");fail("wrong device accepted");}catch(IllegalStateException expected){}
         byte[] key=new byte[32];Arrays.fill(key,(byte)7);
         OfflineSessionJournal.provisionVerified(c,device,key.clone(),remote(device,"",0,false),new JSONArray());
         assertTrue(OfflineSessionJournal.enrolled(c));
