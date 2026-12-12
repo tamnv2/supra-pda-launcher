@@ -1,0 +1,151 @@
+//! Local projection and durable outbound queue. The service is responsible for
+//! authenticating events and arbitrating fleet-wide loans before ingestion.
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use std::{path::Path, time::Duration};
+
+pub struct Store(Connection);
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Apply { Applied, Duplicate, Conflict, Gap }
+
+pub struct LoanEvent<'a> {
+    pub id: &'a str,
+    pub device: &'a str,
+    pub revision: i64,
+    pub session: &'a str,
+    pub employee: &'a str,
+    pub name: &'a str,
+    pub contractor: &'a str,
+    pub at: i64,
+    pub returned: bool,
+}
+
+impl Store {
+    pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Self> {
+        let conn = Connection::open(path)?;
+        conn.busy_timeout(Duration::from_secs(3))?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        conn.execute_batch("
+          CREATE TABLE IF NOT EXISTS device_revision(
+            device TEXT PRIMARY KEY, revision INTEGER NOT NULL CHECK(revision >= 0));
+          CREATE TABLE IF NOT EXISTS loan_history(
+            session TEXT PRIMARY KEY, device TEXT NOT NULL, employee TEXT NOT NULL,
+            name TEXT NOT NULL, contractor TEXT NOT NULL, borrowed_at INTEGER NOT NULL,
+            returned_at INTEGER CHECK(returned_at IS NULL OR returned_at >= borrowed_at));
+          CREATE UNIQUE INDEX IF NOT EXISTS one_active_loan ON loan_history(device)
+            WHERE returned_at IS NULL;
+          CREATE INDEX IF NOT EXISTS loan_employee ON loan_history(employee, borrowed_at);
+          CREATE TABLE IF NOT EXISTS inbox(
+            id TEXT PRIMARY KEY, device TEXT NOT NULL, revision INTEGER NOT NULL,
+            session TEXT NOT NULL, employee TEXT NOT NULL, name TEXT NOT NULL,
+            contractor TEXT NOT NULL, at INTEGER NOT NULL, returned INTEGER NOT NULL,
+            UNIQUE(device, revision));
+          CREATE TABLE IF NOT EXISTS outbox(
+            sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
+            payload BLOB NOT NULL);
+          CREATE TABLE IF NOT EXISTS global_policy(
+            package TEXT PRIMARY KEY, allowed INTEGER NOT NULL CHECK(allowed IN (0,1)));
+          CREATE TABLE IF NOT EXISTS device_policy(
+            device TEXT NOT NULL, package TEXT NOT NULL,
+            allowed INTEGER NOT NULL CHECK(allowed IN (0,1)), PRIMARY KEY(device, package));
+        ")?;
+        Ok(Self(conn))
+    }
+
+    /// Call only after verifying authenticated service envelope. No local
+    /// timestamp ordering or last-write-wins; missing revisions require replay.
+    pub fn apply_loan(&mut self, e: &LoanEvent<'_>) -> rusqlite::Result<Apply> {
+        if e.id.is_empty() || e.device.is_empty() || e.session.is_empty()
+            || e.employee.is_empty() || e.revision <= 0 || e.at <= 0 {
+            return Ok(Apply::Conflict);
+        }
+        let t = self.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let seen: Option<bool> = t.query_row(
+            "SELECT device=?2 AND revision=?3 AND session=?4 AND employee=?5 AND name=?6 AND contractor=?7 AND at=?8 AND returned=?9 FROM inbox WHERE id=?1",
+            params![e.id,e.device,e.revision,e.session,e.employee,e.name,e.contractor,e.at,e.returned],
+            |r| r.get(0)).optional()?;
+        if let Some(same) = seen {
+            return Ok(if same { Apply::Duplicate } else { Apply::Conflict });
+        }
+        let current: i64 = t.query_row("SELECT revision FROM device_revision WHERE device=?1",
+            [e.device], |r| r.get(0)).optional()?.unwrap_or(0);
+        if e.revision <= current { return Ok(Apply::Conflict); }
+        if Some(e.revision) != current.checked_add(1) { return Ok(Apply::Gap); }
+        let changed = if e.returned {
+            t.execute("UPDATE loan_history SET returned_at=?1 WHERE session=?2 AND device=?3 AND employee=?4 AND returned_at IS NULL AND borrowed_at<=?1",
+                params![e.at,e.session,e.device,e.employee])?
+        } else {
+            t.execute("INSERT INTO loan_history(session,device,employee,name,contractor,borrowed_at) SELECT ?1,?2,?3,?4,?5,?6 WHERE NOT EXISTS(SELECT 1 FROM loan_history WHERE session=?1 OR (device=?2 AND returned_at IS NULL))",
+                params![e.session,e.device,e.employee,e.name,e.contractor,e.at])?
+        };
+        if changed != 1 { return Ok(Apply::Conflict); }
+        t.execute("INSERT INTO inbox VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![e.id,e.device,e.revision,e.session,e.employee,e.name,e.contractor,e.at,e.returned])?;
+        t.execute("INSERT INTO device_revision VALUES (?1,?2) ON CONFLICT(device) DO UPDATE SET revision=excluded.revision",params![e.device,e.revision])?;
+        t.commit()?;
+        Ok(Apply::Applied)
+    }
+
+    /// Retain until authenticated service confirms durable acceptance. Reusing
+    /// an ID with different bytes is rejected rather than silently overwriting.
+    pub fn enqueue(&self, id: &str, payload: &[u8]) -> rusqlite::Result<bool> {
+        if id.is_empty() || payload.is_empty() || payload.len() > 262_144 { return Ok(false); }
+        self.0.execute("INSERT INTO outbox(id,payload) VALUES (?1,?2) ON CONFLICT(id) DO NOTHING",params![id,payload])?;
+        self.0.query_row("SELECT payload=?2 FROM outbox WHERE id=?1",params![id,payload],|r|r.get(0))
+    }
+    pub fn pending(&self, limit: u32) -> rusqlite::Result<Vec<(String,Vec<u8>)>> {
+        let mut stmt=self.0.prepare("SELECT id,payload FROM outbox ORDER BY sequence LIMIT ?1")?;
+        let rows=stmt.query_map([limit.min(100)],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        rows.collect()
+    }
+    pub fn acknowledge(&self, id: &str) -> rusqlite::Result<()> {
+        self.0.execute("DELETE FROM outbox WHERE id=?1",[id])?;
+        Ok(())
+    }
+    /// Local policy cache only; caller must validate policy revision/authorship.
+    pub fn app_allowed(&self, device: &str, package: &str) -> rusqlite::Result<bool> {
+        self.0.query_row("SELECT COALESCE((SELECT allowed FROM device_policy WHERE device=?1 AND package=?2),(SELECT allowed FROM global_policy WHERE package=?2),0)",params![device,package],|r|r.get(0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn loan_and_replay() {
+        let mut db=Store::open(":memory:").unwrap();
+        let mut e=LoanEvent{id:"event1",device:"test-device",revision:1,session:"s1",employee:"NV001",name:"Synthetic",contractor:"Test",at:100,returned:false};
+        assert_eq!(db.apply_loan(&e).unwrap(),Apply::Applied);
+        assert_eq!(db.apply_loan(&e).unwrap(),Apply::Duplicate);
+        e.employee="NV002";
+        assert_eq!(db.apply_loan(&e).unwrap(),Apply::Conflict);
+        e.employee="NV001";e.id="event2";e.revision=3;e.returned=true;e.at=200;
+        assert_eq!(db.apply_loan(&e).unwrap(),Apply::Gap);
+        e.revision=2;
+        assert_eq!(db.apply_loan(&e).unwrap(),Apply::Applied);
+        assert_eq!(db.apply_loan(&e).unwrap(),Apply::Duplicate);
+        e.id="event3";e.revision=3;e.returned=false;e.session="s2";e.at=300;
+        assert_eq!(db.apply_loan(&e).unwrap(),Apply::Applied);
+        e.id="event4";e.revision=4;e.session="s3";
+        assert_eq!(db.apply_loan(&e).unwrap(),Apply::Conflict);
+        assert_eq!(db.0.query_row("SELECT count(*) FROM loan_history",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+    }
+    #[test]
+    fn outbox_and_policy() {
+        let db=Store::open(":memory:").unwrap();
+        assert!(db.enqueue("e1",b"first").unwrap());
+        assert!(db.enqueue("e1",b"first").unwrap());
+        assert!(!db.enqueue("e1",b"different").unwrap());
+        assert!(db.enqueue("e2",b"second").unwrap());
+        assert_eq!(db.pending(100).unwrap(),vec![("e1".into(),b"first".to_vec()),("e2".into(),b"second".to_vec())]);
+        db.acknowledge("e1").unwrap();
+        assert_eq!(db.pending(100).unwrap().len(),1);
+        assert!(!db.app_allowed("d","test.app").unwrap());
+        db.0.execute("INSERT INTO global_policy VALUES ('test.app',1)",[]).unwrap();
+        assert!(db.app_allowed("d","test.app").unwrap());
+        db.0.execute("INSERT INTO device_policy VALUES ('d','test.app',0)",[]).unwrap();
+        assert!(!db.app_allowed("d","test.app").unwrap());
+        assert!(db.app_allowed("d2","test.app").unwrap());
+    }
+}
