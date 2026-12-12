@@ -105,6 +105,13 @@ final class EnterprisePolicy {
         if(Prefs.isGuardPaused(c)) { releasePackages(c);return; }
         Set<String> desired=new HashSet<>(prefs(c).getStringSet(APPROVED,Collections.emptySet()));
         desired.retainAll(candidates(c));desired.removeAll(Prefs.getAllowed(c));
+        if(OfflineSessionJournal.enrolled(c)) {
+            // Enrollment is authenticated opt-in. The managed session policy
+            // applies only to eligible user-installed packages; critical
+            // Android components remain excluded by candidates().
+            desired=candidates(c);
+            desired.removeAll(ManagedAccess.effectivePackages(c));
+        }
         Set<String> tracked=journal(c);
         for(String pkg:new HashSet<>(tracked)) if(!desired.contains(pkg)) releaseOne(c,tracked,pkg);
         for(String pkg:desired) {
