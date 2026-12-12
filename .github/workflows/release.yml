@@ -21,8 +21,15 @@ on:
         description: "DEVICE only: comma-separated 64-character registered DeviceKeys, NEVER raw Serial/MEID"
         required: false
         type: string
+      rollout_update_mode:
+        description: "Explicit owner choice: REQUIRED or OPTIONAL"
+        required: true
+        type: choice
+        options:
+          - OPTIONAL
+          - REQUIRED
       owner_confirmation:
-        description: "Type DUYET <version> <scope> (e.g. DUYET 0.3.26 MODEL)"
+        description: "Type DUYET <version> <scope> <mode> (e.g. DUYET 0.3.27 ALL OPTIONAL)"
         required: true
         type: string
 
@@ -52,6 +59,7 @@ jobs:
           ROLLOUT_MODELS: ${{ inputs.rollout_models }}
           ROLLOUT_DEVICE_KEYS: ${{ inputs.rollout_device_keys }}
           OWNER_CONFIRMATION: ${{ inputs.owner_confirmation }}
+          ROLLOUT_UPDATE_MODE: ${{ inputs.rollout_update_mode }}
         run: |
           set -euo pipefail
           python3 tools/launcher_release_owner_gate.py \
@@ -167,5 +175,5 @@ jobs:
             "dist/launcher-rollout-receipt.json" \
             --target "${{ github.sha }}" \
             --title "SUPRA PDA Launcher $TAG (scope: ${{ inputs.rollout_scope }})" \
-            --notes "Owner tamnv2 approved scope ${{ inputs.rollout_scope }} for $TAG. Signed APK published only; PDA rollout requires a separate matching authenticated Inventory ROOT policy. The global launcher-channel remains pinned to foundation v0.3.25." \
+            --notes "Owner tamnv2 approved scope ${{ inputs.rollout_scope }} and update mode ${{ inputs.rollout_update_mode }} for $TAG. Signed APK published only; PDA rollout requires a separate matching authenticated Inventory ROOT policy. The global launcher-channel remains pinned to foundation v0.3.25." \
             --latest=false

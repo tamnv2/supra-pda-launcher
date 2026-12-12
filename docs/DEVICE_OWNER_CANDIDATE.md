@@ -1,4 +1,4 @@
-# 0.3.26 candidate — dual mode
+# 0.3.27 candidate — dual mode
 - Android 10+ detects actual Device Owner, never self-escalates; without it original allowlist and Accessibility continue. Legacy guard only invokes HOME if Launcher is the actual default HOME.
 - Device Owner disables legacy HOME forcing; administrative approval required before native suspension or persistent HOME. Standard mode does not call DPM mutation APIs. Only launchable non-system apps excluding device admins, HOME and IMEs are eligible; preview excluded packages before activation.
 - Admin can disable native policies, clear HOME or relinquish owner. Journal tracks own package suspension for rollback. Existing pause releases tracked suspensions; resumes when HOME foreground/clock tick reconciles after expiry. No enforced kiosk, no disabling recovery, debugging or settings, no boot auto-lock. Native policy failure may require admin intervention.
@@ -6,3 +6,5 @@
 - Test only on company-authorized lab device, remove LAB owner using its own UI first. Debug APK has different signing key from production; cannot update production APK in place. Candidate same applicationId; fresh lab installation only, not fleet deployment. Owner-specific release approval required per docs/OWNER_RELEASE_SCOPE_POLICY.md.
 - Required field checks: native suspend/un-suspend, HOME set/clear, admin pause and rollback, power/charge, restart, Wi-Fi loss, barcode, exact identity and old-mode regression, same-signature upgrade. Full lock task not enabled until field-tested.
 - Native suspension is limited to the exact preview confirmed by an administrator, or subsequent explicit app toggle. Newly installed packages are not automatically suspended until approved. A reconciliation exception disables native policy and attempts journaled rollback; settings show error state. Owner phone permission can be granted only after explicit admin confirmation; verify Registry identity first.
+
+Version 0.3.26 already has an immutable signed release/tag at the previous main commit. This candidate is renumbered for review only. No release approval is inferred or transferred. Optional updates require an explicit OPTIONAL workflow input and confirmation; receipt required=false must match ROOT policy. Physical field tests remain required before rollout.
