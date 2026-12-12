@@ -30,7 +30,7 @@ jobs:
         run: python3 tools/launcher_325_regression_guard.py
 
       - name: Validate owner-only future Launcher release scope
-        run: python3 -m unittest discover -s tools/tests -p 'test_launcher_release_scope.py' -v
+        run: python3 -m unittest discover -s tools/tests -p 'test_*.py' -v
 
       - name: Test offline unlock protocol primitive
         run: |
