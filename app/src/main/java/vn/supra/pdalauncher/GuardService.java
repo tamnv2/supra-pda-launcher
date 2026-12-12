@@ -61,7 +61,7 @@ public class GuardService extends AccessibilityService {
 
         if (isAlwaysAllowedSystem(pkg)) return;
 
-        boolean allowedApp = allowedPackages.contains(pkg);
+        boolean allowedApp = ManagedAccess.sessionAllows(this) && allowedPackages.contains(pkg);
         if (allowedApp) {
             lastMeaningfulPackage = pkg;
             Prefs.clearUpdateSession(this);
@@ -108,6 +108,7 @@ public class GuardService extends AccessibilityService {
 
     private boolean isAllowedUpdateOrigin() {
         return lastMeaningfulPackage != null
+                && ManagedAccess.sessionAllows(this)
                 && allowedPackages.contains(lastMeaningfulPackage);
     }
 
