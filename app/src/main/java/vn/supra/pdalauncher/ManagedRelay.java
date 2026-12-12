@@ -15,6 +15,8 @@ import javax.net.ssl.HttpsURLConnection;
 final class ManagedRelay {
     private static final String BASE="https://inventory.supra.cc.cd/api/pda/manager/v1/";
     private static final int MAX=2*1024*1024;
+    private static final long DIRECTORY_PERIOD=60*60_000L;
+    private static long directoryUpdated=-DIRECTORY_PERIOD;
     private ManagedRelay(){}
     static final class Rejected extends Exception {
         final int status; Rejected(int status){super("HTTP "+status);this.status=status;}
@@ -47,8 +49,15 @@ final class ManagedRelay {
     }
     private static JSONObject remote(Context c)throws Exception{
         JSONObject local=OfflineSessionJournal.syncState(c);
-        JSONObject value=call(c,"sync",new JSONObject().put("policy_rev",local.optLong("policy_rev",-1)));
+        long now=SystemClock.elapsedRealtime();
+        boolean refresh=now-directoryUpdated<0||now-directoryUpdated>=DIRECTORY_PERIOD;
+        JSONObject value=call(c,"sync",new JSONObject().put("policy_rev",local.optLong("policy_rev",-1))
+            .put("employee_directory",refresh));
         if(!local.getString("device").equals(value.getString("device_key")))throw new IllegalStateException("Wrong PDA");
+        if(refresh&&value.optJSONArray("employee_codes")!=null){
+            ManagedCredential.storeDirectory(c,local.getString("device"),value.getJSONArray("employee_codes"));
+            directoryUpdated=now;
+        }
         return value;
     }
     /** Physical pairing under the existing verified administrator session.
@@ -62,7 +71,7 @@ final class ManagedRelay {
             throw new IllegalArgumentException("Invalid pairing");
         byte[] key=ManagedApps.unhex(otpKey);
         try{
-            JSONObject result=call(c,device,token,"sync",new JSONObject().put("policy_rev",-1));
+            JSONObject result=call(c,device,token,"sync",new JSONObject().put("policy_rev",-1).put("employee_directory",true));
             if(!device.equals(result.getString("device_key"))||!result.getString("session").isEmpty()
                 ||result.optBoolean("return_pending")||result.getLong("loan_rev")!=0||result.optJSONArray("policy")==null)
                 throw new IllegalStateException("Pairing state mismatch");
@@ -70,6 +79,10 @@ final class ManagedRelay {
             ManagedApps.approved(device,result.getJSONArray("policy"),apps);
             ManagedCredential.store(c,device,token);
             OfflineSessionJournal.provisionVerified(c,device,key,result,apps);
+            if(result.optJSONArray("employee_codes")!=null){
+                ManagedCredential.storeDirectory(c,device,result.getJSONArray("employee_codes"));
+                directoryUpdated=SystemClock.elapsedRealtime();
+            }
         }finally{java.util.Arrays.fill(key,(byte)0);}
     }
     static synchronized void sync(Context c)throws Exception{

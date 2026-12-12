@@ -96,6 +96,25 @@ final class OfflineSessionJournal {
         if(!enrolled(c))return false;
         try {return current(c).active()&&!cachedConflict;} catch(Exception e){return false;}
     }
+    /** Employee code identifies a borrower, not an administrator. Offline
+     * admission is provisional and reconciled against the central limit later. */
+    static synchronized OfflineSessionState borrowLocal(Context c,String employee) throws Exception {
+        JSONObject j=read(c);
+        if(j.optBoolean("conflict")||j.has("return_ack")||j.has("discard_ack")||j.optLong("policy_rev",-1)<0)
+            throw new IllegalStateException("Synchronization required");
+        OfflineSessionState before=state(j);
+        if(before.active())throw new IllegalStateException("Already borrowed");
+        JSONArray pending=j.getJSONArray("pending");
+        if(pending.length()!=0)throw new IllegalStateException("Pending events must be synchronized");
+        String canonical=ManagedCredential.localEmployee(c,before.deviceKey,employee);
+        if(canonical==null)throw new IllegalArgumentException("Employee not in local directory");
+        OfflineSessionState after=new OfflineSessionState(before.deviceKey,canonical,"",
+            "offline:"+OfflineUnlockCode.newChallenge(),0,0,SystemClock.elapsedRealtime());
+        pending.put(new JSONObject().put("session",after.session).put("employee_code",canonical)
+            .put("expected_revision",j.getLong("loan_rev")).put("kind","OFFLINE_BORROW"));
+        save(c,j,after);
+        return after;
+    }
     static synchronized OfflineSessionState request(Context c,String employee) throws Exception {
         JSONObject j=read(c);
         if(j.optBoolean("conflict")||j.has("return_ack")||j.optLong("policy_rev",-1)<0)throw new IllegalStateException("Synchronization required");

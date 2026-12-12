@@ -461,7 +461,7 @@ public class MainActivity extends Activity {
         final EditText employee=new EditText(this);employee.setSingleLine(true);
         employee.setHint("Mã nhân viên");
         AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Nhận PDA").setView(employee)
-            .setNegativeButton("Hủy",null).setNeutralButton("OTP ngoại tuyến",null)
+            .setNegativeButton("Hủy",null).setNeutralButton("Mượn offline",null)
             .setPositiveButton("Xác nhận",null).create();
         dialog.setOnShowListener(d -> {
             dialog.getButton(DialogInterface.BUTTON_NEUTRAL).setOnClickListener(v -> {
@@ -472,7 +472,10 @@ public class MainActivity extends Activity {
             dialog.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener(v -> {
                 String code=employee.getText().toString().trim();
                 if(!code.matches("[A-Za-z0-9_-]{1,64}")){employee.setError("Mã nhân viên không hợp lệ");return;}
-                dialog.dismiss();managedSessionButton.setEnabled(false);
+                dialog.dismiss();
+                android.net.ConnectivityManager cm=(android.net.ConnectivityManager)getSystemService(CONNECTIVITY_SERVICE);
+                if(cm==null||cm.getActiveNetwork()==null){requestOfflineSession(code);return;}
+                managedSessionButton.setEnabled(false);
                 MANAGED_IO.execute(() -> {
                     try{
                         ManagedRelay.borrow(getApplicationContext(),code);
@@ -500,15 +503,18 @@ public class MainActivity extends Activity {
         managedSessionButton.setEnabled(false);
         MANAGED_IO.execute(() -> {
             try {
-                OfflineSessionState state=OfflineSessionJournal.request(getApplicationContext(),code);
+                OfflineSessionJournal.borrowLocal(getApplicationContext(),code);
+                try{EnterprisePolicy.sync(getApplicationContext());}catch(RuntimeException ignored){}
+                runOnUiThread(() -> {
+                    if(isFinishing()||isDestroyed())return;
+                    refreshManagedSession();loadAllowedApps();
+                    Toast.makeText(this,"Đã mượn offline • Chờ đồng bộ",Toast.LENGTH_SHORT).show();
+                });
+            } catch(IllegalArgumentException e) {
                 runOnUiThread(() -> {
                     if(isFinishing()||isDestroyed())return;
                     refreshManagedSession();
-                    if(state.active()) {loadAllowedApps();return;}
-                    if(state.failures>=OfflineSessionState.MAX_FAILURES) {
-                        Toast.makeText(this,"Tạm khóa nhập OTP. Thử lại sau.",Toast.LENGTH_LONG).show();return;
-                    }
-                    showOfflineResponse(state.challenge);
+                    Toast.makeText(this,"Mã nhân viên không có trong dữ liệu local.",Toast.LENGTH_LONG).show();
                 });
             } catch(Exception e) {managedError();}
         });
@@ -595,6 +601,12 @@ public class MainActivity extends Activity {
             return;
         }
 
+        List<ResolveInfo> approvedApps=new ArrayList<>(),lockedApps=new ArrayList<>();
+        for(ResolveInfo app:visible){
+            if(allowed.contains(app.activityInfo.packageName))approvedApps.add(app);else lockedApps.add(app);
+        }
+        visible=approvedApps;
+
         final int tileHeight = calculateTileHeightDp();
         LinearLayout row = null;
 
@@ -622,6 +634,20 @@ public class MainActivity extends Activity {
                 filler.setMargins(dp(3), 0, dp(3), 0);
                 row.addView(new View(this), filler);
             }
+        }
+        if(!lockedApps.isEmpty()){
+            Button folder=new Button(this);
+            folder.setAllCaps(false);folder.setTextSize(isCompactWidth()?12f:14f);
+            folder.setText("Ứng dụng không được phê duyệt ("+lockedApps.size()+")");
+            folder.setOnClickListener(v->{
+                String[] names=new String[lockedApps.size()];
+                for(int i=0;i<names.length;i++)names[i]=String.valueOf(lockedApps.get(i).loadLabel(getPackageManager()));
+                new AlertDialog.Builder(this).setTitle("Ứng dụng không được phê duyệt")
+                    .setItems(names,(d,i)->Toast.makeText(this,"Ứng dụng đang khóa",Toast.LENGTH_SHORT).show())
+                    .setPositiveButton("Đóng",null).show();
+            });
+            appArea.addView(folder,new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,LinearLayout.LayoutParams.WRAP_CONTENT));
         }
     }
 
