@@ -7,3 +7,4 @@ publish = false
 [dependencies]
 hmac = "0.12"
 sha2 = "0.10"
+rusqlite = { version = "0.32", features = ["bundled"] }
