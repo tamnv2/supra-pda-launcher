@@ -13,8 +13,10 @@ class EnterpriseCandidate(unittest.TestCase):
         self.assertIn("if(!enabled(c))return;",p)
         self.assertIn("clearPackagePersistentPreferredActivities",p)
         self.assertIn("clearDeviceOwnerApp(c.getPackageName())",p)
-        for prohibited in ("addUserRestriction(", "setStatusBarDisabled(", "setLockTaskPackages(", "setUninstallBlocked(", "wipeData("):
+        for prohibited in ("addUserRestriction(", "setLockTaskPackages(", "setUninstallBlocked(", "wipeData("):
             self.assertNotIn(prohibited,p)
+        # Explicitly enabling the status bar is allowed; disabling it is not.
+        self.assertNotIn("setStatusBarDisabled(",p.replace("setStatusBarDisabled(admin(c),false)",""))
     def test_managed_revocation_preserves_home_safety(self):
         guard=src("GuardService.java")
         method=guard.split("private void enforceManagedRevocation()",1)[1].split("@Override public boolean onUnbind",1)[0]

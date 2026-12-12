@@ -135,7 +135,11 @@ try {
     $autoZone=(Device-Adb -Arguments @('shell','settings','get','global','auto_time_zone') -Label 'AUTO_ZONE_VERIFY').Text.Trim()
     $timeOk=$autoTime -eq '1' -and $autoZone -eq '1'
     if($timeOk){Write-Setup 'AUTO_TIME_ZONE_FLAGS PASS'}else{Write-Setup 'AUTO_TIME_ZONE_FLAGS NOT_CONFIRMED'}
-    [void](Device-Adb -Arguments @('shell','date','+%s') -Label 'DEVICE_CLOCK_EPOCH')
+    $clock=(Device-Adb -Arguments @('shell','date','+%s') -Label 'DEVICE_CLOCK_EPOCH').Text.Trim()
+    $epoch=0L
+    $clockOk=[long]::TryParse($clock,[ref]$epoch) -and [Math]::Abs($epoch-[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()) -le 60
+    if($clockOk){Write-Setup 'DEVICE_CLOCK_WITHIN_PC_60S PASS'}
+    else{Write-Setup 'DEVICE_CLOCK_NOT_CONFIRMED; verify network time and PC clock. Auto sync remains enabled.'}
     if(!$SkipDebloat){
         $optional=@('com.google.android.youtube','com.google.android.music','com.google.android.videos','com.google.android.play.games','com.google.android.apps.youtube.music')
         $disabled=@((Device-Adb -Arguments @('shell','pm','list','packages','-d','--user','0') -Label 'DISABLED_BEFORE').Text -split '\r?\n')
@@ -199,7 +203,7 @@ try {
     }
     Write-Setup 'SETUP COMPLETE; read individual PASS/NOT_CONFIRMED results. Device Owner depends on Android provisioning eligibility.'
     Write-Host "Log: $log"
-    if(!$ownerOk -or !$timeOk -or $homeCheck.Text -notmatch 'vn\.supra\.pdalauncher/' -or (!$SkipEnrollment -and !$enrolled)){exit 2}
+    if(!$ownerOk -or !$timeOk -or !$clockOk -or $homeCheck.Text -notmatch 'vn\.supra\.pdalauncher/' -or (!$SkipEnrollment -and !$enrolled)){exit 2}
     exit 0
 }catch{
     # Deliberately do not print HTTP bodies or command arguments that might

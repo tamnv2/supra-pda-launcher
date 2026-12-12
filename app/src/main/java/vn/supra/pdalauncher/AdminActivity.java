@@ -224,6 +224,9 @@ public class AdminActivity extends Activity {
         toggle.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
             @Override public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
                 if(restoring[0])return;
+                if(!Prefs.isAdminSession(AdminActivity.this)){
+                    restoring[0]=true;toggle.setChecked(!isChecked);restoring[0]=false;finish();return;
+                }
                 if(OfflineSessionJournal.enrolled(AdminActivity.this)){
                     try{
                         OfflineSessionJournal.queueLocalPolicy(AdminActivity.this,pkg,isChecked);
@@ -583,52 +586,6 @@ public class AdminActivity extends Activity {
             statusGuard.setText((owner ? "Device Owner" : "Chống lách") + "\n" + (on ? "ĐÃ BẬT" : "CHƯA BẬT"));
             statusGuard.setTextColor(on ? 0xFF16784A : 0xFFC46A1A);
         }
-    }
-
-    private void showResetDailyPassword() {
-        new AlertDialog.Builder(this)
-                .setTitle("Gửi lại mã quản trị")
-                .setMessage("Hệ thống sẽ tạo mã 4 số mới cho hôm nay và gửi tới tam95.supra@gmail.com. Sau mỗi lần gửi, toàn bộ PDA bị khóa gửi lại trong 15 phút.")
-                .setNegativeButton("Hủy", null)
-                .setPositiveButton("Gửi mã", new DialogInterface.OnClickListener() {
-                    @Override public void onClick(DialogInterface dialog, int which) {
-                        LauncherPasswordClient.reset(
-                                AdminActivity.this,
-                                new LauncherPasswordClient.Callback() {
-                                    @Override public void onResult(LauncherPasswordClient.Result result) {
-                                        LauncherDiagnostics.recordOperationalEvent(
-                                                AdminActivity.this,
-                                                "admin_code_reset_from_settings",
-                                                result.requestOk ? "sent" : (result.error.isEmpty() ? "failed" : result.error));
-                                        if (result.requestOk) {
-                                            Toast.makeText(
-                                                    AdminActivity.this,
-                                                    "Đã gửi mã mới tới tam95.supra@gmail.com.",
-                                                    Toast.LENGTH_LONG).show();
-                                        } else if ("reset_cooldown".equalsIgnoreCase(result.error)
-                                                || result.resetCooldownSeconds > 0) {
-                                            int minutes = Math.max(1,
-                                                    (result.resetCooldownSeconds + 59) / 60);
-                                            Toast.makeText(
-                                                    AdminActivity.this,
-                                                    "Chưa thể gửi lại. Còn khoảng " + minutes + " phút.",
-                                                    Toast.LENGTH_LONG).show();
-                                        } else if ("MAIL_SEND_FAILED".equalsIgnoreCase(result.error)) {
-                                            Toast.makeText(
-                                                    AdminActivity.this,
-                                                    "Email chưa gửi thành công. Hệ thống sẽ tự thử lại.",
-                                                    Toast.LENGTH_LONG).show();
-                                        } else {
-                                            Toast.makeText(
-                                                    AdminActivity.this,
-                                                    "Không gửi lại được mã. Kiểm tra mạng rồi thử lại.",
-                                                    Toast.LENGTH_LONG).show();
-                                        }
-                                    }
-                                });
-                    }
-                })
-                .show();
     }
 
     private List<ResolveInfo> queryLauncherApps() {

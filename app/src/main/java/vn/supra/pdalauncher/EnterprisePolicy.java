@@ -90,8 +90,10 @@ final class EnterprisePolicy {
         }else{
             policy.setAutoTimeRequired(admin(c),true);
         }
-        policy.setStatusBarDisabled(admin(c),false);
-        prefs(c).edit().putBoolean("owner_defaults",true).apply();
+        if(!prefs(c).getBoolean("owner_defaults",false)){
+            policy.setStatusBarDisabled(admin(c),false);
+            prefs(c).edit().putBoolean("owner_defaults",true).apply();
+        }
         if(OfflineSessionJournal.enrolled(c)&&!enabled(c))activateManagedProvisioned(c);
     }
     static void activateManagedProvisioned(Context c){

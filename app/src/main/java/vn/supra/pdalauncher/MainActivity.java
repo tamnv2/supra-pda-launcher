@@ -884,103 +884,6 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void refreshDailyPasswordStatus(
-            final AlertDialog dialog,
-            final Button resetButton) {
-        LauncherPasswordClient.status(this, new LauncherPasswordClient.Callback() {
-            @Override public void onResult(LauncherPasswordClient.Result result) {
-                if (!result.requestOk) return;
-                StringBuilder message = new StringBuilder(
-                        "Mã quản trị đổi lúc 05:00 mỗi ngày theo giờ Việt Nam.");
-                if (!result.operationalDate.isEmpty()) {
-                    message.append("\nMã ngày: ").append(result.operationalDate);
-                }
-                if (!result.validUntilVn.isEmpty()) {
-                    message.append(" • hiệu lực đến ").append(result.validUntilVn);
-                }
-                if (result.resetCooldownSeconds > 0) {
-                    message.append("\nCó thể gửi lại sau ")
-                            .append(formatCooldown(result.resetCooldownSeconds))
-                            .append(".");
-                }
-                dialog.setMessage(message.toString());
-                applyResetCooldown(resetButton, result.resetCooldownSeconds);
-            }
-        });
-    }
-
-    private void requestDailyPasswordReset(
-            final AlertDialog dialog,
-            final Button resetButton) {
-        resetButton.setEnabled(false);
-        resetButton.setText("Đang gửi...");
-        LauncherPasswordClient.reset(this, new LauncherPasswordClient.Callback() {
-            @Override public void onResult(LauncherPasswordClient.Result result) {
-                LauncherDiagnostics.recordOperationalEvent(
-                        MainActivity.this,
-                        "admin_code_reset",
-                        result.requestOk ? "sent" : (result.error.isEmpty() ? "failed" : result.error));
-
-                if (result.requestOk) {
-                    Toast.makeText(MainActivity.this,
-                            "Đã gửi mã quản trị mới tới tam95.supra@gmail.com.",
-                            Toast.LENGTH_LONG).show();
-                    refreshDailyPasswordStatus(dialog, resetButton);
-                    applyResetCooldown(resetButton,
-                            Math.max(result.resetCooldownSeconds, 15 * 60));
-                    return;
-                }
-
-                if ("reset_cooldown".equalsIgnoreCase(result.error)
-                        || result.resetCooldownSeconds > 0) {
-                    applyResetCooldown(resetButton, result.resetCooldownSeconds);
-                    Toast.makeText(MainActivity.this,
-                            "Chưa thể gửi lại. Còn "
-                                    + formatCooldown(result.resetCooldownSeconds) + ".",
-                            Toast.LENGTH_LONG).show();
-                    return;
-                }
-
-                resetButton.setEnabled(true);
-                resetButton.setText("Gửi lại mã");
-                if ("MAIL_SEND_FAILED".equalsIgnoreCase(result.error)) {
-                    Toast.makeText(MainActivity.this,
-                            "Email chưa gửi thành công. Hệ thống sẽ tự thử lại; có thể dùng mật khẩu khẩn cấp.",
-                            Toast.LENGTH_LONG).show();
-                } else if ("device_not_registered".equalsIgnoreCase(result.error)
-                        || "PDA_NOT_REGISTERED".equalsIgnoreCase(result.error)) {
-                    Toast.makeText(MainActivity.this,
-                            "PDA chưa đồng bộ danh tính. Kết nối mạng rồi thử lại.",
-                            Toast.LENGTH_LONG).show();
-                } else {
-                    Toast.makeText(MainActivity.this,
-                            "Không gửi lại được mã. Kiểm tra mạng rồi thử lại.",
-                            Toast.LENGTH_LONG).show();
-                }
-            }
-        });
-    }
-
-    private void applyResetCooldown(final Button button, int seconds) {
-        if (button == null) return;
-        final int remaining = Math.max(0, seconds);
-        if (remaining <= 0) {
-            button.setEnabled(true);
-            button.setText("Gửi lại mã");
-            return;
-        }
-
-        button.setEnabled(false);
-        button.setText("Gửi lại sau " + formatCooldown(remaining));
-        handler.postDelayed(new Runnable() {
-            @Override public void run() {
-                if (!button.isAttachedToWindow()) return;
-                button.setEnabled(true);
-                button.setText("Gửi lại mã");
-            }
-        }, remaining * 1000L);
-    }
-
     private String formatCooldown(int seconds) {
         int value = Math.max(0, seconds);
         if (value < 60) return value + " giây";
@@ -988,12 +891,14 @@ public class MainActivity extends Activity {
         return minutes + " phút";
     }
 
+    private final java.util.concurrent.atomic.AtomicBoolean policyQueued=new java.util.concurrent.atomic.AtomicBoolean();
     private void syncEnterprisePolicy() {
-        if (!EnterprisePolicy.enabled(this)) return;
-        try { EnterprisePolicy.sync(this); }
-        catch (RuntimeException e) {
-            android.util.Log.e("LauncherEnterprise", "Native policy reconciliation failed", e);
-        }
+        if(!EnterprisePolicy.enabled(this)||!policyQueued.compareAndSet(false,true))return;
+        MANAGED_IO.execute(()->{
+            try{EnterprisePolicy.sync(getApplicationContext());}
+            catch(RuntimeException e){android.util.Log.e("LauncherEnterprise","Native policy reconciliation failed",e);}
+            finally{policyQueued.set(false);}
+        });
     }
 
     private void updateGuardPauseUi() {
