@@ -136,6 +136,60 @@ impl Store {
         rows.collect()
     }
 
+    pub fn history_cursor(&self)->rusqlite::Result<i64>{
+        match self.setting("history_cursor")?{
+            None=>Ok(0),
+            Some(v)=>{let raw:[u8;8]=v.try_into().map_err(|_|rusqlite::Error::InvalidQuery)?;
+                let n=i64::from_le_bytes(raw);if n<0{return Err(rusqlite::Error::InvalidQuery);}Ok(n)}
+        }
+    }
+    /// Advance only after every event in the contiguous server page was committed.
+    pub fn advance_history_cursor(&self,expected:i64,next:i64)->rusqlite::Result<()>{
+        if self.history_cursor()?!=expected||next<expected{return Err(rusqlite::Error::InvalidQuery);}
+        self.save_setting("history_cursor",&next.to_le_bytes())
+    }
+    /// Export only the immutable loan ledger, not operator identity or secrets.
+    pub fn export_history(&self)->rusqlite::Result<serde_json::Value>{
+        let cursor=self.history_cursor()?;
+        let mut stmt=self.0.prepare("SELECT id,device,revision,session,employee,name,contractor,at,returned FROM inbox ORDER BY device,revision")?;
+        let rows=stmt.query_map([],|r|Ok(serde_json::json!({
+            "id":r.get::<_,String>(0)?,"device":r.get::<_,String>(1)?,"revision":r.get::<_,i64>(2)?,
+            "session":r.get::<_,String>(3)?,"employee":r.get::<_,String>(4)?,"name":r.get::<_,String>(5)?,
+            "contractor":r.get::<_,String>(6)?,"at":r.get::<_,i64>(7)?,"returned":r.get::<_,bool>(8)?
+        })))?;
+        let events:Vec<serde_json::Value>=rows.collect::<rusqlite::Result<_>>()?;
+        // A completed page advances by exactly one per event. Refuse to
+        // export between partial-page commits and cursor advancement.
+        if events.len() as i64!=cursor{return Err(rusqlite::Error::InvalidQuery);}
+        Ok(serde_json::json!({"schema":1,"cursor":cursor,"events":events}))
+    }
+    /// Fresh, unregistered databases only. One transaction so an invalid
+    /// backup cannot leave a partially restored history.
+    pub fn import_history(&mut self,backup:&serde_json::Value)->rusqlite::Result<()>{
+        if self.setting("relay_registered")?.is_some()||self.history_cursor()?!=0||
+            self.0.query_row("SELECT count(*) FROM inbox",[],|r|r.get::<_,i64>(0))?!=0{return Err(rusqlite::Error::InvalidQuery);}
+        let cursor=backup.get("cursor").and_then(serde_json::Value::as_i64).ok_or(rusqlite::Error::InvalidQuery)?;
+        let events=backup.get("events").and_then(serde_json::Value::as_array).ok_or(rusqlite::Error::InvalidQuery)?;
+        if backup.get("schema").and_then(serde_json::Value::as_i64)!=Some(1)||cursor<0||events.len() as i64!=cursor{return Err(rusqlite::Error::InvalidQuery);}
+        let t=self.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for e in events{
+            let str_field=|k:&str|e.get(k).and_then(serde_json::Value::as_str).ok_or(rusqlite::Error::InvalidQuery);
+            let int_field=|k:&str|e.get(k).and_then(serde_json::Value::as_i64).ok_or(rusqlite::Error::InvalidQuery);
+            let (id,device,rev,session,employee,name,contractor,at,returned)=(str_field("id")?,str_field("device")?,int_field("revision")?,str_field("session")?,str_field("employee")?,str_field("name")?,str_field("contractor")?,int_field("at")?,e.get("returned").and_then(serde_json::Value::as_bool).ok_or(rusqlite::Error::InvalidQuery)?);
+            let prev:i64=t.query_row("SELECT revision FROM device_revision WHERE device=?1",[device],|r|r.get(0)).optional()?.unwrap_or(0);
+            if id.is_empty()||device.is_empty()||session.is_empty()||employee.is_empty()||at<=0||prev.checked_add(1)!=Some(rev){return Err(rusqlite::Error::InvalidQuery);}
+            let changed=if returned{
+                t.execute("UPDATE loan_history SET returned_at=?1 WHERE session=?2 AND device=?3 AND employee=?4 AND name=?5 AND contractor=?6 AND returned_at IS NULL AND borrowed_at<=?1",params![at,session,device,employee,name,contractor])?
+            }else{
+                t.execute("INSERT INTO loan_history(session,device,employee,name,contractor,borrowed_at) VALUES(?1,?2,?3,?4,?5,?6)",params![session,device,employee,name,contractor,at])?
+            };
+            if changed!=1{return Err(rusqlite::Error::InvalidQuery);}
+            t.execute("INSERT INTO inbox VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![id,device,rev,session,employee,name,contractor,at,returned])?;
+            t.execute("INSERT INTO device_revision VALUES(?1,?2) ON CONFLICT(device) DO UPDATE SET revision=excluded.revision",params![device,rev])?;
+        }
+        t.execute("INSERT INTO local_settings VALUES('history_cursor',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[cursor.to_le_bytes().as_slice()])?;
+        t.commit()
+    }
     pub fn state_cursor(&self)->rusqlite::Result<i64>{
         self.0.query_row("SELECT state_cursor FROM sync_meta WHERE id=1",[],|r|r.get(0))
     }
@@ -190,6 +244,23 @@ mod tests {
         e.id="event4";e.revision=4;e.session="s3";
         assert_eq!(db.apply_loan(&e).unwrap(),Apply::Conflict);
         assert_eq!(db.0.query_row("SELECT count(*) FROM loan_history",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+    }
+    #[test]
+    fn history_bootstrap_roundtrip_and_rollback(){
+        let mut db=Store::open(":memory:").unwrap();
+        let e=LoanEvent{id:"e1",device:"d1",revision:1,session:"s1",employee:"NV001",name:"Synthetic",contractor:"Test",at:100,returned:false};
+        assert_eq!(db.apply_loan(&e).unwrap(),Apply::Applied);
+        assert!(db.export_history().is_err());
+        db.advance_history_cursor(0,1).unwrap();
+        let backup=db.export_history().unwrap();
+        let mut target=Store::open(":memory:").unwrap();
+        let mut broken=backup.clone();broken["events"][0]["revision"]=serde_json::json!(2);
+        assert!(target.import_history(&broken).is_err());
+        assert_eq!(target.history_cursor().unwrap(),0);
+        target.import_history(&backup).unwrap();
+        assert_eq!(target.history_cursor().unwrap(),1);
+        assert_eq!(target.apply_loan(&e).unwrap(),Apply::Duplicate);
+        assert!(target.import_history(&backup).is_err());
     }
     #[test]
     fn snapshot_cursor_atomicity() {
