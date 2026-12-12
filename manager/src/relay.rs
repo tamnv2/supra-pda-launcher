@@ -84,6 +84,9 @@ impl RelayClient{
     pub fn set_policy(&self,device_key:&str,package_name:&str,cert_hash:&str,allowed:bool,expected_revision:i64)->Result<Value,RelayError>{
         self.call("policy",json!({"device_key":device_key,"package_name":package_name,"cert_hash":cert_hash,"allowed":allowed,"expected_revision":expected_revision}))
     }
+    pub fn resolve_conflict(&self,device_key:&str,session:&str,expected_revision:i64)->Result<Value,RelayError>{
+        self.call("resolve-conflict",json!({"device_key":device_key,"session":session,"expected_revision":expected_revision}))
+    }
     pub fn return_pda(&self,device_key:&str,session:&str,expected_revision:i64)->Result<Value,RelayError>{
         self.call("return",json!({"device_key":device_key,"session":session,"expected_revision":expected_revision}))
     }
