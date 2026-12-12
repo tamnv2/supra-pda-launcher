@@ -28,7 +28,7 @@ enum Cmd{
     Vault(Zeroizing<String>),Lock,
     Employee(String),Enroll(String),Pairing(String),Import(String,Zeroizing<String>),
     Otp(String,String,String),Limit(String,u32),Policy(String,String,String,bool,i64),
-    Return(String,String,i64),History(u32),Backup(PathBuf,Zeroizing<String>),Restore(PathBuf,Zeroizing<String>),Exit,
+    Return(String,String,i64),ResolveConflict(String,String,i64),History(u32),Backup(PathBuf,Zeroizing<String>),Restore(PathBuf,Zeroizing<String>),Exit,
 }
 struct Update{
     status:String, rows:Option<Vec<Value>>, history:Option<Vec<Value>>,
@@ -144,6 +144,7 @@ impl Worker{
                 self.relay()?.return_pda(&device,&session,rev).map_err(err)?;
                 self.sync()?;out.rows=Some(self.devices()?);Ok("Đã gửi yêu cầu trả. Chờ PDA xác nhận.".into())
             }
+            Cmd::ResolveConflict(device,session,rev)=>{self.relay()?.resolve_conflict(&device,&session,rev).map_err(err)?;self.sync()?;out.rows=Some(self.devices()?);Ok("Đã yêu cầu hủy phiên xung đột; chờ PDA xác nhận".into())}
             Cmd::History(offset)=>{out.history=Some(self.store.history_page(200,offset).map_err(|_|"Lỗi lịch sử")?);Ok("Lịch sử local".into())}
             Cmd::Backup(path,pass)=>{self.vault()?;crate::vault::export_history(&self.store,&path,&pass)?;Ok("Đã sao lưu lịch sử có mã hóa".into())}
             Cmd::Restore(path,pass)=>{if self.relay.is_some(){return Err("Cần EXE mới chưa đăng nhập".into());}crate::vault::import_history(&mut self.store,&path,&pass)?;Ok("Đã phục hồi. Đăng nhập để đồng bộ tiếp.".into())}
@@ -179,7 +180,7 @@ struct Ui{
     login:nwg::Button,logout:nwg::Button,sync:nwg::Button,unlock:nwg::Button,lock:nwg::Button,
     lookup:nwg::Button,enroll:nwg::Button,pair:nwg::Button,import:nwg::Button,otp:nwg::Button,
     limit_btn:nwg::Button,allow:nwg::Button,deny:nwg::Button,global_allow:nwg::Button,global_deny:nwg::Button,
-    returned:nwg::Button,history_btn:nwg::Button,older:nwg::Button,backup:nwg::Button,restore:nwg::Button,
+    returned:nwg::Button,resolve:nwg::Button,history_btn:nwg::Button,older:nwg::Button,backup:nwg::Button,restore:nwg::Button,
     rows:RefCell<Vec<Value>>,app_rows:RefCell<Vec<Value>>,history_offset:Cell<u32>,
     policy_rev:Cell<i64>,busy:Cell<bool>,
 }
@@ -205,7 +206,7 @@ impl Ui{
         nwg::TextInput::builder().position((12,220)).size((966,28)).readonly(true).parent(&u.window).build(&mut u.output)?;
         nwg::ListBox::builder().position((12,258)).size((478,220)).collection(Vec::<String>::new()).parent(&u.window).build(&mut u.devices)?;
         nwg::ListBox::builder().position((500,258)).size((478,220)).collection(Vec::<String>::new()).parent(&u.window).build(&mut u.apps)?;
-        button!(returned,"Trả PDA",12,486,110);button!(allow,"Duyệt riêng",500,486,110);button!(deny,"Khóa riêng",618,486,110);
+        button!(returned,"Trả PDA",12,486,110);button!(resolve,"Hủy phiên xung đột",130,486,170);button!(allow,"Duyệt riêng",500,486,110);button!(deny,"Khóa riêng",618,486,110);
         button!(global_allow,"Duyệt chung",736,486,110);button!(global_deny,"Khóa chung",854,486,124);
         button!(history_btn,"Lịch sử mới nhất",12,522,130);button!(older,"Trang cũ hơn",150,522,110);
         nwg::ListBox::builder().position((12,558)).size((966,108)).collection(Vec::<String>::new()).parent(&u.window).build(&mut u.history)?;
@@ -231,7 +232,7 @@ impl Ui{
         if let Some(out)=u.output{self.output.set_text(&out);}
         if let Some(rows)=u.rows{
             let key=self.device.text();
-            let labels=rows.iter().map(|r|format!("{} | {} | {} | {}",string(r,"serial"),string(r,"employee"),string(r,"full_name"),string(r,"contractor"))).collect();
+            let labels=rows.iter().map(|r|format!("{} | {} | {} | {}{}",string(r,"serial"),string(r,"employee"),string(r,"full_name"),string(r,"contractor"),if !string(r,"conflict_session").is_empty(){" | XUNG ĐỘT"}else{""})).collect();
             let index=rows.iter().position(|r|string(r,"device_key")==key);
             *self.rows.borrow_mut()=rows;self.devices.set_collection(labels);self.devices.set_selection(index);self.selection_changed();
         }
@@ -268,6 +269,13 @@ pub fn run()->Result<(),String>{
         else if handle==eui.otp.handle{Some(Cmd::Otp(device,employee,eui.challenge.text().trim().to_string()))}
         else if handle==eui.limit_btn.handle{eui.limit.text().trim().parse::<u32>().ok().map(|n|Cmd::Limit(employee,n))}
         else if handle==eui.returned.handle{eui.selected().filter(|r|!string(r,"session").is_empty()).map(|r|Cmd::Return(string(&r,"device_key").into(),string(&r,"session").into(),number(&r,"loan_rev")))}
+        else if handle==eui.resolve.handle{
+            eui.selected().filter(|r|!string(r,"conflict_session").is_empty()).and_then(|r|{
+                let message=format!("Hủy phiên OTP chưa được service chấp nhận trên PDA {}? PDA sẽ khóa và đồng bộ lại.",string(&r,"serial"));
+                let answer=nwg::modal_message(&eui.window,&nwg::MessageParams{title:"Xác nhận xử lý xung đột",content:&message,buttons:nwg::MessageButtons::YesNo,icons:nwg::MessageIcons::Warning});
+                if answer==nwg::MessageChoice::Yes{Some(Cmd::ResolveConflict(string(&r,"device_key").into(),string(&r,"conflict_session").into(),number(&r,"state_rev")))}else{None}
+            })
+        }
         else if handle==eui.allow.handle||handle==eui.deny.handle||handle==eui.global_allow.handle||handle==eui.global_deny.handle{
             eui.selected_app().map(|a|Cmd::Policy(if handle==eui.global_allow.handle||handle==eui.global_deny.handle{String::new()}else{device},
                 string(&a,"package_name").into(),string(&a,"cert_hash").into(),handle==eui.allow.handle||handle==eui.global_allow.handle,eui.policy_rev.get()))
