@@ -12,6 +12,8 @@ import java.util.List;
 import java.util.Set;
 
 public class GuardService extends AccessibilityService {
+    private static volatile boolean connected;
+    private SharedPreferences.OnSharedPreferenceChangeListener managedListener;
     private String lastMeaningfulPackage;
     private Set<String> allowedPackages = Collections.emptySet();
     private Set<String> imePackages = Collections.emptySet();
@@ -19,6 +21,7 @@ public class GuardService extends AccessibilityService {
 
     @Override protected void onServiceConnected() {
         super.onServiceConnected();
+        connected=true;
         reloadAllowedPackages();
         reloadInputMethodPackages();
 
@@ -29,9 +32,25 @@ public class GuardService extends AccessibilityService {
             }
         };
         Prefs.preferences(this).registerOnSharedPreferenceChangeListener(preferenceListener);
+        managedListener=(prefs,key)->{
+            if(!OfflineSessionJournal.enrolled(this)||EnterprisePolicy.isOwner(this)||
+                !EnterprisePolicy.isDefaultHome(this)||Prefs.isGuardPaused(this))return;
+            String foreground=lastMeaningfulPackage;
+            if(foreground!=null&&!foreground.equals(getPackageName())&&!isAlwaysAllowedSystem(foreground)
+                &&!ManagedAccess.mayLaunch(this,foreground)&&
+                !(Prefs.isAdminSession(this)&&isAdminSystemPackage(foreground))){
+                lastMeaningfulPackage=getPackageName();
+                performGlobalAction(GLOBAL_ACTION_HOME);
+            }
+        };
+        OfflineSessionJournal.prefs(this).registerOnSharedPreferenceChangeListener(managedListener);
     }
 
+    static boolean isConnected(){return connected;}
+
     @Override public void onDestroy() {
+        connected=false;
+        if(managedListener!=null){OfflineSessionJournal.prefs(this).unregisterOnSharedPreferenceChangeListener(managedListener);managedListener=null;}
         if (preferenceListener != null) {
             try {
                 Prefs.preferences(this)
