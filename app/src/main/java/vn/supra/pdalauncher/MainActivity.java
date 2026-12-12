@@ -641,8 +641,8 @@ public class MainActivity extends Activity {
                     tile.setOnClickListener(t->Toast.makeText(this,"Ứng dụng đang khóa",Toast.LENGTH_SHORT).show());
                     line.addView(tile,new LinearLayout.LayoutParams(0,dp(calculateTileHeightDp()),1f));
                 }
-                int remainder=lockedApps.size()%GRID_COLUMNS;
-                if(line!=null&&remainder!=0)for(int i=remainder;i<GRID_COLUMNS;i++)
+                int folderRemainder=lockedApps.size()%GRID_COLUMNS;
+                if(line!=null&&folderRemainder!=0)for(int i=folderRemainder;i<GRID_COLUMNS;i++)
                     line.addView(new View(this),new LinearLayout.LayoutParams(0,1,1f));
                 new AlertDialog.Builder(this).setTitle("Ứng dụng không được phê duyệt")
                     .setView(folderScroll).setPositiveButton("Đóng",null).show();
