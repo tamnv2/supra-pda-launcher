@@ -57,7 +57,7 @@ impl Worker{
     }
     fn sync(&mut self)->Result<(),String>{
         let relay=self.relay.as_ref().ok_or("Chưa đăng nhập")?;
-        for _ in 0..50{if !relay.pull(&mut self.store).map_err(err)?{return Ok(());}}
+        for _ in 0..50{let (more,rev)=relay.pull(&mut self.store).map_err(err)?;self.policy_rev=rev;if !more{return Ok(());}}
         Err("Còn dữ liệu đang chờ; đồng bộ tiếp".into())
     }
     fn check_employee(&self,code:&str)->Result<String,String>{
