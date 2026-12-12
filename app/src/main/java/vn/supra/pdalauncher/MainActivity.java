@@ -412,12 +412,17 @@ public class MainActivity extends Activity {
         Set<String> allowed = Prefs.getAllowed(this);
         List<String> allowedSorted = new ArrayList<String>(allowed);
         Collections.sort(allowedSorted);
-        String allowedKey = TextUtils.join("|", allowedSorted);
+        List<ResolveInfo> apps = queryLauncherApps();
+        List<String> installedKeys = new ArrayList<>();
+        for (ResolveInfo r : apps) {
+            if (r.activityInfo != null)
+                installedKeys.add(r.activityInfo.packageName + "/" + r.activityInfo.name);
+        }
+        Collections.sort(installedKeys);
+        String allowedKey = TextUtils.join("|", allowedSorted) + "\\n" + TextUtils.join("|", installedKeys);
         if (allowedKey.equals(lastAllowedKey) && appArea.getChildCount() > 0) return;
         appArea.removeAllViews();
         lastAllowedKey = allowedKey;
-
-        List<ResolveInfo> apps = queryLauncherApps();
         List<ResolveInfo> visible = new ArrayList<ResolveInfo>();
         Set<String> seen = new HashSet<String>();
 
@@ -425,7 +430,7 @@ public class MainActivity extends Activity {
             if (r.activityInfo == null) continue;
             String pkg = r.activityInfo.packageName;
             if (pkg.equals(getPackageName())) continue;
-            if (allowed.contains(pkg) && seen.add(pkg)) visible.add(r);
+            if (seen.add(pkg)) visible.add(r);
         }
 
         if (visible.isEmpty()) {
@@ -504,9 +509,20 @@ public class MainActivity extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         final String pkg = info.activityInfo.packageName;
-        tile.setContentDescription(String.valueOf(info.loadLabel(getPackageManager())));
+        final boolean approved = Prefs.getAllowed(this).contains(pkg);
+        if (!approved) {
+            icon.setAlpha(0.35f);
+            label.setAlpha(0.55f);
+        }
+        tile.setContentDescription(String.valueOf(info.loadLabel(getPackageManager()))
+                + (approved ? "" : " — chưa được phê duyệt"));
         tile.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
+                // Re-read current policy at launch; an old tile cannot grant access.
+                if (!Prefs.getAllowed(MainActivity.this).contains(pkg)) {
+                    Toast.makeText(MainActivity.this, "Ứng dụng chưa được phê duyệt.", Toast.LENGTH_SHORT).show();
+                    return;
+                }
                 if (isSystemTimeInvalid()) {
                     refreshTimeState();
                     Toast.makeText(MainActivity.this,
