@@ -26,7 +26,7 @@ final class OfflineSessionJournal {
     private static volatile boolean cachedConflict;
     private OfflineSessionJournal() {}
 
-    private static SharedPreferences prefs(Context c) {
+    static SharedPreferences prefs(Context c) {
         return c.getSharedPreferences(PREF, Context.MODE_PRIVATE);
     }
     private static KeyStore keyStore() throws Exception {
