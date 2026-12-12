@@ -83,8 +83,9 @@ final class ManagedNetworkPolicy {
                     } finally {
                         dpm.setAutoTimeEnabled(admin,true);
                     }
+                    Long verified=trustedNow();
                     LauncherDiagnostics.recordOperationalEvent(c,"managed_clock",
-                        corrected && Math.abs(System.currentTimeMillis()-trustedNow())<=5_000L?
+                        corrected && verified!=null && Math.abs(System.currentTimeMillis()-verified)<=5_000L?
                         "corrected":"verify_required");
                 } else if(!flag(c,Settings.Global.AUTO_TIME)) {
                     dpm.setAutoTimeEnabled(admin,true);
