@@ -190,10 +190,24 @@ final class ManagedRelay {
         if(EnterprisePolicy.isOwner(c))EnterprisePolicy.sync(c);
         if(!ManagedAccess.enforcementReady(c))throw new IllegalStateException("Managed guard became unavailable");
     }
-    static synchronized void borrow(Context c,String code)throws Exception{
+    /**
+     * Online first. Only a transport failure during the pre-borrow sync may
+     * fall back to a local loan. A server rejection or an uncertain response
+     * to the actual borrow mutation must never create a second local loan.
+     * Return true when the accepted loan is provisional/offline.
+     */
+    static synchronized boolean borrow(Context c,String code)throws Exception{
         if(!ManagedAccess.enforcementReady(c))throw new IllegalStateException("Managed Home/guard not active");
         if(!code.matches("[A-Za-z0-9_-]{1,64}"))throw new IllegalArgumentException("Invalid employee");
-        sync(c);
+        android.net.ConnectivityManager cm=(android.net.ConnectivityManager)c.getSystemService(Context.CONNECTIVITY_SERVICE);
+        if(cm!=null&&cm.getActiveNetwork()==null){
+            OfflineSessionJournal.borrowLocal(c,code);return true;
+        }
+        try{sync(c);}
+        catch(java.net.UnknownHostException|java.net.SocketTimeoutException|java.net.SocketException unavailable){
+            if(!ManagedAccess.enforcementReady(c))throw new IllegalStateException("Managed guard unavailable");
+            OfflineSessionJournal.borrowLocal(c,code);return true;
+        }
         JSONObject local=OfflineSessionJournal.syncState(c);
         if(OfflineSessionJournal.current(c).active()||local.has("return_ack")||local.optBoolean("conflict"))
             throw new IllegalStateException("Already borrowed or pending");
@@ -202,5 +216,6 @@ final class ManagedRelay {
             throw new IllegalStateException("Borrow response mismatch");
         answer.put("return_pending",false);
         OfflineSessionJournal.applyServerSession(c,answer);
+        return false;
     }
 }
