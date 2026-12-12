@@ -44,6 +44,8 @@ impl Store {
           CREATE TABLE IF NOT EXISTS outbox(
             sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
             payload BLOB NOT NULL);
+          CREATE TABLE IF NOT EXISTS local_settings(key TEXT PRIMARY KEY, value BLOB NOT NULL);
+          CREATE TABLE IF NOT EXISTS employee_cache(code TEXT PRIMARY KEY, name TEXT NOT NULL, contractor TEXT NOT NULL, verified_at INTEGER NOT NULL);
           CREATE TABLE IF NOT EXISTS sync_meta(id INTEGER PRIMARY KEY CHECK(id=1), state_cursor INTEGER NOT NULL);
           INSERT OR IGNORE INTO sync_meta VALUES(1,0);
           CREATE TABLE IF NOT EXISTS device_snapshot(device_key TEXT PRIMARY KEY, state_rev INTEGER NOT NULL, payload TEXT NOT NULL);
@@ -107,6 +109,33 @@ impl Store {
         self.0.execute("DELETE FROM outbox WHERE id=?1",[id])?;
         Ok(())
     }
+    pub fn setting(&self,key:&str)->rusqlite::Result<Option<Vec<u8>>>{
+        self.0.query_row("SELECT value FROM local_settings WHERE key=?1",[key],|r|r.get(0)).optional()
+    }
+    pub fn save_setting(&self,key:&str,value:&[u8])->rusqlite::Result<()>{
+        self.0.execute("INSERT INTO local_settings VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![key,value])?;
+        Ok(())
+    }
+    pub fn cache_employee(&self,e:&crate::directory::Employee,at:i64)->rusqlite::Result<()>{
+        self.0.execute("INSERT INTO employee_cache VALUES(?1,?2,?3,?4) ON CONFLICT(code) DO UPDATE SET name=excluded.name,contractor=excluded.contractor,verified_at=excluded.verified_at",params![e.code.to_ascii_lowercase(),e.name,e.contractor,at])?;
+        Ok(())
+    }
+    pub fn cached_employee(&self,code:&str)->rusqlite::Result<Option<crate::directory::Employee>>{
+        self.0.query_row("SELECT code,name,contractor FROM employee_cache WHERE code=?1",[code.to_ascii_lowercase()],|r|Ok(crate::directory::Employee{code:r.get(0)?,name:r.get(1)?,contractor:r.get(2)?})).optional()
+    }
+    pub fn remove_employee(&self,code:&str)->rusqlite::Result<()>{
+        self.0.execute("DELETE FROM employee_cache WHERE code=?1",[code.to_ascii_lowercase()])?;Ok(())
+    }
+    pub fn history_page(&self,limit:u32,offset:u32)->rusqlite::Result<Vec<serde_json::Value>>{
+        let mut stmt=self.0.prepare("SELECT h.session,h.device,COALESCE(json_extract(d.payload,'$.serial'),h.device),h.employee,h.name,h.contractor,h.borrowed_at,h.returned_at FROM loan_history h LEFT JOIN device_snapshot d ON d.device_key=h.device ORDER BY h.borrowed_at DESC LIMIT ?1 OFFSET ?2")?;
+        let rows=stmt.query_map(params![limit.min(200),offset],|r|Ok(serde_json::json!({
+            "session":r.get::<_,String>(0)?,"device_key":r.get::<_,String>(1)?,"serial":r.get::<_,String>(2)?,
+            "employee":r.get::<_,String>(3)?,"name":r.get::<_,String>(4)?,"contractor":r.get::<_,String>(5)?,
+            "borrowed_at":r.get::<_,i64>(6)?,"returned_at":r.get::<_,Option<i64>>(7)?
+        })))?;
+        rows.collect()
+    }
+
     pub fn state_cursor(&self)->rusqlite::Result<i64>{
         self.0.query_row("SELECT state_cursor FROM sync_meta WHERE id=1",[],|r|r.get(0))
     }
