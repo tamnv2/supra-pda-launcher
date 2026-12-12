@@ -77,6 +77,17 @@ final class ManagedRelay {
         JSONObject server=remote(c);
         JSONArray apps=ManagedApps.snapshot(c);
         OfflineSessionJournal.applyPolicy(c,server,apps);
+        if(server.optBoolean("conflict_discard")&&!OfflineSessionJournal.syncState(c).has("discard_ack")){
+            OfflineSessionJournal.discardOfflineVerified(c,server.getString("conflict_session"));
+        }
+        String discard=OfflineSessionJournal.syncState(c).optString("discard_ack","");
+        if(!discard.isEmpty()){
+            JSONObject answer=call(c,"conflict-ack",new JSONObject().put("session",discard));
+            if(!answer.optBoolean("discarded")||!discard.equals(answer.optString("session")))
+                throw new IllegalStateException("Discard ACK mismatch");
+            OfflineSessionJournal.acknowledgeDiscard(c,discard);
+            server=remote(c);
+        }
         JSONArray pending=OfflineSessionJournal.pending(c);
         for(int i=0;i<pending.length();i++){
             JSONObject event=pending.getJSONObject(i);
