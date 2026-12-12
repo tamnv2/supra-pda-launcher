@@ -61,18 +61,22 @@ final class OfflineSessionJournal {
     // Enrollment is intentionally not exposed until the relay verifies device
     // identity and administrator authorization. Existing sessions cannot be
     // overwritten by re-enrollment.
-    static synchronized void provisionVerified(Context c,String device,byte[] secret) throws Exception {
+    static synchronized void provisionVerified(Context c,String device,byte[] secret,JSONObject initial,JSONArray apps) throws Exception {
         if(!device.equals(Prefs.getRegistryDeviceKey(c)) || secret==null || secret.length!=32)
             throw new IllegalArgumentException("Enrollment mismatch");
         if(prefs(c).contains(RECORD))throw new IllegalStateException("Already enrolled");
+        long revision=initial.getLong("policy_rev");
+        JSONArray policy=initial.getJSONArray("policy");
+        if(revision<0||!device.equals(initial.getString("device_key")))throw new IllegalArgumentException("Initial policy mismatch");
+        java.util.Set<String> approved=ManagedApps.approved(device,policy,apps);
         KeyStore ks=keyStore();
         try {
             ks.setEntry(ALIAS,new KeyStore.SecretKeyEntry(new SecretKeySpec(secret,"HmacSHA256")),
                     new KeyProtection.Builder(KeyProperties.PURPOSE_SIGN|KeyProperties.PURPOSE_VERIFY)
                         .setDigests(KeyProperties.DIGEST_SHA256).build());
             JSONObject record=new JSONObject();
-            record.put("pending",new JSONArray()).put("policy",new JSONArray())
-                .put("approved",new JSONArray()).put("policy_rev",-1).put("loan_rev",0);
+            record.put("pending",new JSONArray()).put("policy",policy)
+                .put("approved",new JSONArray(approved)).put("policy_rev",revision).put("loan_rev",0);
             save(c,record,OfflineSessionState.empty(device));
         } catch(Exception failure) {
             try { ks.deleteEntry(ALIAS); } catch(Exception cleanup) {failure.addSuppressed(cleanup);}
