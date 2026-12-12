@@ -77,7 +77,7 @@ impl Worker{
             Cmd::Login(name,proof)=>{
                 self.vault=None;self.relay=None;
                 let client=RelayClient::login_privileged(&name,&proof,self.client_id.clone()).map_err(err)?;
-                client.register().map_err(err)?;
+                client.register(&self.store).map_err(err)?;
                 self.relay=Some(client);
                 self.sync()?;
                 out.rows=Some(self.devices()?);
