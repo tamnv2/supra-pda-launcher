@@ -147,6 +147,14 @@ public class AdminActivity extends Activity {
         enterpriseStatus = new TextView(this);
         enterpriseStatus.setPadding(dp(12),dp(8),dp(12),dp(8));
         root.addView(enterpriseStatus);
+        root.addView(actionRow(android.R.drawable.ic_menu_manage,"Đăng ký PDA với Manager",v -> showManagedPairing()));
+        root.addView(actionRow(android.R.drawable.ic_popup_sync,"Đồng bộ Manager",v -> {
+            if(!Prefs.isAdminSession(this))return;
+            if(!ManagedSync.run(this,true,ok -> runOnUiThread(() -> {
+                if(!isFinishing()&&!isDestroyed())Toast.makeText(this,ok?"Đã đồng bộ":"Chưa đồng bộ được",Toast.LENGTH_LONG).show();
+            })))Toast.makeText(this,"Chưa đăng ký hoặc đang đồng bộ",Toast.LENGTH_SHORT).show();
+        }));
+
         if (EnterprisePolicy.isOwner(this)) {
             root.addView(actionRow(android.R.drawable.ic_secure,"Bật chính sách Device Owner",v -> enterpriseAction("Bật khóa ứng dụng người dùng", () -> {
                 Set<String> preview=EnterprisePolicy.preview(this);
@@ -625,6 +633,52 @@ public class AdminActivity extends Activity {
         t.setGravity(Gravity.CENTER);
         t.setPadding(dp(8), dp(8), dp(8), dp(8));
         return t;
+    }
+
+    private void showManagedPairing() {
+        if(!Prefs.isAdminSession(this))return;
+        if(OfflineSessionJournal.enrolled(this)) {
+            new AlertDialog.Builder(this).setTitle("PDA đã đăng ký")
+                .setMessage("Không tự thay khóa thiết bị khi còn phiên quản lý. Liên hệ quản trị để thu hồi đúng quy trình.")
+                .setPositiveButton("OK",null).show();return;
+        }
+        final String device=Prefs.getRegistryDeviceKey(this);
+        if(!device.matches("[0-9a-f]{64}")){
+            Toast.makeText(this,"Cần đăng ký serial với service trước.",Toast.LENGTH_LONG).show();return;
+        }
+        EditText input=new EditText(this);
+        input.setSingleLine(true);
+        input.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        input.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(129)});
+        input.setHint("Mã ghép nối từ Manager");
+        AlertDialog d=new AlertDialog.Builder(this).setTitle("Đăng ký PDA")
+            .setMessage("Đối chiếu DeviceKey trên EXE trước khi đăng ký. Mã ghép nối gồm hai khóa riêng, chỉ nhập tại PDA này.\n\n"+device)
+            .setView(input).setNegativeButton("Hủy",null).setPositiveButton("Đăng ký",null).create();
+        d.setOnShowListener(dialog -> d.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String raw=input.getText().toString().trim();
+            if(!raw.matches("[0-9a-f]{64}:[0-9a-f]{64}")) {input.setError("Mã ghép nối không hợp lệ");return;}
+            if(!Prefs.isAdminSession(this)){d.dismiss();return;}
+            d.getButton(DialogInterface.BUTTON_POSITIVE).setEnabled(false);
+            input.setText("");
+            new Thread(()->{
+                boolean success=false;
+                try{
+                    ManagedRelay.pair(getApplicationContext(),raw.substring(0,64),raw.substring(65));
+                    ManagedSync.schedule(getApplicationContext());
+                    ManagedSync.run(getApplicationContext(),true,null);
+                    success=true;
+                }catch(Exception ignored){}
+                final boolean ok=success;
+                runOnUiThread(()->{
+                    if(isFinishing()||isDestroyed())return;
+                    d.dismiss();
+                    Toast.makeText(this,ok?"Đã đăng ký Manager":"Chưa đăng ký được. Kiểm tra service và mã ghép nối.",Toast.LENGTH_LONG).show();
+                    if(ok)finish();
+                });
+            },"managed-enroll").start();
+        }));
+        d.show();
+        if(d.getWindow()!=null)d.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
     }
 
     private void enterpriseAction(String label,Runnable action) {
