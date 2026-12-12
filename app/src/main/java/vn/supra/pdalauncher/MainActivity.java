@@ -409,7 +409,7 @@ public class MainActivity extends Activity {
     private void loadAllowedApps() {
         if (appArea == null) return;
 
-        Set<String> allowed = Prefs.getAllowed(this);
+        Set<String> allowed = ManagedAccess.effectivePackages(this);
         List<String> allowedSorted = new ArrayList<String>(allowed);
         Collections.sort(allowedSorted);
         List<ResolveInfo> apps = queryLauncherApps();
@@ -509,7 +509,7 @@ public class MainActivity extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         final String pkg = info.activityInfo.packageName;
-        final boolean approved = Prefs.getAllowed(this).contains(pkg);
+        final boolean approved = ManagedAccess.mayLaunch(this,pkg);
         if (!approved) {
             icon.setAlpha(0.35f);
             label.setAlpha(0.55f);
@@ -519,8 +519,8 @@ public class MainActivity extends Activity {
         tile.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 // Re-read current policy at launch; an old tile cannot grant access.
-                if (!Prefs.getAllowed(MainActivity.this).contains(pkg)) {
-                    Toast.makeText(MainActivity.this, "Ứng dụng chưa được phê duyệt.", Toast.LENGTH_SHORT).show();
+                if (!ManagedAccess.mayLaunch(MainActivity.this,pkg)) {
+                    Toast.makeText(MainActivity.this, "Ứng dụng đang khóa hoặc chưa được phê duyệt.", Toast.LENGTH_SHORT).show();
                     return;
                 }
                 if (isSystemTimeInvalid()) {
