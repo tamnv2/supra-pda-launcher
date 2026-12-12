@@ -27,7 +27,7 @@ import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 final class UpdateManager {
-    private static final String SERVICE_BASE = "https://inventory-beta.supra.cc.cd";
+    private static final String SERVICE_BASE = "https://inventory.supra.cc.cd";
     private static final String MANIFEST_URL = SERVICE_BASE + "/downloads/launcher/manifest";
 
     // 100 PDA checking once per hour is still very small traffic, while avoiding
