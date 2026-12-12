@@ -151,6 +151,66 @@ final class OfflineSessionJournal {
         catch(Exception e){return java.util.Collections.emptySet();}
     }
     static synchronized JSONObject syncState(Context c)throws Exception{return read(c);}
+    private static JSONArray localPolicyQueue(JSONObject j)throws Exception{
+        JSONArray a=j.optJSONArray("pending_policy");
+        return a==null?new JSONArray():new JSONArray(a.toString());
+    }
+    private static String ruleId(JSONObject rule)throws Exception{
+        return rule.getString("package_name")+":"+rule.getString("cert_hash");
+    }
+    private static JSONArray policyWithLocal(JSONObject j,JSONArray server)throws Exception{
+        JSONArray result=new JSONArray();java.util.Map<String,JSONObject> local=new java.util.LinkedHashMap<>();
+        String device=j.getString("device");
+        for(int i=0;i<server.length();i++){
+            JSONObject rule=server.getJSONObject(i);
+            if(device.equals(rule.getString("device_key")))local.put(ruleId(rule),rule);else result.put(rule);
+        }
+        JSONArray queue=localPolicyQueue(j);
+        for(int i=0;i<queue.length();i++){
+            JSONObject e=queue.getJSONObject(i);
+            local.put(ruleId(e),new JSONObject().put("device_key",device).put("package_name",e.getString("package_name"))
+                .put("cert_hash",e.getString("cert_hash")).put("allowed",e.getBoolean("allowed")?1:0));
+        }
+        for(JSONObject rule:local.values())result.put(rule);
+        return result;
+    }
+    static synchronized void queueLocalPolicy(Context c,String pkg,boolean allowed)throws Exception{
+        if(!Prefs.isAdminSession(c))throw new IllegalStateException("Admin session required");
+        JSONObject j=read(c);JSONArray queue=localPolicyQueue(j);
+        if(queue.length()>=100)throw new IllegalStateException("Pending policy queue full");
+        JSONArray apps=ManagedApps.snapshot(c);String cert="";
+        for(int i=0;i<apps.length();i++){JSONObject a=apps.getJSONObject(i);
+            if(pkg.equals(a.getString("package_name"))){cert=a.getString("cert_hash");break;}}
+        if(cert.isEmpty())throw new IllegalArgumentException("Package not launchable");
+        JSONArray effective=policyWithLocal(j,j.getJSONArray("policy"));int expected=-1;
+        for(int i=0;i<effective.length();i++){JSONObject rule=effective.getJSONObject(i);
+            if(j.getString("device").equals(rule.getString("device_key"))&&pkg.equals(rule.getString("package_name"))
+                &&cert.equals(rule.getString("cert_hash")))expected=rule.getInt("allowed");}
+        if(expected==(allowed?1:0))return;
+        queue.put(new JSONObject().put("event_id",java.util.UUID.randomUUID().toString()).put("package_name",pkg)
+            .put("cert_hash",cert).put("expected",expected).put("allowed",allowed));
+        j.put("pending_policy",queue);
+        j.put("approved",new JSONArray(ManagedApps.approved(j.getString("device"),policyWithLocal(j,j.getJSONArray("policy")),apps)));
+        save(c,j,state(j));
+    }
+    static synchronized JSONArray pendingPolicy(Context c)throws Exception{return localPolicyQueue(read(c));}
+    static synchronized void finishLocalPolicy(Context c,JSONObject event,boolean conflict,JSONObject remote,JSONArray apps)throws Exception{
+        JSONObject j=read(c);JSONArray old=localPolicyQueue(j),next=new JSONArray();
+        for(int i=0;i<old.length();i++){
+            JSONObject e=old.getJSONObject(i);
+            if(e.getString("event_id").equals(event.getString("event_id")))continue;
+            if(conflict&&ruleId(e).equals(ruleId(event)))continue;
+            next.put(e);
+        }
+        long revision=remote.getLong("policy_rev");
+        JSONArray policy=remote.optJSONArray("policy");
+        if(revision<j.getLong("policy_rev")||(policy==null&&revision!=j.getLong("policy_rev")))
+            throw new IllegalStateException("Missing policy revision");
+        if(policy==null)policy=j.getJSONArray("policy");
+        j.put("pending_policy",next).put("policy",policy).put("policy_rev",revision)
+            .put("approved",new JSONArray(ManagedApps.approved(j.getString("device"),policyWithLocal(j,policy),apps)));
+        save(c,j,state(j));
+    }
     static synchronized void applyPolicy(Context c,JSONObject response,JSONArray apps)throws Exception{
         JSONObject j=read(c);long rev=response.getLong("policy_rev");
         if(rev<j.optLong("policy_rev",-1))throw new IllegalStateException("Stale policy");
@@ -159,7 +219,7 @@ final class OfflineSessionJournal {
             if(rev!=j.optLong("policy_rev",-1))throw new IllegalStateException("Missing policy");
             policy=j.getJSONArray("policy");
         }
-        java.util.Set<String> allowed=ManagedApps.approved(j.getString("device"),policy,apps);
+        java.util.Set<String> allowed=ManagedApps.approved(j.getString("device"),policyWithLocal(j,policy),apps);
         if(rev==j.optLong("policy_rev",-1)&&allowed.equals(approvalSet(j)))return;
         j.put("policy",policy).put("policy_rev",rev).put("approved",new JSONArray(allowed));
         save(c,j,state(j));

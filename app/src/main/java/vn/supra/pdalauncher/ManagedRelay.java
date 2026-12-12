@@ -61,6 +61,44 @@ final class ManagedRelay {
         }
         return value;
     }
+    static synchronized void enrollFromSetup(Context c,String ticket)throws Exception{
+        if(OfflineSessionJournal.enrolled(c))return;
+        if(!ticket.matches("[0-9a-f]{64}"))throw new IllegalArgumentException("Invalid setup ticket");
+        String device=Prefs.getRegistryDeviceKey(c);
+        if(!device.matches("[0-9a-f]{64}"))throw new IllegalStateException("Registry not ready");
+        if(!EnterprisePolicy.isDefaultHome(c))throw new IllegalStateException("HOME not ready");
+        String token;
+        try{token=ManagedCredential.load(c,device);}
+        catch(Exception missing){
+            byte[] raw=new byte[32];new java.security.SecureRandom().nextBytes(raw);
+            token=ManagedApps.hex(raw);java.util.Arrays.fill(raw,(byte)0);
+            ManagedCredential.store(c,device,token);
+        }
+        JSONObject payload=new JSONObject().put("ticket",ticket).put("device_key",device)
+            .put("credential_hash",ManagedApps.hash(token.getBytes(StandardCharsets.US_ASCII)));
+        byte[] bytes=payload.toString().getBytes(StandardCharsets.UTF_8);
+        HttpsURLConnection conn=(HttpsURLConnection)new URL("https://inventory.supra.cc.cd/api/pda-manager/setup/redeem").openConnection();
+        try{
+            conn.setInstanceFollowRedirects(false);conn.setConnectTimeout(5000);conn.setReadTimeout(10000);
+            conn.setUseCaches(false);conn.setRequestMethod("POST");conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type","application/json");conn.setFixedLengthStreamingMode(bytes.length);
+            try(OutputStream out=conn.getOutputStream()){out.write(bytes);}
+            if(conn.getResponseCode()!=200)throw new Rejected(conn.getResponseCode());
+        }finally{conn.disconnect();}
+        JSONObject result=call(c,device,token,"sync",new JSONObject().put("policy_rev",-1).put("employee_directory",true).put("fleet_version",0));
+        if(!device.equals(result.getString("device_key"))||!result.getString("session").isEmpty()
+            ||result.getLong("loan_rev")!=0||result.optJSONArray("policy")==null)
+            throw new IllegalStateException("Enrollment state mismatch");
+        byte[] localKey=new byte[32];new java.security.SecureRandom().nextBytes(localKey);
+        OfflineSessionJournal.provisionVerified(c,device,localKey,result,ManagedApps.snapshot(c));
+        AdminOtp.observe(c,result);
+        if(result.optJSONArray("employee_codes")!=null){
+            ManagedCredential.storeDirectory(c,device,result.getJSONArray("employee_codes"));directoryUpdated=SystemClock.elapsedRealtime();
+        }
+        if(EnterprisePolicy.isOwner(c))EnterprisePolicy.activateManagedProvisioned(c);
+        sync(c);
+    }
+
     /** Physical pairing under the existing verified administrator session.
      * Manager registers a fresh device credential digest before transferring
      * the two independent random secrets locally. TLS proof precedes activation. */
@@ -92,6 +130,15 @@ final class ManagedRelay {
         JSONObject server=remote(c);
         JSONArray apps=ManagedApps.snapshot(c);
         OfflineSessionJournal.applyPolicy(c,server,apps);
+        for(int count=0;count<100;count++){
+            JSONArray queue=OfflineSessionJournal.pendingPolicy(c);if(queue.length()==0)break;
+            JSONObject event=queue.getJSONObject(0);boolean conflict=false;
+            try{call(c,"local-policy",event);}
+            catch(Rejected e){if(e.status!=409)throw e;conflict=true;}
+            server=remote(c);
+            OfflineSessionJournal.finishLocalPolicy(c,event,conflict,server,apps);
+            if(conflict)LauncherDiagnostics.recordOperationalEvent(c,"managed_local_policy","revision_conflict");
+        }
         if(server.optBoolean("conflict_discard")&&!OfflineSessionJournal.syncState(c).has("discard_ack")){
             OfflineSessionJournal.discardOfflineVerified(c,server.getString("conflict_session"));
         }

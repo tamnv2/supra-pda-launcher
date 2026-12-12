@@ -71,6 +71,15 @@ final class EnterprisePolicy {
         if(!prefs(c).edit().putStringSet(APPROVED,new HashSet<>(eligible)).putBoolean(ENABLED,true).putBoolean(ERROR,false).commit())throw new IllegalStateException("Không lưu được chế độ");
         sync(c);
     }
+    /** Only called after an authenticated setup ticket was redeemed and
+     * the local journal was committed; never an exported admin command. */
+    static void activateManagedProvisioned(Context c){
+        if(!isOwner(c)||!isDefaultHome(c)||!OfflineSessionJournal.enrolled(c))
+            throw new IllegalStateException("Managed provisioning not ready");
+        if(!prefs(c).edit().putBoolean(ENABLED,true).putBoolean(ERROR,false).commit())
+            throw new IllegalStateException("Provisioning policy persist failed");
+        sync(c);
+    }
     static void approveToggle(Context c,String pkg,boolean allowed) {
         requireAdmin(c);
         Set<String> set=new HashSet<>(prefs(c).getStringSet(APPROVED,Collections.emptySet()));

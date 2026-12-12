@@ -65,6 +65,10 @@ public class MainActivity extends Activity {
     private boolean timeReceiverRegistered;
     private String lastAllowedKey;
     private Button managedSessionButton;
+    private String setupTicket;
+    private long setupUntil;
+    private boolean setupRunning;
+    private final Runnable setupRetry=()->trySetupEnrollment();
     private static final java.util.concurrent.ExecutorService MANAGED_IO =
             java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
                 Thread t=new Thread(r,"pda-managed-session");t.setDaemon(true);return t;
@@ -109,11 +113,45 @@ public class MainActivity extends Activity {
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         LauncherDiagnostics.initialize(this);
+        acceptSetupIntent(getIntent());
         buildUi();
         updateDeviceIdentityUi();
         DeviceRegistryClient.syncIfNeeded(this);
         UpdateManager.checkOnLaunch(this);
         applyImmersive();
+    }
+
+    @Override protected void onNewIntent(Intent intent){
+        super.onNewIntent(intent);acceptSetupIntent(intent);trySetupEnrollment();
+    }
+    private void acceptSetupIntent(Intent intent){
+        if(intent==null)return;
+        String ticket=intent.getStringExtra("pdam_setup_ticket");intent.removeExtra("pdam_setup_ticket");
+        if(ticket!=null&&ticket.matches("[0-9a-f]{64}")&&!OfflineSessionJournal.enrolled(this)){
+            setupTicket=ticket;setupUntil=android.os.SystemClock.elapsedRealtime()+600_000L;
+        }
+    }
+    private void trySetupEnrollment(){
+        if(setupTicket==null||setupRunning||isFinishing()||isDestroyed())return;
+        if(OfflineSessionJournal.enrolled(this)){setupTicket=null;return;}
+        if(android.os.SystemClock.elapsedRealtime()>=setupUntil){setupTicket=null;android.util.Log.w("SUPRA_SETUP","ENROLL_TIMEOUT");return;}
+        setupRunning=true;final String ticket=setupTicket;
+        MANAGED_IO.execute(()->{
+            boolean success=false;String status="ENROLL_RETRY";
+            try{
+                ManagedRelay.enrollFromSetup(getApplicationContext(),ticket);
+                success=true;status="ENROLL_PASS";
+            }catch(ManagedRelay.Rejected e){status="ENROLL_HTTP_"+e.status;}
+            catch(Exception e){status="ENROLL_"+e.getClass().getSimpleName();}
+            android.util.Log.i("SUPRA_SETUP",status);
+            final boolean ok=success;
+            runOnUiThread(()->{
+                setupRunning=false;if(isFinishing()||isDestroyed())return;
+                if(ok||OfflineSessionJournal.enrolled(this)){
+                    setupTicket=null;refreshManagedSession();loadAllowedApps();ManagedSync.schedule(this);
+                }else{handler.removeCallbacks(setupRetry);handler.postDelayed(setupRetry,10_000L);}
+            });
+        });
     }
 
     @Override protected void onResume() {
@@ -128,6 +166,7 @@ public class MainActivity extends Activity {
         updateDeviceIdentityUi();
         updateGuardPauseUi();
         DeviceRegistryClient.retryPending(this);
+        trySetupEnrollment();
         LauncherDiagnostics.onLauncherForeground(this);
         UpdateManager.checkOnLaunch(this);
         applyImmersive();
