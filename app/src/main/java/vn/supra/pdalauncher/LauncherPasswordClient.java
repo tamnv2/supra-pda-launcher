@@ -15,7 +15,7 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 
 final class LauncherPasswordClient {
-    private static final String API_BASE = "https://inventory-beta.supra.cc.cd";
+    private static final String API_BASE = "https://inventory.supra.cc.cd";
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
 
     interface Callback {
