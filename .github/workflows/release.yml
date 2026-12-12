@@ -29,7 +29,7 @@ on:
           - OPTIONAL
           - REQUIRED
       field_confirmation:
-        description: "After actual device and deployed relay acceptance, type FIELD PASS 0.4.0"
+        description: "FIELD TEST 0.4.0 for signed manual-test prerelease; FIELD PASS 0.4.0 after device and deployed relay acceptance"
         required: true
         type: string
       owner_confirmation:
@@ -67,7 +67,11 @@ jobs:
           set -euo pipefail
           python3 tools/launcher_release_owner_gate.py --output "$RUNNER_TEMP/owner-approval.private.json"
           test "$(cat release/version.txt)" = "$RELEASE_VERSION"
-          test "$FIELD_CONFIRMATION" = "FIELD PASS $RELEASE_VERSION"
+          if [[ "$FIELD_CONFIRMATION" == "FIELD TEST $RELEASE_VERSION" ]]; then
+            test "$ROLLOUT_UPDATE_MODE" = OPTIONAL
+          else
+            test "$FIELD_CONFIRMATION" = "FIELD PASS $RELEASE_VERSION"
+          fi
           python3 tools/verify_release_ci.py
 
   manager:
@@ -134,14 +138,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
+          FIELD_CONFIRMATION: ${{ inputs.field_confirmation }}
         run: |
           set -euo pipefail
-          if gh release view "v${VERSION}" >/dev/null 2>&1; then
+          TAG="v${VERSION}"
+          if [[ "$FIELD_CONFIRMATION" == "FIELD TEST $VERSION" ]]; then TAG="$TAG-field-test"; fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
             echo "::error::Release already exists. New owner approval required for a different version."
             exit 1
           fi
-          if git ls-remote --tags --exit-code origin "refs/tags/v${VERSION}" >/dev/null 2>&1; then
-            echo "::error::Tag v${VERSION} already exists; refusing to overwrite a signed release."
+          if git ls-remote --tags --exit-code origin "refs/tags/$TAG" >/dev/null 2>&1; then
+            echo "::error::Tag $TAG already exists; refusing to overwrite a signed release."
             exit 1
           fi
 
@@ -157,8 +164,10 @@ jobs:
       - name: Prepare version
         id: version
         shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+          FIELD_CONFIRMATION: ${{ inputs.field_confirmation }}
         run: |
-          VERSION="${{ inputs.version }}"
 
           if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "Version must match x.y.z"
@@ -170,7 +179,9 @@ jobs:
 
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
-          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+          TAG="v$VERSION"
+          if [[ "$FIELD_CONFIRMATION" == "FIELD TEST $VERSION" ]]; then TAG="$TAG-field-test"; fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Restore signing key
         shell: bash
@@ -211,6 +222,7 @@ jobs:
           sha256sum "$APK" > "$APK.sha256"
 
       - name: Stamp signed APK SHA and create privacy-safe owner receipt
+        if: ${{ inputs.field_confirmation == format('FIELD PASS {0}', inputs.version) }}
         shell: bash
         run: |
           set -euo pipefail
@@ -250,6 +262,12 @@ jobs:
           BUNDLE="dist/SUPRA-PDA-Setup-$TAG.zip"
           (cd dist/setup-bundle && zip -q "../$(basename "$BUNDLE")" ./*)
           sha256sum "$BUNDLE" > "$BUNDLE.sha256"
+          if [[ "$TAG" == *-field-test ]]; then
+            gh release create "$TAG" "$APK" "$APK.sha256" "$MANAGER" "$MANAGER.sha256" "$BUNDLE" "$BUNDLE.sha256" \
+              --target "${{ github.sha }}" --title "SUPRA PDA Launcher $TAG (signed manual field test)" \
+              --notes "Owner-authorized manual field test. No production acceptance, no rollout receipt, no fleet activation." --prerelease --latest=false
+            exit 0
+          fi
           gh release create "$TAG" "$APK" "$APK.sha256" \
             "dist/launcher-rollout-receipt.json" "$MANAGER" "$MANAGER.sha256" "$BUNDLE" "$BUNDLE.sha256" \
             --target "${{ github.sha }}" \

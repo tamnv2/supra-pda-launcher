@@ -191,7 +191,7 @@ impl Ui{
             let apps=row.get("apps").and_then(Value::as_array).cloned().unwrap_or_default();
             let labels=apps.iter().map(|a|format!("{} | {}",string(a,"label"),string(a,"package_name"))).collect();
             *self.app_rows.borrow_mut()=apps;self.apps.set_collection(labels);
-        }
+        }else{self.app_rows.borrow_mut().clear();self.apps.set_collection(Vec::new());}
     }
     fn update(&self,u:Update){
         if u.tick_only{self.fleet_label.set_text(u.otp_display.as_deref().unwrap_or("OTP • Chưa đăng nhập"));return;}
@@ -241,7 +241,7 @@ pub fn run()->Result<(),String>{
             })
         }
         else if handle==eui.allow.handle||handle==eui.deny.handle||handle==eui.global_allow.handle||handle==eui.global_deny.handle{
-            eui.selected_app().map(|a|Cmd::Policy(if handle==eui.global_allow.handle||handle==eui.global_deny.handle{String::new()}else{device},
+            eui.selected_app().filter(|_|!device.is_empty()).map(|a|Cmd::Policy(if handle==eui.global_allow.handle||handle==eui.global_deny.handle{String::new()}else{device},
                 string(&a,"package_name").into(),string(&a,"cert_hash").into(),handle==eui.allow.handle||handle==eui.global_allow.handle,eui.policy_rev.get()))
         }
         else if handle==eui.history_btn.handle{eui.history_offset.set(0);Some(Cmd::History(0))}
