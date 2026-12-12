@@ -37,6 +37,8 @@ jobs:
           mkdir -p /tmp/launcher-otp-test
           javac -d /tmp/launcher-otp-test app/src/main/java/vn/supra/pdalauncher/OfflineUnlockCode.java tools/tests/java/vn/supra/pdalauncher/OfflineUnlockCodeTest.java
           java -cp /tmp/launcher-otp-test vn.supra.pdalauncher.OfflineUnlockCodeTest
+          javac -cp /tmp/launcher-otp-test -d /tmp/launcher-otp-test app/src/main/java/vn/supra/pdalauncher/OfflineSessionState.java tools/tests/java/vn/supra/pdalauncher/OfflineSessionStateTest.java
+          java -cp /tmp/launcher-otp-test vn.supra.pdalauncher.OfflineSessionStateTest
 
       - name: Build debug and release variants
         run: gradle :app:assembleDebug :app:assembleRelease --no-daemon --stacktrace
