@@ -69,6 +69,7 @@ public class MainActivity extends Activity {
         @Override public void run() {
             updateClock();
             updateGuardPauseUi();
+            syncEnterprisePolicy();
             LauncherDiagnostics.tick(MainActivity.this);
             // Reuse the visible clock tick, but the existing 60-minute cache
             // prevents any extra network polling or background wakeups.
@@ -111,6 +112,7 @@ public class MainActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         Prefs.clearTimeFixSession(this);
+        syncEnterprisePolicy();
         loadAllowedApps();
         refreshTimeState();
         updateDeviceIdentityUi();
@@ -593,6 +595,7 @@ public class MainActivity extends Activity {
     private void handleGuardPauseClick() {
         if (Prefs.isGuardPaused(this)) {
             Prefs.clearGuardPause(this);
+            syncEnterprisePolicy();
             updateGuardPauseUi();
             Toast.makeText(this,
                     "Đã bật lại chống lách.", Toast.LENGTH_SHORT).show();
@@ -629,6 +632,7 @@ public class MainActivity extends Activity {
                                 new Runnable() {
                                     @Override public void run() {
                                         Prefs.beginGuardPause(MainActivity.this);
+                                        syncEnterprisePolicy();
                                         updateGuardPauseUi();
                                         Toast.makeText(MainActivity.this,
                                                 "Đã tạm hoãn chống lách trong 5 phút.",
@@ -792,6 +796,14 @@ public class MainActivity extends Activity {
         if (value < 60) return value + " giây";
         int minutes = (value + 59) / 60;
         return minutes + " phút";
+    }
+
+    private void syncEnterprisePolicy() {
+        if (!EnterprisePolicy.enabled(this)) return;
+        try { EnterprisePolicy.sync(this); }
+        catch (RuntimeException e) {
+            android.util.Log.e("LauncherEnterprise", "Native policy reconciliation failed", e);
+        }
     }
 
     private void updateGuardPauseUi() {

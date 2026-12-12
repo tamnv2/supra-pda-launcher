@@ -47,6 +47,9 @@ public class GuardService extends AccessibilityService {
         String pkg = event.getPackageName().toString();
         String className = event.getClassName() == null ? "" : event.getClassName().toString();
 
+        // Never run the legacy HOME loop in Device Owner mode or when our HOME is not active.
+        if (EnterprisePolicy.isOwner(this) || !EnterprisePolicy.isDefaultHome(this)) return;
+
         if (Prefs.isGuardPaused(this)) {
             return;
         }

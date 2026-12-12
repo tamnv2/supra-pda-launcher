@@ -41,6 +41,7 @@ public class AdminActivity extends Activity {
     private Set<String> allowed;
     private TextView statusLauncher;
     private TextView statusGuard;
+    private TextView enterpriseStatus;
     private LinearLayout uninstallList;
 
     @Override protected void onCreate(Bundle state) {
@@ -142,6 +143,23 @@ public class AdminActivity extends Activity {
         statusLp.setMargins(0, 0, 0, dp(18));
         root.addView(statusCard, statusLp);
 
+        root.addView(section("Chế độ quản trị"));
+        enterpriseStatus = new TextView(this);
+        enterpriseStatus.setPadding(dp(12),dp(8),dp(12),dp(8));
+        root.addView(enterpriseStatus);
+        if (EnterprisePolicy.isOwner(this)) {
+            root.addView(actionRow(android.R.drawable.ic_secure,"Bật chính sách Device Owner",v -> enterpriseAction("Bật khóa ứng dụng người dùng", () -> {
+                String preview=EnterprisePolicy.preview(this);
+                new AlertDialog.Builder(this).setTitle("Ứng dụng dự kiến khóa").setMessage(preview)
+                    .setNegativeButton("Hủy",null).setPositiveButton("Bật",(d,w)->enterpriseAction("Device Owner",()->EnterprisePolicy.activate(this))).show();
+            })));
+            root.addView(actionRow(android.R.drawable.ic_menu_view,"Cố định HOME bằng Device Owner",v -> enterpriseAction("HOME",()->EnterprisePolicy.setHome(this))));
+            root.addView(actionRow(android.R.drawable.ic_menu_close_clear_cancel,"Tắt chính sách / mở khóa ứng dụng",v -> enterpriseAction("Tắt chính sách",()->EnterprisePolicy.deactivate(this))));
+            root.addView(actionRow(android.R.drawable.ic_menu_view,"Gỡ HOME cố định",v -> enterpriseAction("Gỡ HOME",()->EnterprisePolicy.clearHome(this))));
+            root.addView(actionRow(android.R.drawable.ic_menu_delete,"Thu hồi Device Owner",v -> new AlertDialog.Builder(this)
+                .setTitle("Thu hồi quyền của Launcher").setMessage("Chỉ gỡ chính sách do Launcher áp dụng và quyền quản trị của Launcher. Không reset PDA.")
+                .setNegativeButton("Hủy",null).setPositiveButton("Thu hồi",(d,w)->enterpriseAction("Thu hồi",()->EnterprisePolicy.relinquish(this))).show()));
+        }
         root.addView(section("Ứng dụng hiển thị"));
 
         LinearLayout appList = new LinearLayout(this);
@@ -333,6 +351,7 @@ public class AdminActivity extends Activity {
             @Override public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
                 if (isChecked) allowed.add(pkg); else allowed.remove(pkg);
                 Prefs.setAllowed(AdminActivity.this, allowed);
+                if (EnterprisePolicy.enabled(AdminActivity.this)) enterpriseAction("Đồng bộ ứng dụng",()->EnterprisePolicy.sync(AdminActivity.this));
                 Toast.makeText(AdminActivity.this,
                         isChecked ? "Đã cho phép hiển thị" : "Đã ẩn ứng dụng",
                         Toast.LENGTH_SHORT).show();
@@ -605,15 +624,27 @@ public class AdminActivity extends Activity {
         return t;
     }
 
+    private void enterpriseAction(String label,Runnable action) {
+        try {
+            if(!Prefs.isAdminSession(this))throw new IllegalStateException("Phiên quản trị hết hạn");
+            action.run();
+        } catch(RuntimeException e) {
+            new AlertDialog.Builder(this).setTitle(label).setMessage(e.toString()).setPositiveButton("OK",null).show();
+        }
+        refreshStatus();
+    }
+
     private void refreshStatus() {
+        if (enterpriseStatus != null) enterpriseStatus.setText(EnterprisePolicy.status(this));
         if (statusLauncher != null) {
             boolean on = isDefaultHome();
             statusLauncher.setText("Màn hình chính\n" + (on ? "ĐÃ CHỌN" : "CHƯA CHỌN"));
             statusLauncher.setTextColor(on ? 0xFF16784A : 0xFFC46A1A);
         }
         if (statusGuard != null) {
-            boolean on = isGuardEnabled();
-            statusGuard.setText("Chống lách\n" + (on ? "ĐÃ BẬT" : "CHƯA BẬT"));
+            boolean owner = EnterprisePolicy.isOwner(this);
+            boolean on = owner ? EnterprisePolicy.enabled(this) : isGuardEnabled();
+            statusGuard.setText((owner ? "Device Owner" : "Chống lách") + "\n" + (on ? "ĐÃ BẬT" : "CHƯA BẬT"));
             statusGuard.setTextColor(on ? 0xFF16784A : 0xFFC46A1A);
         }
     }
