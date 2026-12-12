@@ -4,7 +4,7 @@ use crate::{directory::Employee,store::{Apply,LoanEvent,Store}};
 use reqwest::blocking::Client;
 use serde::Deserialize;
 use serde_json::{json,Value};
-use std::{io::Read,time::Duration};
+use std::{cell::RefCell,io::Read,time::{Duration,Instant}};
 
 const BASE:&str="https://inventory.supra.cc.cd";
 const MAX_BODY:u64=16*1024*1024;
@@ -24,7 +24,15 @@ fn decode(r:reqwest::blocking::Response)->Result<Value,RelayError>{
     if bytes.len() as u64>MAX_BODY{return Err(RelayError::Malformed);}
     serde_json::from_slice(&bytes).map_err(|_|RelayError::Malformed)
 }
-pub struct RelayClient{http:Client,bearer:String,client_id:String}
+struct Session{bearer:String,refresh:Option<String>,renew_at:Option<Instant>}
+impl Session{
+    fn from_reply(reply:&Value)->Result<Self,RelayError>{
+        let read=|k:&str|reply.get(k).and_then(Value::as_str).filter(|v|!v.is_empty()&&v.len()<=16384).map(str::to_owned).ok_or(RelayError::Malformed);
+        let expires=reply.get("expires_in").and_then(Value::as_u64).filter(|v|(60..=86400).contains(v)).ok_or(RelayError::Malformed)?;
+        Ok(Self{bearer:read("id_token")?,refresh:Some(read("refresh_token")?),renew_at:Some(Instant::now()+Duration::from_secs(expires.saturating_sub(60).max(1)))})
+    }
+}
+pub struct RelayClient{http:Client,session:RefCell<Session>,client_id:String}
 #[derive(Deserialize)]
 struct WireEvent {seq:i64,event:WireLoan}
 #[derive(Deserialize)]
@@ -42,18 +50,27 @@ impl RelayClient{
         let body=serde_json::to_vec(&json!({"username":username,"password":proof})).map_err(|_|RelayError::Malformed)?;
         let reply=decode(http.post(format!("{BASE}/api/auth/privileged-agent-login"))
             .header("Content-Type","application/json").body(body).send().map_err(|_|RelayError::Transport)?)?;
-        let bearer=reply.get("id_token").and_then(Value::as_str).filter(|s|!s.is_empty()).ok_or(RelayError::Malformed)?.to_owned();
-        Ok(Self{http,bearer,client_id})
+        Ok(Self{http,session:RefCell::new(Session::from_reply(&reply)?),client_id})
     }
     pub fn from_authenticated_agent_token(bearer:String,client_id:String)->Result<Self,RelayError>{
         if bearer.trim().is_empty(){return Err(RelayError::Auth);}
-        Ok(Self{http:client()?,bearer,client_id})
+        Ok(Self{http:client()?,session:RefCell::new(Session{bearer,refresh:None,renew_at:None}),client_id})
+    }
+    fn renew_if_due(&self)->Result<(),RelayError>{
+        let mut session=self.session.borrow_mut();
+        if !session.renew_at.is_some_and(|t|Instant::now()>=t){return Ok(());}
+        let refresh=session.refresh.as_ref().ok_or(RelayError::Auth)?;
+        let raw=serde_json::to_vec(&json!({"refresh_token":refresh})).map_err(|_|RelayError::Malformed)?;
+        let reply=decode(self.http.post(format!("{BASE}/api/auth/refresh")).header("Content-Type","application/json").body(raw).send().map_err(|_|RelayError::Transport)?)?;
+        *session=Session::from_reply(&reply)?;
+        Ok(())
     }
     fn call(&self,operation:&str,mut body:Value)->Result<Value,RelayError>{
+        self.renew_if_due()?;
         body["client_id"]=json!(self.client_id);
         let raw=serde_json::to_vec(&body).map_err(|_|RelayError::Malformed)?;
         decode(self.http.post(format!("{BASE}/api/agent/pda-manager/v1/{operation}"))
-            .bearer_auth(&self.bearer).header("Content-Type","application/json")
+            .bearer_auth(&self.session.borrow().bearer).header("Content-Type","application/json")
             .body(raw).send().map_err(|_|RelayError::Transport)?)
     }
     pub fn register(&self,store:&Store)->Result<(),RelayError>{
@@ -115,5 +132,20 @@ impl RelayClient{
         if last>history{store.advance_history_cursor(history,last).map_err(|_|RelayError::LocalStorage)?;}
         if last>0{self.call("ack",json!({"seq":last}))?;}
         Ok((page.more,page.policy_rev))
+    }
+}
+
+#[cfg(test)]
+mod session_tests{
+    use super::*;
+    #[test]
+    fn renewal_reply_requires_all_credentials_and_bounded_lifetime(){
+        let reply=json!({"id_token":"synthetic-id","refresh_token":"synthetic-refresh","expires_in":3600});
+        let s=Session::from_reply(&reply).unwrap();
+        assert_eq!(s.bearer,"synthetic-id");
+        assert!(s.renew_at.unwrap()>Instant::now());
+        for bad in [json!({"id_token":"x","expires_in":3600}),json!({"id_token":"x","refresh_token":"y","expires_in":0}),json!({"id_token":"x","refresh_token":"y","expires_in":999999})]{
+            assert!(Session::from_reply(&bad).is_err());
+        }
     }
 }
