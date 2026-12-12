@@ -43,7 +43,30 @@ struct WireLoan {
     name:String,contractor:String,at:i64,returned:bool,
 }
 #[derive(Deserialize)]
-struct SyncPage {events:Vec<WireEvent>,devices:Vec<Value>,state_cursor:i64,policy_rev:i64,more:bool}
+struct SyncPage {events:Vec<WireEvent>,devices:Vec<Value>,state_cursor:i64,policy_rev:i64,policy:Option<Vec<Value>>,more:bool}
+pub fn cached_policy(store:&Store)->Result<(i64,Vec<Value>),RelayError>{
+    match store.setting("relay_policy_v1").map_err(|_|RelayError::LocalStorage)?{
+        None=>Ok((-1,Vec::new())),
+        Some(raw)=>{
+            let v:Value=serde_json::from_slice(&raw).map_err(|_|RelayError::LocalStorage)?;
+            let rev=v.get("revision").and_then(Value::as_i64).filter(|n|*n>=0).ok_or(RelayError::LocalStorage)?;
+            let rules=v.get("rules").and_then(Value::as_array).ok_or(RelayError::LocalStorage)?.clone();
+            Ok((rev,rules))
+        }
+    }
+}
+fn validate_rules(rules:&[Value])->bool{
+    if rules.len()>10000{return false;}
+    let mut keys=std::collections::HashSet::new();
+    for r in rules{
+        let d=r.get("device_key").and_then(Value::as_str).unwrap_or("!");
+        let p=r.get("package_name").and_then(Value::as_str).unwrap_or("");
+        let c=r.get("cert_hash").and_then(Value::as_str).unwrap_or("");
+        let hex=|v:&str|v.len()==64&&v.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b));
+        if (!d.is_empty()&&!hex(d))||p.is_empty()||p.len()>200||!hex(c)||!matches!(r.get("allowed").and_then(Value::as_i64),Some(0|1))||!keys.insert((d,p,c)){return false;}
+    }
+    true
+}
 impl RelayClient{
     /// Dedicated opaque PDA Manager session; no Inventory interactive/Agent session.
     pub fn login_privileged(username:&str,proof:&str,client_id:String)->Result<Self,RelayError>{
@@ -54,6 +77,7 @@ impl RelayClient{
         Ok(Self{http,session:RefCell::new(Session::from_reply(&reply)?),client_id})
     }
     pub fn session_valid(&self)->bool{Instant::now()<self.session.borrow().expires}
+    pub fn session_deadline(&self)->Instant{self.session.borrow().expires}
     pub fn request_code(username:&str)->Result<(),RelayError>{
         decode(client()?.post(format!("{BASE}/api/pda-manager/auth/code")).header("Content-Type","application/json").body(json!({"username":username}).to_string()).send().map_err(|_|RelayError::Transport)?)?;
         Ok(())
@@ -108,8 +132,14 @@ impl RelayClient{
     /// A missing history baseline is not silently skipped.
     pub fn pull(&self,store:&mut Store)->Result<(bool,i64),RelayError>{
         let cursor=store.state_cursor().map_err(|_|RelayError::LocalStorage)?;
-        let page:SyncPage=serde_json::from_value(self.call("sync",json!({"state_cursor":cursor}))?).map_err(|_|RelayError::Malformed)?;
-        if page.events.len()>100||page.devices.len()>100||page.state_cursor<cursor{return Err(RelayError::Malformed);}
+        let (policy_rev,_)=cached_policy(store)?;
+        let page:SyncPage=serde_json::from_value(self.call("sync",json!({"state_cursor":cursor,"policy_rev":policy_rev}))?).map_err(|_|RelayError::Malformed)?;
+        if page.events.len()>100||page.devices.len()>100||page.state_cursor<cursor||page.policy_rev<policy_rev{return Err(RelayError::Malformed);}
+        if let Some(rules)=&page.policy{
+            if !validate_rules(rules){return Err(RelayError::Malformed);}
+            let raw=serde_json::to_vec(&json!({"revision":page.policy_rev,"rules":rules})).map_err(|_|RelayError::Malformed)?;
+            store.save_setting("relay_policy_v1",&raw).map_err(|_|RelayError::LocalStorage)?;
+        }else if page.policy_rev!=policy_rev{return Err(RelayError::Malformed);}
         let history=store.history_cursor().map_err(|_|RelayError::LocalStorage)?;
         let mut last=0i64;
         for wire in page.events{

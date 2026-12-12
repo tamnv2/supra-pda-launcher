@@ -1,8 +1,8 @@
 use native_windows_gui as nwg;
-use supra_pda_manager_core::{fleet_totp,admin_recovery,relay::{RelayClient,RelayError},store::Store};
+use supra_pda_manager_core::{fleet_totp,admin_recovery,relay::{RelayClient,RelayError,cached_policy},store::Store};
 use crate::vault::{Vault,unhex32};
 use serde_json::Value;
-use std::{cell::{Cell,RefCell},path::PathBuf,rc::Rc,sync::mpsc,time::{Duration,SystemTime,UNIX_EPOCH},thread};
+use std::{cell::{Cell,RefCell},path::PathBuf,rc::Rc,sync::{mpsc,Arc,Mutex},time::{Duration,Instant,SystemTime,UNIX_EPOCH},thread};
 use zeroize::Zeroizing;
 
 fn now()->i64{SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis().min(i64::MAX as u128) as i64}
@@ -32,15 +32,28 @@ struct Update{
     status:String, rows:Option<Vec<Value>>, history:Option<Vec<Value>>,
     output:Option<String>,online:bool,policy_rev:i64,otp_display:Option<String>,tick_only:bool,
 }
-struct Worker{store:Store,client_id:String,relay:Option<RelayClient>,policy_rev:i64,fleet:Option<Zeroizing<[u8;32]>>}
+struct FleetClock{key:Zeroizing<[u8;32]>,epoch_ms:u64,anchor:Instant,deadline:Instant}
+impl FleetClock{
+    fn from_reply(v:&Value,deadline:Instant)->Result<Self,String>{
+        let epoch_ms=v.get("server_now_ms").and_then(Value::as_u64).filter(|n|*n>=1704067200000&&*n<=4102444800000).ok_or("Relay chưa cung cấp giờ OTP tin cậy")?;
+        Ok(Self{key:Zeroizing::new(unhex32(string(v,"secret"))?),epoch_ms,anchor:Instant::now(),deadline})
+    }
+    fn display(&self)->Option<String>{
+        if Instant::now()>=self.deadline{return None;}
+        let t=(self.epoch_ms+self.anchor.elapsed().as_millis() as u64)/1000;
+        Some(format!("{}    |    {:02}s",fleet_totp(&self.key,t/30),30-t%30))
+    }
+}
+type FleetState=Arc<Mutex<Option<FleetClock>>>;
+struct Worker{store:Store,client_id:String,relay:Option<RelayClient>,policy_rev:i64,fleet:FleetState}
 impl Worker{
-    fn open(path:PathBuf)->Result<Self,String>{
+    fn open(path:PathBuf,fleet:FleetState)->Result<Self,String>{
         let store=Store::open(path).map_err(|_|"Không mở được dữ liệu local")?;
         let id=match store.setting("manager_id").map_err(|_|"Lỗi SQLite")?{
             Some(x)=>String::from_utf8(x).map_err(|_|"Manager ID lỗi")?,
             None=>{let id=uuid::Uuid::new_v4().to_string();store.save_setting("manager_id",id.as_bytes()).map_err(|_|"Lỗi SQLite")?;id}
         };
-        Ok(Self{store,client_id:id,relay:None,policy_rev:0,fleet:None})
+        Ok(Self{store,client_id:id,relay:None,policy_rev:0,fleet})
     }
     fn relay(&self)->Result<&RelayClient,String>{self.relay.as_ref().ok_or("Cần đăng nhập quản trị online".into())}
     fn devices(&self)->Result<Vec<Value>,String>{
@@ -50,7 +63,21 @@ impl Worker{
             let n=page.len();
             for item in page{all.push(serde_json::from_str(&item).map_err(|_|"Dữ liệu PDA lỗi")?);}
             if n<200||all.len()>=5000{break;}offset+=200;
-        }Ok(all)
+        }
+        let (rev,rules)=cached_policy(&self.store).map_err(err)?;
+        let map:std::collections::HashMap<_,_>=rules.iter().map(|r|((string(r,"device_key"),string(r,"package_name"),string(r,"cert_hash")),number(r,"allowed")==1)).collect();
+        for row in &mut all{
+            let device=string(row,"device_key").to_owned();
+            if let Some(apps)=row.get_mut("apps").and_then(Value::as_array_mut){
+                for a in apps{
+                    let p=string(a,"package_name");let c=string(a,"cert_hash");
+                    let local=map.get(&(device.as_str(),p,c));let global=map.get(&("",p,c));
+                    a["effective_allowed"]=if rev<0{Value::Null}else{Value::Bool(local.or(global).copied().unwrap_or(false))};
+                }
+            }
+        }
+        all.sort_by(|a,b|string(a,"session").is_empty().cmp(&string(b,"session").is_empty()).then_with(||string(a,"serial").cmp(string(b,"serial"))));
+        Ok(all)
     }
     fn sync(&mut self)->Result<(),String>{
         let relay=self.relay.as_ref().ok_or("Chưa đăng nhập")?;
@@ -72,31 +99,32 @@ impl Worker{
     fn action(&mut self,cmd:Cmd,out:&mut Update)->Result<String,String>{
         match cmd{
             Cmd::Login(name,proof)=>{
-                self.relay=None;self.fleet=None;
+                self.relay=None;*self.fleet.lock().map_err(|_|"Lỗi OTP")?=None;
                 let client=RelayClient::login_privileged(&name,&proof,self.client_id.clone()).map_err(err)?;
                 client.register(&self.store).map_err(err)?;
                 let fleet=client.fleet_key().map_err(err)?;
-                self.fleet=Some(Zeroizing::new(unhex32(string(&fleet,"secret"))?));
+                *self.fleet.lock().map_err(|_|"Lỗi OTP")?=Some(FleetClock::from_reply(&fleet,client.session_deadline())?);
                 self.relay=Some(client);
                 self.sync()?;
                 out.rows=Some(self.devices()?);
                 Ok("Đã đăng nhập và đồng bộ".into())
             }
             Cmd::RequestCode(name)=>{RelayClient::request_code(&name).map_err(err)?;Ok("Đã yêu cầu gửi OTP Email".into())}
-            Cmd::Logout=>{if let Some(relay)=self.relay.take(){relay.logout();}self.fleet=None;Ok("Đã đăng xuất".into())}
-            Cmd::Sync=>{self.sync()?;out.rows=Some(self.devices()?);let fleet=self.relay()?.fleet_key().map_err(err)?;self.fleet=Some(Zeroizing::new(unhex32(string(&fleet,"secret"))?));Ok("Đã đồng bộ".into())}
+            Cmd::Logout=>{*self.fleet.lock().map_err(|_|"Lỗi OTP")?=None;if let Some(relay)=self.relay.take(){relay.logout();}Ok("Đã đăng xuất".into())}
+            Cmd::Sync=>{self.sync()?;out.rows=Some(self.devices()?);let relay=self.relay()?;let fleet=relay.fleet_key().map_err(err)?;let next=FleetClock::from_reply(&fleet,relay.session_deadline())?;*self.fleet.lock().map_err(|_|"Lỗi OTP")?=Some(next);Ok("Đã đồng bộ".into())}
             Cmd::Employee(code)=>self.check_employee(&code),
             Cmd::Otp(device,_employee,challenge)=>{
                 if !self.relay.as_ref().is_some_and(|r|r.session_valid()){return Err("Cần đăng nhập quản trị".into());}
-                let key=self.fleet.as_ref().ok_or("Chưa đồng bộ khóa OTP")?;
-                let response=admin_recovery(key,&device,&challenge).map_err(|_|"Mã yêu cầu không hợp lệ")?;
+                let fleet=self.fleet.lock().map_err(|_|"Lỗi OTP")?;
+                let key=fleet.as_ref().ok_or("Chưa đồng bộ khóa OTP")?;
+                let response=admin_recovery(&key.key,&device,&challenge).map_err(|_|"Mã yêu cầu không hợp lệ")?;
                 out.output=Some(response);
                 Ok("Mã khôi phục riêng cho PDA, không phụ thuộc giờ máy".into())
             }
             Cmd::Limit(code,limit)=>{self.relay()?.set_limit(&code,limit).map_err(err)?;Ok("Đã cập nhật giới hạn mượn".into())}
             Cmd::Policy(device,pkg,cert,allow,rev)=>{
                 let r=self.relay()?.set_policy(&device,&pkg,&cert,allow,rev).map_err(err)?;
-                self.policy_rev=number(&r,"policy_rev");Ok("Đã cập nhật phê duyệt APP".into())
+                self.policy_rev=number(&r,"policy_rev");self.sync()?;out.rows=Some(self.devices()?);Ok("Đã gửi chính sách APP • chờ PDA đồng bộ".into())
             }
             Cmd::Return(device,session,rev)=>{
                 self.relay()?.return_pda(&device,&session,rev).map_err(err)?;
@@ -110,8 +138,8 @@ impl Worker{
         }
     }
 }
-fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,notice:nwg::NoticeSender){
-    let mut worker=match Worker::open(path){
+fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,notice:nwg::NoticeSender,fleet:FleetState){
+    let mut worker=match Worker::open(path,fleet.clone()){
         Ok(w)=>w,Err(e)=>{let _=tx.send(Update{status:e,rows:None,history:None,output:None,online:false,policy_rev:0,otp_display:None,tick_only:false});notice.notice();return;}
     };
     let _=tx.send(Update{status:"Chưa đăng nhập".into(),rows:worker.devices().ok(),history:None,output:None,online:false,policy_rev:0,otp_display:None,tick_only:false});notice.notice();
@@ -121,21 +149,16 @@ fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,notice:nwg
             Ok(Cmd::Exit)|Err(mpsc::RecvTimeoutError::Disconnected)=>break,
             Ok(c)=>c,
             Err(mpsc::RecvTimeoutError::Timeout)=>{
-                let display=if worker.relay.as_ref().is_some_and(|r|r.session_valid()){
-                    worker.fleet.as_ref().map(|k|{let t=now().max(0) as u64/1000;
-                        format!("OTP {}  |  {}s",fleet_totp(k,t/30),30-t%30)})
-                }else{worker.fleet=None;None};
-                if tx.send(Update{status:String::new(),rows:None,history:None,output:None,online:false,policy_rev:0,otp_display:display,tick_only:true}).is_err(){break;}
-                notice.notice();
                 if worker.relay.is_none()||last_sync.elapsed()<Duration::from_secs(120){continue;}
                 last_sync=std::time::Instant::now();Cmd::Sync
             }
         };
         let mut u=Update{status:String::new(),rows:None,history:None,output:None,online:false,policy_rev:0,otp_display:None,tick_only:false};
         u.status=match worker.action(cmd,&mut u){Ok(s)=>s,Err(e)=>e};
-        u.online=worker.relay.is_some();u.policy_rev=worker.policy_rev;
+        u.online=worker.relay.as_ref().is_some_and(|r|r.session_valid());u.policy_rev=worker.policy_rev;
         if tx.send(u).is_err(){break;}notice.notice();
     }
+    if let Ok(mut f)=fleet.lock(){*f=None;}
 }
 
 #[derive(Default)]
@@ -216,7 +239,14 @@ pub fn run()->Result<(),String>{
     let ui=Ui::build().map_err(|_|"Không khởi tạo được giao diện")?;
     let (cmd_tx,cmd_rx)=mpsc::channel();let (out_tx,out_rx)=mpsc::channel();
     let path=data_path()?;let notice=ui.notice.sender();
-    thread::spawn(move||worker(path,cmd_rx,out_tx,notice));
+    let fleet:FleetState=Arc::new(Mutex::new(None));
+    let clock=fleet.clone();let otp_tx=out_tx.clone();let otp_notice=ui.notice.sender();
+    thread::spawn(move||loop{
+        let display=clock.lock().ok().and_then(|f|f.as_ref().and_then(FleetClock::display));
+        if otp_tx.send(Update{status:String::new(),rows:None,history:None,output:None,online:false,policy_rev:0,otp_display:display,tick_only:true}).is_err(){break;}
+        otp_notice.notice();thread::sleep(Duration::from_secs(1));
+    });
+    thread::spawn(move||worker(path,cmd_rx,out_tx,notice,fleet));
     let eui=ui.clone();let tx=cmd_tx.clone();
     let handler=nwg::full_bind_event_handler(&ui.window.handle,move|event,_,handle|{
         use nwg::Event as E;
