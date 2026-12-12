@@ -56,6 +56,7 @@ final class ManagedRelay {
      * the two independent random secrets locally. TLS proof precedes activation. */
     static synchronized void pair(Context c,String token,String otpKey)throws Exception{
         if(!Prefs.isAdminSession(c)||OfflineSessionJournal.enrolled(c))throw new IllegalStateException("Admin enrollment required");
+        if(!ManagedAccess.enforcementReady(c))throw new IllegalStateException("Managed Home/guard not active");
         String device=Prefs.getRegistryDeviceKey(c);
         if(!device.matches("[0-9a-f]{64}")||!token.matches("[0-9a-f]{64}")||token.equals(otpKey))
             throw new IllegalArgumentException("Invalid pairing");
@@ -81,6 +82,7 @@ final class ManagedRelay {
         }
         String discard=OfflineSessionJournal.syncState(c).optString("discard_ack","");
         if(!discard.isEmpty()){
+            requireLockedEnforcement(c);
             JSONObject answer=call(c,"conflict-ack",new JSONObject().put("session",discard));
             if(!answer.optBoolean("discarded")||!discard.equals(answer.optString("session")))
                 throw new IllegalStateException("Discard ACK mismatch");
@@ -107,11 +109,7 @@ final class ManagedRelay {
         JSONObject ack=OfflineSessionJournal.syncState(c).optJSONObject("return_ack");
         if(ack!=null){
             String session=ack.getString("session");long revision=ack.getLong("revision");
-            if(EnterprisePolicy.isOwner(c)){
-                if(!EnterprisePolicy.enabled(c)||Prefs.isGuardPaused(c))throw new IllegalStateException("Device Owner enforcement unavailable");
-                EnterprisePolicy.sync(c);
-                if(!EnterprisePolicy.enabled(c))throw new IllegalStateException("Device Owner enforcement failed");
-            }
+            requireLockedEnforcement(c);
             JSONObject answer=call(c,"return-ack",new JSONObject().put("session",session).put("expected_revision",revision));
             if(!answer.getBoolean("returned"))throw new IllegalStateException("Return not accepted");
             OfflineSessionJournal.acknowledgeReturn(c,session,answer.getLong("loan_rev"));
@@ -124,7 +122,13 @@ final class ManagedRelay {
             if(!p.edit().putString("app_hash",hash).commit())throw new IllegalStateException("Snapshot cursor failed");
         }
     }
+    private static void requireLockedEnforcement(Context c)throws Exception{
+        if(!ManagedAccess.enforcementReady(c)||OfflineSessionJournal.active(c))throw new IllegalStateException("Managed guard unavailable or session active");
+        if(EnterprisePolicy.isOwner(c))EnterprisePolicy.sync(c);
+        if(!ManagedAccess.enforcementReady(c))throw new IllegalStateException("Managed guard became unavailable");
+    }
     static synchronized void borrow(Context c,String code)throws Exception{
+        if(!ManagedAccess.enforcementReady(c))throw new IllegalStateException("Managed Home/guard not active");
         if(!code.matches("[A-Za-z0-9_-]{1,64}"))throw new IllegalArgumentException("Invalid employee");
         sync(c);
         JSONObject local=OfflineSessionJournal.syncState(c);
