@@ -84,19 +84,24 @@ final class ManagedRelay {
             JSONObject answer;
             try{
                 answer=call(c,"offline-borrow",new JSONObject().put("session",session)
-                    .put("employee_code",employee).put("expected_revision",OfflineSessionJournal.syncState(c).getLong("loan_rev")));
+                    .put("employee_code",employee).put("expected_revision",event.getLong("expected_revision")));
             }catch(Rejected e){
                 if(e.status==409||e.status==404)OfflineSessionJournal.markConflict(c);
                 throw e;
             }
             if(!session.equals(answer.getString("session")))throw new IllegalStateException("Offline session mismatch");
-            OfflineSessionJournal.acknowledgeVerified(c,session);
+            OfflineSessionJournal.acknowledgeVerified(c,session,answer.getLong("loan_rev"));
             server=remote(c);
         }
         OfflineSessionJournal.applyServerSession(c,server);
         JSONObject ack=OfflineSessionJournal.syncState(c).optJSONObject("return_ack");
         if(ack!=null){
             String session=ack.getString("session");long revision=ack.getLong("revision");
+            if(EnterprisePolicy.isOwner(c)){
+                if(!EnterprisePolicy.enabled(c)||Prefs.isGuardPaused(c))throw new IllegalStateException("Device Owner enforcement unavailable");
+                EnterprisePolicy.sync(c);
+                if(!EnterprisePolicy.enabled(c))throw new IllegalStateException("Device Owner enforcement failed");
+            }
             JSONObject answer=call(c,"return-ack",new JSONObject().put("session",session).put("expected_revision",revision));
             if(!answer.getBoolean("returned"))throw new IllegalStateException("Return not accepted");
             OfflineSessionJournal.acknowledgeReturn(c,session,answer.getLong("loan_rev"));
