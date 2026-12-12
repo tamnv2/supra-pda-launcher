@@ -19,7 +19,7 @@ jobs:
           gradle-version: '8.9'
       - name: Build and lint independent LAB
         working-directory: device-owner-lab
-        run: gradle :app:assembleDebug :target:assembleDebug :app:lintDebug :target:lintDebug --no-daemon
+        run: gradle :app:assembleDebug :target:assembleDebug :app:lintDebug :target:lintDebug --no-daemon --continue
       - name: Verify APK signatures
         shell: bash
         run: |
@@ -37,3 +37,10 @@ jobs:
           path: dist/
           if-no-files-found: error
           retention-days: 14
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: LAB-lint-reports
+          path: device-owner-lab/**/build/reports/lint-results-debug.*
+          if-no-files-found: warn
+          retention-days: 7

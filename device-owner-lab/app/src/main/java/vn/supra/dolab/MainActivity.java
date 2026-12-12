@@ -24,7 +24,7 @@ public final class MainActivity extends Activity {
   status=new TextView(this); status.setTextSize(15); l.addView(status);
   button(l,"Làm mới thông tin",()->{});
   button(l,"THOÁT KIOSK / DỌN CHÍNH SÁCH LAB",this::cleanup);
-  button(l,"Đọc Serial bằng API",()->{requireOwner(); String v=Build.getSerial(); if(v==null||v.isEmpty()||Build.UNKNOWN.equalsIgnoreCase(v))throw new IllegalStateException("Serial unavailable"); record("Serial API đọc được (không lưu Serial vào log)");});
+  button(l,"Đọc Serial bằng API",()->{requireOwner(); String v=readSerial(); if(v==null||v.isEmpty()||Build.UNKNOWN.equalsIgnoreCase(v))throw new IllegalStateException("Serial unavailable"); record("Serial API đọc được (không lưu Serial vào log)");});
   button(l,"Đặt HOME thử nghiệm",()->confirm("Chỉ đặt HOME trên PDA thử nghiệm được phép quản trị. Có nút dọn chính sách.",this::setHome));
   button(l,"Gỡ HOME thử nghiệm",this::clearHome);
   button(l,"Khóa app TARGET thử nghiệm",()->suspend(true));
@@ -49,12 +49,15 @@ public final class MainActivity extends Activity {
  private void confirm(String msg,Op op){new AlertDialog.Builder(this).setMessage(msg).setNegativeButton("Hủy",null).setPositiveButton("Thử",(d,w)->run("Thao tác đã xác nhận",op)).show();}
  private void run(String name,Op op){try{op.go();record("OK: "+name);}catch(Exception e){record("FAIL: "+name+" / "+e.getClass().getSimpleName());new AlertDialog.Builder(this).setTitle("Không thành công").setMessage(e.toString()).setPositiveButton("OK",null).show();}refresh();}
  private void record(String v){log.append(new SimpleDateFormat("HH:mm:ss",Locale.US).format(new Date())).append(" ").append(v).append("\n");if(log.length()>12000)log.delete(0,log.length()-12000);getPreferences(0).edit().putString("log",log.toString()).apply();}
+ // Device Owner plus READ_PHONE_STATE is a documented exception on Android 10/11.
+ @android.annotation.SuppressLint("MissingPermission")
+ private String readSerial(){requireOwner(); if(checkSelfPermission(android.Manifest.permission.READ_PHONE_STATE)!=PackageManager.PERMISSION_GRANTED)throw new SecurityException("Cần cấp quyền Điện thoại cho LAB");return Build.getSerial();}
  private boolean owner(){return dpm.isDeviceOwnerApp(getPackageName());}
  private void requireOwner(){if(!owner())throw new IllegalStateException("LAB chưa có Device Owner");}
  private int lockState(){return getSystemService(ActivityManager.class).getLockTaskModeState();}
  private String battery(){Intent i=registerReceiver(null,new IntentFilter(Intent.ACTION_BATTERY_CHANGED));return i==null?"Battery: unknown":"Battery: "+i.getIntExtra(BatteryManager.EXTRA_LEVEL,-1)+" / "+i.getIntExtra(BatteryManager.EXTRA_SCALE,-1)+"; plugged="+i.getIntExtra(BatteryManager.EXTRA_PLUGGED,-1)+"; status="+i.getIntExtra(BatteryManager.EXTRA_STATUS,-1);}
  private boolean targetInstalled(){try{getPackageManager().getPackageInfo(TARGET,0);return true;}catch(PackageManager.NameNotFoundException e){return false;}}
- private void refresh(){String serial="Không có quyền";if(owner())try{serial=Build.getSerial();}catch(RuntimeException e){serial=e.getClass().getSimpleName();}
+ private void refresh(){String serial="Không có quyền";if(owner())try{serial=readSerial();}catch(RuntimeException e){serial=e.getClass().getSimpleName();}
  ResolveInfo home=getPackageManager().resolveActivity(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME),PackageManager.MATCH_DEFAULT_ONLY);
  String target="Chưa cài";if(targetInstalled())try{target=getPackageManager().isPackageSuspended(TARGET)?"SUSPENDED":"OPEN";}catch(Exception e){target="UNKNOWN";}
  status.setText("Model: "+Build.MODEL+"\nAndroid: "+Build.VERSION.RELEASE+" / SDK "+Build.VERSION.SDK_INT+"\nFirmware: "+Build.DISPLAY+"\nDevice Owner: "+owner()+"\nSerial: "+serial+"\nHOME: "+(home==null?"Unknown":home.activityInfo.packageName)+"\nLock Task: "+lockState()+" (0=none; 1=locked; 2=pinned)\nTARGET: "+target+"\n"+battery());logView.setText(log);}
