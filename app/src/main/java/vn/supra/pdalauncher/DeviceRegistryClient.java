@@ -22,7 +22,7 @@ import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 final class DeviceRegistryClient {
-    private static final String API_BASE = "https://inventory-beta.supra.cc.cd";
+    private static final String API_BASE = "https://inventory.supra.cc.cd";
     private static final int SCHEMA_VERSION = 1;
     private static final long VALIDATION_INTERVAL_MS = 7L * 24L * 60L * 60L * 1000L;
     private static final long[] RETRY_DELAYS_MS = new long[] {
