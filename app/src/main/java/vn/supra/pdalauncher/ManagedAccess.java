@@ -8,6 +8,10 @@ import java.util.Set;
 /** Enrolled devices trust only authenticated service policy, not legacy local toggles. */
 final class ManagedAccess {
     private ManagedAccess() {}
+    static boolean enforcementReady(Context c){
+        if(!EnterprisePolicy.isDefaultHome(c)||Prefs.isGuardPaused(c))return false;
+        return EnterprisePolicy.isOwner(c)?EnterprisePolicy.enabled(c):GuardService.isConnected();
+    }
     static boolean sessionAllows(Context c) {
         return !OfflineSessionJournal.enrolled(c) || OfflineSessionJournal.active(c);
     }
