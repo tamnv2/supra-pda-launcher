@@ -30,7 +30,15 @@ jobs:
         run: python3 tools/launcher_325_regression_guard.py
 
       - name: Validate owner-only future Launcher release scope
-        run: python3 -m unittest discover -s tools/tests -p 'test_launcher_release_scope.py' -v
+        run: python3 -m unittest discover -s tools/tests -p 'test_*.py' -v
+
+      - name: Test offline unlock protocol primitive
+        run: |
+          mkdir -p /tmp/launcher-otp-test
+          javac -d /tmp/launcher-otp-test app/src/main/java/vn/supra/pdalauncher/OfflineUnlockCode.java tools/tests/java/vn/supra/pdalauncher/OfflineUnlockCodeTest.java
+          java -cp /tmp/launcher-otp-test vn.supra.pdalauncher.OfflineUnlockCodeTest
+          javac -cp /tmp/launcher-otp-test -d /tmp/launcher-otp-test app/src/main/java/vn/supra/pdalauncher/OfflineSessionState.java tools/tests/java/vn/supra/pdalauncher/OfflineSessionStateTest.java
+          java -cp /tmp/launcher-otp-test vn.supra.pdalauncher.OfflineSessionStateTest
 
       - name: Build debug and release variants
         run: gradle :app:assembleDebug :app:assembleRelease --no-daemon --stacktrace
@@ -50,3 +58,72 @@ jobs:
           path: app/build/outputs/apk/release/app-release-unsigned.apk
           if-no-files-found: warn
           retention-days: 7
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: supra-pda-setup-tools
+          path: setup/
+          if-no-files-found: error
+          retention-days: 7
+
+  manager-core:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test Rust manager and Windows vault
+        run: cargo test --manifest-path manager/Cargo.toml
+      - name: Build native Manager candidate
+        run: cargo build --release --manifest-path manager/Cargo.toml --bin SUPRA-PDA-Manager
+      - name: Test Windows Manager executable
+        shell: pwsh
+        run: |
+          $exe = Resolve-Path manager/target/release/SUPRA-PDA-Manager.exe
+          $proc = Start-Process -FilePath $exe -ArgumentList '--self-test' -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw "Manager self-test failed" }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item $exe dist/SUPRA-PDA-Manager-CANDIDATE.exe
+          $hash = (Get-FileHash dist/SUPRA-PDA-Manager-CANDIDATE.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  SUPRA-PDA-Manager-CANDIDATE.exe" | Set-Content -Encoding ascii dist/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: supra-pda-manager-candidate
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  managed-emulator:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [29, 30]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Enable KVM for hosted emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Managed journal Android emulator test
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ matrix.api }}
+          target: default
+          arch: x86_64
+          disable-animations: true
+          script: gradle :app:connectedDebugAndroidTest --no-daemon --stacktrace
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: managed-emulator-api-${{ matrix.api }}-reports
+          path: app/build/outputs/androidTest-results/
+          if-no-files-found: warn

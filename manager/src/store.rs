@@ -1,0 +1,295 @@
+//! Local projection and durable outbound queue. The service is responsible for
+//! authenticating events and arbitrating fleet-wide loans before ingestion.
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use std::{path::Path, time::Duration};
+
+pub struct Store(Connection);
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Apply { Applied, Duplicate, Conflict, Gap }
+
+pub struct LoanEvent<'a> {
+    pub id: &'a str,
+    pub device: &'a str,
+    pub revision: i64,
+    pub session: &'a str,
+    pub employee: &'a str,
+    pub name: &'a str,
+    pub contractor: &'a str,
+    pub at: i64,
+    pub returned: bool,
+}
+
+impl Store {
+    pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Self> {
+        let conn = Connection::open(path)?;
+        conn.busy_timeout(Duration::from_secs(3))?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        conn.execute_batch("
+          CREATE TABLE IF NOT EXISTS device_revision(
+            device TEXT PRIMARY KEY, revision INTEGER NOT NULL CHECK(revision >= 0));
+          CREATE TABLE IF NOT EXISTS loan_history(
+            session TEXT PRIMARY KEY, device TEXT NOT NULL, employee TEXT NOT NULL,
+            name TEXT NOT NULL, contractor TEXT NOT NULL, borrowed_at INTEGER NOT NULL,
+            returned_at INTEGER CHECK(returned_at IS NULL OR returned_at >= borrowed_at));
+          CREATE UNIQUE INDEX IF NOT EXISTS one_active_loan ON loan_history(device)
+            WHERE returned_at IS NULL;
+          CREATE INDEX IF NOT EXISTS loan_employee ON loan_history(employee, borrowed_at);
+          CREATE TABLE IF NOT EXISTS inbox(
+            id TEXT PRIMARY KEY, device TEXT NOT NULL, revision INTEGER NOT NULL,
+            session TEXT NOT NULL, employee TEXT NOT NULL, name TEXT NOT NULL,
+            contractor TEXT NOT NULL, at INTEGER NOT NULL, returned INTEGER NOT NULL,
+            UNIQUE(device, revision));
+          CREATE TABLE IF NOT EXISTS outbox(
+            sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
+            payload BLOB NOT NULL);
+          CREATE TABLE IF NOT EXISTS local_settings(key TEXT PRIMARY KEY, value BLOB NOT NULL);
+          CREATE TABLE IF NOT EXISTS employee_cache(code TEXT PRIMARY KEY, name TEXT NOT NULL, contractor TEXT NOT NULL, verified_at INTEGER NOT NULL);
+          CREATE TABLE IF NOT EXISTS sync_meta(id INTEGER PRIMARY KEY CHECK(id=1), state_cursor INTEGER NOT NULL);
+          INSERT OR IGNORE INTO sync_meta VALUES(1,0);
+          CREATE TABLE IF NOT EXISTS device_snapshot(device_key TEXT PRIMARY KEY, state_rev INTEGER NOT NULL, payload TEXT NOT NULL);
+          CREATE INDEX IF NOT EXISTS device_snapshot_revision ON device_snapshot(state_rev);
+          CREATE TABLE IF NOT EXISTS global_policy(
+            package TEXT PRIMARY KEY, allowed INTEGER NOT NULL CHECK(allowed IN (0,1)));
+          CREATE TABLE IF NOT EXISTS device_policy(
+            device TEXT NOT NULL, package TEXT NOT NULL,
+            allowed INTEGER NOT NULL CHECK(allowed IN (0,1)), PRIMARY KEY(device, package));
+        ")?;
+        Ok(Self(conn))
+    }
+
+    /// Call only after verifying authenticated service envelope. No local
+    /// timestamp ordering or last-write-wins; missing revisions require replay.
+    pub fn apply_loan(&mut self, e: &LoanEvent<'_>) -> rusqlite::Result<Apply> {
+        if e.id.is_empty() || e.device.is_empty() || e.session.is_empty()
+            || e.employee.is_empty() || e.revision <= 0 || e.at <= 0 {
+            return Ok(Apply::Conflict);
+        }
+        let t = self.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let seen: Option<bool> = t.query_row(
+            "SELECT device=?2 AND revision=?3 AND session=?4 AND employee=?5 AND name=?6 AND contractor=?7 AND at=?8 AND returned=?9 FROM inbox WHERE id=?1",
+            params![e.id,e.device,e.revision,e.session,e.employee,e.name,e.contractor,e.at,e.returned],
+            |r| r.get(0)).optional()?;
+        if let Some(same) = seen {
+            return Ok(if same { Apply::Duplicate } else { Apply::Conflict });
+        }
+        let current: i64 = t.query_row("SELECT revision FROM device_revision WHERE device=?1",
+            [e.device], |r| r.get(0)).optional()?.unwrap_or(0);
+        if e.revision <= current { return Ok(Apply::Conflict); }
+        if Some(e.revision) != current.checked_add(1) { return Ok(Apply::Gap); }
+        let changed = if e.returned {
+            t.execute("UPDATE loan_history SET returned_at=?1 WHERE session=?2 AND device=?3 AND employee=?4 AND returned_at IS NULL AND borrowed_at<=?1",
+                params![e.at,e.session,e.device,e.employee])?
+        } else {
+            t.execute("INSERT INTO loan_history(session,device,employee,name,contractor,borrowed_at) SELECT ?1,?2,?3,?4,?5,?6 WHERE NOT EXISTS(SELECT 1 FROM loan_history WHERE session=?1 OR (device=?2 AND returned_at IS NULL))",
+                params![e.session,e.device,e.employee,e.name,e.contractor,e.at])?
+        };
+        if changed != 1 { return Ok(Apply::Conflict); }
+        t.execute("INSERT INTO inbox VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![e.id,e.device,e.revision,e.session,e.employee,e.name,e.contractor,e.at,e.returned])?;
+        t.execute("INSERT INTO device_revision VALUES (?1,?2) ON CONFLICT(device) DO UPDATE SET revision=excluded.revision",params![e.device,e.revision])?;
+        t.commit()?;
+        Ok(Apply::Applied)
+    }
+
+    /// Retain until authenticated service confirms durable acceptance. Reusing
+    /// an ID with different bytes is rejected rather than silently overwriting.
+    pub fn enqueue(&self, id: &str, payload: &[u8]) -> rusqlite::Result<bool> {
+        if id.is_empty() || payload.is_empty() || payload.len() > 262_144 { return Ok(false); }
+        self.0.execute("INSERT INTO outbox(id,payload) VALUES (?1,?2) ON CONFLICT(id) DO NOTHING",params![id,payload])?;
+        self.0.query_row("SELECT payload=?2 FROM outbox WHERE id=?1",params![id,payload],|r|r.get(0))
+    }
+    pub fn pending(&self, limit: u32) -> rusqlite::Result<Vec<(String,Vec<u8>)>> {
+        let mut stmt=self.0.prepare("SELECT id,payload FROM outbox ORDER BY sequence LIMIT ?1")?;
+        let rows=stmt.query_map([limit.min(100)],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        rows.collect()
+    }
+    pub fn acknowledge(&self, id: &str) -> rusqlite::Result<()> {
+        self.0.execute("DELETE FROM outbox WHERE id=?1",[id])?;
+        Ok(())
+    }
+    pub fn setting(&self,key:&str)->rusqlite::Result<Option<Vec<u8>>>{
+        self.0.query_row("SELECT value FROM local_settings WHERE key=?1",[key],|r|r.get(0)).optional()
+    }
+    pub fn save_setting(&self,key:&str,value:&[u8])->rusqlite::Result<()>{
+        self.0.execute("INSERT INTO local_settings VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![key,value])?;
+        Ok(())
+    }
+    pub fn cache_employee(&self,e:&crate::directory::Employee,at:i64)->rusqlite::Result<()>{
+        self.0.execute("INSERT INTO employee_cache VALUES(?1,?2,?3,?4) ON CONFLICT(code) DO UPDATE SET name=excluded.name,contractor=excluded.contractor,verified_at=excluded.verified_at",params![e.code.to_ascii_lowercase(),e.name,e.contractor,at])?;
+        Ok(())
+    }
+    pub fn cached_employee(&self,code:&str)->rusqlite::Result<Option<crate::directory::Employee>>{
+        self.0.query_row("SELECT code,name,contractor FROM employee_cache WHERE code=?1",[code.to_ascii_lowercase()],|r|Ok(crate::directory::Employee{code:r.get(0)?,name:r.get(1)?,contractor:r.get(2)?})).optional()
+    }
+    pub fn remove_employee(&self,code:&str)->rusqlite::Result<()>{
+        self.0.execute("DELETE FROM employee_cache WHERE code=?1",[code.to_ascii_lowercase()])?;Ok(())
+    }
+    pub fn history_page(&self,limit:u32,offset:u32)->rusqlite::Result<Vec<serde_json::Value>>{
+        let mut stmt=self.0.prepare("SELECT h.session,h.device,COALESCE(json_extract(d.payload,'$.serial'),h.device),h.employee,h.name,h.contractor,h.borrowed_at,h.returned_at FROM loan_history h LEFT JOIN device_snapshot d ON d.device_key=h.device ORDER BY h.borrowed_at DESC LIMIT ?1 OFFSET ?2")?;
+        let rows=stmt.query_map(params![limit.min(200),offset],|r|Ok(serde_json::json!({
+            "session":r.get::<_,String>(0)?,"device_key":r.get::<_,String>(1)?,"serial":r.get::<_,String>(2)?,
+            "employee":r.get::<_,String>(3)?,"name":r.get::<_,String>(4)?,"contractor":r.get::<_,String>(5)?,
+            "borrowed_at":r.get::<_,i64>(6)?,"returned_at":r.get::<_,Option<i64>>(7)?
+        })))?;
+        rows.collect()
+    }
+
+    pub fn history_cursor(&self)->rusqlite::Result<i64>{
+        match self.setting("history_cursor")?{
+            None=>Ok(0),
+            Some(v)=>{let raw:[u8;8]=v.try_into().map_err(|_|rusqlite::Error::InvalidQuery)?;
+                let n=i64::from_le_bytes(raw);if n<0{return Err(rusqlite::Error::InvalidQuery);}Ok(n)}
+        }
+    }
+    /// Advance only after every event in the contiguous server page was committed.
+    pub fn advance_history_cursor(&self,expected:i64,next:i64)->rusqlite::Result<()>{
+        if self.history_cursor()?!=expected||next<expected{return Err(rusqlite::Error::InvalidQuery);}
+        self.save_setting("history_cursor",&next.to_le_bytes())
+    }
+    /// Export only the immutable loan ledger, not operator identity or secrets.
+    pub fn export_history(&self)->rusqlite::Result<serde_json::Value>{
+        let cursor=self.history_cursor()?;
+        let mut stmt=self.0.prepare("SELECT id,device,revision,session,employee,name,contractor,at,returned FROM inbox ORDER BY device,revision")?;
+        let rows=stmt.query_map([],|r|Ok(serde_json::json!({
+            "id":r.get::<_,String>(0)?,"device":r.get::<_,String>(1)?,"revision":r.get::<_,i64>(2)?,
+            "session":r.get::<_,String>(3)?,"employee":r.get::<_,String>(4)?,"name":r.get::<_,String>(5)?,
+            "contractor":r.get::<_,String>(6)?,"at":r.get::<_,i64>(7)?,"returned":r.get::<_,bool>(8)?
+        })))?;
+        let events:Vec<serde_json::Value>=rows.collect::<rusqlite::Result<_>>()?;
+        // A completed page advances by exactly one per event. Refuse to
+        // export between partial-page commits and cursor advancement.
+        if events.len() as i64!=cursor{return Err(rusqlite::Error::InvalidQuery);}
+        Ok(serde_json::json!({"schema":1,"cursor":cursor,"events":events}))
+    }
+    /// Fresh, unregistered databases only. One transaction so an invalid
+    /// backup cannot leave a partially restored history.
+    pub fn import_history(&mut self,backup:&serde_json::Value)->rusqlite::Result<()>{
+        if self.setting("relay_registered")?.is_some()||self.history_cursor()?!=0||
+            self.0.query_row("SELECT count(*) FROM inbox",[],|r|r.get::<_,i64>(0))?!=0{return Err(rusqlite::Error::InvalidQuery);}
+        let cursor=backup.get("cursor").and_then(serde_json::Value::as_i64).ok_or(rusqlite::Error::InvalidQuery)?;
+        let events=backup.get("events").and_then(serde_json::Value::as_array).ok_or(rusqlite::Error::InvalidQuery)?;
+        if backup.get("schema").and_then(serde_json::Value::as_i64)!=Some(1)||cursor<0||events.len() as i64!=cursor{return Err(rusqlite::Error::InvalidQuery);}
+        let t=self.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for e in events{
+            let str_field=|k:&str|e.get(k).and_then(serde_json::Value::as_str).ok_or(rusqlite::Error::InvalidQuery);
+            let int_field=|k:&str|e.get(k).and_then(serde_json::Value::as_i64).ok_or(rusqlite::Error::InvalidQuery);
+            let (id,device,rev,session,employee,name,contractor,at,returned)=(str_field("id")?,str_field("device")?,int_field("revision")?,str_field("session")?,str_field("employee")?,str_field("name")?,str_field("contractor")?,int_field("at")?,e.get("returned").and_then(serde_json::Value::as_bool).ok_or(rusqlite::Error::InvalidQuery)?);
+            let prev:i64=t.query_row("SELECT revision FROM device_revision WHERE device=?1",[device],|r|r.get(0)).optional()?.unwrap_or(0);
+            if id.is_empty()||device.is_empty()||session.is_empty()||employee.is_empty()||at<=0||prev.checked_add(1)!=Some(rev){return Err(rusqlite::Error::InvalidQuery);}
+            let changed=if returned{
+                t.execute("UPDATE loan_history SET returned_at=?1 WHERE session=?2 AND device=?3 AND employee=?4 AND name=?5 AND contractor=?6 AND returned_at IS NULL AND borrowed_at<=?1",params![at,session,device,employee,name,contractor])?
+            }else{
+                t.execute("INSERT INTO loan_history(session,device,employee,name,contractor,borrowed_at) VALUES(?1,?2,?3,?4,?5,?6)",params![session,device,employee,name,contractor,at])?
+            };
+            if changed!=1{return Err(rusqlite::Error::InvalidQuery);}
+            t.execute("INSERT INTO inbox VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![id,device,rev,session,employee,name,contractor,at,returned])?;
+            t.execute("INSERT INTO device_revision VALUES(?1,?2) ON CONFLICT(device) DO UPDATE SET revision=excluded.revision",params![device,rev])?;
+        }
+        t.execute("INSERT INTO local_settings VALUES('history_cursor',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[cursor.to_le_bytes().as_slice()])?;
+        t.commit()
+    }
+    pub fn state_cursor(&self)->rusqlite::Result<i64>{
+        self.0.query_row("SELECT state_cursor FROM sync_meta WHERE id=1",[],|r|r.get(0))
+    }
+    pub fn save_device_page(&mut self,expected:i64,next:i64,devices:&[serde_json::Value])->rusqlite::Result<()>{
+        let t=self.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current:i64=t.query_row("SELECT state_cursor FROM sync_meta WHERE id=1",[],|r|r.get(0))?;
+        if current!=expected||next<current||devices.len()>100{return Err(rusqlite::Error::InvalidQuery);}
+        let mut previous=current;
+        for item in devices{
+            let key=item.get("device_key").and_then(serde_json::Value::as_str).ok_or(rusqlite::Error::InvalidQuery)?;
+            let rev=item.get("state_rev").and_then(serde_json::Value::as_i64).ok_or(rusqlite::Error::InvalidQuery)?;
+            if key.len()!=64||!key.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))||rev<=previous||rev>next||item.get("credential_hash").is_some(){
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            t.execute("INSERT INTO device_snapshot VALUES(?1,?2,?3) ON CONFLICT(device_key) DO UPDATE SET state_rev=excluded.state_rev,payload=excluded.payload WHERE excluded.state_rev>device_snapshot.state_rev",
+                params![key,rev,item.to_string()])?;
+            previous=rev;
+        }
+        t.execute("UPDATE sync_meta SET state_cursor=?1 WHERE id=1",[next])?;
+        t.commit()
+    }
+    pub fn device_page(&self,limit:u32,offset:u32)->rusqlite::Result<Vec<String>>{
+        let mut stmt=self.0.prepare("SELECT payload FROM device_snapshot ORDER BY device_key LIMIT ?1 OFFSET ?2")?;
+        let rows=stmt.query_map(params![limit.min(200),offset],|r|r.get(0))?;
+        rows.collect()
+    }
+
+    /// Local policy cache only; caller must validate policy revision/authorship.
+    pub fn app_allowed(&self, device: &str, package: &str) -> rusqlite::Result<bool> {
+        self.0.query_row("SELECT COALESCE((SELECT allowed FROM device_policy WHERE device=?1 AND package=?2),(SELECT allowed FROM global_policy WHERE package=?2),0)",params![device,package],|r|r.get(0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn loan_and_replay() {
+        let mut db=Store::open(":memory:").unwrap();
+        let mut e=LoanEvent{id:"event1",device:"test-device",revision:1,session:"s1",employee:"NV001",name:"Synthetic",contractor:"Test",at:100,returned:false};
+        assert_eq!(db.apply_loan(&e).unwrap(),Apply::Applied);
+        assert_eq!(db.apply_loan(&e).unwrap(),Apply::Duplicate);
+        e.employee="NV002";
+        assert_eq!(db.apply_loan(&e).unwrap(),Apply::Conflict);
+        e.employee="NV001";e.id="event2";e.revision=3;e.returned=true;e.at=200;
+        assert_eq!(db.apply_loan(&e).unwrap(),Apply::Gap);
+        e.revision=2;
+        assert_eq!(db.apply_loan(&e).unwrap(),Apply::Applied);
+        assert_eq!(db.apply_loan(&e).unwrap(),Apply::Duplicate);
+        e.id="event3";e.revision=3;e.returned=false;e.session="s2";e.at=300;
+        assert_eq!(db.apply_loan(&e).unwrap(),Apply::Applied);
+        e.id="event4";e.revision=4;e.session="s3";
+        assert_eq!(db.apply_loan(&e).unwrap(),Apply::Conflict);
+        assert_eq!(db.0.query_row("SELECT count(*) FROM loan_history",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+    }
+    #[test]
+    fn history_bootstrap_roundtrip_and_rollback(){
+        let mut db=Store::open(":memory:").unwrap();
+        let e=LoanEvent{id:"e1",device:"d1",revision:1,session:"s1",employee:"NV001",name:"Synthetic",contractor:"Test",at:100,returned:false};
+        assert_eq!(db.apply_loan(&e).unwrap(),Apply::Applied);
+        assert!(db.export_history().is_err());
+        db.advance_history_cursor(0,1).unwrap();
+        let backup=db.export_history().unwrap();
+        let mut target=Store::open(":memory:").unwrap();
+        let mut broken=backup.clone();broken["events"][0]["revision"]=serde_json::json!(2);
+        assert!(target.import_history(&broken).is_err());
+        assert_eq!(target.history_cursor().unwrap(),0);
+        target.import_history(&backup).unwrap();
+        assert_eq!(target.history_cursor().unwrap(),1);
+        assert_eq!(target.apply_loan(&e).unwrap(),Apply::Duplicate);
+        assert!(target.import_history(&backup).is_err());
+    }
+    #[test]
+    fn snapshot_cursor_atomicity() {
+        let mut db=Store::open(":memory:").unwrap();
+        let a=serde_json::json!({"device_key":"a".repeat(64),"state_rev":1,"serial":"SYNTHETIC"});
+        assert!(db.save_device_page(0,1,&[a.clone()]).is_ok());
+        assert_eq!(db.state_cursor().unwrap(),1);
+        assert_eq!(db.device_page(100,0).unwrap().len(),1);
+        let invalid=serde_json::json!({"device_key":"b".repeat(64),"state_rev":2,"credential_hash":"secret"});
+        assert!(db.save_device_page(1,2,&[invalid]).is_err());
+        assert_eq!(db.state_cursor().unwrap(),1);
+        assert!(db.save_device_page(0,2,&[]).is_err());
+        assert!(db.save_device_page(1,2,&[]).is_ok());
+    }
+    #[test]
+    fn outbox_and_policy() {
+        let db=Store::open(":memory:").unwrap();
+        assert!(db.enqueue("e1",b"first").unwrap());
+        assert!(db.enqueue("e1",b"first").unwrap());
+        assert!(!db.enqueue("e1",b"different").unwrap());
+        assert!(db.enqueue("e2",b"second").unwrap());
+        assert_eq!(db.pending(100).unwrap(),vec![("e1".into(),b"first".to_vec()),("e2".into(),b"second".to_vec())]);
+        db.acknowledge("e1").unwrap();
+        assert_eq!(db.pending(100).unwrap().len(),1);
+        assert!(!db.app_allowed("d","test.app").unwrap());
+        db.0.execute("INSERT INTO global_policy VALUES ('test.app',1)",[]).unwrap();
+        assert!(db.app_allowed("d","test.app").unwrap());
+        db.0.execute("INSERT INTO device_policy VALUES ('d','test.app',0)",[]).unwrap();
+        assert!(!db.app_allowed("d","test.app").unwrap());
+        assert!(db.app_allowed("d2","test.app").unwrap());
+    }
+}

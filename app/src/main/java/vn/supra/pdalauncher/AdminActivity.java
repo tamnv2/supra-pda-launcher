@@ -41,6 +41,7 @@ public class AdminActivity extends Activity {
     private Set<String> allowed;
     private TextView statusLauncher;
     private TextView statusGuard;
+    private TextView enterpriseStatus;
     private LinearLayout uninstallList;
 
     @Override protected void onCreate(Bundle state) {
@@ -142,7 +143,37 @@ public class AdminActivity extends Activity {
         statusLp.setMargins(0, 0, 0, dp(18));
         root.addView(statusCard, statusLp);
 
-        root.addView(section("Ứng dụng hiển thị"));
+        LinearLayout maintenance=new LinearLayout(this);
+        maintenance.setOrientation(LinearLayout.VERTICAL);maintenance.setVisibility(View.GONE);
+        maintenance.addView(section("Chế độ quản trị"));
+        enterpriseStatus = new TextView(this);
+        enterpriseStatus.setPadding(dp(12),dp(8),dp(12),dp(8));
+        maintenance.addView(enterpriseStatus);
+        maintenance.addView(actionRow(android.R.drawable.ic_menu_manage,"Đăng ký PDA với Manager",v -> showManagedPairing()));
+        maintenance.addView(actionRow(android.R.drawable.ic_popup_sync,"Đồng bộ Manager",v -> {
+            if(!Prefs.isAdminSession(this))return;
+            if(!ManagedSync.run(this,true,ok -> runOnUiThread(() -> {
+                if(!isFinishing()&&!isDestroyed())Toast.makeText(this,ok?"Đã đồng bộ":"Chưa đồng bộ được",Toast.LENGTH_LONG).show();
+            })))Toast.makeText(this,"Chưa đăng ký hoặc đang đồng bộ",Toast.LENGTH_SHORT).show();
+        }));
+
+        if (EnterprisePolicy.isOwner(this)) {
+            maintenance.addView(actionRow(android.R.drawable.ic_secure,"Bật chính sách Device Owner",v -> enterpriseAction("Bật khóa ứng dụng người dùng", () -> {
+                Set<String> preview=EnterprisePolicy.preview(this);
+                new AlertDialog.Builder(this).setTitle("Ứng dụng dự kiến khóa").setMessage(preview.isEmpty()?"Không có ứng dụng người dùng cần khóa.":TextUtils.join("\n",preview))
+                    .setNegativeButton("Hủy",null).setPositiveButton("Bật",(d,w)->enterpriseAction("Device Owner",()->EnterprisePolicy.activate(this,preview))).show();
+            })));
+            maintenance.addView(actionRow(android.R.drawable.ic_menu_info_details,"Cấp quyền đọc số thiết bị",v -> new AlertDialog.Builder(this)
+                .setTitle("Quyền đọc số thiết bị").setMessage("Đối chiếu mã PDA với Registry trước khi cấp quyền; mã nhận diện có thể thay đổi nếu trước đây chỉ đọc được Android ID.")
+                .setNegativeButton("Hủy",null).setPositiveButton("Cấp quyền",(d,w)->enterpriseAction("Quyền đọc số thiết bị",()->EnterprisePolicy.grantPhone(this))).show()));
+            maintenance.addView(actionRow(android.R.drawable.ic_menu_view,"Cố định HOME bằng Device Owner",v -> enterpriseAction("HOME",()->EnterprisePolicy.setHome(this))));
+            maintenance.addView(actionRow(android.R.drawable.ic_menu_close_clear_cancel,"Tắt chính sách / mở khóa ứng dụng",v -> enterpriseAction("Tắt chính sách",()->EnterprisePolicy.deactivate(this))));
+            maintenance.addView(actionRow(android.R.drawable.ic_menu_view,"Gỡ HOME cố định",v -> enterpriseAction("Gỡ HOME",()->EnterprisePolicy.clearHome(this))));
+            maintenance.addView(actionRow(android.R.drawable.ic_menu_delete,"Thu hồi Device Owner",v -> new AlertDialog.Builder(this)
+                .setTitle("Thu hồi quyền của Launcher").setMessage("Chỉ gỡ chính sách do Launcher áp dụng và quyền quản trị của Launcher. Không reset PDA.")
+                .setNegativeButton("Hủy",null).setPositiveButton("Thu hồi",(d,w)->enterpriseAction("Thu hồi",()->EnterprisePolicy.relinquish(this))).show()));
+        }
+        root.addView(section("Ứng dụng được phê duyệt"));
 
         LinearLayout appList = new LinearLayout(this);
         appList.setOrientation(LinearLayout.VERTICAL);
@@ -170,28 +201,38 @@ public class AdminActivity extends Activity {
         }
         root.addView(appList);
 
-        root.addView(section("Dọn dẹp ứng dụng"));
+        root.addView(actionRow(android.R.drawable.ic_menu_manage,"Wi-Fi",v->openSystemSettings(Settings.ACTION_WIFI_SETTINGS)));
+        root.addView(actionRow(android.R.drawable.ic_popup_sync,"Đồng bộ dữ liệu",v->{
+            if(!ManagedSync.run(this,true,ok->runOnUiThread(()->Toast.makeText(this,ok?"Đã đồng bộ":"Chưa đồng bộ được",Toast.LENGTH_SHORT).show())))
+                Toast.makeText(this,"Đang đồng bộ hoặc PDA chưa được kết nối",Toast.LENGTH_SHORT).show();
+        }));
+        root.addView(actionRow(android.R.drawable.ic_menu_info_details,"Kiểm tra cập nhật",v->UpdateManager.check(this,true)));
+        root.addView(actionRow(android.R.drawable.ic_menu_preferences,"Bảo trì thiết bị",v->
+            maintenance.setVisibility(maintenance.getVisibility()==View.VISIBLE?View.GONE:View.VISIBLE)));
+        root.addView(maintenance);
+
+        maintenance.addView(section("Dọn dẹp ứng dụng"));
         TextView cleanupHint = new TextView(this);
         cleanupHint.setText("Chỉ hiển thị ứng dụng người dùng cài thêm và có thể mở trực tiếp. Thành phần hệ thống/nền và Launcher PDA được bảo vệ.");
         cleanupHint.setTextSize(compact ? 11.5f : 12.5f);
         cleanupHint.setTextColor(0xFF64748B);
         cleanupHint.setPadding(dp(2), 0, dp(2), dp(8));
-        root.addView(cleanupHint);
+        maintenance.addView(cleanupHint);
 
         uninstallList = new LinearLayout(this);
         uninstallList.setOrientation(LinearLayout.VERTICAL);
-        root.addView(uninstallList);
+        maintenance.addView(uninstallList);
         refreshUninstallableApps();
 
-        root.addView(section("Bảo mật"));
-        root.addView(actionRow(android.R.drawable.ic_lock_lock,
+        maintenance.addView(section("Bảo mật"));
+        maintenance.addView(actionRow(android.R.drawable.ic_lock_lock,
                 "Gửi lại mã quản trị hôm nay",
                 new View.OnClickListener() {
                     @Override public void onClick(View v) { showResetDailyPassword(); }
                 }));
 
-        root.addView(section("Nhật ký Launcher"));
-        root.addView(actionRow(android.R.drawable.ic_menu_info_details,
+        maintenance.addView(section("Nhật ký Launcher"));
+        maintenance.addView(actionRow(android.R.drawable.ic_menu_info_details,
                 "Xem trạng thái gửi log",
                 new View.OnClickListener() {
                     @Override public void onClick(View v) {
@@ -203,8 +244,8 @@ public class AdminActivity extends Activity {
                     }
                 }));
 
-        root.addView(section("Cập nhật"));
-        root.addView(actionRow(android.R.drawable.ic_popup_sync,
+        maintenance.addView(section("Cập nhật"));
+        maintenance.addView(actionRow(android.R.drawable.ic_popup_sync,
                 "Kiểm tra cập nhật",
                 new View.OnClickListener() {
                     @Override public void onClick(View v) {
@@ -212,9 +253,9 @@ public class AdminActivity extends Activity {
                     }
                 }));
 
-        root.addView(section("Cài đặt nhanh"));
+        maintenance.addView(section("Cài đặt nhanh"));
 
-        root.addView(actionRow(android.R.drawable.ic_menu_manage,
+        maintenance.addView(actionRow(android.R.drawable.ic_menu_manage,
                 "Wi-Fi",
                 new View.OnClickListener() {
                     @Override public void onClick(View v) {
@@ -222,7 +263,7 @@ public class AdminActivity extends Activity {
                     }
                 }));
 
-        root.addView(actionRow(android.R.drawable.ic_menu_day,
+        maintenance.addView(actionRow(android.R.drawable.ic_menu_day,
                 "Độ sáng màn hình",
                 new View.OnClickListener() {
                     @Override public void onClick(View v) {
@@ -230,7 +271,7 @@ public class AdminActivity extends Activity {
                     }
                 }));
 
-        root.addView(actionRow(android.R.drawable.ic_menu_rotate,
+        maintenance.addView(actionRow(android.R.drawable.ic_menu_rotate,
                 "Tự động xoay",
                 new View.OnClickListener() {
                     @Override public void onClick(View v) {
@@ -238,7 +279,7 @@ public class AdminActivity extends Activity {
                     }
                 }));
 
-        root.addView(actionRow(android.R.drawable.ic_lock_idle_low_battery,
+        maintenance.addView(actionRow(android.R.drawable.ic_lock_idle_low_battery,
                 "Tiết kiệm pin",
                 new View.OnClickListener() {
                     @Override public void onClick(View v) {
@@ -246,7 +287,7 @@ public class AdminActivity extends Activity {
                     }
                 }));
 
-        root.addView(actionRow(android.R.drawable.ic_menu_mylocation,
+        maintenance.addView(actionRow(android.R.drawable.ic_menu_mylocation,
                 "Vị trí",
                 new View.OnClickListener() {
                     @Override public void onClick(View v) {
@@ -254,14 +295,14 @@ public class AdminActivity extends Activity {
                     }
                 }));
 
-        root.addView(toggleRow("Hiển thị % pin", Prefs.isShowBattery(AdminActivity.this),
+        maintenance.addView(toggleRow("Hiển thị % pin", Prefs.isShowBattery(AdminActivity.this),
                 new CompoundButton.OnCheckedChangeListener() {
                     @Override public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
                         Prefs.setShowBattery(AdminActivity.this, isChecked);
                     }
                 }));
 
-        root.addView(toggleRow("Cảnh báo pin yếu", Prefs.isLowBatteryAlertEnabled(AdminActivity.this),
+        maintenance.addView(toggleRow("Cảnh báo pin yếu", Prefs.isLowBatteryAlertEnabled(AdminActivity.this),
                 new CompoundButton.OnCheckedChangeListener() {
                     @Override public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
                         Prefs.setLowBatteryAlertEnabled(AdminActivity.this, isChecked);
@@ -269,8 +310,8 @@ public class AdminActivity extends Activity {
                     }
                 }));
 
-        root.addView(section("Thiết lập PDA"));
-        root.addView(actionRow(android.R.drawable.ic_menu_view,
+        maintenance.addView(section("Thiết lập PDA"));
+        maintenance.addView(actionRow(android.R.drawable.ic_menu_view,
                 "Chọn Launcher PDA làm màn hình chính",
                 new View.OnClickListener() {
                     @Override public void onClick(View v) {
@@ -280,7 +321,7 @@ public class AdminActivity extends Activity {
                     }
                 }));
 
-        root.addView(actionRow(android.R.drawable.ic_secure,
+        maintenance.addView(actionRow(android.R.drawable.ic_secure,
                 "Bật / kiểm tra chống lách",
                 new View.OnClickListener() {
                     @Override public void onClick(View v) {
@@ -289,7 +330,7 @@ public class AdminActivity extends Activity {
                     }
                 }));
 
-        root.addView(actionRow(android.R.drawable.ic_menu_preferences,
+        maintenance.addView(actionRow(android.R.drawable.ic_menu_preferences,
                 "Mở Cài đặt Android",
                 new View.OnClickListener() {
                     @Override public void onClick(View v) {
@@ -327,12 +368,30 @@ public class AdminActivity extends Activity {
         row.addView(name, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
         final Switch toggle = new Switch(this);
-        toggle.setChecked(allowed.contains(pkg));
+        toggle.setChecked(OfflineSessionJournal.enrolled(this)?
+            ManagedApps.stillMatches(this,pkg,OfflineSessionJournal.approved(this)):allowed.contains(pkg));
         toggle.setContentDescription("Cho phép hiển thị " + info.loadLabel(getPackageManager()));
+        final boolean[] restoring={false};
         toggle.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
             @Override public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                if(restoring[0])return;
+                if(OfflineSessionJournal.enrolled(AdminActivity.this)){
+                    try{
+                        OfflineSessionJournal.queueLocalPolicy(AdminActivity.this,pkg,isChecked);
+                        if(EnterprisePolicy.enabled(AdminActivity.this))EnterprisePolicy.sync(AdminActivity.this);
+                        ManagedSync.run(AdminActivity.this,true,null);
+                        Toast.makeText(AdminActivity.this,isChecked?"Đã phê duyệt trên PDA này":"Đã khóa trên PDA này",Toast.LENGTH_SHORT).show();
+                    }catch(Exception e){
+                        restoring[0]=true;
+                        toggle.setChecked(ManagedApps.stillMatches(AdminActivity.this,pkg,OfflineSessionJournal.approved(AdminActivity.this)));
+                        restoring[0]=false;
+                        Toast.makeText(AdminActivity.this,"Không lưu được chính sách. Kiểm tra phiên quản trị.",Toast.LENGTH_LONG).show();
+                    }
+                    return;
+                }
                 if (isChecked) allowed.add(pkg); else allowed.remove(pkg);
                 Prefs.setAllowed(AdminActivity.this, allowed);
+                if (EnterprisePolicy.enabled(AdminActivity.this)) enterpriseAction("Đồng bộ ứng dụng",()->EnterprisePolicy.approveToggle(AdminActivity.this,pkg,isChecked));
                 Toast.makeText(AdminActivity.this,
                         isChecked ? "Đã cho phép hiển thị" : "Đã ẩn ứng dụng",
                         Toast.LENGTH_SHORT).show();
@@ -605,15 +664,73 @@ public class AdminActivity extends Activity {
         return t;
     }
 
+    private void showManagedPairing() {
+        if(!Prefs.isAdminSession(this))return;
+        if(OfflineSessionJournal.enrolled(this)) {
+            new AlertDialog.Builder(this).setTitle("PDA đã đăng ký")
+                .setMessage("Không tự thay khóa thiết bị khi còn phiên quản lý. Liên hệ quản trị để thu hồi đúng quy trình.")
+                .setPositiveButton("OK",null).show();return;
+        }
+        final String device=Prefs.getRegistryDeviceKey(this);
+        if(!device.matches("[0-9a-f]{64}")){
+            Toast.makeText(this,"Cần đăng ký serial với service trước.",Toast.LENGTH_LONG).show();return;
+        }
+        EditText input=new EditText(this);
+        input.setSingleLine(true);
+        input.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        input.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(129)});
+        input.setHint("Mã ghép nối từ Manager");
+        AlertDialog d=new AlertDialog.Builder(this).setTitle("Đăng ký PDA")
+            .setMessage("Đối chiếu DeviceKey trên EXE trước khi đăng ký. Mã ghép nối gồm hai khóa riêng, chỉ nhập tại PDA này.\n\n"+device)
+            .setView(input).setNegativeButton("Hủy",null).setPositiveButton("Đăng ký",null).create();
+        d.setOnShowListener(dialog -> d.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String raw=input.getText().toString().trim();
+            if(!raw.matches("[0-9a-f]{64}:[0-9a-f]{64}")) {input.setError("Mã ghép nối không hợp lệ");return;}
+            if(!Prefs.isAdminSession(this)){d.dismiss();return;}
+            d.getButton(DialogInterface.BUTTON_POSITIVE).setEnabled(false);
+            input.setText("");
+            new Thread(()->{
+                boolean success=false;
+                try{
+                    ManagedRelay.pair(getApplicationContext(),raw.substring(0,64),raw.substring(65));
+                    ManagedSync.schedule(getApplicationContext());
+                    ManagedSync.run(getApplicationContext(),true,null);
+                    success=true;
+                }catch(Exception ignored){}
+                final boolean ok=success;
+                runOnUiThread(()->{
+                    if(isFinishing()||isDestroyed())return;
+                    d.dismiss();
+                    Toast.makeText(this,ok?"Đã đăng ký Manager":"Chưa đăng ký được. Kiểm tra service và mã ghép nối.",Toast.LENGTH_LONG).show();
+                    if(ok)finish();
+                });
+            },"managed-enroll").start();
+        }));
+        d.show();
+        if(d.getWindow()!=null)d.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
+    }
+
+    private void enterpriseAction(String label,Runnable action) {
+        try {
+            if(!Prefs.isAdminSession(this))throw new IllegalStateException("Phiên quản trị hết hạn");
+            action.run();
+        } catch(RuntimeException e) {
+            new AlertDialog.Builder(this).setTitle(label).setMessage(e.toString()).setPositiveButton("OK",null).show();
+        }
+        refreshStatus();
+    }
+
     private void refreshStatus() {
+        if (enterpriseStatus != null) enterpriseStatus.setText(EnterprisePolicy.status(this));
         if (statusLauncher != null) {
             boolean on = isDefaultHome();
             statusLauncher.setText("Màn hình chính\n" + (on ? "ĐÃ CHỌN" : "CHƯA CHỌN"));
             statusLauncher.setTextColor(on ? 0xFF16784A : 0xFFC46A1A);
         }
         if (statusGuard != null) {
-            boolean on = isGuardEnabled();
-            statusGuard.setText("Chống lách\n" + (on ? "ĐÃ BẬT" : "CHƯA BẬT"));
+            boolean owner = EnterprisePolicy.isOwner(this);
+            boolean on = owner ? EnterprisePolicy.enabled(this) : isGuardEnabled();
+            statusGuard.setText((owner ? "Device Owner" : "Chống lách") + "\n" + (on ? "ĐÃ BẬT" : "CHƯA BẬT"));
             statusGuard.setTextColor(on ? 0xFF16784A : 0xFFC46A1A);
         }
     }

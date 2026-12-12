@@ -1,0 +1,67 @@
+//! Clock-independent response generator; not a complete management application.
+//! Callers must authorize operators and protect device secrets before use.
+pub mod store;
+pub mod directory;
+pub mod relay;
+
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+
+pub fn offline_response(
+    device_secret: &[u8; 32],
+    device_key: &str,
+    challenge: &str,
+    employee_code: &str,
+) -> Result<String, &'static str> {
+    if device_key.len() != 64
+        || !device_key.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || challenge.len() != 16
+        || !challenge.bytes().all(|b| b.is_ascii_digit())
+        || employee_code.is_empty()
+        || employee_code.len() > 64
+        || !employee_code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err("invalid unlock input");
+    }
+    let mut mac = Hmac::<Sha256>::new_from_slice(device_secret).map_err(|_| "invalid key")?;
+    mac.update(format!("SUPRA-PDA-UNLOCK-V1\n{device_key}\n{challenge}\n{employee_code}").as_bytes());
+    let digest = mac.finalize().into_bytes();
+    let mut value = 0u64;
+    for b in &digest[..8] {
+        value = (value * 256 + u64::from(*b)) % 100_000_000;
+    }
+    Ok(format!("{value:08}"))
+}
+
+pub fn fleet_totp(key:&[u8;32],step:u64)->String {
+    let mut mac=Hmac::<Sha256>::new_from_slice(key).expect("fixed HMAC key");
+    mac.update(&step.to_be_bytes());
+    let h=mac.finalize().into_bytes();let o=(h[31]&15) as usize;
+    let n=u32::from_be_bytes([h[o]&127,h[o+1],h[o+2],h[o+3]]);
+    format!("{:06}",n%1_000_000)
+}
+pub fn admin_recovery(key:&[u8;32],device:&str,challenge:&str)->Result<String,&'static str>{
+    if device.len()!=64||!device.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))
+        ||challenge.len()!=16||!challenge.bytes().all(|b|b.is_ascii_digit()){return Err("invalid challenge");}
+    let mut mac=Hmac::<Sha256>::new_from_slice(key).map_err(|_|"invalid key")?;
+    mac.update(format!("SUPRA-PDA-ADMIN-RECOVERY-V1\n{device}\n{challenge}").as_bytes());
+    let h=mac.finalize().into_bytes();let mut n=0u64;
+    for b in &h[..8]{n=(n*256+u64::from(*b))%100_000_000;}
+    Ok(format!("{n:08}"))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rfc6238_sha256_vector(){assert_eq!(fleet_totp(b"12345678901234567890123456789012",1),"119246");}
+    #[test]
+    fn java_compatible_vector() {
+        let key = core::array::from_fn(|i| i as u8);
+        let device = "a".repeat(64);
+        let challenge = "0123456789012345";
+        assert_eq!(offline_response(&key, &device, challenge, "NV001").unwrap(), "00370867");
+        assert_ne!(offline_response(&key, &device, challenge, "NV002").unwrap(), "00370867");
+        assert_ne!(offline_response(&key, &"b".repeat(64), challenge, "NV001").unwrap(), "00370867");
+        assert!(offline_response(&key, &device, "123", "NV001").is_err());
+    }
+}

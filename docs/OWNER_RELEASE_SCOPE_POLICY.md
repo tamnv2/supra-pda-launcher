@@ -20,7 +20,7 @@ The assistant or release operator MUST ask the owner for the following decision 
 - If `DEVICE`, look up the requested raw Serial/MEID in the authorized `PDA_Devices` Registry and use its existing 64-character `DeviceKey`. **Never put raw Serial, MEID or IMEI into the public repository or GitHub Release.** Reject unknown or duplicate devices; resolve mismatches with the owner.
 - Owner decisions are version-specific. An approval for v0.3.26 is invalid for v0.3.27, and changing scope or targets requires owner to approve again.
 - New signed releases must not change the fleet-wide `launcher-channel` (pinned to v0.3.25).
-- Keep the existing mandatory update behavior for members of the approved scope; never force nonmembers to update.
+- Honor the explicitly approved REQUIRED or OPTIONAL update mode; never force updates under an OPTIONAL approval or outside the approved scope.
 
 ## Enforced GitHub release procedure
 
@@ -30,10 +30,11 @@ The assistant or release operator MUST ask the owner for the following decision 
    - `rollout_scope`: exactly `ALL`, `MODEL`, or `DEVICE`.
    - `rollout_models`: exact Registry model list, only for MODEL.
    - `rollout_device_keys`: 64-character SHA-256 DeviceKeys, only for DEVICE.
-   - `owner_confirmation`: `DUYET 0.3.26 MODEL` (matching the version/scope exactly).
+   - `rollout_update_mode`: `REQUIRED` or `OPTIONAL`, as explicitly approved by the owner.
+   - `owner_confirmation`: `DUYET 0.3.27 ALL OPTIONAL` (matching the version/scope/mode exactly).
 3. The release workflow checks actual GitHub actor `tamnv2`, `workflow_dispatch`, and `refs/heads/main`, rejects invalid/empty/conflicting selectors, duplicates, release versions <=0.3.25, and existing release tags **before restoring signing credentials**.
 4. Builds and verifies the signed APK. Creates a publicly safe `launcher-rollout-receipt.json` with `version`, `scope`, count and SHA-256 digest of the exact authorized target list; the raw keys are intentionally absent. Publishes a version-specific GitHub Release **without activating rollout**.
-5. Authenticated Inventory ROOT reviews the same owner decision and publishes the corresponding rule with `enabled:true`, `required:true`, exact `version_code`, SHA-256 of the signed APK, policy ID, scope and targets at `PUT /api/admin/launcher/update-policies`. Backend verifies every enabled rule against the owner's public release receipt before accepting. **Fail closed** if the receipt is missing, scope/target hash/version/SHA mismatches, or the owner hasn't approved.
+5. Authenticated Inventory ROOT reviews the same owner decision and publishes the corresponding rule with `enabled:true`, `required` matching the receipt (false for OPTIONAL), exact `version_code`, SHA-256 of the signed APK, policy ID, scope and targets at `PUT /api/admin/launcher/update-policies`. Backend verifies every enabled rule against the owner's public release receipt before accepting. **Fail closed** if the receipt is missing, scope/target hash/version/SHA/required mismatches, or the owner hasn't approved.
 6. Test the target cohort and nonmembers through `GET /downloads/launcher/manifest?device_key=<registered-key>`. A model/device not included must still be served baseline v0.3.25 or its separately authorized more specific applicable policy.
 7. Log decision and release run; keep the policy revision for rollback. Pausing/deactivating a policy is permitted without another release; **releasing a new version or expanding its audience requires renewed owner approval**.
 

@@ -21,20 +21,95 @@ on:
         description: "DEVICE only: comma-separated 64-character registered DeviceKeys, NEVER raw Serial/MEID"
         required: false
         type: string
+      rollout_update_mode:
+        description: "Explicit owner choice: REQUIRED or OPTIONAL"
+        required: true
+        type: choice
+        options:
+          - OPTIONAL
+          - REQUIRED
+      field_confirmation:
+        description: "FIELD TEST 0.4.0 for signed manual-test prerelease; FIELD PASS 0.4.0 after device and deployed relay acceptance"
+        required: true
+        type: string
       owner_confirmation:
-        description: "Type DUYET <version> <scope> (e.g. DUYET 0.3.26 MODEL)"
+        description: "Type DUYET <version> <scope> <mode> (e.g. DUYET 0.3.27 ALL OPTIONAL)"
         required: true
         type: string
 
 permissions:
-  contents: write
+  contents: read
+  actions: read
 
 concurrency:
   group: launcher-owner-release-${{ inputs.version }}
   cancel-in-progress: false
 
 jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify explicit owner identity, field acceptance and exact main CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ inputs.version }}
+          ROLLOUT_SCOPE: ${{ inputs.rollout_scope }}
+          ROLLOUT_MODELS: ${{ inputs.rollout_models }}
+          ROLLOUT_DEVICE_KEYS: ${{ inputs.rollout_device_keys }}
+          OWNER_CONFIRMATION: ${{ inputs.owner_confirmation }}
+          ROLLOUT_UPDATE_MODE: ${{ inputs.rollout_update_mode }}
+          FIELD_CONFIRMATION: ${{ inputs.field_confirmation }}
+        run: |
+          set -euo pipefail
+          python3 tools/launcher_release_owner_gate.py --output "$RUNNER_TEMP/owner-approval.private.json"
+          test "$(cat release/version.txt)" = "$RELEASE_VERSION"
+          if [[ "$FIELD_CONFIRMATION" == "FIELD TEST $RELEASE_VERSION" ]]; then
+            test "$ROLLOUT_UPDATE_MODE" = OPTIONAL
+          else
+            test "$FIELD_CONFIRMATION" = "FIELD PASS $RELEASE_VERSION"
+          fi
+          python3 tools/verify_release_ci.py
+
+  manager:
+    needs: preflight
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and test Manager from approved source
+        shell: pwsh
+        run: |
+          cargo test --manifest-path manager/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw "Manager tests failed" }
+          cargo build --release --manifest-path manager/Cargo.toml --bin SUPRA-PDA-Manager
+          if ($LASTEXITCODE -ne 0) { throw "Manager build failed" }
+          $exe = Resolve-Path manager/target/release/SUPRA-PDA-Manager.exe
+          $p = Start-Process -FilePath $exe -ArgumentList "--self-test" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Manager smoke test failed" }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $version = (Get-Content manager/Cargo.toml | Select-String '^version = "([^"]+)"').Matches[0].Groups[1].Value
+          $name = "SUPRA-PDA-Manager-v$version.exe"
+          Copy-Item $exe "dist/$name"
+          $hash = (Get-FileHash "dist/$name" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $name" | Set-Content -Encoding ascii "dist/$name.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: owner-approved-manager-build
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
   release:
+    needs: [preflight, manager]
+    permissions:
+      contents: write
+      actions: read
     runs-on: ubuntu-latest
     timeout-minutes: 25
     # Configure required reviewer tamnv2 for this Environment in GitHub
@@ -52,6 +127,7 @@ jobs:
           ROLLOUT_MODELS: ${{ inputs.rollout_models }}
           ROLLOUT_DEVICE_KEYS: ${{ inputs.rollout_device_keys }}
           OWNER_CONFIRMATION: ${{ inputs.owner_confirmation }}
+          ROLLOUT_UPDATE_MODE: ${{ inputs.rollout_update_mode }}
         run: |
           set -euo pipefail
           python3 tools/launcher_release_owner_gate.py \
@@ -62,14 +138,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
+          FIELD_CONFIRMATION: ${{ inputs.field_confirmation }}
         run: |
           set -euo pipefail
-          if gh release view "v${VERSION}" >/dev/null 2>&1; then
+          TAG="v${VERSION}"
+          if [[ "$FIELD_CONFIRMATION" == "FIELD TEST $VERSION" ]]; then TAG="$TAG-field-test"; fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
             echo "::error::Release already exists. New owner approval required for a different version."
             exit 1
           fi
-          if git ls-remote --tags --exit-code origin "refs/tags/v${VERSION}" >/dev/null 2>&1; then
-            echo "::error::Tag v${VERSION} already exists; refusing to overwrite a signed release."
+          if git ls-remote --tags --exit-code origin "refs/tags/$TAG" >/dev/null 2>&1; then
+            echo "::error::Tag $TAG already exists; refusing to overwrite a signed release."
             exit 1
           fi
 
@@ -85,8 +164,10 @@ jobs:
       - name: Prepare version
         id: version
         shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+          FIELD_CONFIRMATION: ${{ inputs.field_confirmation }}
         run: |
-          VERSION="${{ inputs.version }}"
 
           if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "Version must match x.y.z"
@@ -98,7 +179,9 @@ jobs:
 
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
-          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+          TAG="v$VERSION"
+          if [[ "$FIELD_CONFIRMATION" == "FIELD TEST $VERSION" ]]; then TAG="$TAG-field-test"; fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Restore signing key
         shell: bash
@@ -139,6 +222,7 @@ jobs:
           sha256sum "$APK" > "$APK.sha256"
 
       - name: Stamp signed APK SHA and create privacy-safe owner receipt
+        if: ${{ inputs.field_confirmation == format('FIELD PASS {0}', inputs.version) }}
         shell: bash
         run: |
           set -euo pipefail
@@ -148,6 +232,11 @@ jobs:
             --receipt dist/launcher-rollout-receipt.json
           echo "Owner approved artifact signing. PDA targeting is NOT active until"
           echo "the Inventory ROOT API applies the matching approved scope."
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: owner-approved-manager-build
+          path: dist/manager
 
       - name: Publish GitHub Release (no automatic PDA rollout)
         shell: bash
@@ -163,9 +252,25 @@ jobs:
             echo "::error::Release already exists; never --clobber a signed owner-approved APK."
             exit 1
           fi
+          mapfile -t manager_files < <(find dist/manager -maxdepth 1 -type f -name "SUPRA-PDA-Manager-v*.exe" | sort)
+          test "${#manager_files[@]}" -eq 1
+          MANAGER="${manager_files[0]}"
+          (cd dist/manager && sha256sum -c "$(basename "$MANAGER").sha256")
+          mkdir -p dist/setup-bundle
+          cp "$APK" "$MANAGER" setup/SETUP_PDA.cmd setup/SETUP_PDA.ps1 setup/README.txt dist/setup-bundle/
+          (cd dist/setup-bundle && sha256sum *.apk *.exe *.cmd *.ps1 README.txt > SHA256SUMS.txt)
+          BUNDLE="dist/SUPRA-PDA-Setup-$TAG.zip"
+          (cd dist/setup-bundle && zip -q "../$(basename "$BUNDLE")" ./*)
+          sha256sum "$BUNDLE" > "$BUNDLE.sha256"
+          if [[ "$TAG" == *-field-test ]]; then
+            gh release create "$TAG" "$APK" "$APK.sha256" "$MANAGER" "$MANAGER.sha256" "$BUNDLE" "$BUNDLE.sha256" \
+              --target "${{ github.sha }}" --title "SUPRA PDA Launcher $TAG (signed manual field test)" \
+              --notes "Owner-authorized manual field test. No production acceptance, no rollout receipt, no fleet activation." --prerelease --latest=false
+            exit 0
+          fi
           gh release create "$TAG" "$APK" "$APK.sha256" \
-            "dist/launcher-rollout-receipt.json" \
+            "dist/launcher-rollout-receipt.json" "$MANAGER" "$MANAGER.sha256" "$BUNDLE" "$BUNDLE.sha256" \
             --target "${{ github.sha }}" \
             --title "SUPRA PDA Launcher $TAG (scope: ${{ inputs.rollout_scope }})" \
-            --notes "Owner tamnv2 approved scope ${{ inputs.rollout_scope }} for $TAG. Signed APK published only; PDA rollout requires a separate matching authenticated Inventory ROOT policy. The global launcher-channel remains pinned to foundation v0.3.25." \
+            --notes "Owner tamnv2 approved scope ${{ inputs.rollout_scope }} and update mode ${{ inputs.rollout_update_mode }} for $TAG. Signed APK and native Manager EXE published; PDA rollout requires a separate matching authenticated Inventory ROOT policy. The global launcher-channel remains pinned to foundation v0.3.25." \
             --latest=false

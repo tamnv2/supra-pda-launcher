@@ -1,0 +1,206 @@
+package vn.supra.pdalauncher;
+
+import android.content.Context;
+import android.os.SystemClock;
+import org.json.JSONArray;
+import org.json.JSONObject;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import javax.net.ssl.HttpsURLConnection;
+
+/** Narrow device transport. All calls run on background threads. */
+final class ManagedRelay {
+    private static final String BASE="https://inventory.supra.cc.cd/api/pda/manager/v1/";
+    private static final int MAX=2*1024*1024;
+    private static final long DIRECTORY_PERIOD=60*60_000L;
+    private static long directoryUpdated=-DIRECTORY_PERIOD;
+    private ManagedRelay(){}
+    static final class Rejected extends Exception {
+        final int status; Rejected(int status){super("HTTP "+status);this.status=status;}
+    }
+    private static JSONObject call(Context c,String device,String token,String action,JSONObject body)throws Exception{
+        byte[] bytes=body.toString().getBytes(StandardCharsets.UTF_8);
+        if(bytes.length>262144)throw new IllegalArgumentException("Payload too large");
+        HttpsURLConnection conn=(HttpsURLConnection)new URL(BASE+action).openConnection();
+        long started=SystemClock.elapsedRealtime();
+        try{
+            conn.setInstanceFollowRedirects(false);conn.setConnectTimeout(5000);conn.setReadTimeout(10000);
+            conn.setUseCaches(false);conn.setRequestMethod("POST");conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type","application/json");conn.setRequestProperty("Accept","application/json");
+            conn.setRequestProperty("x-pda-device-key",device);conn.setRequestProperty("x-pda-device-token",token);
+            conn.setFixedLengthStreamingMode(bytes.length);
+            try(OutputStream out=conn.getOutputStream()){out.write(bytes);}
+            int code=conn.getResponseCode();
+            if(code!=200)throw new Rejected(code);
+            ManagedNetworkPolicy.observeManifest(c,conn,started);
+            try(InputStream in=conn.getInputStream();ByteArrayOutputStream out=new ByteArrayOutputStream()){
+                byte[] buf=new byte[8192];int n;
+                while((n=in.read(buf))!=-1){if(out.size()+n>MAX)throw new IllegalStateException("Response too large");out.write(buf,0,n);}
+                return new JSONObject(new String(out.toByteArray(),StandardCharsets.UTF_8));
+            }
+        }finally{conn.disconnect();}
+    }
+    private static JSONObject call(Context c,String action,JSONObject body)throws Exception{
+        String device=OfflineSessionJournal.current(c).deviceKey;
+        return call(c,device,ManagedCredential.load(c,device),action,body);
+    }
+    private static JSONObject remote(Context c)throws Exception{
+        JSONObject local=OfflineSessionJournal.syncState(c);
+        long now=SystemClock.elapsedRealtime();
+        boolean refresh=now-directoryUpdated<0||now-directoryUpdated>=DIRECTORY_PERIOD;
+        JSONObject value=call(c,"sync",new JSONObject().put("policy_rev",local.optLong("policy_rev",-1))
+            .put("employee_directory",refresh).put("fleet_version",AdminOtp.version(c)));
+        if(!local.getString("device").equals(value.getString("device_key")))throw new IllegalStateException("Wrong PDA");
+        AdminOtp.observe(c,value);
+        if(refresh&&value.optJSONArray("employee_codes")!=null){
+            ManagedCredential.storeDirectory(c,local.getString("device"),value.getJSONArray("employee_codes"));
+            directoryUpdated=now;
+        }
+        return value;
+    }
+    static synchronized void enrollFromSetup(Context c,String ticket)throws Exception{
+        if(OfflineSessionJournal.enrolled(c))return;
+        if(!ticket.matches("[0-9a-f]{64}"))throw new IllegalArgumentException("Invalid setup ticket");
+        String device=Prefs.getRegistryDeviceKey(c);
+        if(!device.matches("[0-9a-f]{64}"))throw new IllegalStateException("Registry not ready");
+        if(!EnterprisePolicy.isDefaultHome(c))throw new IllegalStateException("HOME not ready");
+        String token;
+        try{token=ManagedCredential.load(c,device);}
+        catch(Exception missing){
+            byte[] raw=new byte[32];new java.security.SecureRandom().nextBytes(raw);
+            token=ManagedApps.hex(raw);java.util.Arrays.fill(raw,(byte)0);
+            ManagedCredential.store(c,device,token);
+        }
+        JSONObject payload=new JSONObject().put("ticket",ticket).put("device_key",device)
+            .put("credential_hash",ManagedApps.hash(token.getBytes(StandardCharsets.US_ASCII)));
+        byte[] bytes=payload.toString().getBytes(StandardCharsets.UTF_8);
+        HttpsURLConnection conn=(HttpsURLConnection)new URL("https://inventory.supra.cc.cd/api/pda-manager/setup/redeem").openConnection();
+        try{
+            conn.setInstanceFollowRedirects(false);conn.setConnectTimeout(5000);conn.setReadTimeout(10000);
+            conn.setUseCaches(false);conn.setRequestMethod("POST");conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type","application/json");conn.setFixedLengthStreamingMode(bytes.length);
+            try(OutputStream out=conn.getOutputStream()){out.write(bytes);}
+            if(conn.getResponseCode()!=200)throw new Rejected(conn.getResponseCode());
+        }finally{conn.disconnect();}
+        JSONObject result=call(c,device,token,"sync",new JSONObject().put("policy_rev",-1).put("employee_directory",true).put("fleet_version",0));
+        if(!device.equals(result.getString("device_key"))||!result.getString("session").isEmpty()
+            ||result.getLong("loan_rev")!=0||result.optJSONArray("policy")==null)
+            throw new IllegalStateException("Enrollment state mismatch");
+        if(result.optLong("fleet_version",0)<=0||result.optJSONArray("employee_codes")==null)
+            throw new IllegalStateException("Managed directory or OTP key unavailable");
+        AdminOtp.observe(c,result);
+        ManagedCredential.storeDirectory(c,device,result.getJSONArray("employee_codes"));
+        directoryUpdated=SystemClock.elapsedRealtime();
+        byte[] localKey=new byte[32];new java.security.SecureRandom().nextBytes(localKey);
+        OfflineSessionJournal.provisionVerified(c,device,localKey,result,ManagedApps.snapshot(c));
+        if(EnterprisePolicy.isOwner(c))EnterprisePolicy.activateManagedProvisioned(c);
+        sync(c);
+    }
+
+    /** Physical pairing under the existing verified administrator session.
+     * Manager registers a fresh device credential digest before transferring
+     * the two independent random secrets locally. TLS proof precedes activation. */
+    static synchronized void pair(Context c,String token,String otpKey)throws Exception{
+        if(!Prefs.isAdminSession(c)||OfflineSessionJournal.enrolled(c))throw new IllegalStateException("Admin enrollment required");
+        if(!ManagedAccess.enforcementReady(c))throw new IllegalStateException("Managed Home/guard not active");
+        String device=Prefs.getRegistryDeviceKey(c);
+        if(!device.matches("[0-9a-f]{64}")||!token.matches("[0-9a-f]{64}")||token.equals(otpKey))
+            throw new IllegalArgumentException("Invalid pairing");
+        byte[] key=ManagedApps.unhex(otpKey);
+        try{
+            JSONObject result=call(c,device,token,"sync",new JSONObject().put("policy_rev",-1).put("employee_directory",true));
+            if(!device.equals(result.getString("device_key"))||!result.getString("session").isEmpty()
+                ||result.optBoolean("return_pending")||result.getLong("loan_rev")!=0||result.optJSONArray("policy")==null)
+                throw new IllegalStateException("Pairing state mismatch");
+            JSONArray apps=ManagedApps.snapshot(c);
+            ManagedApps.approved(device,result.getJSONArray("policy"),apps);
+            ManagedCredential.store(c,device,token);
+            OfflineSessionJournal.provisionVerified(c,device,key,result,apps);
+            AdminOtp.observe(c,result);
+            if(result.optJSONArray("employee_codes")!=null){
+                ManagedCredential.storeDirectory(c,device,result.getJSONArray("employee_codes"));
+                directoryUpdated=SystemClock.elapsedRealtime();
+            }
+        }finally{java.util.Arrays.fill(key,(byte)0);}
+    }
+    static synchronized void sync(Context c)throws Exception{
+        if(!OfflineSessionJournal.enrolled(c))return;
+        JSONObject server=remote(c);
+        JSONArray apps=ManagedApps.snapshot(c);
+        OfflineSessionJournal.applyPolicy(c,server,apps);
+        for(int count=0;count<100;count++){
+            JSONArray queue=OfflineSessionJournal.pendingPolicy(c);if(queue.length()==0)break;
+            JSONObject event=queue.getJSONObject(0);boolean conflict=false;
+            try{call(c,"local-policy",event);}
+            catch(Rejected e){if(e.status!=409)throw e;conflict=true;}
+            server=remote(c);
+            OfflineSessionJournal.finishLocalPolicy(c,event,conflict,server,apps);
+            if(conflict)LauncherDiagnostics.recordOperationalEvent(c,"managed_local_policy","revision_conflict");
+        }
+        if(server.optBoolean("conflict_discard")&&!OfflineSessionJournal.syncState(c).has("discard_ack")){
+            OfflineSessionJournal.discardOfflineVerified(c,server.getString("conflict_session"));
+        }
+        String discard=OfflineSessionJournal.syncState(c).optString("discard_ack","");
+        if(!discard.isEmpty()){
+            requireLockedEnforcement(c);
+            JSONObject answer=call(c,"conflict-ack",new JSONObject().put("session",discard));
+            if(!answer.optBoolean("discarded")||!discard.equals(answer.optString("session")))
+                throw new IllegalStateException("Discard ACK mismatch");
+            OfflineSessionJournal.acknowledgeDiscard(c,discard);
+            server=remote(c);
+        }
+        JSONArray pending=OfflineSessionJournal.pending(c);
+        for(int i=0;i<pending.length();i++){
+            JSONObject event=pending.getJSONObject(i);
+            String session=event.getString("session"), employee=event.getString("employee_code");
+            JSONObject answer;
+            try{
+                answer=call(c,"offline-borrow",new JSONObject().put("session",session)
+                    .put("employee_code",employee).put("expected_revision",event.getLong("expected_revision")));
+            }catch(Rejected e){
+                if(e.status==409||e.status==404)OfflineSessionJournal.markConflict(c);
+                throw e;
+            }
+            if(!session.equals(answer.getString("session")))throw new IllegalStateException("Offline session mismatch");
+            OfflineSessionJournal.acknowledgeVerified(c,session,answer.getLong("loan_rev"));
+            server=remote(c);
+        }
+        OfflineSessionJournal.applyServerSession(c,server);
+        JSONObject ack=OfflineSessionJournal.syncState(c).optJSONObject("return_ack");
+        if(ack!=null){
+            String session=ack.getString("session");long revision=ack.getLong("revision");
+            requireLockedEnforcement(c);
+            JSONObject answer=call(c,"return-ack",new JSONObject().put("session",session).put("expected_revision",revision));
+            if(!answer.getBoolean("returned"))throw new IllegalStateException("Return not accepted");
+            OfflineSessionJournal.acknowledgeReturn(c,session,answer.getLong("loan_rev"));
+        }
+        String hash=ManagedApps.hash(apps.toString().getBytes(StandardCharsets.UTF_8));
+        android.content.SharedPreferences p=c.getSharedPreferences("managed_relay_sync",Context.MODE_PRIVATE);
+        if(!hash.equals(p.getString("app_hash",""))){
+            JSONObject answer=call(c,"apps",new JSONObject().put("app_hash",hash).put("apps",apps));
+            if(!hash.equals(answer.getString("app_hash")))throw new IllegalStateException("Snapshot mismatch");
+            if(!p.edit().putString("app_hash",hash).commit())throw new IllegalStateException("Snapshot cursor failed");
+        }
+    }
+    private static void requireLockedEnforcement(Context c)throws Exception{
+        if(!ManagedAccess.enforcementReady(c)||OfflineSessionJournal.active(c))throw new IllegalStateException("Managed guard unavailable or session active");
+        if(EnterprisePolicy.isOwner(c))EnterprisePolicy.sync(c);
+        if(!ManagedAccess.enforcementReady(c))throw new IllegalStateException("Managed guard became unavailable");
+    }
+    static synchronized void borrow(Context c,String code)throws Exception{
+        if(!ManagedAccess.enforcementReady(c))throw new IllegalStateException("Managed Home/guard not active");
+        if(!code.matches("[A-Za-z0-9_-]{1,64}"))throw new IllegalArgumentException("Invalid employee");
+        sync(c);
+        JSONObject local=OfflineSessionJournal.syncState(c);
+        if(OfflineSessionJournal.current(c).active()||local.has("return_ack")||local.optBoolean("conflict"))
+            throw new IllegalStateException("Already borrowed or pending");
+        JSONObject answer=call(c,"borrow",new JSONObject().put("employee_code",code).put("expected_revision",local.getLong("loan_rev")));
+        if(answer.getString("session").isEmpty()||!code.equalsIgnoreCase(answer.getString("employee_code")))
+            throw new IllegalStateException("Borrow response mismatch");
+        answer.put("return_pending",false);
+        OfflineSessionJournal.applyServerSession(c,answer);
+    }
+}

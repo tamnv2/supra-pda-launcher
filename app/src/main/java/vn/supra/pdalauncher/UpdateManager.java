@@ -27,7 +27,7 @@ import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 final class UpdateManager {
-    private static final String SERVICE_BASE = "https://inventory-beta.supra.cc.cd";
+    private static final String SERVICE_BASE = "https://inventory.supra.cc.cd";
     private static final String MANIFEST_URL = SERVICE_BASE + "/downloads/launcher/manifest";
 
     // 100 PDA checking once per hour is still very small traffic, while avoiding
@@ -92,7 +92,9 @@ final class UpdateManager {
                 if (deviceKey != null && deviceKey.matches("[a-fA-F0-9]{64}")) {
                     checkUrl += "?device_key=" + deviceKey.toLowerCase(Locale.US);
                 }
+                long startedElapsed = android.os.SystemClock.elapsedRealtime();
                 connection = (HttpURLConnection) new URL(checkUrl).openConnection();
+                connection.setUseCaches(false);
                 connection.setConnectTimeout(8000);
                 connection.setReadTimeout(10000);
                 connection.setRequestProperty("Accept", "application/json");
@@ -126,6 +128,8 @@ final class UpdateManager {
                         || !apkPath.startsWith("/downloads/launcher/")) {
                     throw new IllegalStateException("Manifest cập nhật không hợp lệ");
                 }
+
+                ManagedNetworkPolicy.observeManifest(activity,connection,startedElapsed);
 
                 if (latestVersionCode > BuildConfig.VERSION_CODE) {
                     final String versionToShow = latestVersion;

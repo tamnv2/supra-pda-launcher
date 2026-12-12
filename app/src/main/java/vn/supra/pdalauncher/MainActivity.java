@@ -64,11 +64,26 @@ public class MainActivity extends Activity {
     private boolean batteryReceiverRegistered;
     private boolean timeReceiverRegistered;
     private String lastAllowedKey;
+    private Button managedSessionButton, managedOfflineButton;
+    private EditText managedEmployeeInput;
+    private LinearLayout managedEmployeeRow;
+    private boolean managedBusy;
+    private String setupTicket;
+    private long setupUntil;
+    private boolean setupRunning;
+    private final Runnable setupRetry=()->trySetupEnrollment();
+    private static final java.util.concurrent.ExecutorService MANAGED_IO =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread t=new Thread(r,"pda-managed-session");t.setDaemon(true);return t;
+            });
 
     private final Runnable clockTick = new Runnable() {
         @Override public void run() {
             updateClock();
             updateGuardPauseUi();
+            syncEnterprisePolicy();
+            ManagedNetworkPolicy.maintain(MainActivity.this,false);
+            syncManaged(false);
             LauncherDiagnostics.tick(MainActivity.this);
             // Reuse the visible clock tick, but the existing 60-minute cache
             // prevents any extra network polling or background wakeups.
@@ -101,6 +116,7 @@ public class MainActivity extends Activity {
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         LauncherDiagnostics.initialize(this);
+        acceptSetupIntent(getIntent());
         buildUi();
         updateDeviceIdentityUi();
         DeviceRegistryClient.syncIfNeeded(this);
@@ -108,14 +124,53 @@ public class MainActivity extends Activity {
         applyImmersive();
     }
 
+    @Override protected void onNewIntent(Intent intent){
+        super.onNewIntent(intent);acceptSetupIntent(intent);trySetupEnrollment();
+    }
+    private void acceptSetupIntent(Intent intent){
+        if(intent==null)return;
+        String ticket=intent.getStringExtra("pdam_setup_ticket");intent.removeExtra("pdam_setup_ticket");
+        if(ticket!=null&&ticket.matches("[0-9a-f]{64}")&&!OfflineSessionJournal.enrolled(this)){
+            setupTicket=ticket;setupUntil=android.os.SystemClock.elapsedRealtime()+600_000L;
+        }
+    }
+    private void trySetupEnrollment(){
+        if(setupTicket==null||setupRunning||isFinishing()||isDestroyed())return;
+        if(OfflineSessionJournal.enrolled(this)){setupTicket=null;return;}
+        if(android.os.SystemClock.elapsedRealtime()>=setupUntil){setupTicket=null;android.util.Log.w("SUPRA_SETUP","ENROLL_TIMEOUT");return;}
+        setupRunning=true;final String ticket=setupTicket;
+        MANAGED_IO.execute(()->{
+            boolean success=false;String status="ENROLL_RETRY";
+            try{
+                ManagedRelay.enrollFromSetup(getApplicationContext(),ticket);
+                success=true;status="ENROLL_PASS";
+            }catch(ManagedRelay.Rejected e){status="ENROLL_HTTP_"+e.status;}
+            catch(Exception e){status="ENROLL_"+e.getClass().getSimpleName();}
+            try{android.util.Log.i("SUPRA_SETUP",ManagedApps.hash(ticket.getBytes(java.nio.charset.StandardCharsets.US_ASCII)).substring(0,12)+" "+status);}
+            catch(Exception ignored){android.util.Log.i("SUPRA_SETUP",status);}
+            final boolean ok=success;
+            runOnUiThread(()->{
+                setupRunning=false;if(isFinishing()||isDestroyed())return;
+                if(ok||OfflineSessionJournal.enrolled(this)){
+                    setupTicket=null;refreshManagedSession();loadAllowedApps();ManagedSync.schedule(this);
+                }else{handler.removeCallbacks(setupRetry);handler.postDelayed(setupRetry,10_000L);}
+            });
+        });
+    }
+
     @Override protected void onResume() {
         super.onResume();
         Prefs.clearTimeFixSession(this);
+        syncEnterprisePolicy();
         loadAllowedApps();
+        refreshManagedSession();
+        ManagedSync.schedule(this);
+        syncManaged(false);
         refreshTimeState();
         updateDeviceIdentityUi();
         updateGuardPauseUi();
         DeviceRegistryClient.retryPending(this);
+        trySetupEnrollment();
         LauncherDiagnostics.onLauncherForeground(this);
         UpdateManager.checkOnLaunch(this);
         applyImmersive();
@@ -274,6 +329,21 @@ public class MainActivity extends Activity {
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         root.addView(metaRow);
 
+        managedEmployeeInput=new EditText(this);
+        managedEmployeeInput.setSingleLine(true);managedEmployeeInput.setTextSize(compact?14f:16f);
+        managedEmployeeInput.setHint("Nhập mã nhân viên");managedEmployeeInput.setVisibility(View.GONE);
+        root.addView(managedEmployeeInput,new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,dp(48)));
+        managedEmployeeRow=new LinearLayout(this);managedEmployeeRow.setOrientation(LinearLayout.HORIZONTAL);
+        managedEmployeeRow.setVisibility(View.GONE);
+        managedSessionButton = new Button(this);
+        managedSessionButton.setAllCaps(false);managedSessionButton.setTextSize(compact?12f:14f);
+        managedSessionButton.setOnClickListener(v -> submitManagedEmployee(false));
+        managedEmployeeRow.addView(managedSessionButton,new LinearLayout.LayoutParams(0,dp(44),1f));
+        managedOfflineButton=new Button(this);managedOfflineButton.setAllCaps(false);managedOfflineButton.setText("Offline");
+        managedOfflineButton.setTextSize(compact?12f:14f);managedOfflineButton.setOnClickListener(v->submitManagedEmployee(true));
+        managedEmployeeRow.addView(managedOfflineButton,new LinearLayout.LayoutParams(0,dp(44),1f));
+        root.addView(managedEmployeeRow);
+
         timeWarningCard = new LinearLayout(this);
         timeWarningCard.setOrientation(LinearLayout.VERTICAL);
         timeWarningCard.setPadding(dp(12), dp(10), dp(12), dp(10));
@@ -404,18 +474,115 @@ public class MainActivity extends Activity {
         setContentView(root);
     }
 
+    private void refreshManagedSession() {
+        if(managedSessionButton==null)return;
+        if(!OfflineSessionJournal.enrolled(this)){
+            managedEmployeeInput.setVisibility(View.GONE);managedEmployeeRow.setVisibility(View.GONE);return;
+        }
+        managedEmployeeRow.setVisibility(View.VISIBLE);
+        try{
+            OfflineSessionState state=OfflineSessionJournal.current(this);
+            org.json.JSONObject local=OfflineSessionJournal.syncState(this);
+            boolean idle=!state.active()&&!local.optBoolean("conflict")&&!local.has("return_ack")&&!local.has("discard_ack");
+            managedEmployeeInput.setVisibility(idle?View.VISIBLE:View.GONE);
+            managedOfflineButton.setVisibility(idle?View.VISIBLE:View.GONE);
+            managedEmployeeInput.setEnabled(!managedBusy);
+            managedOfflineButton.setEnabled(!managedBusy);
+            managedSessionButton.setEnabled(!managedBusy);
+            if(managedBusy)managedSessionButton.setText("Đang xử lý");
+            else if(local.optBoolean("conflict"))managedSessionButton.setText("Xung đột • Đồng bộ");
+            else if(local.has("return_ack"))managedSessionButton.setText("Chờ trả • Đồng bộ");
+            else if(state.active()){managedEmployeeInput.setText("");managedSessionButton.setText("Đang sử dụng • "+state.employee);}
+            else managedSessionButton.setText("Nhận PDA");
+        }catch(Exception e){
+            managedEmployeeInput.setVisibility(View.GONE);managedOfflineButton.setVisibility(View.GONE);
+            managedSessionButton.setText("Lỗi trạng thái quản lý");managedSessionButton.setEnabled(false);
+        }
+    }
+    private void syncManaged(boolean manual) {
+        ManagedSync.run(this,manual,ok -> runOnUiThread(() -> {
+            if(isFinishing()||isDestroyed())return;
+            refreshManagedSession();loadAllowedApps();
+            if(manual)Toast.makeText(this,ok?"Đã đồng bộ":"Chưa đồng bộ được",Toast.LENGTH_SHORT).show();
+        }));
+    }
+    private void submitManagedEmployee(boolean forceOffline){
+        if(managedBusy)return;
+        try{
+            org.json.JSONObject local=OfflineSessionJournal.syncState(this);
+            if(OfflineSessionJournal.current(this).active()||local.has("return_ack")||local.optBoolean("conflict")){
+                syncManaged(true);return;
+            }
+        }catch(Exception e){managedError();return;}
+        final String code=managedEmployeeInput.getText().toString().trim();
+        if(!code.matches("[A-Za-z0-9_-]{1,64}")){managedEmployeeInput.setError("Mã nhân viên không hợp lệ");return;}
+        android.net.ConnectivityManager cm=(android.net.ConnectivityManager)getSystemService(CONNECTIVITY_SERVICE);
+        if(forceOffline||cm==null||cm.getActiveNetwork()==null){requestOfflineSession(code);return;}
+        managedBusy=true;refreshManagedSession();
+        MANAGED_IO.execute(()->{
+            try{
+                ManagedRelay.borrow(getApplicationContext(),code);
+                try{EnterprisePolicy.sync(getApplicationContext());}catch(RuntimeException ignored){}
+                runOnUiThread(()->{managedBusy=false;if(!isFinishing()&&!isDestroyed()){refreshManagedSession();loadAllowedApps();}});
+            }catch(ManagedRelay.Rejected e){
+                runOnUiThread(()->{managedBusy=false;if(isFinishing()||isDestroyed())return;refreshManagedSession();
+                    Toast.makeText(this,e.status==404?"Mã nhân viên không hợp lệ hoặc đã ngừng hoạt động":
+                        e.status==409?"PDA đang được mượn hoặc vượt giới hạn":"Service chưa chấp nhận yêu cầu",Toast.LENGTH_LONG).show();});
+            }catch(Exception e){managedError();}
+        });
+    }
+
+    private void requestOfflineSession(String code) {
+        if(!ManagedAccess.enforcementReady(this)){
+            Toast.makeText(this,"Cần bật Launcher mặc định và chế độ bảo vệ trước khi mở khóa.",Toast.LENGTH_LONG).show();return;
+        }
+        managedBusy=true;refreshManagedSession();
+        MANAGED_IO.execute(() -> {
+            try {
+                OfflineSessionJournal.borrowLocal(getApplicationContext(),code);
+                try{EnterprisePolicy.sync(getApplicationContext());}catch(RuntimeException ignored){}
+                runOnUiThread(() -> {
+                    if(isFinishing()||isDestroyed())return;
+                    managedBusy=false;refreshManagedSession();loadAllowedApps();
+                    Toast.makeText(this,"Đã mượn offline • Chờ đồng bộ",Toast.LENGTH_SHORT).show();
+                });
+            } catch(IllegalArgumentException e) {
+                runOnUiThread(() -> {
+                    if(isFinishing()||isDestroyed())return;
+                    managedBusy=false;refreshManagedSession();
+                    Toast.makeText(this,"Mã nhân viên không có trong dữ liệu local.",Toast.LENGTH_LONG).show();
+                });
+            } catch(Exception e) {managedError();}
+        });
+    }
+
+    private void managedError() {
+        runOnUiThread(() -> {
+            managedBusy=false;
+            if(isFinishing()||isDestroyed())return;
+            refreshManagedSession();
+            Toast.makeText(this,"Không thể xử lý phiên. Liên hệ quản trị.",Toast.LENGTH_LONG).show();
+        });
+    }
     private void loadAllowedApps() {
         if (appArea == null) return;
 
-        Set<String> allowed = Prefs.getAllowed(this);
+        Set<String> allowed = ManagedAccess.effectivePackages(this);
         List<String> allowedSorted = new ArrayList<String>(allowed);
         Collections.sort(allowedSorted);
-        String allowedKey = TextUtils.join("|", allowedSorted);
+        List<ResolveInfo> apps = queryLauncherApps();
+        List<String> installedKeys = new ArrayList<>();
+        for (ResolveInfo r : apps) {
+            if (r.activityInfo != null)
+                installedKeys.add(r.activityInfo.packageName + "/" + r.activityInfo.name);
+        }
+        Collections.sort(installedKeys);
+        boolean awaitingBorrow=OfflineSessionJournal.enrolled(this)&&!OfflineSessionJournal.active(this);
+        String allowedKey = (awaitingBorrow?"LOCKED|":"READY|")+TextUtils.join("|", allowedSorted) + "\\n" + TextUtils.join("|", installedKeys);
         if (allowedKey.equals(lastAllowedKey) && appArea.getChildCount() > 0) return;
         appArea.removeAllViews();
         lastAllowedKey = allowedKey;
-
-        List<ResolveInfo> apps = queryLauncherApps();
+        if(awaitingBorrow)return;
         List<ResolveInfo> visible = new ArrayList<ResolveInfo>();
         Set<String> seen = new HashSet<String>();
 
@@ -423,7 +590,7 @@ public class MainActivity extends Activity {
             if (r.activityInfo == null) continue;
             String pkg = r.activityInfo.packageName;
             if (pkg.equals(getPackageName())) continue;
-            if (allowed.contains(pkg) && seen.add(pkg)) visible.add(r);
+            if (seen.add(pkg)) visible.add(r);
         }
 
         if (visible.isEmpty()) {
@@ -438,6 +605,12 @@ public class MainActivity extends Activity {
                     LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
             return;
         }
+
+        List<ResolveInfo> approvedApps=new ArrayList<>(),lockedApps=new ArrayList<>();
+        for(ResolveInfo app:visible){
+            if(allowed.contains(app.activityInfo.packageName))approvedApps.add(app);else lockedApps.add(app);
+        }
+        visible=approvedApps;
 
         final int tileHeight = calculateTileHeightDp();
         LinearLayout row = null;
@@ -466,6 +639,20 @@ public class MainActivity extends Activity {
                 filler.setMargins(dp(3), 0, dp(3), 0);
                 row.addView(new View(this), filler);
             }
+        }
+        if(!lockedApps.isEmpty()){
+            Button folder=new Button(this);
+            folder.setAllCaps(false);folder.setTextSize(isCompactWidth()?12f:14f);
+            folder.setText("Ứng dụng không được phê duyệt ("+lockedApps.size()+")");
+            folder.setOnClickListener(v->{
+                String[] names=new String[lockedApps.size()];
+                for(int i=0;i<names.length;i++)names[i]=String.valueOf(lockedApps.get(i).loadLabel(getPackageManager()));
+                new AlertDialog.Builder(this).setTitle("Ứng dụng không được phê duyệt")
+                    .setItems(names,(d,i)->Toast.makeText(this,"Ứng dụng đang khóa",Toast.LENGTH_SHORT).show())
+                    .setPositiveButton("Đóng",null).show();
+            });
+            appArea.addView(folder,new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,LinearLayout.LayoutParams.WRAP_CONTENT));
         }
     }
 
@@ -502,10 +689,21 @@ public class MainActivity extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         final String pkg = info.activityInfo.packageName;
-        tile.setContentDescription(String.valueOf(info.loadLabel(getPackageManager())));
+        final boolean approved = ManagedAccess.mayLaunch(this,pkg);
+        if (!approved) {
+            icon.setAlpha(0.35f);
+            label.setAlpha(0.55f);
+        }
+        tile.setContentDescription(String.valueOf(info.loadLabel(getPackageManager()))
+                + (approved ? "" : " — chưa được phê duyệt"));
         tile.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                if (isSystemTimeInvalid()) {
+                // Re-read current policy at launch; an old tile cannot grant access.
+                if (!ManagedAccess.mayLaunch(MainActivity.this,pkg)) {
+                    Toast.makeText(MainActivity.this, "Ứng dụng đang khóa hoặc chưa được phê duyệt.", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                if (isSystemTimeInvalid() && !OfflineSessionJournal.active(MainActivity.this)) {
                     refreshTimeState();
                     Toast.makeText(MainActivity.this,
                             "Ngày giờ PDA chưa đúng. Hãy đồng bộ ngày giờ trước.",
@@ -542,6 +740,12 @@ public class MainActivity extends Activity {
     }
 
     private void showAdminLogin() {
+        if(AdminOtp.available(this)){
+            showFleetAdminOtp("Cài đặt quản trị",()->{
+                Prefs.beginAdminSession(this);
+                startActivity(new Intent(this,AdminActivity.class));
+            });return;
+        }
         final EditText input = new EditText(this);
         input.setHint("Mã 4 số hôm nay hoặc mật khẩu khẩn cấp");
         input.setSingleLine(true);
@@ -593,6 +797,7 @@ public class MainActivity extends Activity {
     private void handleGuardPauseClick() {
         if (Prefs.isGuardPaused(this)) {
             Prefs.clearGuardPause(this);
+            syncEnterprisePolicy();
             updateGuardPauseUi();
             Toast.makeText(this,
                     "Đã bật lại chống lách.", Toast.LENGTH_SHORT).show();
@@ -602,6 +807,11 @@ public class MainActivity extends Activity {
     }
 
     private void showGuardPauseLogin() {
+        if(AdminOtp.available(this)){
+            showFleetAdminOtp("Tạm hoãn chống lách 5 phút",()->{
+                Prefs.beginGuardPause(this);syncEnterprisePolicy();updateGuardPauseUi();
+            });return;
+        }
         final EditText input = new EditText(this);
         input.setHint("Mã 4 số hôm nay hoặc mật khẩu khẩn cấp");
         input.setSingleLine(true);
@@ -629,6 +839,7 @@ public class MainActivity extends Activity {
                                 new Runnable() {
                                     @Override public void run() {
                                         Prefs.beginGuardPause(MainActivity.this);
+                                        syncEnterprisePolicy();
                                         updateGuardPauseUi();
                                         Toast.makeText(MainActivity.this,
                                                 "Đã tạm hoãn chống lách trong 5 phút.",
@@ -640,6 +851,35 @@ public class MainActivity extends Activity {
             }
         });
         dialog.show();
+    }
+
+    private void showFleetAdminOtp(String title,Runnable onSuccess){
+        EditText input=new EditText(this);
+        input.setSingleLine(true);input.setInputType(InputType.TYPE_CLASS_NUMBER|InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+        input.setHint("OTP 6 số hoặc mã khôi phục 8 số");
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle(title)
+            .setMessage("Nhập OTP 30 giây trên PDA Manager. Nếu đồng hồ PDA sai, chọn Mã khôi phục.")
+            .setView(input).setNegativeButton("Hủy",null).setNeutralButton("Mã khôi phục",null)
+            .setPositiveButton("Mở",null).create();
+        dialog.setOnShowListener(d->{
+            dialog.getButton(DialogInterface.BUTTON_NEUTRAL).setOnClickListener(v->{
+                try{
+                    String challenge=AdminOtp.challenge(this);
+                    dialog.setMessage("Mã yêu cầu: "+challenge+"\\nChọn PDA này trên Manager, nhập mã yêu cầu và sinh mã khôi phục 8 số.");
+                }catch(Exception e){input.setError("Không tạo được mã yêu cầu");}
+            });
+            dialog.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener(v->{
+                try{
+                    if(AdminOtp.verify(this,input.getText().toString().trim())){
+                        LauncherDiagnostics.recordSecurityEvent(this,"fleet_admin_otp",true);
+                        dialog.dismiss();onSuccess.run();
+                    }else{
+                        LauncherDiagnostics.recordSecurityEvent(this,"fleet_admin_otp",false);
+                        input.setError("Mã sai, hết hạn hoặc đang tạm khóa.");
+                    }
+                }catch(Exception e){input.setError("Không xác thực được OTP");}
+            });
+        });dialog.show();
     }
 
     private void verifyAdminCredential(
@@ -792,6 +1032,14 @@ public class MainActivity extends Activity {
         if (value < 60) return value + " giây";
         int minutes = (value + 59) / 60;
         return minutes + " phút";
+    }
+
+    private void syncEnterprisePolicy() {
+        if (!EnterprisePolicy.enabled(this)) return;
+        try { EnterprisePolicy.sync(this); }
+        catch (RuntimeException e) {
+            android.util.Log.e("LauncherEnterprise", "Native policy reconciliation failed", e);
+        }
     }
 
     private void updateGuardPauseUi() {

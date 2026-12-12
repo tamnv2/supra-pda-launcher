@@ -57,7 +57,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 final class LauncherDiagnostics {
     private static final String API_URL =
-            "https://inventory-beta.supra.cc.cd/api/pda/launcher/logs";
+            "https://inventory.supra.cc.cd/api/pda/launcher/logs";
     private static final String PREFS = "launcher_diagnostics";
     private static final String LOG_DIR = "launcher_diagnostics";
     private static final String FILE_PREFIX = "launcher-log-";

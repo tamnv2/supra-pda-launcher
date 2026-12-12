@@ -12,6 +12,8 @@ import java.util.List;
 import java.util.Set;
 
 public class GuardService extends AccessibilityService {
+    private static volatile boolean connected;
+    private SharedPreferences.OnSharedPreferenceChangeListener managedListener;
     private String lastMeaningfulPackage;
     private Set<String> allowedPackages = Collections.emptySet();
     private Set<String> imePackages = Collections.emptySet();
@@ -19,6 +21,7 @@ public class GuardService extends AccessibilityService {
 
     @Override protected void onServiceConnected() {
         super.onServiceConnected();
+        connected=true;
         reloadAllowedPackages();
         reloadInputMethodPackages();
 
@@ -29,9 +32,15 @@ public class GuardService extends AccessibilityService {
             }
         };
         Prefs.preferences(this).registerOnSharedPreferenceChangeListener(preferenceListener);
+        managedListener=(prefs,key)->enforceManagedRevocation();
+        OfflineSessionJournal.prefs(this).registerOnSharedPreferenceChangeListener(managedListener);
     }
 
+    static boolean isConnected(){return connected;}
+
     @Override public void onDestroy() {
+        connected=false;
+        if(managedListener!=null){OfflineSessionJournal.prefs(this).unregisterOnSharedPreferenceChangeListener(managedListener);managedListener=null;}
         if (preferenceListener != null) {
             try {
                 Prefs.preferences(this)
@@ -47,6 +56,9 @@ public class GuardService extends AccessibilityService {
         String pkg = event.getPackageName().toString();
         String className = event.getClassName() == null ? "" : event.getClassName().toString();
 
+        // Never run the legacy HOME loop in Device Owner mode or when our HOME is not active.
+        if (EnterprisePolicy.isOwner(this) || !EnterprisePolicy.isDefaultHome(this)) return;
+
         if (Prefs.isGuardPaused(this)) {
             return;
         }
@@ -58,7 +70,7 @@ public class GuardService extends AccessibilityService {
 
         if (isAlwaysAllowedSystem(pkg)) return;
 
-        boolean allowedApp = allowedPackages.contains(pkg);
+        boolean allowedApp = OfflineSessionJournal.enrolled(this) ? ManagedAccess.mayLaunch(this,pkg) : allowedPackages.contains(pkg);
         if (allowedApp) {
             lastMeaningfulPackage = pkg;
             Prefs.clearUpdateSession(this);
@@ -92,6 +104,23 @@ public class GuardService extends AccessibilityService {
         performGlobalAction(GLOBAL_ACTION_HOME);
     }
 
+    private void enforceManagedRevocation() {
+        if (EnterprisePolicy.isOwner(this) || !EnterprisePolicy.isDefaultHome(this)) return;
+        if(!OfflineSessionJournal.enrolled(this)||Prefs.isGuardPaused(this))return;
+        String foreground=lastMeaningfulPackage;
+        if(foreground!=null&&!foreground.equals(getPackageName())&&!isAlwaysAllowedSystem(foreground)
+            &&!ManagedAccess.mayLaunch(this,foreground)&&
+            !(Prefs.isAdminSession(this)&&isAdminSystemPackage(foreground))){
+            lastMeaningfulPackage=getPackageName();
+            performGlobalAction(GLOBAL_ACTION_HOME);
+        }
+    }
+
+    @Override public boolean onUnbind(android.content.Intent intent) {
+        connected=false;
+        return super.onUnbind(intent);
+    }
+
     @Override public void onInterrupt() { }
 
     private boolean isAlwaysAllowedSystem(String pkg) {
@@ -105,7 +134,7 @@ public class GuardService extends AccessibilityService {
 
     private boolean isAllowedUpdateOrigin() {
         return lastMeaningfulPackage != null
-                && allowedPackages.contains(lastMeaningfulPackage);
+                && (OfflineSessionJournal.enrolled(this) ? ManagedAccess.mayLaunch(this,lastMeaningfulPackage) : allowedPackages.contains(lastMeaningfulPackage));
     }
 
     private void reloadAllowedPackages() {

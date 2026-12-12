@@ -49,7 +49,7 @@ def target_list(value: str) -> list[str]:
 def build_approval(
     *, version: str, scope: str, models: str, devices: str,
     confirmation: str, actor: str, event: str, ref: str,
-    repository: str, run_id: str,
+    repository: str, run_id: str, update_mode: str,
 ) -> dict:
     if actor != OWNER_LOGIN or repository != REPOSITORY:
         raise ValueError("OWNER_IDENTITY_REQUIRED")
@@ -58,7 +58,9 @@ def build_approval(
     code = version_code(version)
     if scope not in ("ALL", "MODEL", "DEVICE"):
         raise ValueError("OWNER_MUST_SELECT_EXACT_SCOPE")
-    if confirmation.strip() != f"DUYET {version} {scope}":
+    if update_mode not in ("REQUIRED", "OPTIONAL"):
+        raise ValueError("OWNER_MUST_SELECT_UPDATE_MODE")
+    if confirmation.strip() != f"DUYET {version} {scope} {update_mode}":
         raise ValueError("OWNER_CONFIRMATION_VERSION_SCOPE_MISMATCH")
 
     model_values = target_list(models)
@@ -88,7 +90,7 @@ def build_approval(
         "version_code": code,
         "scope": scope,
         "targets": targets,
-        "required": True,
+        "required": update_mode == "REQUIRED",
         # Publishing a signed APK is distinct from activating its rollout.
         # The root-only Inventory policy must be set to enabled=true
         # for the exact approved scope after the signed SHA is verified.
@@ -161,13 +163,14 @@ def main() -> None:
         ref=os.environ.get("GITHUB_REF", ""),
         repository=os.environ.get("GITHUB_REPOSITORY", ""),
         run_id=os.environ.get("GITHUB_RUN_ID", ""),
+        update_mode=os.environ.get("ROLLOUT_UPDATE_MODE", ""),
     )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(approval, indent=2, ensure_ascii=False) + "\n")
     print(
         f"OWNER_RELEASE_SCOPE_APPROVED=PASS version={approval['version']} "
         f"scope={approval['scope']} devices_or_models={len(approval['targets'])} "
-        "rollout_enabled=false"
+        f"required={approval['required']} rollout_enabled=false"
     )
 
 
