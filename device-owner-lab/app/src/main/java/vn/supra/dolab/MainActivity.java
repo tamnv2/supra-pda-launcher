@@ -19,7 +19,7 @@ public final class MainActivity extends Activity {
  @Override public void onCreate(Bundle b) {
   super.onCreate(b); dpm=getSystemService(DevicePolicyManager.class); admin=new ComponentName(this,AdminReceiver.class);
   log.append(getPreferences(0).getString("log",""));
-  ScrollView s=new ScrollView(this); LinearLayout l=new LinearLayout(this); l.setOrientation(1); int p=(int)(16*getResources().getDisplayMetrics().density); l.setPadding(p,p,p,p);
+  ScrollView s=new ScrollView(this); LinearLayout l=new LinearLayout(this); l.setOrientation(LinearLayout.VERTICAL); int p=(int)(16*getResources().getDisplayMetrics().density); l.setPadding(p,p,p,p);
   TextView title=new TextView(this); title.setText("SUPRA DEVICE OWNER LAB 0.2.0"); title.setTextSize(21); l.addView(title);
   status=new TextView(this); status.setTextSize(15); l.addView(status);
   button(l,"Làm mới thông tin",()->{});
