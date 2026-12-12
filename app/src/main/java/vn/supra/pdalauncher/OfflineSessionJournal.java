@@ -21,6 +21,7 @@ final class OfflineSessionJournal {
     private static final String ALIAS = "supra_pda_manager_hmac_v1";
     private static final String RECORD = "state";
     private static final int MAX_PENDING = 100;
+    private static volatile OfflineSessionState cached;
     private OfflineSessionJournal() {}
 
     private static SharedPreferences prefs(Context c) {
@@ -50,6 +51,7 @@ final class OfflineSessionJournal {
             .put("blocked",s.blockedUntil).put("elapsed",s.lastElapsed);
         if(!prefs(c).edit().putString(RECORD,j.toString()).commit())
             throw new IllegalStateException("Session state could not be persisted");
+        cached=s;
     }
 
     // Enrollment is intentionally not exposed until the relay verifies device
@@ -75,7 +77,15 @@ final class OfflineSessionJournal {
     static boolean enrolled(Context c) { return prefs(c).contains(RECORD); }
 
     static synchronized OfflineSessionState current(Context c) throws Exception {
-        return state(read(c));
+        OfflineSessionState value=cached;
+        if(value==null) {value=state(read(c));cached=value;}
+        if(!value.deviceKey.equals(Prefs.getRegistryDeviceKey(c)))
+            throw new IllegalStateException("Device identity changed");
+        return value;
+    }
+    static boolean active(Context c) {
+        if(!enrolled(c))return false;
+        try {return current(c).active();} catch(Exception e){return false;}
     }
     static synchronized OfflineSessionState request(Context c,String employee) throws Exception {
         JSONObject j=read(c);
