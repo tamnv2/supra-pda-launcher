@@ -24,12 +24,14 @@ fn decode(r:reqwest::blocking::Response)->Result<Value,RelayError>{
     if bytes.len() as u64>MAX_BODY{return Err(RelayError::Malformed);}
     serde_json::from_slice(&bytes).map_err(|_|RelayError::Malformed)
 }
-struct Session{bearer:String,refresh:Option<String>,renew_at:Option<Instant>}
+struct Session{bearer:String,expires:Instant}
 impl Session{
     fn from_reply(reply:&Value)->Result<Self,RelayError>{
-        let read=|k:&str|reply.get(k).and_then(Value::as_str).filter(|v|!v.is_empty()&&v.len()<=16384).map(str::to_owned).ok_or(RelayError::Malformed);
-        let expires=reply.get("expires_in").and_then(Value::as_u64).filter(|v|(60..=86400).contains(v)).ok_or(RelayError::Malformed)?;
-        Ok(Self{bearer:read("id_token")?,refresh:Some(read("refresh_token")?),renew_at:Some(Instant::now()+Duration::from_secs(expires.saturating_sub(60).max(1)))})
+        let bearer=reply.get("token").and_then(Value::as_str).filter(|v|v.len()==64&&v.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))).ok_or(RelayError::Malformed)?.to_owned();
+        let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_|RelayError::Malformed)?.as_millis() as u64;
+        let expires=reply.get("expires_at").and_then(Value::as_u64).ok_or(RelayError::Malformed)?;
+        let remaining=expires.checked_sub(now).filter(|v|*v>0&&*v<=13*60*60_000).ok_or(RelayError::Malformed)?;
+        Ok(Self{bearer,expires:Instant::now()+Duration::from_millis(remaining)})
     }
 }
 pub struct RelayClient{http:Client,session:RefCell<Session>,client_id:String}
@@ -43,30 +45,25 @@ struct WireLoan {
 #[derive(Deserialize)]
 struct SyncPage {events:Vec<WireEvent>,devices:Vec<Value>,state_cursor:i64,policy_rev:i64,more:bool}
 impl RelayClient{
-    /// Existing privileged Agent login does not replace a Web/PDA session.
-    /// Only eligible existing Inventory accounts are accepted by the server.
+    /// Dedicated opaque PDA Manager session; no Inventory interactive/Agent session.
     pub fn login_privileged(username:&str,proof:&str,client_id:String)->Result<Self,RelayError>{
         let http=client()?;
         let body=serde_json::to_vec(&json!({"username":username,"password":proof})).map_err(|_|RelayError::Malformed)?;
-        let reply=decode(http.post(format!("{BASE}/api/auth/privileged-agent-login"))
+        let reply=decode(http.post(format!("{BASE}/api/pda-manager/auth/login"))
             .header("Content-Type","application/json").body(body).send().map_err(|_|RelayError::Transport)?)?;
         Ok(Self{http,session:RefCell::new(Session::from_reply(&reply)?),client_id})
     }
-    pub fn from_authenticated_agent_token(bearer:String,client_id:String)->Result<Self,RelayError>{
-        if bearer.trim().is_empty(){return Err(RelayError::Auth);}
-        Ok(Self{http:client()?,session:RefCell::new(Session{bearer,refresh:None,renew_at:None}),client_id})
-    }
-    fn renew_if_due(&self)->Result<(),RelayError>{
-        let mut session=self.session.borrow_mut();
-        if !session.renew_at.is_some_and(|t|Instant::now()>=t){return Ok(());}
-        let refresh=session.refresh.as_ref().ok_or(RelayError::Auth)?;
-        let raw=serde_json::to_vec(&json!({"refresh_token":refresh})).map_err(|_|RelayError::Malformed)?;
-        let reply=decode(self.http.post(format!("{BASE}/api/auth/refresh")).header("Content-Type","application/json").body(raw).send().map_err(|_|RelayError::Transport)?)?;
-        *session=Session::from_reply(&reply)?;
+    pub fn session_valid(&self)->bool{Instant::now()<self.session.borrow().expires}
+    pub fn request_code(username:&str)->Result<(),RelayError>{
+        decode(client()?.post(format!("{BASE}/api/pda-manager/auth/code")).header("Content-Type","application/json").body(json!({"username":username}).to_string()).send().map_err(|_|RelayError::Transport)?)?;
         Ok(())
     }
+    pub fn logout(&self){
+        let _=self.http.post(format!("{BASE}/api/pda-manager/auth/logout")).bearer_auth(&self.session.borrow().bearer).body("{}").send();
+    }
+    pub fn fleet_key(&self)->Result<Value,RelayError>{self.call("fleet-key",json!({}))}
     fn call(&self,operation:&str,mut body:Value)->Result<Value,RelayError>{
-        self.renew_if_due()?;
+        if !self.session_valid(){return Err(RelayError::Auth);}
         body["client_id"]=json!(self.client_id);
         let raw=serde_json::to_vec(&body).map_err(|_|RelayError::Malformed)?;
         decode(self.http.post(format!("{BASE}/api/agent/pda-manager/v1/{operation}"))
@@ -139,13 +136,10 @@ impl RelayClient{
 mod session_tests{
     use super::*;
     #[test]
-    fn renewal_reply_requires_all_credentials_and_bounded_lifetime(){
-        let reply=json!({"id_token":"synthetic-id","refresh_token":"synthetic-refresh","expires_in":3600});
-        let s=Session::from_reply(&reply).unwrap();
-        assert_eq!(s.bearer,"synthetic-id");
-        assert!(s.renew_at.unwrap()>Instant::now());
-        for bad in [json!({"id_token":"x","expires_in":3600}),json!({"id_token":"x","refresh_token":"y","expires_in":0}),json!({"id_token":"x","refresh_token":"y","expires_in":999999})]{
-            assert!(Session::from_reply(&bad).is_err());
-        }
+    fn opaque_session_requires_valid_token_and_expiry(){
+        let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        assert!(Session::from_reply(&json!({"token":"a".repeat(64),"expires_at":now+3600000})).is_ok());
+        assert!(Session::from_reply(&json!({"token":"bad","expires_at":now+3600000})).is_err());
+        assert!(Session::from_reply(&json!({"token":"a".repeat(64),"expires_at":now-1})).is_err());
     }
 }

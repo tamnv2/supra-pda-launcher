@@ -52,8 +52,9 @@ final class ManagedRelay {
         long now=SystemClock.elapsedRealtime();
         boolean refresh=now-directoryUpdated<0||now-directoryUpdated>=DIRECTORY_PERIOD;
         JSONObject value=call(c,"sync",new JSONObject().put("policy_rev",local.optLong("policy_rev",-1))
-            .put("employee_directory",refresh));
+            .put("employee_directory",refresh).put("fleet_version",AdminOtp.version(c)));
         if(!local.getString("device").equals(value.getString("device_key")))throw new IllegalStateException("Wrong PDA");
+        AdminOtp.observe(c,value);
         if(refresh&&value.optJSONArray("employee_codes")!=null){
             ManagedCredential.storeDirectory(c,local.getString("device"),value.getJSONArray("employee_codes"));
             directoryUpdated=now;
@@ -79,6 +80,7 @@ final class ManagedRelay {
             ManagedApps.approved(device,result.getJSONArray("policy"),apps);
             ManagedCredential.store(c,device,token);
             OfflineSessionJournal.provisionVerified(c,device,key,result,apps);
+            AdminOtp.observe(c,result);
             if(result.optJSONArray("employee_codes")!=null){
                 ManagedCredential.storeDirectory(c,device,result.getJSONArray("employee_codes"));
                 directoryUpdated=SystemClock.elapsedRealtime();

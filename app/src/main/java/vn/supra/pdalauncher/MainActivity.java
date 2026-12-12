@@ -735,6 +735,12 @@ public class MainActivity extends Activity {
     }
 
     private void showAdminLogin() {
+        if(AdminOtp.available(this)){
+            showFleetAdminOtp("Cài đặt quản trị",()->{
+                Prefs.beginAdminSession(this);
+                startActivity(new Intent(this,AdminActivity.class));
+            });return;
+        }
         final EditText input = new EditText(this);
         input.setHint("Mã 4 số hôm nay hoặc mật khẩu khẩn cấp");
         input.setSingleLine(true);
@@ -796,6 +802,11 @@ public class MainActivity extends Activity {
     }
 
     private void showGuardPauseLogin() {
+        if(AdminOtp.available(this)){
+            showFleetAdminOtp("Tạm hoãn chống lách 5 phút",()->{
+                Prefs.beginGuardPause(this);syncEnterprisePolicy();updateGuardPauseUi();
+            });return;
+        }
         final EditText input = new EditText(this);
         input.setHint("Mã 4 số hôm nay hoặc mật khẩu khẩn cấp");
         input.setSingleLine(true);
@@ -835,6 +846,35 @@ public class MainActivity extends Activity {
             }
         });
         dialog.show();
+    }
+
+    private void showFleetAdminOtp(String title,Runnable onSuccess){
+        EditText input=new EditText(this);
+        input.setSingleLine(true);input.setInputType(InputType.TYPE_CLASS_NUMBER|InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+        input.setHint("OTP 6 số hoặc mã khôi phục 8 số");
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle(title)
+            .setMessage("Nhập OTP 30 giây trên PDA Manager. Nếu đồng hồ PDA sai, chọn Mã khôi phục.")
+            .setView(input).setNegativeButton("Hủy",null).setNeutralButton("Mã khôi phục",null)
+            .setPositiveButton("Mở",null).create();
+        dialog.setOnShowListener(d->{
+            dialog.getButton(DialogInterface.BUTTON_NEUTRAL).setOnClickListener(v->{
+                try{
+                    String challenge=AdminOtp.challenge(this);
+                    dialog.setMessage("Mã yêu cầu: "+challenge+"\\nChọn PDA này trên Manager, nhập mã yêu cầu và sinh mã khôi phục 8 số.");
+                }catch(Exception e){input.setError("Không tạo được mã yêu cầu");}
+            });
+            dialog.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener(v->{
+                try{
+                    if(AdminOtp.verify(this,input.getText().toString().trim())){
+                        LauncherDiagnostics.recordSecurityEvent(this,"fleet_admin_otp",true);
+                        dialog.dismiss();onSuccess.run();
+                    }else{
+                        LauncherDiagnostics.recordSecurityEvent(this,"fleet_admin_otp",false);
+                        input.setError("Mã sai, hết hạn hoặc đang tạm khóa.");
+                    }
+                }catch(Exception e){input.setError("Không xác thực được OTP");}
+            });
+        });dialog.show();
     }
 
     private void verifyAdminCredential(

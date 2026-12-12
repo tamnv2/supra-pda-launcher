@@ -1,5 +1,5 @@
 use native_windows_gui as nwg;
-use supra_pda_manager_core::{offline_response,relay::{RelayClient,RelayError},store::Store};
+use supra_pda_manager_core::{fleet_totp,admin_recovery,relay::{RelayClient,RelayError},store::Store};
 use crate::vault::{Vault,random32,hex,unhex32};
 use serde_json::Value;
 use sha2::{Digest,Sha256};
@@ -24,7 +24,7 @@ fn data_path()->Result<PathBuf,String>{
 fn string<'a>(v:&'a Value,key:&str)->&'a str{v.get(key).and_then(Value::as_str).unwrap_or("")}
 fn number(v:&Value,key:&str)->i64{v.get(key).and_then(Value::as_i64).unwrap_or(0)}
 enum Cmd{
-    Login(String,Zeroizing<String>),Logout,Sync,
+    Login(String,Zeroizing<String>),RequestCode(String),Logout,Sync,
     Vault(Zeroizing<String>),Lock,
     Employee(String),Enroll(String),Pairing(String),Import(String,Zeroizing<String>),
     Otp(String,String,String),Limit(String,u32),Policy(String,String,String,bool,i64),
@@ -32,9 +32,9 @@ enum Cmd{
 }
 struct Update{
     status:String, rows:Option<Vec<Value>>, history:Option<Vec<Value>>,
-    output:Option<String>,online:bool,unlocked:bool,policy_rev:i64,
+    output:Option<String>,online:bool,unlocked:bool,policy_rev:i64,otp_display:Option<String>,tick_only:bool,
 }
-struct Worker{store:Store,client_id:String,relay:Option<RelayClient>,vault:Option<Vault>,policy_rev:i64}
+struct Worker{store:Store,client_id:String,relay:Option<RelayClient>,vault:Option<Vault>,policy_rev:i64,fleet:Option<Zeroizing<[u8;32]>>}
 impl Worker{
     fn open(path:PathBuf)->Result<Self,String>{
         let store=Store::open(path).map_err(|_|"Không mở được dữ liệu local")?;
@@ -42,7 +42,7 @@ impl Worker{
             Some(x)=>String::from_utf8(x).map_err(|_|"Manager ID lỗi")?,
             None=>{let id=uuid::Uuid::new_v4().to_string();store.save_setting("manager_id",id.as_bytes()).map_err(|_|"Lỗi SQLite")?;id}
         };
-        Ok(Self{store,client_id:id,relay:None,vault:None,policy_rev:0})
+        Ok(Self{store,client_id:id,relay:None,vault:None,policy_rev:0,fleet:None})
     }
     fn relay(&self)->Result<&RelayClient,String>{self.relay.as_ref().ok_or("Cần đăng nhập quản trị online".into())}
     fn vault(&self)->Result<&Vault,String>{self.vault.as_ref().ok_or("Cần mở khóa vault".into())}
@@ -75,16 +75,19 @@ impl Worker{
     fn action(&mut self,cmd:Cmd,out:&mut Update)->Result<String,String>{
         match cmd{
             Cmd::Login(name,proof)=>{
-                self.vault=None;self.relay=None;
+                self.vault=None;self.relay=None;self.fleet=None;
                 let client=RelayClient::login_privileged(&name,&proof,self.client_id.clone()).map_err(err)?;
                 client.register(&self.store).map_err(err)?;
+                let fleet=client.fleet_key().map_err(err)?;
+                self.fleet=Some(Zeroizing::new(unhex32(string(&fleet,"secret"))?));
                 self.relay=Some(client);
                 self.sync()?;
                 out.rows=Some(self.devices()?);
                 Ok("Đã đăng nhập và đồng bộ".into())
             }
-            Cmd::Logout=>{self.relay=None;self.vault=None;Ok("Đã khóa quản trị và vault".into())}
-            Cmd::Sync=>{self.sync()?;out.rows=Some(self.devices()?);Ok("Đã đồng bộ".into())}
+            Cmd::RequestCode(name)=>{RelayClient::request_code(&name).map_err(err)?;Ok("Đã yêu cầu gửi OTP Email".into())}
+            Cmd::Logout=>{if let Some(relay)=self.relay.take(){relay.logout();}self.vault=None;self.fleet=None;Ok("Đã khóa quản trị và vault".into())}
+            Cmd::Sync=>{self.sync()?;out.rows=Some(self.devices()?);let fleet=self.relay()?.fleet_key().map_err(err)?;self.fleet=Some(Zeroizing::new(unhex32(string(&fleet,"secret"))?));Ok("Đã đồng bộ".into())}
             Cmd::Vault(pass)=>{
                 self.vault=None;
                 let exists=self.store.setting("vault_check").map_err(|_|"Lỗi SQLite")?.is_some();
@@ -127,13 +130,12 @@ impl Worker{
                 self.vault()?.save_device(&self.store,&device,&keys)?;
                 Ok("Đã nhập khóa PDA vào vault của EXE này".into())
             }
-            Cmd::Otp(device,employee,challenge)=>{
-                let person=self.check_employee(&employee)?;
-                let keys=self.vault()?.device(&self.store,&device)?;
-                let secret=Zeroizing::new(<[u8;32]>::try_from(&keys[32..]).map_err(|_|"Khóa OTP lỗi")?);
-                let response=offline_response(&secret,&device,&challenge,&employee).map_err(|_|"Mã yêu cầu không hợp lệ")?;
+            Cmd::Otp(device,_employee,challenge)=>{
+                if !self.relay.as_ref().is_some_and(|r|r.session_valid()){return Err("Cần đăng nhập quản trị".into());}
+                let key=self.fleet.as_ref().ok_or("Chưa đồng bộ khóa OTP")?;
+                let response=admin_recovery(key,&device,&challenge).map_err(|_|"Mã yêu cầu không hợp lệ")?;
                 out.output=Some(response);
-                Ok(format!("OTP cho {person}"))
+                Ok("Mã khôi phục riêng cho PDA, không phụ thuộc giờ máy".into())
             }
             Cmd::Limit(code,limit)=>{self.relay()?.set_limit(&code,limit).map_err(err)?;Ok("Đã cập nhật giới hạn mượn".into())}
             Cmd::Policy(device,pkg,cert,allow,rev)=>{
@@ -154,16 +156,26 @@ impl Worker{
 }
 fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,notice:nwg::NoticeSender){
     let mut worker=match Worker::open(path){
-        Ok(w)=>w,Err(e)=>{let _=tx.send(Update{status:e,rows:None,history:None,output:None,online:false,unlocked:false,policy_rev:0});notice.notice();return;}
+        Ok(w)=>w,Err(e)=>{let _=tx.send(Update{status:e,rows:None,history:None,output:None,online:false,unlocked:false,policy_rev:0,otp_display:None,tick_only:false});notice.notice();return;}
     };
-    let _=tx.send(Update{status:"Chưa đăng nhập".into(),rows:worker.devices().ok(),history:None,output:None,online:false,unlocked:false,policy_rev:0});notice.notice();
+    let _=tx.send(Update{status:"Chưa đăng nhập".into(),rows:worker.devices().ok(),history:None,output:None,online:false,unlocked:false,policy_rev:0,otp_display:None,tick_only:false});notice.notice();
+    let mut last_sync=std::time::Instant::now();
     loop{
-        let cmd=match rx.recv_timeout(Duration::from_secs(900)){
+        let cmd=match rx.recv_timeout(Duration::from_secs(1)){
             Ok(Cmd::Exit)|Err(mpsc::RecvTimeoutError::Disconnected)=>break,
             Ok(c)=>c,
-            Err(mpsc::RecvTimeoutError::Timeout)=>{if worker.relay.is_none(){continue;}Cmd::Sync}
+            Err(mpsc::RecvTimeoutError::Timeout)=>{
+                let display=if worker.relay.as_ref().is_some_and(|r|r.session_valid()){
+                    worker.fleet.as_ref().map(|k|{let t=now().max(0) as u64/1000;
+                        format!("OTP {}  |  {}s",fleet_totp(k,t/30),30-t%30)})
+                }else{worker.fleet=None;None};
+                if tx.send(Update{status:String::new(),rows:None,history:None,output:None,online:false,unlocked:false,policy_rev:0,otp_display:display,tick_only:true}).is_err(){break;}
+                notice.notice();
+                if worker.relay.is_none()||last_sync.elapsed()<Duration::from_secs(120){continue;}
+                last_sync=std::time::Instant::now();Cmd::Sync
+            }
         };
-        let mut u=Update{status:String::new(),rows:None,history:None,output:None,online:false,unlocked:false,policy_rev:0};
+        let mut u=Update{status:String::new(),rows:None,history:None,output:None,online:false,unlocked:false,policy_rev:0,otp_display:None,tick_only:false};
         u.status=match worker.action(cmd,&mut u){Ok(s)=>s,Err(e)=>e};
         u.online=worker.relay.is_some();u.unlocked=worker.vault.is_some();u.policy_rev=worker.policy_rev;
         if tx.send(u).is_err(){break;}notice.notice();
@@ -172,12 +184,12 @@ fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,notice:nwg
 
 #[derive(Default)]
 struct Ui{
-    window:nwg::Window,notice:nwg::Notice,status:nwg::Label,header:nwg::Label,
+    window:nwg::Window,notice:nwg::Notice,status:nwg::Label,header:nwg::Label,fleet_label:nwg::Label,
     username:nwg::TextInput,proof:nwg::TextInput,pass:nwg::TextInput,
     device:nwg::TextInput,employee:nwg::TextInput,challenge:nwg::TextInput,limit:nwg::TextInput,
     pairing_import:nwg::TextInput,output:nwg::TextInput,backup_path:nwg::TextInput,backup_pass:nwg::TextInput,
     devices:nwg::ListBox<String>,apps:nwg::ListBox<String>,history:nwg::ListBox<String>,
-    login:nwg::Button,logout:nwg::Button,sync:nwg::Button,unlock:nwg::Button,lock:nwg::Button,
+    login:nwg::Button,logout:nwg::Button,sync:nwg::Button,unlock:nwg::Button,lock:nwg::Button,request_code:nwg::Button,
     lookup:nwg::Button,enroll:nwg::Button,pair:nwg::Button,import:nwg::Button,otp:nwg::Button,
     limit_btn:nwg::Button,allow:nwg::Button,deny:nwg::Button,global_allow:nwg::Button,global_deny:nwg::Button,
     returned:nwg::Button,resolve:nwg::Button,history_btn:nwg::Button,older:nwg::Button,backup:nwg::Button,restore:nwg::Button,
@@ -196,12 +208,13 @@ impl Ui{
         }}
         nwg::Label::builder().position((12,8)).size((980,24)).text("SUPRA PDA MANAGER  |  Pick Pack 1291").parent(&u.window).build(&mut u.header)?;
         field!(username,"Tài khoản Inventory",12,40,150,None);field!(proof,"Mã xác thực / mật khẩu",170,40,190,Some('●'));
-        button!(login,"Đăng nhập",368,40,108);button!(logout,"Khóa quản trị",484,40,110);button!(sync,"Đồng bộ",602,40,100);
+        button!(login,"Đăng nhập",368,40,108);button!(logout,"Đăng xuất",484,40,110);button!(sync,"Đồng bộ",602,40,100);button!(request_code,"OTP Email",710,40,108);
+        nwg::Label::builder().position((710,78)).size((268,28)).text("OTP • Chưa đăng nhập").parent(&u.window).build(&mut u.fleet_label)?;
         field!(pass,"Mật khẩu vault (≥12 ký tự)",12,76,348,Some('●'));button!(unlock,"Mở / tạo vault",368,76,108);button!(lock,"Khóa vault",484,76,110);
         field!(device,"DeviceKey (64 ký tự)",12,112,510,None);button!(enroll,"Đăng ký PDA",530,112,116);button!(pair,"Mã ghép nối",654,112,116);
         field!(pairing_import,"Mã ghép nối từ EXE được cấp quyền",12,148,510,Some('●'));button!(import,"Nhập khóa PDA",530,148,116);
         field!(employee,"Mã nhân viên",12,184,150,None);button!(lookup,"Xác minh",170,184,98);
-        field!(challenge,"Mã yêu cầu OTP 16 số",276,184,240,None);button!(otp,"Sinh OTP",524,184,100);
+        field!(challenge,"Mã yêu cầu OTP 16 số",276,184,240,None);button!(otp,"Khôi phục",524,184,100);
         field!(limit,"Giới hạn số PDA",632,184,130,None);button!(limit_btn,"Lưu giới hạn",770,184,110);
         nwg::TextInput::builder().position((12,220)).size((966,28)).readonly(true).parent(&u.window).build(&mut u.output)?;
         nwg::ListBox::builder().position((12,258)).size((478,220)).collection(Vec::<String>::new()).parent(&u.window).build(&mut u.devices)?;
@@ -227,6 +240,7 @@ impl Ui{
         }
     }
     fn update(&self,u:Update){
+        if u.tick_only{self.fleet_label.set_text(u.otp_display.as_deref().unwrap_or("OTP • Chưa đăng nhập"));return;}
         self.busy.set(false);self.status.set_text(&format!("{}  |  {}  |  Vault {}",u.status,if u.online{"Đã đăng nhập"}else{"Offline / chưa đăng nhập"},if u.unlocked{"mở"}else{"khóa"}));
         self.policy_rev.set(u.policy_rev);
         if let Some(out)=u.output{self.output.set_text(&out);}
@@ -258,6 +272,7 @@ pub fn run()->Result<(),String>{
         if event!=E::OnButtonClick||eui.busy.get(){return;}
         let device=eui.device.text().trim().to_string();let employee=eui.employee.text().trim().to_string();
         let command=if handle==eui.login.handle{let p=Zeroizing::new(eui.proof.text());eui.proof.set_text("");Some(Cmd::Login(eui.username.text(),p))}
+        else if handle==eui.request_code.handle{Some(Cmd::RequestCode(eui.username.text()))}
         else if handle==eui.logout.handle{Some(Cmd::Logout)}
         else if handle==eui.sync.handle{Some(Cmd::Sync)}
         else if handle==eui.unlock.handle{let p=Zeroizing::new(eui.pass.text());eui.pass.set_text("");Some(Cmd::Vault(p))}

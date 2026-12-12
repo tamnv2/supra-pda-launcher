@@ -33,9 +33,27 @@ pub fn offline_response(
     Ok(format!("{value:08}"))
 }
 
+pub fn fleet_totp(key:&[u8;32],step:u64)->String {
+    let mut mac=Hmac::<Sha256>::new_from_slice(key).expect("fixed HMAC key");
+    mac.update(&step.to_be_bytes());
+    let h=mac.finalize().into_bytes();let o=(h[31]&15) as usize;
+    let n=u32::from_be_bytes([h[o]&127,h[o+1],h[o+2],h[o+3]]);
+    format!("{:06}",n%1_000_000)
+}
+pub fn admin_recovery(key:&[u8;32],device:&str,challenge:&str)->Result<String,&'static str>{
+    if device.len()!=64||!device.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))
+        ||challenge.len()!=16||!challenge.bytes().all(|b|b.is_ascii_digit()){return Err("invalid challenge");}
+    let mut mac=Hmac::<Sha256>::new_from_slice(key).map_err(|_|"invalid key")?;
+    mac.update(format!("SUPRA-PDA-ADMIN-RECOVERY-V1\n{device}\n{challenge}").as_bytes());
+    let h=mac.finalize().into_bytes();let mut n=0u64;
+    for b in &h[..8]{n=(n*256+u64::from(*b))%100_000_000;}
+    Ok(format!("{n:08}"))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rfc6238_sha256_vector(){assert_eq!(fleet_totp(b"12345678901234567890123456789012",1),"119246");}
     #[test]
     fn java_compatible_vector() {
         let key = core::array::from_fn(|i| i as u8);
