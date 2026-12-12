@@ -143,7 +143,8 @@ public class MainActivity extends Activity {
                 success=true;status="ENROLL_PASS";
             }catch(ManagedRelay.Rejected e){status="ENROLL_HTTP_"+e.status;}
             catch(Exception e){status="ENROLL_"+e.getClass().getSimpleName();}
-            android.util.Log.i("SUPRA_SETUP",status);
+            try{android.util.Log.i("SUPRA_SETUP",ManagedApps.hash(ticket.getBytes(java.nio.charset.StandardCharsets.US_ASCII)).substring(0,12)+" "+status);}
+            catch(Exception ignored){android.util.Log.i("SUPRA_SETUP",status);}
             final boolean ok=success;
             runOnUiThread(()->{
                 setupRunning=false;if(isFinishing()||isDestroyed())return;

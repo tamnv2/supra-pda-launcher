@@ -244,8 +244,14 @@ jobs:
           test "${#manager_files[@]}" -eq 1
           MANAGER="${manager_files[0]}"
           (cd dist/manager && sha256sum -c "$(basename "$MANAGER").sha256")
+          mkdir -p dist/setup-bundle
+          cp "$APK" "$MANAGER" setup/SETUP_PDA.cmd setup/SETUP_PDA.ps1 setup/README.txt dist/setup-bundle/
+          (cd dist/setup-bundle && sha256sum *.apk *.exe *.cmd *.ps1 README.txt > SHA256SUMS.txt)
+          BUNDLE="dist/SUPRA-PDA-Setup-$TAG.zip"
+          (cd dist/setup-bundle && zip -q "../$(basename "$BUNDLE")" ./*)
+          sha256sum "$BUNDLE" > "$BUNDLE.sha256"
           gh release create "$TAG" "$APK" "$APK.sha256" \
-            "dist/launcher-rollout-receipt.json" "$MANAGER" "$MANAGER.sha256" \
+            "dist/launcher-rollout-receipt.json" "$MANAGER" "$MANAGER.sha256" "$BUNDLE" "$BUNDLE.sha256" \
             --target "${{ github.sha }}" \
             --title "SUPRA PDA Launcher $TAG (scope: ${{ inputs.rollout_scope }})" \
             --notes "Owner tamnv2 approved scope ${{ inputs.rollout_scope }} and update mode ${{ inputs.rollout_update_mode }} for $TAG. Signed APK and native Manager EXE published; PDA rollout requires a separate matching authenticated Inventory ROOT policy. The global launcher-channel remains pinned to foundation v0.3.25." \
