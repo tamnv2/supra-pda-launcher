@@ -62,11 +62,17 @@ final class ManagedRelay {
         return value;
     }
     static synchronized void enrollFromSetup(Context c,String ticket)throws Exception{
-        if(OfflineSessionJournal.enrolled(c))return;
+        if(OfflineSessionJournal.enrolled(c)){
+            if(EnterprisePolicy.isOwner(c))EnterprisePolicy.ensureOwnerDefaults(c);
+            if(!ManagedAccess.enforcementReady(c))throw new IllegalStateException("Managed guard not ready");
+            return;
+        }
         if(!ticket.matches("[0-9a-f]{64}"))throw new IllegalArgumentException("Invalid setup ticket");
         String device=Prefs.getRegistryDeviceKey(c);
         if(!device.matches("[0-9a-f]{64}"))throw new IllegalStateException("Registry not ready");
+        if(EnterprisePolicy.isOwner(c))EnterprisePolicy.ensureOwnerDefaults(c);
         if(!EnterprisePolicy.isDefaultHome(c))throw new IllegalStateException("HOME not ready");
+        if(!EnterprisePolicy.isOwner(c)&&!GuardService.isConnected())throw new IllegalStateException("Standard guard not ready");
         String token;
         try{token=ManagedCredential.load(c,device);}
         catch(Exception missing){

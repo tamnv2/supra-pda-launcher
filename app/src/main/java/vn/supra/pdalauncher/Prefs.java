@@ -65,7 +65,7 @@ final class Prefs {
     }
 
     static boolean isShowBattery(Context c) {
-        return c.getSharedPreferences(NAME, Context.MODE_PRIVATE).getBoolean(KEY_SHOW_BATTERY, true);
+        return true;
     }
 
     static void setShowBattery(Context c, boolean enabled) {
@@ -74,7 +74,7 @@ final class Prefs {
     }
 
     static boolean isLowBatteryAlertEnabled(Context c) {
-        return c.getSharedPreferences(NAME, Context.MODE_PRIVATE).getBoolean(KEY_LOW_BATTERY_ALERT, true);
+        return true;
     }
 
     static void setLowBatteryAlertEnabled(Context c, boolean enabled) {
