@@ -11,6 +11,8 @@ final class EnterprisePolicy {
     private static final String PREF = "enterprise_policy";
     private static final String ENABLED = "enabled";
     private static final String OWNED = "suspended_by_launcher";
+    private static final String APPROVED = "approved_packages";
+    private static final String ERROR = "policy_error";
     private EnterprisePolicy() {}
     private static DevicePolicyManager dpm(Context c) {
         return (DevicePolicyManager)c.getSystemService(Context.DEVICE_POLICY_SERVICE);
@@ -32,7 +34,7 @@ final class EnterprisePolicy {
         if(!isOwner(c) || !Prefs.isAdminSession(c)) throw new IllegalStateException("Cần Device Owner và phiên quản trị hợp lệ");
     }
     static String status(Context c) {
-        return !isOwner(c) ? "Standard / Accessibility" : enabled(c) ? "Device Owner / Android API" : "Device Owner / chờ bật chính sách";
+        return !isOwner(c) ? "Standard / Accessibility" : (enabled(c) ? "Device Owner / Android API" : "Device Owner / chờ bật chính sách") + (prefs(c).getBoolean(ERROR,false) ? " • Lỗi chính sách, kiểm tra hoàn tác" : "");
     }
     private static Set<String> journal(Context c) {
         return new HashSet<>(prefs(c).getStringSet(OWNED, Collections.emptySet()));
@@ -59,14 +61,27 @@ final class EnterprisePolicy {
         }
         return result;
     }
-    static String preview(Context c) {
-        requireAdmin(c);Set<String> set=candidates(c);set.removeAll(Prefs.getAllowed(c));
-        return set.isEmpty() ? "Không có ứng dụng người dùng cần khóa." : android.text.TextUtils.join("\n",set);
+    static Set<String> preview(Context c) {
+        requireAdmin(c);Set<String> set=candidates(c);set.removeAll(Prefs.getAllowed(c));return set;
     }
-    static void activate(Context c) {
+    static void activate(Context c,Set<String> approved) {
         requireAdmin(c);
-        if(!prefs(c).edit().putBoolean(ENABLED,true).commit())throw new IllegalStateException("Không lưu được chế độ");
-        try { sync(c); } catch(RuntimeException e) { deactivateInternal(c);throw e; }
+        // Only packages shown in the administrator's confirmation may be suspended.
+        Set<String> eligible=preview(c);eligible.retainAll(approved);
+        if(!prefs(c).edit().putStringSet(APPROVED,new HashSet<>(eligible)).putBoolean(ENABLED,true).putBoolean(ERROR,false).commit())throw new IllegalStateException("Không lưu được chế độ");
+        sync(c);
+    }
+    static void approveToggle(Context c,String pkg,boolean allowed) {
+        requireAdmin(c);
+        Set<String> set=new HashSet<>(prefs(c).getStringSet(APPROVED,Collections.emptySet()));
+        if(allowed) set.remove(pkg); else if(candidates(c).contains(pkg)) set.add(pkg);
+        if(!prefs(c).edit().putStringSet(APPROVED,set).commit())throw new IllegalStateException("Không lưu được danh sách quản trị");
+        sync(c);
+    }
+    static void grantPhone(Context c) {
+        requireAdmin(c);
+        if(!dpm(c).setPermissionGrantState(admin(c),c.getPackageName(),android.Manifest.permission.READ_PHONE_STATE,DevicePolicyManager.PERMISSION_GRANT_STATE_GRANTED))
+            throw new IllegalStateException("Android từ chối cấp quyền đọc số thiết bị");
     }
     static void setHome(Context c) {
         requireAdmin(c);
@@ -79,8 +94,17 @@ final class EnterprisePolicy {
     }
     static synchronized void sync(Context c) {
         if(!enabled(c))return;
+        try { reconcile(c); }
+        catch(RuntimeException e) {
+            prefs(c).edit().putBoolean(ENABLED,false).putBoolean(ERROR,true).commit();
+            try { releasePackages(c); } catch(RuntimeException cleanup) { e.addSuppressed(cleanup); }
+            throw e;
+        }
+    }
+    private static void reconcile(Context c) {
         if(Prefs.isGuardPaused(c)) { releasePackages(c);return; }
-        Set<String> desired=candidates(c);desired.removeAll(Prefs.getAllowed(c));
+        Set<String> desired=new HashSet<>(prefs(c).getStringSet(APPROVED,Collections.emptySet()));
+        desired.retainAll(candidates(c));desired.removeAll(Prefs.getAllowed(c));
         Set<String> tracked=journal(c);
         for(String pkg:new HashSet<>(tracked)) if(!desired.contains(pkg)) releaseOne(c,tracked,pkg);
         for(String pkg:desired) {
@@ -108,8 +132,9 @@ final class EnterprisePolicy {
         if(failure!=null)throw failure;
     }
     private static void deactivateInternal(Context c) {
-        prefs(c).edit().putBoolean(ENABLED,false).commit();
+        if(!prefs(c).edit().putBoolean(ENABLED,false).commit())throw new IllegalStateException("Không lưu được chế độ");
         releasePackages(c);
+        prefs(c).edit().remove(APPROVED).putBoolean(ERROR,false).commit();
     }
     static void deactivate(Context c) { requireAdmin(c);deactivateInternal(c); }
     static void relinquish(Context c) {

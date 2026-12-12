@@ -149,10 +149,13 @@ public class AdminActivity extends Activity {
         root.addView(enterpriseStatus);
         if (EnterprisePolicy.isOwner(this)) {
             root.addView(actionRow(android.R.drawable.ic_secure,"Bật chính sách Device Owner",v -> enterpriseAction("Bật khóa ứng dụng người dùng", () -> {
-                String preview=EnterprisePolicy.preview(this);
-                new AlertDialog.Builder(this).setTitle("Ứng dụng dự kiến khóa").setMessage(preview)
-                    .setNegativeButton("Hủy",null).setPositiveButton("Bật",(d,w)->enterpriseAction("Device Owner",()->EnterprisePolicy.activate(this))).show();
+                Set<String> preview=EnterprisePolicy.preview(this);
+                new AlertDialog.Builder(this).setTitle("Ứng dụng dự kiến khóa").setMessage(preview.isEmpty()?"Không có ứng dụng người dùng cần khóa.":TextUtils.join("\n",preview))
+                    .setNegativeButton("Hủy",null).setPositiveButton("Bật",(d,w)->enterpriseAction("Device Owner",()->EnterprisePolicy.activate(this,preview))).show();
             })));
+            root.addView(actionRow(android.R.drawable.ic_menu_info_details,"Cấp quyền đọc số thiết bị",v -> new AlertDialog.Builder(this)
+                .setTitle("Quyền đọc số thiết bị").setMessage("Đối chiếu mã PDA với Registry trước khi cấp quyền; mã nhận diện có thể thay đổi nếu trước đây chỉ đọc được Android ID.")
+                .setNegativeButton("Hủy",null).setPositiveButton("Cấp quyền",(d,w)->enterpriseAction("Quyền đọc số thiết bị",()->EnterprisePolicy.grantPhone(this))).show()));
             root.addView(actionRow(android.R.drawable.ic_menu_view,"Cố định HOME bằng Device Owner",v -> enterpriseAction("HOME",()->EnterprisePolicy.setHome(this))));
             root.addView(actionRow(android.R.drawable.ic_menu_close_clear_cancel,"Tắt chính sách / mở khóa ứng dụng",v -> enterpriseAction("Tắt chính sách",()->EnterprisePolicy.deactivate(this))));
             root.addView(actionRow(android.R.drawable.ic_menu_view,"Gỡ HOME cố định",v -> enterpriseAction("Gỡ HOME",()->EnterprisePolicy.clearHome(this))));
@@ -351,7 +354,7 @@ public class AdminActivity extends Activity {
             @Override public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
                 if (isChecked) allowed.add(pkg); else allowed.remove(pkg);
                 Prefs.setAllowed(AdminActivity.this, allowed);
-                if (EnterprisePolicy.enabled(AdminActivity.this)) enterpriseAction("Đồng bộ ứng dụng",()->EnterprisePolicy.sync(AdminActivity.this));
+                if (EnterprisePolicy.enabled(AdminActivity.this)) enterpriseAction("Đồng bộ ứng dụng",()->EnterprisePolicy.approveToggle(AdminActivity.this,pkg,isChecked));
                 Toast.makeText(AdminActivity.this,
                         isChecked ? "Đã cho phép hiển thị" : "Đã ẩn ứng dụng",
                         Toast.LENGTH_SHORT).show();
