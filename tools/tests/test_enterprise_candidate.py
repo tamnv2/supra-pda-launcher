@@ -15,6 +15,14 @@ class EnterpriseCandidate(unittest.TestCase):
         self.assertIn("clearDeviceOwnerApp(c.getPackageName())",p)
         for prohibited in ("addUserRestriction(", "setStatusBarDisabled(", "setLockTaskPackages(", "setUninstallBlocked(", "wipeData("):
             self.assertNotIn(prohibited,p)
+    def test_managed_revocation_preserves_home_safety(self):
+        guard=src("GuardService.java")
+        method=guard.split("private void enforceManagedRevocation()",1)[1].split("@Override public boolean onUnbind",1)[0]
+        for check in ("EnterprisePolicy.isOwner(this) || !EnterprisePolicy.isDefaultHome(this)", "Prefs.isGuardPaused(this)", "!ManagedAccess.mayLaunch(this,foreground)"):
+            self.assertLess(method.index(check),method.index("performGlobalAction(GLOBAL_ACTION_HOME)"))
+        relay=src("ManagedRelay.java")
+        self.assertIn("requireLockedEnforcement(c);",relay)
+        self.assertIn("if(!ManagedAccess.enforcementReady(c)||OfflineSessionJournal.active(c))",relay)
     def test_approved_targets_and_rollback(self):
         p=src("EnterprisePolicy.java")
         self.assertIn("eligible.retainAll(approved)",p)
