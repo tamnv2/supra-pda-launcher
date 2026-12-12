@@ -111,7 +111,7 @@ final class OfflineSessionJournal {
         OfflineSessionState after=before.verify(key,response,SystemClock.elapsedRealtime());
         if(!before.active()&&after.active()) {
             pending.put(new JSONObject().put("session",after.session)
-                .put("employee_code",after.employee).put("kind","OFFLINE_BORROW"));
+                .put("employee_code",after.employee).put("expected_revision",j.getLong("loan_rev")).put("kind","OFFLINE_BORROW"));
         }
         // One synchronous commit consumes challenge and creates event/session.
         save(c,j,after);
@@ -137,6 +137,7 @@ final class OfflineSessionJournal {
             policy=j.getJSONArray("policy");
         }
         java.util.Set<String> allowed=ManagedApps.approved(j.getString("device"),policy,apps);
+        if(rev==j.optLong("policy_rev",-1)&&allowed.equals(approvalSet(j)))return;
         j.put("policy",policy).put("policy_rev",rev).put("approved",new JSONArray(allowed));
         save(c,j,state(j));
     }
@@ -187,14 +188,17 @@ final class OfflineSessionJournal {
     static synchronized JSONArray pending(Context c) throws Exception {
         return new JSONArray(read(c).getJSONArray("pending").toString());
     }
-    static synchronized void acknowledgeVerified(Context c,String session) throws Exception {
+    static synchronized void acknowledgeVerified(Context c,String session,long revision) throws Exception {
         JSONObject j=read(c);
         JSONArray old=j.getJSONArray("pending"), next=new JSONArray();
+        boolean matched=false;
         for(int i=0;i<old.length();i++) {
             JSONObject event=old.getJSONObject(i);
             if(!session.equals(event.getString("session"))) next.put(event);
+            else {if(revision!=event.getLong("expected_revision")+1)throw new IllegalStateException("Offline revision mismatch");matched=true;}
         }
-        j.put("pending",next);
+        if(!matched)throw new IllegalStateException("Missing pending session");
+        j.put("pending",next).put("loan_rev",revision).put("conflict",false);
         save(c,j,state(j));
     }
     static synchronized void returnVerified(Context c,String session) throws Exception {
