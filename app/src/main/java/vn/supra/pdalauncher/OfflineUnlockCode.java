@@ -6,6 +6,7 @@ import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.Locale;
 import javax.crypto.Mac;
+import javax.crypto.SecretKey;
 import javax.crypto.spec.SecretKeySpec;
 
 /**
@@ -27,15 +28,21 @@ final class OfflineUnlockCode {
     static String response(byte[] deviceSecret, String deviceKey,
                            String challenge, String employeeCode)
             throws GeneralSecurityException {
-        if (deviceSecret == null || deviceSecret.length != 32 ||
-                deviceKey == null || !deviceKey.matches("[0-9a-f]{64}") ||
+        if (deviceSecret == null || deviceSecret.length != 32)
+            throw new IllegalArgumentException("Invalid device secret");
+        return response(new SecretKeySpec(deviceSecret, "HmacSHA256"), deviceKey, challenge, employeeCode);
+    }
+
+    static String response(SecretKey deviceSecret, String deviceKey, String challenge,
+                           String employeeCode) throws GeneralSecurityException {
+        if (deviceSecret == null || deviceKey == null || !deviceKey.matches("[0-9a-f]{64}") ||
                 challenge == null || !challenge.matches("[0-9]{16}") ||
                 employeeCode == null || !employeeCode.matches("[A-Za-z0-9_-]{1,64}"))
             throw new IllegalArgumentException("Invalid unlock input");
         String message = "SUPRA-PDA-UNLOCK-V1\n" + deviceKey + "\n" + challenge +
                 "\n" + employeeCode;
         Mac mac = Mac.getInstance("HmacSHA256");
-        mac.init(new SecretKeySpec(deviceSecret, "HmacSHA256"));
+        mac.init(deviceSecret);
         byte[] hash = mac.doFinal(message.getBytes(StandardCharsets.UTF_8));
         long value = 0;
         for (int i = 0; i < 8; i++) value = ((value * 256) + (hash[i] & 255)) % 100000000L;
