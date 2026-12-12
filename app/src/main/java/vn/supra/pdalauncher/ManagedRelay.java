@@ -68,8 +68,7 @@ final class ManagedRelay {
             JSONArray apps=ManagedApps.snapshot(c);
             ManagedApps.approved(device,result.getJSONArray("policy"),apps);
             ManagedCredential.store(c,device,token);
-            OfflineSessionJournal.provisionVerified(c,device,key);
-            OfflineSessionJournal.applyPolicy(c,result,apps);
+            OfflineSessionJournal.provisionVerified(c,device,key,result,apps);
         }finally{java.util.Arrays.fill(key,(byte)0);}
     }
     static synchronized void sync(Context c)throws Exception{
