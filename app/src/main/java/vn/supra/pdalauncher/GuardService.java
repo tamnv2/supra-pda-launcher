@@ -32,17 +32,7 @@ public class GuardService extends AccessibilityService {
             }
         };
         Prefs.preferences(this).registerOnSharedPreferenceChangeListener(preferenceListener);
-        managedListener=(prefs,key)->{
-            if(!OfflineSessionJournal.enrolled(this)||EnterprisePolicy.isOwner(this)||
-                !EnterprisePolicy.isDefaultHome(this)||Prefs.isGuardPaused(this))return;
-            String foreground=lastMeaningfulPackage;
-            if(foreground!=null&&!foreground.equals(getPackageName())&&!isAlwaysAllowedSystem(foreground)
-                &&!ManagedAccess.mayLaunch(this,foreground)&&
-                !(Prefs.isAdminSession(this)&&isAdminSystemPackage(foreground))){
-                lastMeaningfulPackage=getPackageName();
-                performGlobalAction(GLOBAL_ACTION_HOME);
-            }
-        };
+        managedListener=(prefs,key)->enforceManagedRevocation();
         OfflineSessionJournal.prefs(this).registerOnSharedPreferenceChangeListener(managedListener);
     }
 
@@ -112,6 +102,23 @@ public class GuardService extends AccessibilityService {
         Prefs.clearUpdateSession(this);
         lastMeaningfulPackage = pkg;
         performGlobalAction(GLOBAL_ACTION_HOME);
+    }
+
+    private void enforceManagedRevocation() {
+        if (EnterprisePolicy.isOwner(this) || !EnterprisePolicy.isDefaultHome(this)) return;
+        if(!OfflineSessionJournal.enrolled(this)||Prefs.isGuardPaused(this))return;
+        String foreground=lastMeaningfulPackage;
+        if(foreground!=null&&!foreground.equals(getPackageName())&&!isAlwaysAllowedSystem(foreground)
+            &&!ManagedAccess.mayLaunch(this,foreground)&&
+            !(Prefs.isAdminSession(this)&&isAdminSystemPackage(foreground))){
+            lastMeaningfulPackage=getPackageName();
+            performGlobalAction(GLOBAL_ACTION_HOME);
+        }
+    }
+
+    @Override public boolean onUnbind(android.content.Intent intent) {
+        connected=false;
+        return super.onUnbind(intent);
     }
 
     @Override public void onInterrupt() { }
