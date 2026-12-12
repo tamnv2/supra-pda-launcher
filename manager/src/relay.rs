@@ -56,7 +56,15 @@ impl RelayClient{
             .bearer_auth(&self.bearer).header("Content-Type","application/json")
             .body(raw).send().map_err(|_|RelayError::Transport)?)
     }
-    pub fn register(&self)->Result<Value,RelayError>{self.call("register",json!({}))}
+    pub fn register(&self,store:&Store)->Result<(),RelayError>{
+        let cursor=store.history_cursor().map_err(|_|RelayError::LocalStorage)?;
+        let reply=match self.call("register",json!({"history_cursor":cursor})){
+            Err(RelayError::Http(409))=>return Err(RelayError::HistoryBootstrap),other=>other?,
+        };
+        let ack=reply.get("ack_seq").and_then(Value::as_i64).ok_or(RelayError::Malformed)?;
+        if ack<0||ack>cursor{return Err(RelayError::HistoryBootstrap);}
+        store.save_setting("relay_registered",b"1").map_err(|_|RelayError::LocalStorage)
+    }
     pub fn employee(&self,code:&str)->Result<Option<Employee>,RelayError>{
         let value=match self.call("employee",json!({"employee_code":code})){
             Err(RelayError::Http(404))=>return Ok(None),other=>other?,
@@ -85,18 +93,23 @@ impl RelayClient{
         let cursor=store.state_cursor().map_err(|_|RelayError::LocalStorage)?;
         let page:SyncPage=serde_json::from_value(self.call("sync",json!({"state_cursor":cursor}))?).map_err(|_|RelayError::Malformed)?;
         if page.events.len()>100||page.devices.len()>100||page.state_cursor<cursor{return Err(RelayError::Malformed);}
-        let mut last=0;
+        let history=store.history_cursor().map_err(|_|RelayError::LocalStorage)?;
+        let mut last=0i64;
         for wire in page.events{
-            if wire.seq<=last{return Err(RelayError::Malformed);}
+            if wire.seq<=0||(last>0&&last.checked_add(1)!=Some(wire.seq))||
+                (last==0&&wire.seq>history.saturating_add(1)){return Err(RelayError::HistoryBootstrap);}
             let e=wire.event;
             let loan=LoanEvent{id:&e.id,device:&e.device,revision:e.revision,session:&e.session,employee:&e.employee,name:&e.name,contractor:&e.contractor,at:e.at,returned:e.returned};
             match store.apply_loan(&loan).map_err(|_|RelayError::LocalStorage)?{
-                Apply::Applied|Apply::Duplicate=>{},
+                Apply::Applied if wire.seq>history=>{},
+                Apply::Duplicate=>{},
+                Apply::Applied=>return Err(RelayError::HistoryBootstrap),
                 Apply::Gap|Apply::Conflict=>return Err(RelayError::HistoryBootstrap),
             }
             last=wire.seq;
         }
         store.save_device_page(cursor,page.state_cursor,&page.devices).map_err(|_|RelayError::LocalStorage)?;
+        if last>history{store.advance_history_cursor(history,last).map_err(|_|RelayError::LocalStorage)?;}
         if last>0{self.call("ack",json!({"seq":last}))?;}
         Ok((page.more,page.policy_rev))
     }
