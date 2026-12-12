@@ -76,6 +76,9 @@ final class EnterprisePolicy {
     static void activateManagedProvisioned(Context c){
         if(!isOwner(c)||!isDefaultHome(c)||!OfflineSessionJournal.enrolled(c))
             throw new IllegalStateException("Managed provisioning not ready");
+        IntentFilter filter=new IntentFilter(Intent.ACTION_MAIN);filter.addCategory(Intent.CATEGORY_HOME);filter.addCategory(Intent.CATEGORY_DEFAULT);
+        dpm(c).addPersistentPreferredActivity(admin(c),filter,new ComponentName(c,MainActivity.class));
+        if(!isDefaultHome(c))throw new IllegalStateException("Persistent HOME not verified");
         if(!prefs(c).edit().putBoolean(ENABLED,true).putBoolean(ERROR,false).commit())
             throw new IllegalStateException("Provisioning policy persist failed");
         sync(c);

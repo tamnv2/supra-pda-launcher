@@ -15,8 +15,12 @@ function Write-Setup([string]$line){
     Add-Content -LiteralPath $log -Value $record -Encoding UTF8
 }
 function Invoke-Adb([string[]]$Arguments,[string]$Label,[switch]$Quiet){
-    $out=@(& $script:adb @Arguments 2>&1 | ForEach-Object { "$_" })
-    $rc=$LASTEXITCODE
+    $prior=$ErrorActionPreference
+    try {
+        $ErrorActionPreference='Continue'
+        $out=@(& $script:adb @Arguments 2>&1 | ForEach-Object { "$_" })
+        $rc=$LASTEXITCODE
+    }finally{$ErrorActionPreference=$prior}
     Write-Setup "$Label exit=$rc"
     if(!$Quiet){foreach($line in $out){Write-Setup $line}}
     [pscustomobject]@{Code=$rc;Text=($out -join "`n")}

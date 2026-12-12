@@ -1,8 +1,7 @@
 use native_windows_gui as nwg;
 use supra_pda_manager_core::{fleet_totp,admin_recovery,relay::{RelayClient,RelayError},store::Store};
-use crate::vault::{Vault,random32,hex,unhex32};
+use crate::vault::{Vault,unhex32};
 use serde_json::Value;
-use sha2::{Digest,Sha256};
 use std::{cell::{Cell,RefCell},path::PathBuf,rc::Rc,sync::mpsc,time::{Duration,SystemTime,UNIX_EPOCH},thread};
 use zeroize::Zeroizing;
 
@@ -25,16 +24,15 @@ fn string<'a>(v:&'a Value,key:&str)->&'a str{v.get(key).and_then(Value::as_str).
 fn number(v:&Value,key:&str)->i64{v.get(key).and_then(Value::as_i64).unwrap_or(0)}
 enum Cmd{
     Login(String,Zeroizing<String>),RequestCode(String),Logout,Sync,
-    Vault(Zeroizing<String>),Lock,
-    Employee(String),Enroll(String),Pairing(String),Import(String,Zeroizing<String>),
+    Employee(String),
     Otp(String,String,String),Limit(String,u32),Policy(String,String,String,bool,i64),
     Return(String,String,i64),ResolveConflict(String,String,i64),History(u32),Backup(PathBuf,Zeroizing<String>),Restore(PathBuf,Zeroizing<String>),Exit,
 }
 struct Update{
     status:String, rows:Option<Vec<Value>>, history:Option<Vec<Value>>,
-    output:Option<String>,online:bool,unlocked:bool,policy_rev:i64,otp_display:Option<String>,tick_only:bool,
+    output:Option<String>,online:bool,policy_rev:i64,otp_display:Option<String>,tick_only:bool,
 }
-struct Worker{store:Store,client_id:String,relay:Option<RelayClient>,vault:Option<Vault>,policy_rev:i64,fleet:Option<Zeroizing<[u8;32]>>}
+struct Worker{store:Store,client_id:String,relay:Option<RelayClient>,policy_rev:i64,fleet:Option<Zeroizing<[u8;32]>>}
 impl Worker{
     fn open(path:PathBuf)->Result<Self,String>{
         let store=Store::open(path).map_err(|_|"Không mở được dữ liệu local")?;
@@ -42,10 +40,9 @@ impl Worker{
             Some(x)=>String::from_utf8(x).map_err(|_|"Manager ID lỗi")?,
             None=>{let id=uuid::Uuid::new_v4().to_string();store.save_setting("manager_id",id.as_bytes()).map_err(|_|"Lỗi SQLite")?;id}
         };
-        Ok(Self{store,client_id:id,relay:None,vault:None,policy_rev:0,fleet:None})
+        Ok(Self{store,client_id:id,relay:None,policy_rev:0,fleet:None})
     }
     fn relay(&self)->Result<&RelayClient,String>{self.relay.as_ref().ok_or("Cần đăng nhập quản trị online".into())}
-    fn vault(&self)->Result<&Vault,String>{self.vault.as_ref().ok_or("Cần mở khóa vault".into())}
     fn devices(&self)->Result<Vec<Value>,String>{
         let mut all=Vec::new();let mut offset=0;
         loop{
@@ -75,7 +72,7 @@ impl Worker{
     fn action(&mut self,cmd:Cmd,out:&mut Update)->Result<String,String>{
         match cmd{
             Cmd::Login(name,proof)=>{
-                self.vault=None;self.relay=None;self.fleet=None;
+                self.relay=None;self.fleet=None;
                 let client=RelayClient::login_privileged(&name,&proof,self.client_id.clone()).map_err(err)?;
                 client.register(&self.store).map_err(err)?;
                 let fleet=client.fleet_key().map_err(err)?;
@@ -86,50 +83,9 @@ impl Worker{
                 Ok("Đã đăng nhập và đồng bộ".into())
             }
             Cmd::RequestCode(name)=>{RelayClient::request_code(&name).map_err(err)?;Ok("Đã yêu cầu gửi OTP Email".into())}
-            Cmd::Logout=>{if let Some(relay)=self.relay.take(){relay.logout();}self.vault=None;self.fleet=None;Ok("Đã khóa quản trị và vault".into())}
+            Cmd::Logout=>{if let Some(relay)=self.relay.take(){relay.logout();}self.fleet=None;Ok("Đã đăng xuất".into())}
             Cmd::Sync=>{self.sync()?;out.rows=Some(self.devices()?);let fleet=self.relay()?.fleet_key().map_err(err)?;self.fleet=Some(Zeroizing::new(unhex32(string(&fleet,"secret"))?));Ok("Đã đồng bộ".into())}
-            Cmd::Vault(pass)=>{
-                self.vault=None;
-                let exists=self.store.setting("vault_check").map_err(|_|"Lỗi SQLite")?.is_some();
-                self.vault=Some(if exists{Vault::unlock(&self.store,&pass)?}else{self.relay()?;Vault::create(&self.store,&pass)?});
-                Ok("Đã mở vault".into())
-            }
-            Cmd::Lock=>{self.vault=None;Ok("Đã khóa vault".into())}
             Cmd::Employee(code)=>self.check_employee(&code),
-            Cmd::Enroll(device)=>{
-                unhex32(&device)?;let vault=self.vault()?;let relay=self.relay()?;
-                let keys=match vault.device(&self.store,&device){
-                    Ok(keys)=>keys,
-                    Err(_)=>{
-                        let mut keys=Zeroizing::new([0u8;64]);
-                        keys[..32].copy_from_slice(&random32());keys[32..].copy_from_slice(&random32());
-                        vault.save_device(&self.store,&device,&keys)?;
-                        keys
-                    }
-                };
-                let token=Zeroizing::new(hex(&keys[..32]));
-                let digest=hex(&Sha256::digest(token.as_bytes()));
-                relay.enroll(&device,&digest).map_err(err)?;
-                out.output=Some(format!("{}:{}",token.as_str(),hex(&keys[32..])));
-                Ok("Đã đăng ký. Nhập mã ghép nối trực tiếp trên đúng PDA.".into())
-            }
-            Cmd::Pairing(device)=>{
-                self.relay()?;
-                let keys=self.vault()?.device(&self.store,&device)?;
-                out.output=Some(format!("{}:{}",hex(&keys[..32]),hex(&keys[32..])));
-                Ok("Mã ghép nối riêng. Không gửi qua kênh công khai.".into())
-            }
-            Cmd::Import(device,raw)=>{
-                // Transfer only to another already authenticated manager on
-                // a trusted local channel; no credential is sent to service.
-                self.relay()?;
-                let (token,otp)=raw.split_once(':').ok_or("Mã ghép nối không hợp lệ")?;
-                let mut keys=Zeroizing::new([0u8;64]);
-                keys[..32].copy_from_slice(&unhex32(token)?);
-                keys[32..].copy_from_slice(&unhex32(otp)?);
-                self.vault()?.save_device(&self.store,&device,&keys)?;
-                Ok("Đã nhập khóa PDA vào vault của EXE này".into())
-            }
             Cmd::Otp(device,_employee,challenge)=>{
                 if !self.relay.as_ref().is_some_and(|r|r.session_valid()){return Err("Cần đăng nhập quản trị".into());}
                 let key=self.fleet.as_ref().ok_or("Chưa đồng bộ khóa OTP")?;
@@ -148,7 +104,7 @@ impl Worker{
             }
             Cmd::ResolveConflict(device,session,rev)=>{self.relay()?.resolve_conflict(&device,&session,rev).map_err(err)?;self.sync()?;out.rows=Some(self.devices()?);Ok("Đã yêu cầu hủy phiên xung đột; chờ PDA xác nhận".into())}
             Cmd::History(offset)=>{out.history=Some(self.store.history_page(200,offset).map_err(|_|"Lỗi lịch sử")?);Ok("Lịch sử local".into())}
-            Cmd::Backup(path,pass)=>{self.vault()?;crate::vault::export_history(&self.store,&path,&pass)?;Ok("Đã sao lưu lịch sử có mã hóa".into())}
+            Cmd::Backup(path,pass)=>{if !self.relay.as_ref().is_some_and(|r|r.session_valid()){return Err("Cần đăng nhập quản trị".into());}crate::vault::export_history(&self.store,&path,&pass)?;Ok("Đã sao lưu lịch sử có mã hóa".into())}
             Cmd::Restore(path,pass)=>{if self.relay.is_some(){return Err("Cần EXE mới chưa đăng nhập".into());}crate::vault::import_history(&mut self.store,&path,&pass)?;Ok("Đã phục hồi. Đăng nhập để đồng bộ tiếp.".into())}
             Cmd::Exit=>Ok(String::new()),
         }
@@ -156,9 +112,9 @@ impl Worker{
 }
 fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,notice:nwg::NoticeSender){
     let mut worker=match Worker::open(path){
-        Ok(w)=>w,Err(e)=>{let _=tx.send(Update{status:e,rows:None,history:None,output:None,online:false,unlocked:false,policy_rev:0,otp_display:None,tick_only:false});notice.notice();return;}
+        Ok(w)=>w,Err(e)=>{let _=tx.send(Update{status:e,rows:None,history:None,output:None,online:false,policy_rev:0,otp_display:None,tick_only:false});notice.notice();return;}
     };
-    let _=tx.send(Update{status:"Chưa đăng nhập".into(),rows:worker.devices().ok(),history:None,output:None,online:false,unlocked:false,policy_rev:0,otp_display:None,tick_only:false});notice.notice();
+    let _=tx.send(Update{status:"Chưa đăng nhập".into(),rows:worker.devices().ok(),history:None,output:None,online:false,policy_rev:0,otp_display:None,tick_only:false});notice.notice();
     let mut last_sync=std::time::Instant::now();
     loop{
         let cmd=match rx.recv_timeout(Duration::from_secs(1)){
@@ -169,28 +125,28 @@ fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,notice:nwg
                     worker.fleet.as_ref().map(|k|{let t=now().max(0) as u64/1000;
                         format!("OTP {}  |  {}s",fleet_totp(k,t/30),30-t%30)})
                 }else{worker.fleet=None;None};
-                if tx.send(Update{status:String::new(),rows:None,history:None,output:None,online:false,unlocked:false,policy_rev:0,otp_display:display,tick_only:true}).is_err(){break;}
+                if tx.send(Update{status:String::new(),rows:None,history:None,output:None,online:false,policy_rev:0,otp_display:display,tick_only:true}).is_err(){break;}
                 notice.notice();
                 if worker.relay.is_none()||last_sync.elapsed()<Duration::from_secs(120){continue;}
                 last_sync=std::time::Instant::now();Cmd::Sync
             }
         };
-        let mut u=Update{status:String::new(),rows:None,history:None,output:None,online:false,unlocked:false,policy_rev:0,otp_display:None,tick_only:false};
+        let mut u=Update{status:String::new(),rows:None,history:None,output:None,online:false,policy_rev:0,otp_display:None,tick_only:false};
         u.status=match worker.action(cmd,&mut u){Ok(s)=>s,Err(e)=>e};
-        u.online=worker.relay.is_some();u.unlocked=worker.vault.is_some();u.policy_rev=worker.policy_rev;
+        u.online=worker.relay.is_some();u.policy_rev=worker.policy_rev;
         if tx.send(u).is_err(){break;}notice.notice();
     }
 }
 
 #[derive(Default)]
 struct Ui{
-    window:nwg::Window,notice:nwg::Notice,status:nwg::Label,header:nwg::Label,fleet_label:nwg::Label,
-    username:nwg::TextInput,proof:nwg::TextInput,pass:nwg::TextInput,
-    device:nwg::TextInput,employee:nwg::TextInput,challenge:nwg::TextInput,limit:nwg::TextInput,
-    pairing_import:nwg::TextInput,output:nwg::TextInput,backup_path:nwg::TextInput,backup_pass:nwg::TextInput,
+    window:nwg::Window,notice:nwg::Notice,status:nwg::Label,header:nwg::Label,fleet_label:nwg::Label,device_header:nwg::Label,app_header:nwg::Label,
+    username:nwg::TextInput,proof:nwg::TextInput,
+    employee:nwg::TextInput,challenge:nwg::TextInput,limit:nwg::TextInput,
+    output:nwg::TextInput,backup_path:nwg::TextInput,backup_pass:nwg::TextInput,
     devices:nwg::ListBox<String>,apps:nwg::ListBox<String>,history:nwg::ListBox<String>,
-    login:nwg::Button,logout:nwg::Button,sync:nwg::Button,unlock:nwg::Button,lock:nwg::Button,request_code:nwg::Button,
-    lookup:nwg::Button,enroll:nwg::Button,pair:nwg::Button,import:nwg::Button,otp:nwg::Button,
+    login:nwg::Button,logout:nwg::Button,sync:nwg::Button,request_code:nwg::Button,
+    lookup:nwg::Button,otp:nwg::Button,
     limit_btn:nwg::Button,allow:nwg::Button,deny:nwg::Button,global_allow:nwg::Button,global_deny:nwg::Button,
     returned:nwg::Button,resolve:nwg::Button,history_btn:nwg::Button,older:nwg::Button,backup:nwg::Button,restore:nwg::Button,
     rows:RefCell<Vec<Value>>,app_rows:RefCell<Vec<Value>>,history_offset:Cell<u32>,
@@ -199,7 +155,7 @@ struct Ui{
 impl Ui{
     fn build()->Result<Rc<Self>,nwg::NwgError>{
         let mut u=Self::default();
-        nwg::Window::builder().size((1010,760)).position((80,50)).title("SUPRA PDA Manager — 1.0.0 Candidate").build(&mut u.window)?;
+        nwg::Window::builder().size((1010,696)).position((80,50)).title("SUPRA PDA Manager — 1.0.0 Candidate").build(&mut u.window)?;
         macro_rules! field{($id:ident,$hint:expr,$x:expr,$y:expr,$w:expr,$password:expr)=>{
             nwg::TextInput::builder().position(($x,$y)).size(($w,28)).placeholder_text(Some($hint)).password($password).parent(&u.window).build(&mut u.$id)?;
         }}
@@ -209,23 +165,22 @@ impl Ui{
         nwg::Label::builder().position((12,8)).size((980,24)).text("SUPRA PDA MANAGER  |  Pick Pack 1291").parent(&u.window).build(&mut u.header)?;
         field!(username,"Tài khoản Inventory",12,40,150,None);field!(proof,"Mã xác thực / mật khẩu",170,40,190,Some('●'));
         button!(login,"Đăng nhập",368,40,108);button!(logout,"Đăng xuất",484,40,110);button!(sync,"Đồng bộ",602,40,100);button!(request_code,"OTP Email",710,40,108);
-        nwg::Label::builder().position((710,78)).size((268,28)).text("OTP • Chưa đăng nhập").parent(&u.window).build(&mut u.fleet_label)?;
-        field!(pass,"Mật khẩu vault (≥12 ký tự)",12,76,348,Some('●'));button!(unlock,"Mở / tạo vault",368,76,108);button!(lock,"Khóa vault",484,76,110);
-        field!(device,"DeviceKey (64 ký tự)",12,112,510,None);button!(enroll,"Đăng ký PDA",530,112,116);button!(pair,"Mã ghép nối",654,112,116);
-        field!(pairing_import,"Mã ghép nối từ EXE được cấp quyền",12,148,510,Some('●'));button!(import,"Nhập khóa PDA",530,148,116);
-        field!(employee,"Mã nhân viên",12,184,150,None);button!(lookup,"Xác minh",170,184,98);
-        field!(challenge,"Mã yêu cầu OTP 16 số",276,184,240,None);button!(otp,"Khôi phục",524,184,100);
-        field!(limit,"Giới hạn số PDA",632,184,130,None);button!(limit_btn,"Lưu giới hạn",770,184,110);
-        nwg::TextInput::builder().position((12,220)).size((966,28)).readonly(true).parent(&u.window).build(&mut u.output)?;
-        nwg::ListBox::builder().position((12,258)).size((478,220)).collection(Vec::<String>::new()).parent(&u.window).build(&mut u.devices)?;
-        nwg::ListBox::builder().position((500,258)).size((478,220)).collection(Vec::<String>::new()).parent(&u.window).build(&mut u.apps)?;
-        button!(returned,"Trả PDA",12,486,110);button!(resolve,"Hủy phiên xung đột",130,486,170);button!(allow,"Duyệt riêng",500,486,110);button!(deny,"Khóa riêng",618,486,110);
-        button!(global_allow,"Duyệt chung",736,486,110);button!(global_deny,"Khóa chung",854,486,124);
-        button!(history_btn,"Lịch sử mới nhất",12,522,130);button!(older,"Trang cũ hơn",150,522,110);
-        nwg::ListBox::builder().position((12,558)).size((966,108)).collection(Vec::<String>::new()).parent(&u.window).build(&mut u.history)?;
-        field!(backup_path,"Đường dẫn file sao lưu .backup",12,674,426,None);field!(backup_pass,"Mật khẩu sao lưu ≥12 ký tự",446,674,250,Some('●'));
-        button!(backup,"Sao lưu",704,674,126);button!(restore,"Phục hồi",838,674,140);
-        nwg::Label::builder().position((12,714)).size((966,26)).text("Đang mở dữ liệu local").parent(&u.window).build(&mut u.status)?;
+        nwg::Label::builder().position((710,76)).size((268,28)).text("OTP • Chưa đăng nhập").parent(&u.window).build(&mut u.fleet_label)?;
+        field!(employee,"Mã nhân viên",12,76,150,None);button!(lookup,"Xác minh",170,76,98);
+        field!(limit,"Giới hạn số PDA",276,76,130,None);button!(limit_btn,"Lưu giới hạn",414,76,110);
+        field!(challenge,"Mã yêu cầu 16 số (chọn PDA)",12,112,306,None);button!(otp,"Khôi phục",326,112,108);
+        nwg::TextInput::builder().position((442,112)).size((536,28)).readonly(true).parent(&u.window).build(&mut u.output)?;
+        nwg::Label::builder().position((12,151)).size((478,22)).text("THIẾT BỊ PDA  |  SERIAL · NHÂN VIÊN").parent(&u.window).build(&mut u.device_header)?;
+        nwg::Label::builder().position((500,151)).size((478,22)).text("ỨNG DỤNG  |  CHỌN ĐỂ PHÊ DUYỆT").parent(&u.window).build(&mut u.app_header)?;
+        nwg::ListBox::builder().position((12,178)).size((478,238)).collection(Vec::<String>::new()).parent(&u.window).build(&mut u.devices)?;
+        nwg::ListBox::builder().position((500,178)).size((478,238)).collection(Vec::<String>::new()).parent(&u.window).build(&mut u.apps)?;
+        button!(returned,"Trả PDA",12,424,110);button!(resolve,"Hủy phiên xung đột",130,424,170);button!(allow,"Duyệt riêng",500,424,110);button!(deny,"Khóa riêng",618,424,110);
+        button!(global_allow,"Duyệt chung",736,424,110);button!(global_deny,"Khóa chung",854,424,124);
+        button!(history_btn,"Lịch sử mới nhất",12,460,130);button!(older,"Trang cũ hơn",150,460,110);
+        nwg::ListBox::builder().position((12,496)).size((966,110)).collection(Vec::<String>::new()).parent(&u.window).build(&mut u.history)?;
+        field!(backup_path,"File sao lưu .backup (tùy chọn)",12,614,426,None);field!(backup_pass,"Mật khẩu sao lưu ≥12 ký tự",446,614,250,Some('●'));
+        button!(backup,"Sao lưu",704,614,126);button!(restore,"Phục hồi",838,614,140);
+        nwg::Label::builder().position((12,654)).size((966,26)).text("Đang mở dữ liệu local").parent(&u.window).build(&mut u.status)?;
         nwg::Notice::builder().parent(&u.window).build(&mut u.notice)?;
         Ok(Rc::new(u))
     }
@@ -233,7 +188,6 @@ impl Ui{
     fn selected_app(&self)->Option<Value>{self.apps.selection().and_then(|i|self.app_rows.borrow().get(i).cloned())}
     fn selection_changed(&self){
         if let Some(row)=self.selected(){
-            self.device.set_text(string(&row,"device_key"));
             let apps=row.get("apps").and_then(Value::as_array).cloned().unwrap_or_default();
             let labels=apps.iter().map(|a|format!("{} | {}",string(a,"label"),string(a,"package_name"))).collect();
             *self.app_rows.borrow_mut()=apps;self.apps.set_collection(labels);
@@ -241,11 +195,11 @@ impl Ui{
     }
     fn update(&self,u:Update){
         if u.tick_only{self.fleet_label.set_text(u.otp_display.as_deref().unwrap_or("OTP • Chưa đăng nhập"));return;}
-        self.busy.set(false);self.status.set_text(&format!("{}  |  {}  |  Vault {}",u.status,if u.online{"Đã đăng nhập"}else{"Offline / chưa đăng nhập"},if u.unlocked{"mở"}else{"khóa"}));
+        self.busy.set(false);self.status.set_text(&format!("{}  |  {}",u.status,if u.online{"Đã đăng nhập"}else{"Offline / chưa đăng nhập"}));
         self.policy_rev.set(u.policy_rev);
         if let Some(out)=u.output{self.output.set_text(&out);}
         if let Some(rows)=u.rows{
-            let key=self.device.text();
+            let key=self.selected().map(|v|string(&v,"device_key").to_owned()).unwrap_or_default();
             let labels=rows.iter().map(|r|format!("{} | {} | {} | {}{}",string(r,"serial"),string(r,"employee"),string(r,"full_name"),string(r,"contractor"),if !string(r,"conflict_session").is_empty(){" | XUNG ĐỘT"}else{""})).collect();
             let index=rows.iter().position(|r|string(r,"device_key")==key);
             *self.rows.borrow_mut()=rows;self.devices.set_collection(labels);self.devices.set_selection(index);self.selection_changed();
@@ -270,17 +224,12 @@ pub fn run()->Result<(),String>{
         if event==E::OnNotice&&handle==eui.notice.handle{while let Ok(u)=out_rx.try_recv(){eui.update(u);}return;}
         if event==E::OnListBoxSelect&&handle==eui.devices.handle{eui.selection_changed();return;}
         if event!=E::OnButtonClick||eui.busy.get(){return;}
-        let device=eui.device.text().trim().to_string();let employee=eui.employee.text().trim().to_string();
+        let device=eui.selected().map(|v|string(&v,"device_key").to_owned()).unwrap_or_default();let employee=eui.employee.text().trim().to_string();
         let command=if handle==eui.login.handle{let p=Zeroizing::new(eui.proof.text());eui.proof.set_text("");Some(Cmd::Login(eui.username.text(),p))}
         else if handle==eui.request_code.handle{Some(Cmd::RequestCode(eui.username.text()))}
         else if handle==eui.logout.handle{Some(Cmd::Logout)}
         else if handle==eui.sync.handle{Some(Cmd::Sync)}
-        else if handle==eui.unlock.handle{let p=Zeroizing::new(eui.pass.text());eui.pass.set_text("");Some(Cmd::Vault(p))}
-        else if handle==eui.lock.handle{Some(Cmd::Lock)}
         else if handle==eui.lookup.handle{Some(Cmd::Employee(employee))}
-        else if handle==eui.enroll.handle{Some(Cmd::Enroll(device))}
-        else if handle==eui.pair.handle{Some(Cmd::Pairing(device))}
-        else if handle==eui.import.handle{let raw=Zeroizing::new(eui.pairing_import.text());eui.pairing_import.set_text("");Some(Cmd::Import(device,raw))}
         else if handle==eui.otp.handle{Some(Cmd::Otp(device,employee,eui.challenge.text().trim().to_string()))}
         else if handle==eui.limit_btn.handle{eui.limit.text().trim().parse::<u32>().ok().map(|n|Cmd::Limit(employee,n))}
         else if handle==eui.returned.handle{eui.selected().filter(|r|!string(r,"session").is_empty()).map(|r|Cmd::Return(string(&r,"device_key").into(),string(&r,"session").into(),number(&r,"loan_rev")))}

@@ -89,12 +89,13 @@ final class ManagedRelay {
         if(!device.equals(result.getString("device_key"))||!result.getString("session").isEmpty()
             ||result.getLong("loan_rev")!=0||result.optJSONArray("policy")==null)
             throw new IllegalStateException("Enrollment state mismatch");
+        if(result.optLong("fleet_version",0)<=0||result.optJSONArray("employee_codes")==null)
+            throw new IllegalStateException("Managed directory or OTP key unavailable");
+        AdminOtp.observe(c,result);
+        ManagedCredential.storeDirectory(c,device,result.getJSONArray("employee_codes"));
+        directoryUpdated=SystemClock.elapsedRealtime();
         byte[] localKey=new byte[32];new java.security.SecureRandom().nextBytes(localKey);
         OfflineSessionJournal.provisionVerified(c,device,localKey,result,ManagedApps.snapshot(c));
-        AdminOtp.observe(c,result);
-        if(result.optJSONArray("employee_codes")!=null){
-            ManagedCredential.storeDirectory(c,device,result.getJSONArray("employee_codes"));directoryUpdated=SystemClock.elapsedRealtime();
-        }
         if(EnterprisePolicy.isOwner(c))EnterprisePolicy.activateManagedProvisioned(c);
         sync(c);
     }
