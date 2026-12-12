@@ -75,6 +75,7 @@ public class MainActivity extends Activity {
             updateClock();
             updateGuardPauseUi();
             syncEnterprisePolicy();
+            ManagedNetworkPolicy.maintain(MainActivity.this,false);
             LauncherDiagnostics.tick(MainActivity.this);
             // Reuse the visible clock tick, but the existing 60-minute cache
             // prevents any extra network polling or background wakeups.
