@@ -172,49 +172,91 @@ struct Ui{
     lookup:nwg::Button,otp:nwg::Button,
     limit_btn:nwg::Button,allow:nwg::Button,deny:nwg::Button,global_allow:nwg::Button,global_deny:nwg::Button,
     returned:nwg::Button,resolve:nwg::Button,history_btn:nwg::Button,older:nwg::Button,backup:nwg::Button,restore:nwg::Button,
-    rows:RefCell<Vec<Value>>,app_rows:RefCell<Vec<Value>>,history_offset:Cell<u32>,
+    rows:RefCell<Vec<Value>>,visible_rows:RefCell<Vec<Value>>,app_rows:RefCell<Vec<Value>>,history_offset:Cell<u32>,
+    search:nwg::TextInput,all_devices:nwg::Button,active_devices:nwg::Button,device_detail:nwg::Label,summary:nwg::Label,
+    active_only:Cell<bool>,advanced:nwg::Button,advanced_open:Cell<bool>,otp_font:nwg::Font,header_font:nwg::Font,
     policy_rev:Cell<i64>,busy:Cell<bool>,
 }
 impl Ui{
     fn build()->Result<Rc<Self>,nwg::NwgError>{
         let mut u=Self::default();
-        nwg::Window::builder().size((1010,696)).position((80,50)).title("SUPRA PDA Manager — 1.0.0 Candidate").build(&mut u.window)?;
+        nwg::Window::builder().size((1140,710)).position((60,40)).title("SUPRA PDA Manager | Pick Pack 1291").build(&mut u.window)?;
+        nwg::Font::builder().family("Segoe UI").size(22).weight(700).build(&mut u.otp_font)?;
+        nwg::Font::builder().family("Segoe UI").size(17).weight(600).build(&mut u.header_font)?;
         macro_rules! field{($id:ident,$hint:expr,$x:expr,$y:expr,$w:expr,$password:expr)=>{
             nwg::TextInput::builder().position(($x,$y)).size(($w,28)).placeholder_text(Some($hint)).password($password).parent(&u.window).build(&mut u.$id)?;
         }}
         macro_rules! button{($id:ident,$label:expr,$x:expr,$y:expr,$w:expr)=>{
-            nwg::Button::builder().position(($x,$y)).size(($w,28)).text($label).parent(&u.window).build(&mut u.$id)?;
+            nwg::Button::builder().position(($x,$y)).size(($w,30)).text($label).parent(&u.window).build(&mut u.$id)?;
         }}
-        nwg::Label::builder().position((12,8)).size((980,24)).text("SUPRA PDA MANAGER  |  Pick Pack 1291").parent(&u.window).build(&mut u.header)?;
-        field!(username,"Tài khoản Inventory",12,40,150,None);field!(proof,"Mã xác thực / mật khẩu",170,40,190,Some('●'));
-        button!(login,"Đăng nhập",368,40,108);button!(logout,"Đăng xuất",484,40,110);button!(sync,"Đồng bộ",602,40,100);button!(request_code,"OTP Email",710,40,108);
-        nwg::Label::builder().position((710,76)).size((268,28)).text("OTP • Chưa đăng nhập").parent(&u.window).build(&mut u.fleet_label)?;
-        field!(employee,"Mã nhân viên",12,76,150,None);button!(lookup,"Xác minh",170,76,98);
-        field!(limit,"Giới hạn số PDA",276,76,130,None);button!(limit_btn,"Lưu giới hạn",414,76,110);
-        field!(challenge,"Mã yêu cầu 16 số (chọn PDA)",12,112,306,None);button!(otp,"Khôi phục",326,112,108);
-        nwg::TextInput::builder().position((442,112)).size((536,28)).readonly(true).parent(&u.window).build(&mut u.output)?;
-        nwg::Label::builder().position((12,151)).size((478,22)).text("THIẾT BỊ PDA  |  SERIAL · NHÂN VIÊN").parent(&u.window).build(&mut u.device_header)?;
-        nwg::Label::builder().position((500,151)).size((478,22)).text("ỨNG DỤNG  |  CHỌN ĐỂ PHÊ DUYỆT").parent(&u.window).build(&mut u.app_header)?;
-        nwg::ListBox::builder().position((12,178)).size((478,238)).collection(Vec::<String>::new()).parent(&u.window).build(&mut u.devices)?;
-        nwg::ListBox::builder().position((500,178)).size((478,238)).collection(Vec::<String>::new()).parent(&u.window).build(&mut u.apps)?;
-        button!(returned,"Trả PDA",12,424,110);button!(resolve,"Hủy phiên xung đột",130,424,170);button!(allow,"Duyệt riêng",500,424,110);button!(deny,"Khóa riêng",618,424,110);
-        button!(global_allow,"Duyệt chung",736,424,110);button!(global_deny,"Khóa chung",854,424,124);
-        button!(history_btn,"Lịch sử mới nhất",12,460,130);button!(older,"Trang cũ hơn",150,460,110);
-        nwg::ListBox::builder().position((12,496)).size((966,110)).collection(Vec::<String>::new()).parent(&u.window).build(&mut u.history)?;
-        field!(backup_path,"File sao lưu .backup (tùy chọn)",12,614,426,None);field!(backup_pass,"Mật khẩu sao lưu ≥12 ký tự",446,614,250,Some('●'));
-        button!(backup,"Sao lưu",704,614,126);button!(restore,"Phục hồi",838,614,140);
-        nwg::Label::builder().position((12,654)).size((966,26)).text("Đang mở dữ liệu local").parent(&u.window).build(&mut u.status)?;
+        nwg::Label::builder().position((20,12)).size((740,34)).text("SUPRA PDA Manager").font(Some(&u.header_font)).parent(&u.window).build(&mut u.header)?;
+        nwg::Label::builder().position((20,48)).size((740,24)).text("QUẢN LÝ THIẾT BỊ  /  PICK PACK 1291").parent(&u.window).build(&mut u.summary)?;
+        nwg::Label::builder().position((850,12)).size((260,40)).text("OTP • ------").font(Some(&u.otp_font)).parent(&u.window).build(&mut u.fleet_label)?;
+        field!(username,"Tài khoản Inventory",20,82,175,None);field!(proof,"Mã xác thực quản trị",203,82,205,Some('●'));
+        button!(login,"Đăng nhập",416,82,104);button!(logout,"Đăng xuất",528,82,104);
+        button!(request_code,"OTP Email (login)",640,82,140);button!(sync,"Làm mới",982,82,128);
+        field!(search,"Tìm theo Serial, MNV, tên nhân viên",20,134,345,None);
+        button!(active_devices,"Đang mượn",373,134,106);button!(all_devices,"Tất cả PDA",487,134,106);
+        nwg::Label::builder().position((20,176)).size((573,24)).text("PDA  •  SERIAL / MNV / NHÂN VIÊN").font(Some(&u.header_font)).parent(&u.window).build(&mut u.device_header)?;
+        nwg::Label::builder().position((610,176)).size((500,24)).text("ỨNG DỤNG TRÊN PDA").font(Some(&u.header_font)).parent(&u.window).build(&mut u.app_header)?;
+        nwg::ListBox::builder().position((20,210)).size((573,272)).collection(Vec::<String>::new()).parent(&u.window).build(&mut u.devices)?;
+        nwg::ListBox::builder().position((610,210)).size((500,272)).collection(Vec::<String>::new()).parent(&u.window).build(&mut u.apps)?;
+        nwg::Label::builder().position((20,490)).size((573,40)).text("Chọn một PDA để xem thông tin").parent(&u.window).build(&mut u.device_detail)?;
+        button!(returned,"Trả PDA",20,538,120);button!(resolve,"Xử lý xung đột",148,538,156);
+        button!(allow,"Bật APP",610,490,118);button!(deny,"Tắt APP",736,490,118);
+        button!(global_allow,"Duyệt chung",862,490,120);button!(global_deny,"Khóa chung",990,490,120);
+        button!(advanced,"Nghiệp vụ bổ sung",20,582,180);
+        button!(history_btn,"Lịch sử",208,582,96);button!(older,"Trang cũ hơn",312,582,114);
+        field!(employee,"Mã nhân viên",20,620,145,None);field!(limit,"Giới hạn",173,620,83,None);
+        button!(lookup,"Xác minh",264,620,90);button!(limit_btn,"Lưu giới hạn",362,620,116);
+        field!(challenge,"Mã yêu cầu OTP 16 số",610,538,216,None);button!(otp,"Khôi phục OTP",834,538,138);
+        nwg::TextInput::builder().position((980,538)).size((130,28)).readonly(true).parent(&u.window).build(&mut u.output)?;
+        field!(backup_path,"File sao lưu",610,582,212,None);field!(backup_pass,"Mật khẩu ≥12 ký tự",830,582,150,Some('●'));
+        button!(backup,"Sao lưu",988,582,122);button!(restore,"Phục hồi",988,620,122);
+        nwg::ListBox::builder().position((20,210)).size((1090,272)).collection(Vec::<String>::new()).parent(&u.window).build(&mut u.history)?;
+        nwg::Label::builder().position((20,668)).size((1090,26)).text("Đang mở dữ liệu local").parent(&u.window).build(&mut u.status)?;
         nwg::Notice::builder().parent(&u.window).build(&mut u.notice)?;
+        u.history.set_visible(false);u.active_only.set(true);
+        u.set_advanced(false);
         Ok(Rc::new(u))
     }
-    fn selected(&self)->Option<Value>{self.devices.selection().and_then(|i|self.rows.borrow().get(i).cloned())}
+    fn set_advanced(&self,show:bool){
+        self.advanced_open.set(show);
+        self.advanced.set_text(if show{"Thu gọn nghiệp vụ"}else{"Nghiệp vụ bổ sung"});
+        self.employee.set_visible(show);self.limit.set_visible(show);self.lookup.set_visible(show);self.limit_btn.set_visible(show);
+        self.challenge.set_visible(show);self.otp.set_visible(show);self.output.set_visible(show);
+        self.backup_path.set_visible(show);self.backup_pass.set_visible(show);self.backup.set_visible(show);self.restore.set_visible(show);
+        self.global_allow.set_visible(show);self.global_deny.set_visible(show);
+    }
+    fn show_history(&self,show:bool){
+        self.history.set_visible(show);self.devices.set_visible(!show);self.apps.set_visible(!show);
+        self.history_btn.set_text(if show{"Thiết bị"}else{"Lịch sử"});
+    }
+    fn selected(&self)->Option<Value>{self.devices.selection().and_then(|i|self.visible_rows.borrow().get(i).cloned())}
+    fn filter_rows(&self){
+        let key=self.selected().map(|v|string(&v,"device_key").to_owned()).unwrap_or_default();
+        let query=self.search.text().trim().to_lowercase();
+        let rows=self.rows.borrow();
+        let active=rows.iter().filter(|r|!string(r,"session").is_empty()).count();
+        self.summary.set_text(&format!("PICK PACK 1291  |  {} PDA đã kết nối  |  {} đang mượn",rows.len(),active));
+        let visible:Vec<Value>=rows.iter().filter(|r|{
+            (!self.active_only.get()||!string(r,"session").is_empty())&&
+            (query.is_empty()||["serial","employee","full_name","model"].iter().any(|k|string(r,k).to_lowercase().contains(&query)))
+        }).cloned().collect();
+        let labels=visible.iter().map(|r|format!("{}  |  {}  |  {}{}",string(r,"serial"),
+            if string(r,"employee").is_empty(){"Chưa mượn"}else{string(r,"employee")},string(r,"full_name"),
+            if number(r,"return_pending")!=0{"  • CHỜ TRẢ"}else if !string(r,"conflict_session").is_empty(){"  • XUNG ĐỘT"}else{""})).collect();
+        let index=visible.iter().position(|r|string(r,"device_key")==key);
+        *self.visible_rows.borrow_mut()=visible;self.devices.set_collection(labels);self.devices.set_selection(index);self.selection_changed();
+    }
     fn selected_app(&self)->Option<Value>{self.apps.selection().and_then(|i|self.app_rows.borrow().get(i).cloned())}
     fn selection_changed(&self){
         if let Some(row)=self.selected(){
             let apps=row.get("apps").and_then(Value::as_array).cloned().unwrap_or_default();
-            let labels=apps.iter().map(|a|format!("{} | {}",string(a,"label"),string(a,"package_name"))).collect();
+            let labels=apps.iter().map(|a|format!("[{}]  {}  |  v{}",match a.get("effective_allowed").and_then(Value::as_bool){Some(true)=>"BẬT",Some(false)=>"TẮT",None=>"CHƯA SYNC"},string(a,"label"),number(a,"version_code"))).collect();
+            self.device_detail.set_text(&format!("Serial: {}   |   Model: {}\nMNV: {}  •  {}",string(&row,"serial"),string(&row,"model"),string(&row,"employee"),string(&row,"full_name")));
             *self.app_rows.borrow_mut()=apps;self.apps.set_collection(labels);
-        }else{self.app_rows.borrow_mut().clear();self.apps.set_collection(Vec::new());}
+        }else{self.app_rows.borrow_mut().clear();self.apps.set_collection(Vec::new());self.device_detail.set_text("Chọn một PDA để xem thông tin");}
     }
     fn update(&self,u:Update){
         if u.tick_only{self.fleet_label.set_text(u.otp_display.as_deref().unwrap_or("OTP • Chưa đăng nhập"));return;}
@@ -222,10 +264,7 @@ impl Ui{
         self.policy_rev.set(u.policy_rev);
         if let Some(out)=u.output{self.output.set_text(&out);}
         if let Some(rows)=u.rows{
-            let key=self.selected().map(|v|string(&v,"device_key").to_owned()).unwrap_or_default();
-            let labels=rows.iter().map(|r|format!("{} | {} | {} | {}{}",string(r,"serial"),string(r,"employee"),string(r,"full_name"),string(r,"contractor"),if !string(r,"conflict_session").is_empty(){" | XUNG ĐỘT"}else{""})).collect();
-            let index=rows.iter().position(|r|string(r,"device_key")==key);
-            *self.rows.borrow_mut()=rows;self.devices.set_collection(labels);self.devices.set_selection(index);self.selection_changed();
+            *self.rows.borrow_mut()=rows;self.filter_rows();
         }
         if let Some(rows)=u.history{
             let labels=rows.iter().map(|r|format!("{} | {} | {} | {} | Nhận: {} | Trả: {}",string(r,"serial"),string(r,"employee"),string(r,"name"),string(r,"contractor"),number(r,"borrowed_at"),r.get("returned_at").and_then(Value::as_i64).map(|v|v.to_string()).unwrap_or_else(||"Chưa trả".into()))).collect();
@@ -253,7 +292,11 @@ pub fn run()->Result<(),String>{
         if event==E::OnWindowClose&&handle==eui.window.handle{let _=tx.send(Cmd::Exit);nwg::stop_thread_dispatch();return;}
         if event==E::OnNotice&&handle==eui.notice.handle{while let Ok(u)=out_rx.try_recv(){eui.update(u);}return;}
         if event==E::OnListBoxSelect&&handle==eui.devices.handle{eui.selection_changed();return;}
-        if event!=E::OnButtonClick||eui.busy.get(){return;}
+        if event==E::OnTextInput&&handle==eui.search.handle{eui.filter_rows();return;}
+        if event!=E::OnButtonClick{return;}
+        if handle==eui.advanced.handle{eui.set_advanced(!eui.advanced_open.get());return;}
+        if handle==eui.active_devices.handle||handle==eui.all_devices.handle{eui.active_only.set(handle==eui.active_devices.handle);eui.show_history(false);eui.filter_rows();return;}
+        if eui.busy.get(){return;}
         let device=eui.selected().map(|v|string(&v,"device_key").to_owned()).unwrap_or_default();let employee=eui.employee.text().trim().to_string();
         let command=if handle==eui.login.handle{let p=Zeroizing::new(eui.proof.text());eui.proof.set_text("");Some(Cmd::Login(eui.username.text(),p))}
         else if handle==eui.request_code.handle{Some(Cmd::RequestCode(eui.username.text()))}
@@ -274,8 +317,10 @@ pub fn run()->Result<(),String>{
             eui.selected_app().filter(|_|!device.is_empty()).map(|a|Cmd::Policy(if handle==eui.global_allow.handle||handle==eui.global_deny.handle{String::new()}else{device},
                 string(&a,"package_name").into(),string(&a,"cert_hash").into(),handle==eui.allow.handle||handle==eui.global_allow.handle,eui.policy_rev.get()))
         }
-        else if handle==eui.history_btn.handle{eui.history_offset.set(0);Some(Cmd::History(0))}
-        else if handle==eui.older.handle{let n=eui.history_offset.get().saturating_add(200);eui.history_offset.set(n);Some(Cmd::History(n))}
+        else if handle==eui.history_btn.handle{
+            if eui.history.visible(){eui.show_history(false);None}else{eui.show_history(true);eui.history_offset.set(0);Some(Cmd::History(0))}
+        }
+        else if handle==eui.older.handle{eui.show_history(true);let n=eui.history_offset.get().saturating_add(200);eui.history_offset.set(n);Some(Cmd::History(n))}
         else if handle==eui.backup.handle||handle==eui.restore.handle{
             let path=PathBuf::from(eui.backup_path.text().trim());let pass=Zeroizing::new(eui.backup_pass.text());eui.backup_pass.set_text("");
             if path.as_os_str().is_empty(){None}else if handle==eui.backup.handle{Some(Cmd::Backup(path,pass))}else{Some(Cmd::Restore(path,pass))}
