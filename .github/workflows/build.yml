@@ -56,3 +56,11 @@ jobs:
           path: app/build/outputs/apk/release/app-release-unsigned.apk
           if-no-files-found: warn
           retention-days: 7
+
+  manager-core:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test Rust offline unlock core
+        run: cargo test --manifest-path manager/Cargo.toml
