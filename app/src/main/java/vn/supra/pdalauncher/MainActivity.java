@@ -494,6 +494,9 @@ public class MainActivity extends Activity {
     }
 
     private void requestOfflineSession(String code) {
+        if(!ManagedAccess.enforcementReady(this)){
+            Toast.makeText(this,"Cần bật Launcher mặc định và chế độ bảo vệ trước khi mở khóa.",Toast.LENGTH_LONG).show();return;
+        }
         managedSessionButton.setEnabled(false);
         MANAGED_IO.execute(() -> {
             try {
