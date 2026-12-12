@@ -23,3 +23,10 @@ Owner decisions, 2026-12-12: use Inventory as temporary employee master (code, n
 
 ## Status
 Partial source implementation. No signed APK, portable EXE, service deployment or end-to-end acceptance. Do not merge or deploy this checkpoint as a finished release.
+
+## Continuation 2026-12-12
+Owner reconfirmed completion and gated official release, ALL OPTIONAL unchanged. Source candidate now includes Android Keystore-backed persistent offline journal, session state/replay/rate-limit tests, employee/challenge UI, managed app gates, Device Owner Wi-Fi/time policy and Rust exact employee lookup, authenticated relay client and durable device snapshot cursor. Enrollment and actual Android relay transport still need integration; existing unmanaged installations are not automatically enrolled. Rust client core is not a Windows GUI or distributable EXE.
+
+Exact Launcher source 1c74e44ffd3111d51cb78dd903aec3da61f7d044: Android CI workflow 48980265969 completed success. Inventory relay draft PR1020, source dbb37248f57f2e3d9ea423f48caffd21e49819cf: scoped relay 48980167252, D172 isolation 48980167261 and authority 48980167222 PASS. Global CI not all PASS; state/journal corrected in 6e57287bf4d8c30caabaebbe97c65a45b69e458a, verification pending. Historical Web version guard mismatch is not waived. No new infrastructure or deployment.
+
+Remaining blockers: secure cross-client provisioning/revocation and key sharing; actual online lend/return, offline reconciliation and policy transport in APK; native EXE UI, Windows-protected credentials and backup/bootstrap across managers; integrated security/concurrency and real-device acceptance; exact protected signed APK/EXE publication and authenticated ROOT scope. No production release, no field/owner PASS. Do not publish partial source as final.
