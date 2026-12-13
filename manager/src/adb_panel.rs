@@ -1,0 +1,129 @@
+//! Local, explicitly selected ADB transports only. Relay/OTA is a separate capability.
+use eframe::egui;
+use supra_pda_manager_core::adb_engine::{Engine,Device,ApkInfo,InstallResult};
+use std::{collections::BTreeSet,path::PathBuf,sync::{mpsc,Arc,atomic::{AtomicBool,Ordering}},thread};
+use sha2::{Sha256,Digest};
+use std::io::Read;
+
+#[derive(Clone)]
+struct Input{adb:PathBuf,aapt:PathBuf,apk:PathBuf}
+#[derive(Clone)]
+struct Preview{input:Input,info:ApkInfo,digest:[u8;32],devices:Vec<Device>}
+enum Event{Scanned(Result<Preview,String>),Row(String,String),Done}
+fn digest(path:&std::path::Path)->Result<[u8;32],String>{
+    let mut f=std::fs::File::open(path).map_err(|e|e.to_string())?;
+    let mut h=Sha256::new();let mut b=[0u8;65536];
+    loop{let n=f.read(&mut b).map_err(|e|e.to_string())?;if n==0{break}h.update(&b[..n]);}
+    Ok(h.finalize().into())
+}
+fn targets(p:&Preview,selected:&BTreeSet<String>)->Vec<String>{
+    p.devices.iter().filter(|d|d.state=="device"&&selected.contains(&d.serial)).map(|d|d.serial.clone()).collect()
+}
+#[derive(Default)]
+pub(super) struct Panel{
+    pub open:bool,
+    adb:String,aapt:String,apk:String,preview:Option<Preview>,selected:BTreeSet<String>,
+    rx:Option<mpsc::Receiver<Event>>,cancel:Option<Arc<AtomicBool>>,rows:Vec<(String,String)>,status:String,confirm:bool,
+}
+impl Drop for Panel{fn drop(&mut self){self.stop();}}
+impl Panel{
+    pub fn busy(&self)->bool{self.rx.is_some()}
+    pub fn stop(&self){if let Some(flag)=&self.cancel{flag.store(true,Ordering::Relaxed);}}
+    fn invalidate(&mut self){self.preview=None;self.selected.clear();self.confirm=false;}
+    fn poll(&mut self){
+        let mut messages=Vec::new();let mut disconnected=false;
+        if let Some(rx)=&self.rx{loop{match rx.try_recv(){Ok(e)=>messages.push(e),Err(mpsc::TryRecvError::Empty)=>break,Err(mpsc::TryRecvError::Disconnected)=>{disconnected=true;break}}}}
+        let mut finished=false;
+        for event in messages{match event{
+            Event::Scanned(Ok(p))=>{self.preview=Some(p);self.status="Đã kiểm tra APK và danh sách ADB".into();finished=true;}
+            Event::Scanned(Err(e))=>{self.status=e;finished=true;}
+            Event::Row(serial,state)=>self.rows.push((serial,state)),
+            Event::Done=>{self.status="Đã kết thúc lượt cài; xem kết quả từng PDA".into();finished=true;}
+        }}
+        if disconnected&&!finished{self.status="Luồng ADB kết thúc bất thường; kết quả chưa xác nhận".into();}
+        if finished||disconnected{self.rx=None;self.cancel=None;self.confirm=false;}
+    }
+    fn scan(&mut self,ctx:egui::Context){
+        self.invalidate();self.rows.clear();self.status="Đang kiểm tra...".into();
+        let input=Input{adb:self.adb.trim().into(),aapt:self.aapt.trim().into(),apk:self.apk.trim().into()};
+        let (tx,rx)=mpsc::channel();self.rx=Some(rx);
+        thread::spawn(move||{
+            let result=(||{let e=Engine::new(input.adb.clone(),input.aapt.clone())?;let hash=digest(&input.apk)?;let info=e.inspect_apk(&input.apk)?;let devices=e.devices()?;if digest(&input.apk)?!=hash{return Err("APK đã thay đổi".into())}Ok(Preview{input,info,digest:hash,devices})})();
+            let _=tx.send(Event::Scanned(result));ctx.request_repaint();
+        });
+    }
+    fn start(&mut self,ctx:egui::Context){
+        let Some(p)=self.preview.clone()else{return};
+        let ids=targets(&p,&self.selected);
+        if ids.is_empty()||self.busy(){return}
+        self.rows.clear();self.confirm=false;self.status="Đang cài APK...".into();
+        let (tx,rx)=mpsc::channel();self.rx=Some(rx);
+        let cancel=Arc::new(AtomicBool::new(false));self.cancel=Some(cancel.clone());
+        thread::spawn(move||{
+            let engine=Engine::new(p.input.adb.clone(),p.input.aapt.clone());
+            for serial in ids{
+                let result=if cancel.load(Ordering::Relaxed){"Đã dừng – chưa cài".into()}
+                else if digest(&p.input.apk).ok()!=Some(p.digest){"Không cài – APK đã thay đổi hoặc không đọc được".into()}
+                else{match &engine{
+                    Err(e)=>format!("Lỗi ADB: {e}"),
+                    Ok(e)=>match e.install(&serial,&p.input.apk){
+                        Ok(InstallResult::Installed{version})=>format!("Đã cài, xác nhận versionCode {version}"),
+                        Ok(InstallResult::Skipped{installed})=>format!("Bỏ qua – đang có versionCode {installed}"),
+                        Ok(InstallResult::Blocked{reason})=>format!("Android chặn – kiểm tra trên PDA: {reason}"),
+                        Ok(InstallResult::Failed{reason})|Err(reason)=>format!("Chưa thành công: {reason}"),
+                    }
+                }};
+                let _=tx.send(Event::Row(serial,result));ctx.request_repaint();
+            }
+            let _=tx.send(Event::Done);ctx.request_repaint();
+        });
+    }
+    pub fn show(&mut self,ctx:&egui::Context,allowed:bool){
+        self.poll();
+        if !allowed{self.stop();self.confirm=false;self.selected.clear();self.preview=None;}
+        if !self.open{return}
+        let mut open=self.open;
+        egui::Window::new("Cài APK qua ADB").open(&mut open).default_width(680.0).vscroll(true).show(ctx,|ui|{
+            ui.label("Chỉ PDA kết nối ADB trực tiếp với máy tính này. Không tự gửi đến danh sách PDA trên server.");
+            let ready=allowed&&!self.busy();
+            let mut changed=false;
+            ui.add_enabled_ui(ready,|ui|{
+                for (label,value) in [("adb.exe",&mut self.adb),("aapt.exe",&mut self.aapt),("APK",&mut self.apk)]{
+                    ui.label(label);changed|=ui.add(egui::TextEdit::singleline(value).desired_width(f32::INFINITY)).changed();
+                }
+            });
+            if changed{self.invalidate();}
+            if ui.add_enabled(ready&&!self.adb.trim().is_empty()&&!self.aapt.trim().is_empty()&&!self.apk.trim().is_empty(),egui::Button::new("Kiểm tra APK / PDA")).clicked(){self.scan(ctx.clone());}
+            if let Some(p)=&self.preview{
+                ui.label(format!("{} • versionCode {}",p.info.package,p.info.version));
+                ui.add_enabled_ui(ready&&!self.confirm,|ui|{
+                    if ui.button("Chọn tất cả ADB online").clicked(){self.selected=p.devices.iter().filter(|d|d.state=="device").map(|d|d.serial.clone()).collect();}
+                    if ui.button("Bỏ chọn").clicked(){self.selected.clear();}
+                    for d in &p.devices{
+                        let mut checked=self.selected.contains(&d.serial);
+                        if ui.add_enabled(d.state=="device",egui::Checkbox::new(&mut checked,format!("{}  |  {}",d.serial,d.state))).changed(){if checked{self.selected.insert(d.serial.clone());}else{self.selected.remove(&d.serial);}}
+                    }
+                });
+                let n=targets(p,&self.selected).len();
+                if self.confirm{
+                    ui.label(format!("Xác nhận cài {} lên {} PDA đã chọn?",p.info.package,n));
+                    if ui.add_enabled(ready&&n>0,egui::Button::new("Xác nhận cài")).clicked(){self.start(ctx.clone());}
+                    if ui.button("Hủy").clicked(){self.confirm=false;}
+                }else if ui.add_enabled(ready&&n>0,egui::Button::new(format!("Cài APK ({n} PDA)"))).clicked(){self.confirm=true;}
+            }
+            if self.busy()&&ui.button("Dừng sau thao tác hiện tại").clicked(){self.stop();}
+            ui.separator();ui.label(&self.status);
+            for (serial,state) in &self.rows{ui.label(format!("{serial}: {state}"));}
+        });
+        self.open=open;
+        if !open{self.stop();self.confirm=false;}
+    }
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]fn only_explicitly_selected_online_transports(){
+        let p=Preview{input:Input{adb:"a".into(),aapt:"b".into(),apk:"c".into()},info:ApkInfo{package:"vn.test".into(),version:1},digest:[0;32],devices:vec![Device{serial:"A".into(),state:"device".into()},Device{serial:"B".into(),state:"unauthorized".into()},Device{serial:"C".into(),state:"device".into()}]};
+        assert_eq!(targets(&p,&["A".into(),"B".into(),"missing".into()].into_iter().collect()),vec!["A".to_owned()]);
+    }
+}
