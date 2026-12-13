@@ -71,9 +71,10 @@ struct Dashboard{
     user:String,proof:String,search:String,status:String,latency:Option<u128>,last_sync:Option<Instant>,
     challenge:String,recovery:String,confirm:Option<(String,String)>,global_scope:bool,review:bool,maintenance_proof:String,maintenance_results:BTreeMap<String,Value>,
     capture:Option<PathBuf>,capture_requested:bool,capture_start:Instant,
+    #[cfg(test)] approval_bounds:Option<(egui::Rect,egui::Rect)>,
 }
 impl Dashboard{
-    fn empty()->Self{Self{tx:None,rx:None,fleet:Arc::new(Mutex::new(None)),rows:Vec::new(),history:Vec::new(),history_offset:0,selected:BTreeSet::new(),app_selected:BTreeSet::new(),apps:Vec::new(),drafts:BTreeMap::new(),draft_rev:None,revision:-1,online:false,busy:false,common_only:true,active_only:false,filter_status:0,page:Page::Pda,user:String::new(),proof:String::new(),search:String::new(),status:"Chưa đăng nhập".into(),latency:None,last_sync:None,challenge:String::new(),recovery:String::new(),confirm:None,global_scope:false,review:false,maintenance_proof:String::new(),maintenance_results:BTreeMap::new(),capture:None,capture_requested:false,capture_start:Instant::now()}}
+    fn empty()->Self{Self{tx:None,rx:None,fleet:Arc::new(Mutex::new(None)),rows:Vec::new(),history:Vec::new(),history_offset:0,selected:BTreeSet::new(),app_selected:BTreeSet::new(),apps:Vec::new(),drafts:BTreeMap::new(),draft_rev:None,revision:-1,online:false,busy:false,common_only:true,active_only:false,filter_status:0,page:Page::Pda,user:String::new(),proof:String::new(),search:String::new(),status:"Chưa đăng nhập".into(),latency:None,last_sync:None,challenge:String::new(),recovery:String::new(),confirm:None,global_scope:false,review:false,maintenance_proof:String::new(),maintenance_results:BTreeMap::new(),capture:None,capture_requested:false,capture_start:Instant::now(),#[cfg(test)] approval_bounds:None}}
     fn production(ctx:&egui::Context,path:PathBuf)->Self{
         let mut d=Self::empty();let (tx,rx)=mpsc::channel();let (out,updates)=mpsc::channel();let fleet=d.fleet.clone();let ctx=ctx.clone();
         thread::spawn(move||worker(path,rx,out,ctx,fleet));d.tx=Some(tx);d.rx=Some(updates);d
@@ -277,21 +278,8 @@ impl Dashboard{
                 }
                 muted(ui,format!("{} thiết bị",self.selected.len()));
             });
-            let cols=[(0.25,"Serial / ID",MUTED),(0.15,"MNV",MUTED),(0.25,"Nhân viên",MUTED),(0.11,"NCC",MUTED),(0.24,"Trạng thái",MUTED)];
-            ui.spacing_mut().item_spacing.y=0.0;table_line(ui,&cols,false,true,Some(false));
-            let visible=self.visible();
-            egui::ScrollArea::vertical().id_salt("devices-scroll").max_height(h).auto_shrink([false,false]).show_rows(ui,36.0,visible.len(),|ui,range|{
-                for ix in range{
-                    let r=&self.rows[visible[ix]];let id=identity(r);let checked=self.selected.contains(&id);
-                    let (status,c)=if pending(r){("Chờ duyệt",AMBER)}else if !string(r,"conflict_session").is_empty(){("Xung đột",RED)}else if number(r,"return_pending")!=0{("Chờ trả",AMBER)}else if string(r,"session").is_empty(){("Chưa mượn",MUTED)}else{("Đang dùng",GREEN)};
-                    let cols=[(0.25,string(r,"serial"),WHITE),(0.15,string(r,"employee"),WHITE),(0.25,string(r,"full_name"),WHITE),(0.11,string(r,"contractor"),MUTED),(0.24,status,c)];
-                    let detail=format!("{}\n{} • {} • {}\n{}",string(r,"serial"),string(r,"employee"),string(r,"full_name"),string(r,"contractor"),status);
-                    if table_line(ui,&cols,checked,false,Some(checked)).on_hover_text(detail).clicked()&&!self.busy{
-                        if checked{self.selected.remove(&id);}else{self.selected.insert(id);}self.recovery.clear();self.challenge.clear();self.maintenance_proof.zeroize();self.confirm=None;self.rebuild_apps();
-                    }
-                }
-            });
-            ui.add_space(10.0);
+            let action_clip=ui.clip_rect();
+            let actions=ui.vertical(|ui|{
             if let Some(r)=self.one(){
                 muted(ui,format!("{}  •  {}",string(&r,"serial"),string(&r,"model")));
                 if pending(&r){
@@ -308,6 +296,27 @@ impl Dashboard{
                     if button(ui,"Bảo trì / Khôi phục OTP",self.online&&!self.busy,false){self.page=Page::Settings;}
                 }
             }else{muted(ui,format!("Đã chọn {} PDA đăng ký; {} chờ duyệt",self.selected_enrolled(),self.selected.len().saturating_sub(self.selected_enrolled())));}
+            }).response;
+            #[cfg(test)]
+            {if self.one().as_ref().is_some_and(pending){self.approval_bounds=Some((actions.rect,action_clip));}}
+            #[cfg(not(test))]
+            let _=(actions,action_clip);
+            ui.add_space(8.0);
+            let cols=[(0.25,"Serial / ID",MUTED),(0.15,"MNV",MUTED),(0.25,"Nhân viên",MUTED),(0.11,"NCC",MUTED),(0.24,"Trạng thái",MUTED)];
+            ui.spacing_mut().item_spacing.y=0.0;table_line(ui,&cols,false,true,Some(false));
+            let visible=self.visible();
+            egui::ScrollArea::vertical().id_salt("devices-scroll").max_height(h.min((ui.available_height()-16.0).max(72.0))).auto_shrink([false,false]).show_rows(ui,36.0,visible.len(),|ui,range|{
+                for ix in range{
+                    let r=&self.rows[visible[ix]];let id=identity(r);let checked=self.selected.contains(&id);
+                    let (status,c)=if pending(r){("Chờ duyệt",AMBER)}else if !string(r,"conflict_session").is_empty(){("Xung đột",RED)}else if number(r,"return_pending")!=0{("Chờ trả",AMBER)}else if string(r,"session").is_empty(){("Chưa mượn",MUTED)}else{("Đang dùng",GREEN)};
+                    let cols=[(0.25,string(r,"serial"),WHITE),(0.15,string(r,"employee"),WHITE),(0.25,string(r,"full_name"),WHITE),(0.11,string(r,"contractor"),MUTED),(0.24,status,c)];
+                    let detail=format!("{}\n{} • {} • {}\n{}",string(r,"serial"),string(r,"employee"),string(r,"full_name"),string(r,"contractor"),status);
+                    if table_line(ui,&cols,checked,false,Some(checked)).on_hover_text(detail).clicked()&&!self.busy{
+                        if checked{self.selected.remove(&id);}else{self.selected.insert(id);}self.recovery.clear();self.challenge.clear();self.maintenance_proof.zeroize();self.confirm=None;self.rebuild_apps();
+                    }
+                }
+            });
+
         });
     }
     fn apps_panel(&mut self,ui:&mut egui::Ui,h:f32){
@@ -458,6 +467,7 @@ impl Dashboard{
         });
     }
     fn render(&mut self,ctx:&egui::Context){
+        #[cfg(test)] {self.approval_bounds=None;}
         self.sidebar(ctx);self.footer(ctx);
         egui::CentralPanel::default().frame(egui::Frame::default().fill(BG).inner_margin(14)).show(ctx,|ui|{
             if ui.available_width()<1060.0{
@@ -551,6 +561,20 @@ pub fn self_test()->Result<(),String>{
 #[cfg(test)]
 mod dashboard_tests{
     use super::*;
+    #[test]fn pending_approval_and_confirmation_are_inside_visible_clip(){
+        for (w,h) in [(1600.0,900.0),(1280.0,800.0),(1200.0,720.0)]{
+            for confirmed in [false,true]{
+                let ctx=egui::Context::default();configure(&ctx);
+                let mut d=Dashboard::fixture();
+                d.rows=vec![serde_json::json!({"device_key":"c".repeat(64),"credential_hash":"d".repeat(64),"serial":"SYNTHETIC-PDA","model":"NLS-MT90","pending":true})];
+                let id=identity(&d.rows[0]);d.selected.clear();d.selected.insert(id.clone());d.drafts.clear();d.draft_rev=None;d.rebuild_apps();
+                if confirmed{d.confirm=Some(("approve".into(),id));}
+                for _ in 0..3{let _=ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(w,h))),..Default::default()},|ctx|d.render(ctx));}
+                let (rect,clip)=d.approval_bounds.expect("pending action group rendered");
+                assert!(clip.expand(1.0).contains(rect.min)&&clip.expand(1.0).contains(rect.max),"approval clipped at {w}x{h}, confirm={confirmed}: {rect:?} vs {clip:?}");
+            }
+        }
+    }
     #[test]fn no_service_command_before_save_and_exact_selected_scope(){
         let mut d=Dashboard::fixture();d.review=false;d.drafts.clear();d.draft_rev=None;
         let (tx,rx)=mpsc::channel();d.tx=Some(tx);
