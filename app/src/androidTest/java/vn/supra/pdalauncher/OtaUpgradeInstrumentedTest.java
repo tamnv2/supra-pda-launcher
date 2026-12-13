@@ -27,7 +27,10 @@ public class OtaUpgradeInstrumentedTest {
     private static boolean owner(Context c){return ((DevicePolicyManager)c.getSystemService(Context.DEVICE_POLICY_SERVICE)).isDeviceOwnerApp(c.getPackageName());}
     @Test public void prepare()throws Exception{
         phase("prepare");Context c=context();assertEquals(403,version(c));assertTrue(owner(c));
-        Prefs.markRegistrySuccess(c,DEVICE,"ota-fixture",1,1L);ManagedCredential.store(c,DEVICE,TOKEN);
+        Prefs.markRegistrySuccess(c,DEVICE,"ota-fixture",1,1L);
+        // Explicit disk barrier before killing the baseline process for an OTA.
+        assertTrue(Prefs.preferences(c).edit().putString("registry_device_key",DEVICE).commit());
+        ManagedCredential.store(c,DEVICE,TOKEN);
         byte[] key=new byte[32];Arrays.fill(key,(byte)7);
         JSONObject initial=new JSONObject().put("device_key",DEVICE).put("session","").put("employee_code","").put("loan_rev",0).put("return_pending",false).put("policy_rev",7).put("policy",new JSONArray());
         OfflineSessionJournal.provisionVerified(c,DEVICE,key.clone(),initial,new JSONArray());
@@ -36,7 +39,13 @@ public class OtaUpgradeInstrumentedTest {
         assertTrue(loan.active());assertTrue(c.getSharedPreferences("ota_fixture",0).edit().putString("session",loan.session).commit());
     }
     @Test public void verifyUpgrade()throws Exception{
-        phase("verify");Context c=context();assertTrue(version(c)>=404);assertTrue(owner(c));
+        phase("verify");Context c=context();assertTrue(version(c)>=404);assertPreserved(c);
+    }
+    @Test public void verifyBeforeUpgrade()throws Exception{
+        phase("before");Context c=context();assertEquals(403,version(c));assertPreserved(c);
+    }
+    private static void assertPreserved(Context c)throws Exception{
+        assertTrue(owner(c));
         assertEquals(DEVICE,Prefs.getRegistryDeviceKey(c));assertEquals(TOKEN,ManagedCredential.load(c,DEVICE));
         assertTrue(OfflineSessionJournal.enrolled(c));assertTrue(OfflineSessionJournal.active(c));
         OfflineSessionState loan=OfflineSessionJournal.current(c);assertEquals("NV001",loan.employee);
