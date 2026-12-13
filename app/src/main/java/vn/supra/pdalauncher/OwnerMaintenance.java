@@ -9,20 +9,23 @@ import java.util.Locale;
 final class OwnerMaintenance {
     private OwnerMaintenance(){}
     interface Transport{JSONObject call(String operation,JSONObject body)throws Exception;}
-    static boolean eligible(Context c){
+    private static boolean physicalHardware(){
         String model=Build.MODEL==null?"":Build.MODEL;
         String fp=String.valueOf(Build.FINGERPRINT).toLowerCase(Locale.ROOT);
         return Build.VERSION.SDK_INT>=29&&model.matches("(?i)(NLS[- ]?MT90|MT90|DT50)")&&
-            !fp.matches(".*(generic|emulator|sdk_gphone|goldfish|ranchu|test-keys).*")&&
-            !Prefs.getRegistryDeviceKey(c).isEmpty()&&Prefs.getRegistryDeviceKey(c).equals(DeviceRegistryClient.currentDeviceKey(c));
+            !fp.matches(".*(generic|emulator|sdk_gphone|goldfish|ranchu|test-keys).*");
+    }
+    static boolean eligible(Context c){
+        return physicalHardware()&&!Prefs.getRegistryDeviceKey(c).isEmpty()&&Prefs.getRegistryDeviceKey(c).equals(DeviceRegistryClient.currentDeviceKey(c));
     }
     static boolean process(Context c,JSONObject server,Transport transport)throws Exception{
         JSONObject local=OfflineSessionJournal.maintenance(c),command=server.optJSONObject("owner_maintenance");
         if(local==null&&command==null)return false;
-        if(!eligible(c))return local!=null;
+        if(!physicalHardware()||(local==null&&!eligible(c)))return local!=null;
         if(local!=null){
             String id=local.getString("requestId");
             String phase=local.getString("phase");
+            if(local.optBoolean("receipt_confirmed"))return true;
             if("REVOKE_PASS".equals(phase)||"REVOKE_PARTIAL".equals(phase)){
                 sendReceipt(c,transport,id,phase,local.optBoolean("policy_released"));return true;
             }
@@ -34,7 +37,7 @@ final class OwnerMaintenance {
                 // A lost response could mean the claim was committed. Keep
                 // the device locked and never infer completion or retry mutation.
                 JSONObject status=transport.call("maintenance-device-status",new JSONObject().put("request_id",id));
-                if("EXPIRED".equals(status.optString("status"))&&"REQUESTED".equals(status.optString("phase")))
+                if(("EXPIRED".equals(status.optString("status"))&&"REQUESTED".equals(status.optString("phase")))||"ACTIVE_LOAN".equals(status.optString("phase")))
                     OfflineSessionJournal.cancelPreparedMaintenance(c,id);
                 else if("CLAIMED".equals(status.optString("phase")))finish(c,transport,id,false);
                 return true;
@@ -46,6 +49,7 @@ final class OwnerMaintenance {
             !server.optString("conflict_session").isEmpty()||!EnterprisePolicy.ownerPresentVerified(c)||
             !EnterprisePolicy.hasSystemHome(c))return local!=null;
         String id=command.getString("requestId");
+        if(local==null&&(OfflineSessionJournal.current(c).active()||OfflineSessionJournal.pending(c).length()!=0||OfflineSessionJournal.pendingPolicy(c).length()!=0))return false;
         OfflineSessionJournal.prepareMaintenance(c,id);
         long start=SystemClock.elapsedRealtime();
         JSONObject grant=transport.call("maintenance-claim",new JSONObject().put("request_id",id)
@@ -62,16 +66,40 @@ final class OwnerMaintenance {
         return true;
     }
     private static void finish(Context c,Transport transport,String id,boolean released)throws Exception{
-        boolean pass=released&&!EnterprisePolicy.ownerPresentVerified(c)&&!EnterprisePolicy.adminPresentVerified(c);
+        // GuardService disables only its own accessibility service after the
+        // owner has been released. Give Android time to finish asynchronous
+        // admin removal and the in-process preference listener.
+        if(released&&!EnterprisePolicy.ownerPresentVerified(c)){
+            OfflineSessionJournal.maintenancePhase(c,id,"EXECUTING",true);
+            long deadline=SystemClock.elapsedRealtime()+4000L;
+            while(SystemClock.elapsedRealtime()<deadline&&(EnterprisePolicy.adminPresentVerified(c)||!guardReleased(c)))
+                SystemClock.sleep(150);
+        }
+        boolean pass=released&&!EnterprisePolicy.ownerPresentVerified(c)&&!EnterprisePolicy.adminPresentVerified(c)&&guardReleased(c);
         String status=pass?"REVOKE_PASS":"REVOKE_PARTIAL";
         OfflineSessionJournal.maintenancePhase(c,id,status,released);
         sendReceipt(c,transport,id,status,released);
     }
+    private static boolean guardReleased(Context c){
+        String services=android.provider.Settings.Secure.getString(c.getContentResolver(),android.provider.Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+        ComponentName own=new ComponentName(c,GuardService.class);
+        if(services!=null)for(String entry:services.split(":")){
+            if(own.equals(ComponentName.unflattenFromString(entry)))return false;
+        }
+        return !GuardService.isConnected();
+    }
+    static boolean receiptConfirmed(Context c){
+        if(!OfflineSessionJournal.maintenanceLocked(c))return false;
+        try{JSONObject m=OfflineSessionJournal.maintenance(c);return m!=null&&m.optBoolean("receipt_confirmed");}
+        catch(Exception e){return false;}
+    }
     private static void sendReceipt(Context c,Transport transport,String id,String status,boolean released)throws Exception{
         boolean owner=EnterprisePolicy.ownerPresentVerified(c),admin=EnterprisePolicy.adminPresentVerified(c);
-        if("REVOKE_PASS".equals(status)&&(!released||owner||admin))throw new IllegalStateException("Owner verification changed");
+        boolean guard=guardReleased(c);
+        if("REVOKE_PASS".equals(status)&&(!released||owner||admin||!guard))throw new IllegalStateException("Owner verification changed");
         JSONObject answer=transport.call("maintenance-result",new JSONObject().put("request_id",id).put("status",status)
-            .put("owner_present",owner).put("admin_present",admin).put("policy_released",released));
+            .put("owner_present",owner).put("admin_present",admin).put("policy_released",released).put("guard_released",guard));
         if(!id.equals(answer.optString("requestId"))||!status.equals(answer.optString("status")))throw new IllegalStateException("Maintenance receipt mismatch");
+        OfflineSessionJournal.maintenanceReceiptConfirmed(c,id);
     }
 }

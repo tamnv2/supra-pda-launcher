@@ -105,7 +105,7 @@ final class OfflineSessionJournal {
         JSONObject j=read(c);
         if(!id.matches("[a-f0-9-]{36}")||state(j).active()||j.getJSONArray("pending").length()!=0||
             localPolicyQueue(j).length()!=0||j.has("return_ack")||j.has("discard_ack")||j.optBoolean("conflict")||
-            Prefs.isAdminSession(c))throw new IllegalStateException("Local session or policy pending");
+            (Prefs.isAdminSession(c)||Prefs.isGuardPaused(c)))throw new IllegalStateException("Local session or policy pending");
         JSONObject prior=j.optJSONObject("owner_maintenance");
         if(prior!=null){
             if(id.equals(prior.getString("requestId"))&&"PREPARED".equals(prior.getString("phase")))return;
@@ -118,6 +118,12 @@ final class OfflineSessionJournal {
         JSONObject j=read(c),m=j.getJSONObject("owner_maintenance");
         if(!id.equals(m.getString("requestId")))throw new IllegalStateException("Maintenance identity changed");
         m.put("phase",phase).put("policy_released",released);save(c,j,state(j));
+    }
+    static synchronized void maintenanceReceiptConfirmed(Context c,String id)throws Exception{
+        JSONObject j=read(c),m=j.getJSONObject("owner_maintenance");
+        if(!id.equals(m.getString("requestId"))||!m.getString("phase").startsWith("REVOKE_"))
+            throw new IllegalStateException("Receipt not final");
+        m.put("receipt_confirmed",true);save(c,j,state(j));
     }
     static synchronized void cancelPreparedMaintenance(Context c,String id)throws Exception{
         JSONObject j=read(c),m=j.getJSONObject("owner_maintenance");

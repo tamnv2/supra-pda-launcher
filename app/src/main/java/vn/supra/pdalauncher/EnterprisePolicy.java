@@ -31,7 +31,7 @@ final class EnterprisePolicy {
         } catch(RuntimeException e) { return false; }
     }
     private static void requireAdmin(Context c) {
-        if(!isOwner(c) || !Prefs.isAdminSession(c)) throw new IllegalStateException("Cần Device Owner và phiên quản trị hợp lệ");
+        if(!isOwner(c) || !Prefs.isAdminSession(c) || OfflineSessionJournal.maintenanceLocked(c)) throw new IllegalStateException("Cần Device Owner và phiên quản trị hợp lệ");
     }
     static String status(Context c) {
         return !isOwner(c) ? "Standard / Accessibility" : (enabled(c) ? "Device Owner / Android API" : "Device Owner / chờ bật chính sách") + (prefs(c).getBoolean(ERROR,false) ? " • Lỗi chính sách, kiểm tra hoàn tác" : "");

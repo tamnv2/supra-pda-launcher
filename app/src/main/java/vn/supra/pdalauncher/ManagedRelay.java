@@ -178,7 +178,7 @@ final class ManagedRelay {
         }finally{java.util.Arrays.fill(key,(byte)0);}
     }
     static synchronized void sync(Context c)throws Exception{
-        if(!OfflineSessionJournal.enrolled(c))return;
+        if(!OfflineSessionJournal.enrolled(c)||OwnerMaintenance.receiptConfirmed(c))return;
         JSONObject server=remote(c);
         if(OwnerMaintenance.process(c,server,(op,body)->call(c,op,body)))return;
         JSONArray apps=ManagedApps.snapshot(c);

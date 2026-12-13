@@ -21,7 +21,7 @@ final class ManagedSync {
     interface Done {void completed(boolean success);}
     static void schedule(Context context){
         Context c=context.getApplicationContext();
-        if(!OfflineSessionJournal.enrolled(c))return;
+        if(!OfflineSessionJournal.enrolled(c)||OwnerMaintenance.receiptConfirmed(c))return;
         JobScheduler scheduler=(JobScheduler)c.getSystemService(Context.JOB_SCHEDULER_SERVICE);
         if(scheduler==null||scheduler.getPendingJob(JOB_ID)!=null)return;
         JobInfo job=new JobInfo.Builder(JOB_ID,new ComponentName(c,ManagedSyncJob.class))
@@ -31,7 +31,7 @@ final class ManagedSync {
     }
     static boolean run(Context context,boolean manual,Done done){
         Context c=context.getApplicationContext();
-        if(!OfflineSessionJournal.enrolled(c))return false;
+        if(!OfflineSessionJournal.enrolled(c)||OwnerMaintenance.receiptConfirmed(c))return false;
         long now=SystemClock.elapsedRealtime();
         if(!manual&&now-lastAttempt>=0&&now-lastAttempt<120_000L)return false;
         if(!RUNNING.compareAndSet(false,true))return false;

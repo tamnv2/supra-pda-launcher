@@ -67,6 +67,7 @@ public class GuardService extends AccessibilityService {
     }
 
     private boolean releaseRequested(){
+        if(!OfflineSessionJournal.maintenanceLocked(this))return false;
         try{org.json.JSONObject m=OfflineSessionJournal.maintenance(this);return m!=null&&m.optBoolean("policy_released")&&!EnterprisePolicy.ownerPresentVerified(this);}
         catch(Exception e){return false;}
     }
