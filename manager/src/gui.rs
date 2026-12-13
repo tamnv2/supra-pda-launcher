@@ -91,13 +91,13 @@ struct Dashboard{
     online:bool,busy:bool,common_only:bool,active_only:bool,filter_status:u8,page:Page,
     user:String,proof:String,search:String,status:String,latency:Option<u128>,last_sync:Option<Instant>,
     challenge:String,recovery:String,confirm:Option<(String,String)>,global_scope:bool,review:bool,maintenance_proof:String,maintenance_results:BTreeMap<String,Value>,
-    lock_targets:Vec<String>,lock_minutes:u32,
+    lock_targets:Vec<String>,lock_minutes:u32,row_action:Option<String>,return_targets:Vec<(String,String,i64)>,
     tray:Option<crate::desktop::Tray>,hidden:bool,initial_hide:bool,exiting:bool,startup:bool,
     capture:Option<PathBuf>,capture_requested:bool,capture_start:Instant,lifecycle_marker:Option<PathBuf>,lifecycle_frames:u64,
     #[cfg(test)] approval_bounds:Option<(egui::Rect,egui::Rect)>,
 }
 impl Dashboard{
-    fn empty()->Self{Self{tx:None,rx:None,fleet:Arc::new(Mutex::new(None)),rows:Vec::new(),history:Vec::new(),history_offset:0,selected:BTreeSet::new(),app_selected:BTreeSet::new(),focused_device:None,focused_app:None,device_sort:(0,true),app_sort:(0,true),apps:Vec::new(),drafts:BTreeMap::new(),draft_rev:None,revision:-1,online:false,busy:false,common_only:true,active_only:false,filter_status:0,page:Page::Pda,user:String::new(),proof:String::new(),search:String::new(),status:"Chưa đăng nhập".into(),latency:None,last_sync:None,challenge:String::new(),recovery:String::new(),confirm:None,global_scope:false,review:false,maintenance_proof:String::new(),maintenance_results:BTreeMap::new(),lock_targets:Vec::new(),lock_minutes:15,tray:None,hidden:false,initial_hide:false,exiting:false,startup:false,capture:None,capture_requested:false,capture_start:Instant::now(),lifecycle_marker:None,lifecycle_frames:0,#[cfg(test)] approval_bounds:None}}
+    fn empty()->Self{Self{tx:None,rx:None,fleet:Arc::new(Mutex::new(None)),rows:Vec::new(),history:Vec::new(),history_offset:0,selected:BTreeSet::new(),app_selected:BTreeSet::new(),focused_device:None,focused_app:None,device_sort:(0,true),app_sort:(0,true),apps:Vec::new(),drafts:BTreeMap::new(),draft_rev:None,revision:-1,online:false,busy:false,common_only:true,active_only:false,filter_status:0,page:Page::Pda,user:String::new(),proof:String::new(),search:String::new(),status:"Chưa đăng nhập".into(),latency:None,last_sync:None,challenge:String::new(),recovery:String::new(),confirm:None,global_scope:false,review:false,maintenance_proof:String::new(),maintenance_results:BTreeMap::new(),lock_targets:Vec::new(),lock_minutes:15,row_action:None,return_targets:Vec::new(),tray:None,hidden:false,initial_hide:false,exiting:false,startup:false,capture:None,capture_requested:false,capture_start:Instant::now(),lifecycle_marker:None,lifecycle_frames:0,#[cfg(test)] approval_bounds:None}}
     fn production(ctx:&egui::Context,path:PathBuf)->Self{
         let mut d=Self::empty();let (tx,rx)=mpsc::channel();let (out,updates)=mpsc::channel();let fleet=d.fleet.clone();let ctx=ctx.clone();
         let wake=tx.clone();thread::spawn(move||worker(path,rx,out,ctx,fleet,wake));d.tx=Some(tx);d.rx=Some(updates);d
@@ -135,7 +135,7 @@ impl Dashboard{
             if let Some((key,value))=u.maintenance{self.maintenance_results.insert(key,value);}
             for k in u.saved{self.drafts.remove(&k);}
             if self.drafts.is_empty(){self.draft_rev=None;}else if u.saved_rev==Some(self.revision){self.draft_rev=Some(self.revision);}
-            if !self.online{self.maintenance_proof.zeroize();self.maintenance_results.clear();self.global_scope=false;self.confirm=None;self.selected.clear();self.app_selected.clear();self.focused_device=None;self.focused_app=None;self.drafts.clear();self.draft_rev=None;self.challenge.clear();self.recovery.clear();self.history.clear();self.last_sync=None;self.latency=None;}
+            if !self.online{self.maintenance_proof.zeroize();self.maintenance_results.clear();self.global_scope=false;self.confirm=None;self.selected.clear();self.app_selected.clear();self.focused_device=None;self.focused_app=None;self.row_action=None;self.return_targets.clear();self.lock_targets.clear();self.drafts.clear();self.draft_rev=None;self.challenge.clear();self.recovery.clear();self.history.clear();self.last_sync=None;self.latency=None;}
             self.rebuild_apps();
         }
     }
@@ -144,6 +144,7 @@ impl Dashboard{
     fn rebuild_apps(&mut self){self.apps=apps_for(&self.rows,&self.view_ids(),self.common_only);self.app_selected.retain(|k|self.apps.iter().any(|a|&a.key==k));if self.focused_app.as_ref().is_some_and(|k|!self.apps.iter().any(|a|&a.key==k)){self.focused_app=None;}}
     fn selected_rows(&self)->Vec<&Value>{self.rows.iter().filter(|r|self.selected.contains(&identity(r))).collect()}
     fn one(&self)->Option<Value>{let ids=self.view_ids();let mut it=self.rows.iter().filter(|r|ids.contains(&identity(r)));let row=it.next()?;if it.next().is_none(){Some(row.clone())}else{None}}
+    fn return_item(r:&Value)->Option<(String,String,i64)>{let key=string(r,"device_key");let session=string(r,"session");let rev=r.get("loan_rev")?.as_i64()?;if pending(r)||key.len()!=64||session.is_empty()||rev<0||number(r,"return_pending")!=0{return None;}Some((key.into(),session.into(),rev))}
     fn selected_enrolled(&self)->usize{self.selected_rows().iter().filter(|r|!pending(r)).count()}
     fn can_stage(&self)->bool{self.online&&!self.busy&&self.revision>=0&&self.draft_rev.map_or(true,|r|r==self.revision)}
     fn stage_app(&mut self,a:&AppRow,allow:bool){
@@ -312,6 +313,8 @@ impl Dashboard{
                 let ready=self.online&&!self.busy&&!targets.is_empty()&&targets.len()==self.selected.len()&&self.selected_rows().iter().all(|r|r.get("timed_lock_supported").and_then(Value::as_bool)==Some(true));
                 if icon_button(ui,"lock","Khóa toàn bộ APP",ready){self.lock_targets=targets.clone();}
                 if icon_button(ui,"unlock","Mở khóa trước hạn",ready&&self.selected_rows().iter().any(|r|number(r,"lock_until_ms")>now())){self.send(Cmd::TimedLock(targets,0));}
+                let returns:Vec<_>=self.selected_rows().into_iter().filter_map(Self::return_item).collect();
+                if button(ui,"Trả PDA",self.online&&!self.busy&&!returns.is_empty(),false){self.return_targets=returns;}
             });
             let action_clip=ui.clip_rect();
             let actions=ui.vertical(|ui|{
@@ -330,8 +333,7 @@ impl Dashboard{
                     let rev=|k|r.get(k).and_then(Value::as_i64).unwrap_or(-1);
                     let state=if self.revision>=0&&rev("policy_applied_rev")>=self.revision{"Đã áp dụng"}else if self.revision>=0&&rev("policy_received_rev")>=self.revision{"Đã nhận"}else if self.revision>=0&&rev("policy_sent_rev")>=self.revision{"Đã gửi"}else{"Chờ đồng bộ"};
                     muted(ui,format!("Chính sách APP: {state}"));
-                    if button(ui,"Bảo trì",self.online&&!self.busy,false){self.page=Page::Settings;}
-                    ui.horizontal_wrapped(|ui|{ui.add_sized([120.0,32.0],egui::TextEdit::singleline(&mut self.challenge).hint_text("Mã yêu cầu 4 số"));if button(ui,"Khôi phục OTP",self.online&&!self.busy&&matches!(self.challenge.trim().len(),4|16),true){self.send(Cmd::Otp(string(&r,"device_key").into(),self.challenge.trim().into()));}ui.label(T::new(&self.recovery).monospace().size(18.0));if button(ui,"Sao chép",self.online&&!self.recovery.is_empty(),false){ui.ctx().copy_text(self.recovery.clone());}});
+                    muted(ui,"Thao tác riêng tại nút ⋯ của từng PDA");
                 }
             }else{muted(ui,format!("Đã chọn {} PDA đăng ký; {} chờ duyệt",self.selected_enrolled(),self.selected.len().saturating_sub(self.selected_enrolled())));}
             }).response;
@@ -340,21 +342,21 @@ impl Dashboard{
             #[cfg(not(test))]
             let _=(actions,action_clip);
             ui.add_space(8.0);
-            let names=["Serial / ID","MNV","Nhân viên","NCC","Trạng thái"].map(|v|v.to_owned());let labels:Vec<_>=names.iter().enumerate().map(|(i,v)|sort_label(v,i,self.device_sort)).collect();let widths=[0.25,0.15,0.25,0.11,0.24];let cols:Vec<_>=widths.iter().zip(&labels).map(|(w,l)|(*w,l.as_str(),MUTED)).collect();
+            let names=["Serial / ID","MNV","Nhân viên","NCC","Trạng thái","⋯"].map(|v|v.to_owned());let labels:Vec<_>=names.iter().enumerate().map(|(i,v)|sort_label(v,i,self.device_sort)).collect();let widths=[0.25,0.12,0.23,0.10,0.23,0.07];let cols:Vec<_>=widths.iter().zip(&labels).map(|(w,l)|(*w,l.as_str(),MUTED)).collect();
             ui.spacing_mut().item_spacing.y=0.0;
             let visible=self.visible();let count=visible.iter().filter(|i|self.selected.contains(&identity(&self.rows[**i]))).count();let all=!visible.is_empty()&&count==visible.len();
             let header=table_line(ui,&cols,false,true,Some(all));header_partial(ui,&header,count>0&&!all);
-            if header.clicked()&&checkbox_hit(&header)&&!self.busy{for i in &visible{let id=identity(&self.rows[*i]);if all{self.selected.remove(&id);}else{self.selected.insert(id);}}self.focused_device=None;self.app_selected.clear();self.rebuild_apps();}else if header.clicked()&&!self.busy{if let Some(col)=header_column(&header,&widths){self.device_sort=(col,if self.device_sort.0==col{!self.device_sort.1}else{true});}}
+            if header.clicked()&&checkbox_hit(&header)&&!self.busy{for i in &visible{let id=identity(&self.rows[*i]);if all{self.selected.remove(&id);}else{self.selected.insert(id);}}self.focused_device=None;self.app_selected.clear();self.rebuild_apps();}else if header.clicked()&&!self.busy{if let Some(col)=header_column(&header,&widths).filter(|c|*c<5){self.device_sort=(col,if self.device_sort.0==col{!self.device_sort.1}else{true});}}
             let visible=self.visible();
             egui::ScrollArea::vertical().id_salt("devices-scroll").max_height(h.min((ui.available_height()-16.0).max(72.0))).auto_shrink([false,false]).show_rows(ui,36.0,visible.len(),|ui,range|{
                 for ix in range{
                     let r=&self.rows[visible[ix]];let id=identity(r);let checked=self.selected.contains(&id);
                     let (status,c)=if pending(r){(if number(r,"recovery")==1{"Chờ khôi phục"}else{"Chờ duyệt"},AMBER)}else if number(r,"lock_received_revision")<number(r,"lock_revision"){("Chờ PDA nhận",AMBER)}else if number(r,"lock_applied_revision")<number(r,"lock_revision"){("Chờ áp dụng",AMBER)}else if number(r,"lock_until_ms")>now(){("Đã khóa APP",AMBER)}else if !string(r,"conflict_session").is_empty(){("Xung đột",RED)}else if number(r,"return_pending")!=0{("Chờ trả",AMBER)}else if string(r,"session").is_empty(){("Chưa mượn",MUTED)}else{("Đang dùng",GREEN)};
-                    let cols=[(0.25,string(r,"serial"),WHITE),(0.15,string(r,"employee"),WHITE),(0.25,string(r,"full_name"),WHITE),(0.11,string(r,"contractor"),MUTED),(0.24,status,c)];
+                    let cols=[(0.25,string(r,"serial"),WHITE),(0.12,string(r,"employee"),WHITE),(0.23,string(r,"full_name"),WHITE),(0.10,string(r,"contractor"),MUTED),(0.23,status,c),(0.07,"⋯",WHITE)];
                     let detail=format!("{}\n{} • {} • {}\n{}",string(r,"serial"),string(r,"employee"),string(r,"full_name"),string(r,"contractor"),status);
                     let response=table_line(ui,&cols,self.focused_device.as_ref()==Some(&id),false,Some(checked)).on_hover_text(detail);
                     if response.clicked()&&!self.busy{
-                        if checkbox_hit(&response){if checked{self.selected.remove(&id);}else{self.selected.insert(id);}self.focused_device=None;}else{self.focused_device=Some(id);}self.app_selected.clear();self.focused_app=None;self.recovery.clear();self.challenge.clear();self.maintenance_proof.zeroize();self.confirm=None;self.rebuild_apps();
+                        if checkbox_hit(&response){if checked{self.selected.remove(&id);}else{self.selected.insert(id);}self.focused_device=None;}else{if header_column(&response,&widths)==Some(5){self.row_action=Some(id.clone());}self.focused_device=Some(id);}self.app_selected.clear();self.focused_app=None;self.recovery.clear();self.challenge.clear();self.maintenance_proof.zeroize();self.confirm=None;self.rebuild_apps();
                     }
                 }
             });
@@ -518,6 +520,47 @@ impl Dashboard{
                 self.main_panels(ui);
             }
         });
+        if let Some(id)=self.row_action.clone(){
+            let row=self.rows.iter().find(|r|identity(r)==id).cloned();
+            if let Some(r)=row{
+                let mut open=true;let mut dismiss=false;
+                let key=string(&r,"device_key").to_owned();
+                egui::Window::new(format!("PDA {}",string(&r,"serial"))).id(egui::Id::new("device-actions")).open(&mut open).collapsible(false).resizable(false).show(ctx,|ui|{
+                    if pending(&r){
+                        muted(ui,"Đối chiếu mã trên PDA trước khi duyệt hoặc khôi phục.");
+                        ui.label(string(&r,"credential_hash").chars().take(12).collect::<String>().to_uppercase());
+                        if button(ui,if number(&r,"recovery")==1{"Khôi phục PDA"}else{"Duyệt PDA"},self.online&&!self.busy,true){self.confirm=Some(("approve".into(),id.clone()));dismiss=true;}
+                    }else{
+                        let ready=self.online&&!self.busy&&r.get("timed_lock_supported").and_then(Value::as_bool)==Some(true);
+                        ui.horizontal(|ui|{
+                            if icon_button(ui,"lock","Khóa PDA",ready){self.lock_targets=vec![key.clone()];dismiss=true;}
+                            if icon_button(ui,"unlock","Mở khóa PDA",ready){self.send(Cmd::TimedLock(vec![key.clone()],0));dismiss=true;}
+                            if button(ui,"Trả PDA",self.online&&!self.busy&&Self::return_item(&r).is_some(),false){if let Some(item)=Self::return_item(&r){self.return_targets=vec![item];dismiss=true;}}
+                            if button(ui,"Bảo trì",self.online&&!self.busy,false){self.page=Page::Settings;dismiss=true;}
+                        });
+                        ui.separator();title(ui,"Khôi phục OTP");
+                        ui.horizontal(|ui|{
+                            ui.add_sized([140.0,32.0],egui::TextEdit::singleline(&mut self.challenge).hint_text("Mã yêu cầu trên PDA"));
+                            if button(ui,"Tạo mã",self.online&&!self.busy&&matches!(self.challenge.trim().len(),4|16),true){self.send(Cmd::Otp(key.clone(),self.challenge.trim().into()));}
+                        });
+                        if !self.recovery.is_empty(){ui.horizontal(|ui|{ui.label(T::new(&self.recovery).monospace().size(26.0));if button(ui,"Sao chép",self.online,false){ctx.copy_text(self.recovery.clone());}});}
+                    }
+                });
+                if !open||dismiss{self.row_action=None;self.challenge.clear();self.recovery.clear();}
+            }else{self.row_action=None;}
+        }
+        if !self.return_targets.is_empty(){
+            let mut close=false;
+            egui::Window::new("Xác nhận trả PDA").collapsible(false).resizable(false).show(ctx,|ui|{
+                ui.label(format!("Yêu cầu kết thúc phiên mượn của {} PDA?",self.return_targets.len()));
+                muted(ui,"Chỉ kết thúc phiên đã chọn. PDA ngoại tuyến sẽ chờ xác nhận.");
+                ui.horizontal(|ui|{
+                    if button(ui,"Xác nhận trả",self.online&&!self.busy,true){let targets=std::mem::take(&mut self.return_targets);self.send(Cmd::Return(targets));close=true;}
+                    if button(ui,"Hủy",true,false){close=true;}
+                });
+            });
+            if close{self.return_targets.clear();}
+        }
         if !self.lock_targets.is_empty(){
             let mut close=false;
             egui::Window::new("Khóa toàn bộ APP").collapsible(false).resizable(false).show(ctx,|ui|{
