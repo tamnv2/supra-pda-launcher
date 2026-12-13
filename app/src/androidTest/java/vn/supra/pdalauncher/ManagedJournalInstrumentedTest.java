@@ -49,7 +49,16 @@ public class ManagedJournalInstrumentedTest {
         byte[] digest=mac.doFinal(("SUPRA-PDA-ADMIN-RECOVERY-V2\n"+device+"\n"+shortChallenge).getBytes(java.nio.charset.StandardCharsets.US_ASCII));
         long n=0;for(int ix=0;ix<8;ix++)n=(n*256+(digest[ix]&255))%1_000_000L;
         String response=String.format(java.util.Locale.ROOT,"%06d",n);
-        assertTrue(AdminOtp.verify(c,response,true));assertFalse("recovery replay rejected",AdminOtp.verify(c,response,true));
+        TimedLock.accept(c,new JSONObject().put("revision",4).put("remaining_ms",60000));
+        assertFalse("wrong lease cannot consume OTP",TimedLock.unlockWithOtp(c,3,response,true));
+        assertTrue("local recovery clears current lease",TimedLock.unlockWithOtp(c,4,response,true));
+        assertFalse(TimedLock.active(c));assertEquals(borrowed.session,OfflineSessionJournal.current(c).session);
+        TimedLock.accept(c,new JSONObject().put("revision",4).put("remaining_ms",60000));
+        assertFalse("same lease cannot relock",TimedLock.active(c));
+        TimedLock.accept(c,new JSONObject().put("revision",5).put("remaining_ms",60000));
+        assertTrue("new lease is accepted",TimedLock.active(c));
+        assertFalse("recovery replay rejected",TimedLock.unlockWithOtp(c,5,response,true));
+        TimedLock.accept(c,new JSONObject().put("revision",6).put("remaining_ms",0));
         assertNotEquals(shortChallenge,AdminOtp.challenge(c));
         String maintenanceId="11111111-1111-4111-8111-111111111111";
         try{OfflineSessionJournal.prepareMaintenance(c,maintenanceId);fail("active loan allowed maintenance");}catch(IllegalStateException expected){}
