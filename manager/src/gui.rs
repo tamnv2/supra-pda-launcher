@@ -92,12 +92,12 @@ struct Dashboard{
     user:String,proof:String,search:String,status:String,latency:Option<u128>,last_sync:Option<Instant>,
     challenge:String,recovery:String,confirm:Option<(String,String)>,global_scope:bool,review:bool,maintenance_proof:String,maintenance_results:BTreeMap<String,Value>,
     lock_targets:Vec<String>,lock_minutes:u32,
-    tray:Option<crate::desktop::Tray>,hidden:bool,exiting:bool,startup:bool,
+    tray:Option<crate::desktop::Tray>,hidden:bool,initial_hide:bool,exiting:bool,startup:bool,
     capture:Option<PathBuf>,capture_requested:bool,capture_start:Instant,lifecycle_marker:Option<PathBuf>,lifecycle_frames:u64,
     #[cfg(test)] approval_bounds:Option<(egui::Rect,egui::Rect)>,
 }
 impl Dashboard{
-    fn empty()->Self{Self{tx:None,rx:None,fleet:Arc::new(Mutex::new(None)),rows:Vec::new(),history:Vec::new(),history_offset:0,selected:BTreeSet::new(),app_selected:BTreeSet::new(),focused_device:None,focused_app:None,device_sort:(0,true),app_sort:(0,true),apps:Vec::new(),drafts:BTreeMap::new(),draft_rev:None,revision:-1,online:false,busy:false,common_only:true,active_only:false,filter_status:0,page:Page::Pda,user:String::new(),proof:String::new(),search:String::new(),status:"Chưa đăng nhập".into(),latency:None,last_sync:None,challenge:String::new(),recovery:String::new(),confirm:None,global_scope:false,review:false,maintenance_proof:String::new(),maintenance_results:BTreeMap::new(),lock_targets:Vec::new(),lock_minutes:15,tray:None,hidden:false,exiting:false,startup:false,capture:None,capture_requested:false,capture_start:Instant::now(),lifecycle_marker:None,lifecycle_frames:0,#[cfg(test)] approval_bounds:None}}
+    fn empty()->Self{Self{tx:None,rx:None,fleet:Arc::new(Mutex::new(None)),rows:Vec::new(),history:Vec::new(),history_offset:0,selected:BTreeSet::new(),app_selected:BTreeSet::new(),focused_device:None,focused_app:None,device_sort:(0,true),app_sort:(0,true),apps:Vec::new(),drafts:BTreeMap::new(),draft_rev:None,revision:-1,online:false,busy:false,common_only:true,active_only:false,filter_status:0,page:Page::Pda,user:String::new(),proof:String::new(),search:String::new(),status:"Chưa đăng nhập".into(),latency:None,last_sync:None,challenge:String::new(),recovery:String::new(),confirm:None,global_scope:false,review:false,maintenance_proof:String::new(),maintenance_results:BTreeMap::new(),lock_targets:Vec::new(),lock_minutes:15,tray:None,hidden:false,initial_hide:false,exiting:false,startup:false,capture:None,capture_requested:false,capture_start:Instant::now(),lifecycle_marker:None,lifecycle_frames:0,#[cfg(test)] approval_bounds:None}}
     fn production(ctx:&egui::Context,path:PathBuf)->Self{
         let mut d=Self::empty();let (tx,rx)=mpsc::channel();let (out,updates)=mpsc::channel();let fleet=d.fleet.clone();let ctx=ctx.clone();
         let wake=tx.clone();thread::spawn(move||worker(path,rx,out,ctx,fleet,wake));d.tx=Some(tx);d.rx=Some(updates);d
@@ -211,10 +211,13 @@ impl Dashboard{
         let total=self.rows.iter().filter(|r|!pending(r)).count();
         let active=self.rows.iter().filter(|r|!string(r,"session").is_empty()).count();
         let pending_count=self.rows.iter().filter(|r|pending(r)).count();
-        ui.horizontal_wrapped(|ui|{
+        ui.horizontal(|ui|{
             ui.label(T::new("SUPRA PDA Manager").size(23.0).strong().color(WHITE));
             ui.label(T::new("Pick Pack 1291").size(15.0).color(MUTED));
-            ui.with_layout(Layout::right_to_left(Align::Center),|ui|{if icon_button(ui,"settings","Cài đặt",true){self.page=Page::Settings;}if icon_button(ui,"history","Nhật ký",self.online&&!self.busy){self.page=Page::History;self.history_offset=0;self.send(Cmd::History(0));}muted(ui,format!("v{}",env!("CARGO_PKG_VERSION")));});
+            let space=(ui.available_width()-175.0).max(0.0);ui.add_space(space);
+            muted(ui,format!("v{}",env!("CARGO_PKG_VERSION")));
+            if icon_button(ui,"history","Nhật ký",self.online&&!self.busy){self.page=Page::History;self.history_offset=0;self.send(Cmd::History(0));}
+            if icon_button(ui,"settings","Cài đặt",true){self.page=Page::Settings;}
         });
         ui.add_space(8.0);
         let entries=[("","Tổng PDA",if self.online{total.to_string()}else{"—".into()},ACCENT),("","Chờ duyệt",if self.online{pending_count.to_string()}else{"—".into()},AMBER),("","Đang mượn",if self.online{active.to_string()}else{"—".into()},GREEN),("","APP chờ lưu",self.drafts.len().to_string(),C::from_rgb(85,181,240)),("","Đồng bộ",self.latency.map_or("—".into(),|n|format!("{n} ms")),C::from_rgb(104,157,248))];
@@ -270,17 +273,19 @@ impl Dashboard{
     }
     fn login(&mut self){if self.online||self.busy{return;}let proof=Zeroizing::new(std::mem::take(&mut self.proof));self.send(Cmd::Login(self.user.trim().into(),proof));}
     fn filter(&mut self,ui:&mut egui::Ui){
-        card(PANEL).show(ui,|ui|{
-            ui.set_min_width(ui.available_width());
-            ui.horizontal_wrapped(|ui|{
-                ui.add_sized([ui.available_width().min(360.0),32.0],egui::TextEdit::singleline(&mut self.search).hint_text("Tìm theo Serial, MNV, tên nhân viên…"));
-                if button(ui,"Có MNV",true,self.active_only){self.active_only=true;}
-                if button(ui,"Tất cả PDA",true,!self.active_only){self.active_only=false;}
+        ui.vertical(|ui|{
+            ui.horizontal(|ui|{
+                let width=(ui.available_width()-170.0).clamp(100.0,360.0);
+                ui.add_sized([width,32.0],egui::TextEdit::singleline(&mut self.search).hint_text("Serial, MNV, tên nhân viên…"));
                 let labels=["Tất cả","Đang dùng","Chưa mượn","Chờ duyệt","Xung đột","Chờ trả"];
-                egui::ComboBox::from_id_salt("pda-status").selected_text(format!("Trạng thái: {}",labels[self.filter_status as usize])).width(155.0).show_ui(ui,|ui|{
+                egui::ComboBox::from_id_salt("pda-status").selected_text(labels[self.filter_status as usize]).width(130.0).show_ui(ui,|ui|{
                     for (i,label) in labels.iter().enumerate(){ui.selectable_value(&mut self.filter_status,i as u8,*label);}
                 });
-                egui::Frame::default().fill(SELECT).corner_radius(5).inner_margin(7).show(ui,|ui|{ui.label(T::new(format!("Đã chọn: {} PDA",self.selected.len())).color(ACCENT).strong());});
+            });
+            ui.horizontal_wrapped(|ui|{
+                if button(ui,"Có MNV",true,self.active_only){self.active_only=true;}
+                if button(ui,"Tất cả PDA",true,!self.active_only){self.active_only=false;}
+                muted(ui,format!("Đã chọn: {}",self.selected.len()));
                 if button(ui,"Bỏ chọn",!self.selected.is_empty(),false){self.selected.clear();self.focused_device=None;self.app_selected.clear();self.focused_app=None;self.rebuild_apps();}
             });
         });
@@ -424,8 +429,8 @@ impl Dashboard{
         let width=ui.available_width();
         // A zero-height child leaves ScrollArea with only its minimum viewport.
         // Reserve the remaining dashboard height before constructing the tables.
-        let panel_h=ui.available_height().min(ui.ctx().screen_rect().height()).max(240.0);
-        let height=(panel_h-145.0).max(100.0);let left=(width*0.60-5.0).max(360.0);
+        let panel_h=ui.available_height().min(ui.ctx().screen_rect().height()).max(100.0);
+        let height=(panel_h-100.0).max(72.0);let left=((width-8.0)*0.60).max(360.0);
         if width<950.0{
             self.devices_panel(ui,220.0);ui.add_space(8.0);self.apps_panel(ui,250.0);
         }else{
@@ -503,7 +508,7 @@ impl Dashboard{
         #[cfg(test)] {self.approval_bounds=None;}
         self.footer(ctx);
         egui::CentralPanel::default().frame(egui::Frame::default().fill(BG).inner_margin(14)).show(ctx,|ui|{
-            if ui.available_width()<1060.0||ui.available_height()<680.0{
+            if ui.available_width()<950.0{
                 egui::ScrollArea::vertical().id_salt("compact-dashboard").auto_shrink([false,false]).show(ui,|ui|{
                     self.top(ui,ctx);ui.add_space(9.0);
                     self.main_panels(ui);
@@ -542,7 +547,7 @@ impl eframe::App for Dashboard{
         if self.tray.is_some(){
             let actions=self.tray.as_ref().unwrap().actions();
             for action in actions{match action{
-                crate::desktop::Action::Show=>{if !self.exiting{self.hidden=false;ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));ctx.send_viewport_cmd(egui::ViewportCommand::Focus);}}
+                crate::desktop::Action::Show=>{if !self.exiting{self.initial_hide=false;self.hidden=false;ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));ctx.send_viewport_cmd(egui::ViewportCommand::Focus);}}
                 crate::desktop::Action::Exit=>{self.exiting=true;self.hidden=false;if let Some(tx)=&self.tx{let _=tx.send(Cmd::Exit);}ctx.send_viewport_cmd(egui::ViewportCommand::Close);}
             }}
             if ctx.input(|i|i.viewport().close_requested())&&!self.exiting{
@@ -554,6 +559,13 @@ impl eframe::App for Dashboard{
         }
         self.render(ctx);
         if let Some(marker)=&self.lifecycle_marker{self.lifecycle_frames+=1;let _=std::fs::write(marker.with_extension("paint"),self.lifecycle_frames.to_string());}
+        if self.initial_hide{
+            // Bootstrap eframe and its native window once while visible.
+            // Starting invisible can suppress initialization/render callbacks.
+            self.initial_hide=false;self.hidden=true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            return;
+        }
         if self.online{ctx.request_repaint_after(Duration::from_secs(1));}
         if let Some(path)=self.capture.clone(){
             if !self.capture_requested&&self.capture_start.elapsed()>Duration::from_millis(800){
@@ -607,7 +619,7 @@ pub fn run()->Result<(),String>{
     let compact=std::env::args_os().any(|a|a=="--ui-review-compact");
     let size=if compact&&capture.is_some(){[1280.0,800.0]}else{[1600.0,900.0]};
     let start_hidden=capture.is_none()&&std::env::args_os().any(|a|a=="--background");
-    let viewport=egui::ViewportBuilder::default().with_visible(!start_hidden).with_inner_size(size).with_min_inner_size([960.0,640.0]).with_clamp_size_to_monitor_size(capture.is_none()).with_icon(egui::IconData{rgba:crate::brand_icon::rgba(64),width:64,height:64});
+    let viewport=egui::ViewportBuilder::default().with_visible(true).with_inner_size(size).with_min_inner_size([960.0,640.0]).with_clamp_size_to_monitor_size(capture.is_none()).with_icon(egui::IconData{rgba:crate::brand_icon::rgba(64),width:64,height:64});
     let options=eframe::NativeOptions{viewport,renderer:eframe::Renderer::Wgpu,..Default::default()};
     eframe::run_native("SUPRA PDA Manager | Pick Pack 1291",options,Box::new(move|cc|{
         configure(&cc.egui_ctx);
@@ -621,12 +633,12 @@ pub fn run()->Result<(),String>{
             match crate::desktop::Tray::new(&cc.egui_ctx,hwnd,move||{if let Some(tx)=&tx{let _=tx.send(Cmd::RefreshState);}}){
                 Ok(tray)=>{
                     if let Some(marker)=lifecycle.as_ref(){tray.start_review(marker.clone());}
-                    d.tray=Some(tray);d.hidden=start_hidden;
+                    d.tray=Some(tray);d.initial_hide=start_hidden;d.hidden=false;
                 }
                 Err(e)=>{
                     crate::desktop::reveal(hwnd);cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     d.hidden=false;d.status=e;
-                    if lifecycle.is_some(){std::process::exit(6);}
+                    if let Some(marker)=lifecycle.as_ref(){let _=std::fs::write(marker.with_extension("error"),&d.status);std::process::exit(6);}
                 }
             }
         }
