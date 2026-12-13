@@ -4,7 +4,7 @@ Add-Type @'
 using System;
 using System.Runtime.InteropServices;
 public static class ManagerWindowTest {
- [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string cls,string title);
+ [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h,uint m,IntPtr w,IntPtr l);
@@ -22,12 +22,22 @@ $primary=$null
 $other=$null
 function Wait-Condition([string]$Name,[scriptblock]$Condition,[int]$Seconds=15){
     $until=[DateTime]::UtcNow.AddSeconds($Seconds)
-    do{if (& $Condition){Write-Host "PASS $Name";return};Start-Sleep -Milliseconds 150}while([DateTime]::UtcNow -lt $until)
-    throw "FAIL $Name"
+    do{
+        if (& $Condition){Write-Host "PASS $Name";return}
+        if($primary -and $primary.HasExited){break}
+        Start-Sleep -Milliseconds 150
+    }while([DateTime]::UtcNow -lt $until)
+    $details=@()
+    foreach($extension in @('ready','paint','error')){
+        $file=[System.IO.Path]::ChangeExtension($marker,$extension)
+        if(Test-Path $file){$details+=("$extension="+(Get-Content -Raw $file))}
+    }
+    if($primary){$primary.Refresh();$details+=("pid="+$primary.Id+" exited="+$primary.HasExited);if($primary.HasExited){$details+=("exitCode="+$primary.ExitCode)}}
+    throw ("FAIL "+$Name+" | "+($details -join '; '))
 }
 function Window-Handle {
-    $h=[ManagerWindowTest]::FindWindow($null,'SUPRA PDA Manager | Pick Pack 1291')
-    if($h -eq [IntPtr]::Zero){return [IntPtr]::Zero}
+    try{$h=[IntPtr]([long](Get-Content -Raw -Path $ready -ErrorAction Stop))}catch{return [IntPtr]::Zero}
+    if($h -eq [IntPtr]::Zero -or -not [ManagerWindowTest]::IsWindow($h)){return [IntPtr]::Zero}
     [uint32]$owner=0
     [void][ManagerWindowTest]::GetWindowThreadProcessId($h,[ref]$owner)
     if($owner -ne $primary.Id){return [IntPtr]::Zero}
@@ -63,8 +73,9 @@ function Hide-Primary {
 try {
     $primary=Start-Process -FilePath $exePath -ArgumentList ($argsReview+@('--background')) -PassThru
     Wait-Condition 'background startup' { (Test-Path $ready) -and (Window-Hidden) } 30
+    $before=Frame-Count
     Duplicate-Launch
-    Wait-Condition 'double launch restores same PID and renders' { (Window-Shown) -and (Frame-Count) -gt 0 }
+    Wait-Condition 'double launch restores same PID and renders' { (Window-Shown) -and (Frame-Count) -gt $before }
     Hide-Primary
     $before=Frame-Count
     Send-TrayAction 'show'
