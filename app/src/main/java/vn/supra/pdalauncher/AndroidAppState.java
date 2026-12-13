@@ -21,11 +21,18 @@ final class AndroidAppState {
             return enabledSetting(pm.getComponentEnabledSetting(component),fresh.enabled);
         }catch(PackageManager.NameNotFoundException|RuntimeException e){return false;}
     }
+    static java.util.List<ResolveInfo> visibleApps(Context c){
+        PackageManager pm=c.getPackageManager();java.util.List<ResolveInfo> list=new java.util.ArrayList<>(pm.queryIntentActivities(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER),0));
+        boolean settings=false;for(ResolveInfo r:list)if(r.activityInfo!=null&&"com.android.settings".equals(r.activityInfo.packageName)&&activityEnabled(c,r.activityInfo)){settings=true;break;}
+        if(!settings){ResolveInfo r=pm.resolveActivity(new Intent(android.provider.Settings.ACTION_SETTINGS).setPackage("com.android.settings"),0);if(r!=null&&activityEnabled(c,r.activityInfo))list.add(r);}
+        list.removeIf(r->!activityEnabled(c,r.activityInfo));return list;
+    }
     static boolean hasEnabledLauncher(Context c,String pkg){
         try{
             Intent intent=new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setPackage(pkg);
             for(ResolveInfo r:c.getPackageManager().queryIntentActivities(intent,PackageManager.MATCH_DISABLED_COMPONENTS))
                 if(activityEnabled(c,r.activityInfo))return true;
+            if("com.android.settings".equals(pkg)){ResolveInfo r=c.getPackageManager().resolveActivity(new Intent(android.provider.Settings.ACTION_SETTINGS).setPackage(pkg),0);return r!=null&&activityEnabled(c,r.activityInfo);}
         }catch(RuntimeException ignored){}
         return false;
     }

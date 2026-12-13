@@ -13,9 +13,17 @@ import java.util.Set;
 
 public class GuardService extends AccessibilityService {
     private static volatile boolean connected;
-    private SharedPreferences.OnSharedPreferenceChangeListener managedListener;
+    private SharedPreferences.OnSharedPreferenceChangeListener managedListener,lockListener;
     private String lastMeaningfulPackage;
     private final android.os.Handler maintenanceHandler=new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable activeSync=new Runnable(){public void run(){
+        if(!connected||releaseRequested())return;
+        android.os.PowerManager pm=(android.os.PowerManager)getSystemService(Context.POWER_SERVICE);
+        if(pm!=null&&pm.isInteractive()&&OfflineSessionJournal.enrolled(GuardService.this)&&EnterprisePolicy.isDefaultHome(GuardService.this))
+            {ManagedEvents.tick(GuardService.this,null);ManagedSync.run(GuardService.this,false,null);}
+        TimedLock.reconcile(GuardService.this);
+        maintenanceHandler.postDelayed(this,5000L);
+    }};
     private final Runnable maintenanceExpiry=()->{
         if(Prefs.isAdminSession(this)){scheduleMaintenanceExpiry();return;}
         enforceManagedRevocation();
@@ -47,14 +55,18 @@ public class GuardService extends AccessibilityService {
         Prefs.preferences(this).registerOnSharedPreferenceChangeListener(preferenceListener);
         managedListener=(prefs,key)->{if(releaseRequested())disableSelf();else enforceManagedRevocation();};
         OfflineSessionJournal.prefs(this).registerOnSharedPreferenceChangeListener(managedListener);
+        lockListener=(prefs,key)->enforceTimedLock();
+        getSharedPreferences("managed_timed_lock",Context.MODE_PRIVATE).registerOnSharedPreferenceChangeListener(lockListener);
         scheduleMaintenanceExpiry();
+        maintenanceHandler.removeCallbacks(activeSync);maintenanceHandler.post(activeSync);
     }
 
     static boolean isConnected(){return connected;}
 
     @Override public void onDestroy() {
         connected=false;
-        maintenanceHandler.removeCallbacks(maintenanceExpiry);
+        maintenanceHandler.removeCallbacks(maintenanceExpiry);maintenanceHandler.removeCallbacks(activeSync);
+        if(lockListener!=null){getSharedPreferences("managed_timed_lock",Context.MODE_PRIVATE).unregisterOnSharedPreferenceChangeListener(lockListener);lockListener=null;}
         if(managedListener!=null){OfflineSessionJournal.prefs(this).unregisterOnSharedPreferenceChangeListener(managedListener);managedListener=null;}
         if (preferenceListener != null) {
             try {
@@ -80,6 +92,7 @@ public class GuardService extends AccessibilityService {
         // Never run the legacy HOME loop in Device Owner mode or when our HOME is not active.
         if (EnterprisePolicy.isOwner(this) || !EnterprisePolicy.isDefaultHome(this)) return;
 
+        if (TimedLock.active(this)&&!pkg.equals(getPackageName())&&!isAlwaysAllowedSystem(pkg)){performGlobalAction(GLOBAL_ACTION_HOME);return;}
         if (Prefs.isGuardPaused(this)) {
             return;
         }
@@ -132,13 +145,14 @@ public class GuardService extends AccessibilityService {
         performGlobalAction(GLOBAL_ACTION_HOME);
     }
 
+    private void enforceTimedLock(){if (EnterprisePolicy.isOwner(this) || !EnterprisePolicy.isDefaultHome(this)) return;if(TimedLock.active(this))performGlobalAction(GLOBAL_ACTION_HOME);}
     private void enforceManagedRevocation() {
         if (EnterprisePolicy.isOwner(this) || !EnterprisePolicy.isDefaultHome(this)) return;
-        if(Prefs.isGuardPaused(this))return;
+        if(Prefs.isGuardPaused(this)&&!TimedLock.active(this))return;
         String foreground=lastMeaningfulPackage;
         if(foreground!=null&&!foreground.equals(getPackageName())&&!isAlwaysAllowedSystem(foreground)
             &&!ManagedAccess.mayLaunch(this,foreground)&&
-            !Prefs.isAdminSession(this)){
+            (!Prefs.isAdminSession(this)||TimedLock.active(this))){
             lastMeaningfulPackage=getPackageName();
             performGlobalAction(GLOBAL_ACTION_HOME);
         }

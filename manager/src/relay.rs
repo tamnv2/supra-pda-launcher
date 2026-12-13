@@ -1,5 +1,5 @@
 //! Authenticated transport for the existing Inventory PDA Manager relay.
-//! Calls belong on a worker thread; never persist or log bearer tokens.
+//! Calls belong on a worker thread; bearer persistence only through the Windows DPAPI vault.
 use crate::{directory::Employee,store::{Apply,LoanEvent,Store}};
 use reqwest::blocking::Client;
 use serde::{Deserialize,Serialize};
@@ -9,7 +9,7 @@ use std::{cell::RefCell,io::Read,time::{Duration,Instant}};
 const BASE:&str="https://inventory.supra.cc.cd";
 const MAX_BODY:u64=16*1024*1024;
 #[derive(Debug,PartialEq,Eq)]
-pub enum RelayError {Auth,Transport,Http(u16),Malformed,LocalStorage,HistoryBootstrap}
+pub enum RelayError {Auth,AuthDetail(&'static str,u64),Transport,Http(u16),Malformed,LocalStorage,HistoryBootstrap}
 fn client()->Result<Client,RelayError>{
     Client::builder().https_only(true).redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5)).timeout(Duration::from_secs(15))
@@ -17,21 +17,41 @@ fn client()->Result<Client,RelayError>{
 }
 fn decode(r:reqwest::blocking::Response)->Result<Value,RelayError>{
     let status=r.status().as_u16();
-    if status==401||status==403{return Err(RelayError::Auth);}
-    if !(200..300).contains(&status){return Err(RelayError::Http(status));}
+    if !(200..300).contains(&status){
+        let mut bytes=Vec::new();let _=r.take(8192).read_to_end(&mut bytes);
+        if let Ok(v)=serde_json::from_slice::<Value>(&bytes){
+            let retry=v.get("retry_after_seconds").and_then(Value::as_u64).unwrap_or(0).min(86400);
+            if let Some(code)=v.get("error").and_then(Value::as_str){
+                let known=match code{
+                    "INVALID_CREDENTIALS"=>Some("INVALID_CREDENTIALS"),
+                    "PRIVILEGED_CODE_EMAIL_FAILED"=>Some("PRIVILEGED_CODE_EMAIL_FAILED"),
+                    "PRIVILEGED_AUTH_RATE_LIMITED"=>Some("PRIVILEGED_AUTH_RATE_LIMITED"),
+                    "ISSUE_COOLDOWN"|"PRIVILEGED_CODE_COOLDOWN"=>Some("PRIVILEGED_CODE_COOLDOWN"),
+                    "MANAGER_ID_CONFLICT"=>Some("MANAGER_ID_CONFLICT"),
+                    "PRIVILEGED_AUTH_UNAVAILABLE"=>Some("PRIVILEGED_AUTH_UNAVAILABLE"),
+                    _=>None,
+                };
+                if let Some(code)=known{return Err(RelayError::AuthDetail(code,retry));}
+            }
+        }
+        if status==401||status==403{return Err(RelayError::Auth);}
+        return Err(RelayError::Http(status));
+    }
     let mut bytes=Vec::new();
     r.take(MAX_BODY+1).read_to_end(&mut bytes).map_err(|_|RelayError::Transport)?;
     if bytes.len() as u64>MAX_BODY{return Err(RelayError::Malformed);}
     serde_json::from_slice(&bytes).map_err(|_|RelayError::Malformed)
 }
-struct Session{bearer:String,expires:Instant}
+struct Session{bearer:String,expires:Instant,expires_at:u64,remember:Option<String>,remember_expires:u64}
 impl Session{
     fn from_reply(reply:&Value)->Result<Self,RelayError>{
         let bearer=reply.get("token").and_then(Value::as_str).filter(|v|v.len()==64&&v.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))).ok_or(RelayError::Malformed)?.to_owned();
         let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_|RelayError::Malformed)?.as_millis() as u64;
         let expires=reply.get("expires_at").and_then(Value::as_u64).ok_or(RelayError::Malformed)?;
         let remaining=expires.checked_sub(now).filter(|v|*v>0&&*v<=13*60*60_000).ok_or(RelayError::Malformed)?;
-        Ok(Self{bearer,expires:Instant::now()+Duration::from_millis(remaining)})
+        let remember=reply.get("remember_token").and_then(Value::as_str).filter(|v|v.len()==64&&v.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))).map(str::to_owned);
+        let remember_expires=reply.get("remember_expires_at").and_then(Value::as_u64).unwrap_or(0);
+        Ok(Self{bearer,expires:Instant::now()+Duration::from_millis(remaining),expires_at:expires,remember,remember_expires})
     }
 }
 pub struct RelayClient{http:Client,session:RefCell<Session>,client_id:String}
@@ -71,11 +91,26 @@ impl RelayClient{
     /// Dedicated opaque PDA Manager session; no Inventory interactive/Agent session.
     pub fn login_privileged(username:&str,proof:&str,client_id:String)->Result<Self,RelayError>{
         let http=client()?;
-        let body=serde_json::to_vec(&json!({"username":username,"password":proof})).map_err(|_|RelayError::Malformed)?;
+        let body=serde_json::to_vec(&json!({"username":username,"password":proof,"remember":true})).map_err(|_|RelayError::Malformed)?;
         let reply=decode(http.post(format!("{BASE}/api/pda-manager/auth/login"))
             .header("Content-Type","application/json").body(body).send().map_err(|_|RelayError::Transport)?)?;
         Ok(Self{http,session:RefCell::new(Session::from_reply(&reply)?),client_id})
     }
+    pub fn saved_session(&self)->Value{let s=self.session.borrow();json!({"token":s.bearer,"expires_at":s.expires_at,"remember_token":s.remember,"remember_expires_at":s.remember_expires})}
+    pub fn resume_session(reply:&Value,client_id:String)->Result<Self,RelayError>{
+        let http=client()?;
+        let session=if let Some(token)=reply.get("remember_token").and_then(Value::as_str).filter(|v|v.len()==64){
+            let response=decode(http.post(format!("{BASE}/api/pda-manager/auth/restore")).bearer_auth(token).header("Content-Type","application/json").body("{}").send().map_err(|_|RelayError::Transport)?)?;
+            Session::from_reply(&response)?
+        }else{Session::from_reply(reply)?};
+        Ok(Self{http,session:RefCell::new(session),client_id})
+    }
+    pub fn forget_remembered(reply:&Value){
+        if let Some(token)=reply.get("remember_token").and_then(Value::as_str).filter(|v|v.len()==64){
+            if let Ok(http)=client(){let _=http.post(format!("{BASE}/api/pda-manager/auth/forget")).bearer_auth(token).header("Content-Type","application/json").body("{}").send();}
+        }
+    }
+    pub fn realtime_token(&self)->Option<String>{if self.session_valid(){Some(self.session.borrow().bearer.clone())}else{None}}
     pub fn session_valid(&self)->bool{Instant::now()<self.session.borrow().expires}
     pub fn session_deadline(&self)->Instant{self.session.borrow().expires}
     pub fn request_code(username:&str)->Result<(),RelayError>{
@@ -94,6 +129,7 @@ impl RelayClient{
             .bearer_auth(&self.session.borrow().bearer).header("Content-Type","application/json")
             .body(raw).send().map_err(|_|RelayError::Transport)?)
     }
+    pub fn use_new_registration_id(&mut self,id:String){self.client_id=id;}
     pub fn register(&self,store:&Store)->Result<(),RelayError>{
         let cursor=store.history_cursor().map_err(|_|RelayError::LocalStorage)?;
         let reply=match self.call("register",json!({"history_cursor":cursor})){
@@ -111,8 +147,8 @@ impl RelayClient{
         if rows.iter().any(|r|!hex(r.get("device_key").and_then(Value::as_str).unwrap_or(""))||!hex(r.get("credential_hash").and_then(Value::as_str).unwrap_or(""))){return Err(RelayError::Malformed);}
         Ok(rows.clone())
     }
-    pub fn approve_device(&self,key:&str,credential:&str)->Result<Value,RelayError>{
-        self.call("approve-device",json!({"device_key":key,"credential_hash":credential}))
+    pub fn approve_device(&self,key:&str,credential:&str,recover:bool)->Result<Value,RelayError>{
+        self.call("approve-device",json!({"device_key":key,"credential_hash":credential,"recover":recover}))
     }
     pub fn employee(&self,code:&str)->Result<Option<Employee>,RelayError>{
         let value=match self.call("employee",json!({"employee_code":code})){
@@ -130,6 +166,7 @@ impl RelayClient{
     pub fn set_limit(&self,employee_code:&str,max_devices:u32)->Result<Value,RelayError>{
         self.call("limit",json!({"employee_code":employee_code,"max_devices":max_devices}))
     }
+    pub fn timed_lock(&self,keys:&[String],minutes:u32)->Result<Value,RelayError>{self.call("timed-lock",json!({"device_keys":keys,"minutes":minutes}))}
     pub fn set_policy(&self,device_key:&str,package_name:&str,cert_hash:&str,allowed:bool,expected_revision:i64)->Result<Value,RelayError>{
         self.call("policy",json!({"device_key":device_key,"package_name":package_name,"cert_hash":cert_hash,"allowed":allowed,"expected_revision":expected_revision}))
     }

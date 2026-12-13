@@ -40,7 +40,7 @@ final class AdminOtp {
                 k.setEntry(ALIAS+next,new KeyStore.SecretKeyEntry(new SecretKeySpec(secret,"HmacSHA256")),
                     new KeyProtection.Builder(KeyProperties.PURPOSE_SIGN|KeyProperties.PURPOSE_VERIFY)
                     .setDigests(KeyProperties.DIGEST_SHA256).build());
-                if(!p.edit().putLong("version",next).remove("last_step").remove("challenge").commit())
+                if(!p.edit().putLong("version",next).remove("last_step").remove("challenge").remove("used_challenges").commit())
                     throw new IllegalStateException("OTP persist failed");
                 if(old>0)try{k.deleteEntry(ALIAS+old);}catch(Exception ignored){}
             }finally{java.util.Arrays.fill(secret,(byte)0);}
@@ -68,20 +68,27 @@ final class AdminOtp {
         return String.format(Locale.ROOT,"%06d",code%1_000_000);
     }
     private static String recovery(SecretKey key,String device,String challenge)throws Exception{
-        byte[] h=mac(key,("SUPRA-PDA-ADMIN-RECOVERY-V1\n"+device+"\n"+challenge).getBytes(StandardCharsets.US_ASCII));
-        long n=0;for(int i=0;i<8;i++)n=(n*256+(h[i]&255))%100_000_000L;
-        return String.format(Locale.ROOT,"%08d",n);
+        byte[] h=mac(key,("SUPRA-PDA-ADMIN-RECOVERY-V2\n"+device+"\n"+challenge).getBytes(StandardCharsets.US_ASCII));
+        long n=0;for(int i=0;i<8;i++)n=(n*256+(h[i]&255))%1_000_000L;
+        return String.format(Locale.ROOT,"%06d",n);
     }
     private static boolean same(String a,String b){
         return MessageDigest.isEqual(a.getBytes(StandardCharsets.US_ASCII),b.getBytes(StandardCharsets.US_ASCII));
     }
     static synchronized String challenge(Context c)throws Exception{
-        SharedPreferences p=prefs(c);String n=OfflineUnlockCode.newChallenge();
+        SharedPreferences p=prefs(c);String current=p.getString("challenge","");long elapsed=SystemClock.elapsedRealtime();
+        if(current.matches("[0-9]{4}")&&p.getInt("challenge_boot",-2)==boot(c)&&elapsed>=p.getLong("challenge_elapsed",-1)&&elapsed-p.getLong("challenge_elapsed",-1)<=LOCK)return current;
+        java.util.BitSet used=java.util.BitSet.valueOf(android.util.Base64.decode(p.getString("used_challenges",""),android.util.Base64.NO_WRAP));
+        if(used.cardinality()>=10000)throw new IllegalStateException("Recovery codes exhausted; rotate fleet key");
+        int start=new java.security.SecureRandom().nextInt(10000),index=used.nextClearBit(start);if(index>=10000)index=used.nextClearBit(0);used.set(index);
+        String n=String.format(Locale.ROOT,"%04d",index);
+        if(!p.edit().putString("used_challenges",android.util.Base64.encodeToString(used.toByteArray(),android.util.Base64.NO_WRAP)).commit())throw new IllegalStateException("Recovery nonce persist failed");
         if(!p.edit().putString("challenge",n).putLong("challenge_elapsed",SystemClock.elapsedRealtime())
             .putInt("challenge_boot",boot(c)).commit())throw new IllegalStateException("Challenge persist failed");
         return n;
     }
-    static synchronized boolean verify(Context c,String supplied)throws Exception{
+    static synchronized boolean verify(Context c,String supplied)throws Exception{return verify(c,supplied,false);}
+    static synchronized boolean verify(Context c,String supplied,boolean recoveryMode)throws Exception{
         SharedPreferences p=prefs(c);long elapsed=SystemClock.elapsedRealtime();int b=boot(c);
         int failures=p.getInt("failures",0);
         long blocked=p.getLong("blocked",0);
@@ -94,13 +101,13 @@ final class AdminOtp {
         if(failures>=3)failures=0;
         SecretKey k=key(c);boolean valid=false;long accepted=-1;
         Long now=trusted(c);
-        if(now!=null&&supplied.matches("[0-9]{6}")){
+        if(!recoveryMode&&now!=null&&supplied.matches("[0-9]{6}")){
             long step=now/STEP,last=p.getLong("last_step",-1);
             for(long n=step-1;n<=step+1;n++)if(n>last&&same(totp(k,n),supplied)){valid=true;accepted=n;break;}
-        }else if(supplied.matches("[0-9]{8}")){
+        }else if(recoveryMode&&supplied.matches("[0-9]{6}")){
             String n=p.getString("challenge","");
             long delta=elapsed-p.getLong("challenge_elapsed",-1);
-            if(n.matches("[0-9]{16}")&&p.getInt("challenge_boot",-2)==b&&delta>=0&&delta<=LOCK)
+            if(n.matches("[0-9]{4}")&&p.getInt("challenge_boot",-2)==b&&delta>=0&&delta<=LOCK)
                 valid=same(recovery(k,Prefs.getRegistryDeviceKey(c),n),supplied);
         }
         SharedPreferences.Editor edit=p.edit().putInt("failure_boot",b).putLong("failure_elapsed",elapsed);

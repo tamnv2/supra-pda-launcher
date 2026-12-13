@@ -65,6 +65,7 @@ public class MainActivity extends Activity {
     private boolean timeReceiverRegistered;
     private String lastAllowedKey;
     private Button managedSessionButton;
+    private TextView managedEmployeeInfo;
     private EditText managedEmployeeInput;
     private LinearLayout managedEmployeeRow;
     private boolean managedBusy;
@@ -73,6 +74,10 @@ public class MainActivity extends Activity {
     private boolean setupRunning;
     private boolean discoveryRunning;
     private long lastDiscovery=-60_000L;
+    private long discoveryInterval=5000L;
+    private final Runnable managedUiRefresh=()->{if(!isFinishing()&&!isDestroyed()){refreshManagedSession();loadAllowedApps();}};
+    private final android.content.SharedPreferences.OnSharedPreferenceChangeListener journalUiListener=(prefs,key)->{handler.removeCallbacks(managedUiRefresh);handler.post(managedUiRefresh);};
+    private final Runnable managedTick=new Runnable(){public void run(){ManagedEvents.tick(MainActivity.this,()->handler.post(()->discoverIfNeeded(true)));syncManaged(false);discoverIfNeeded(false);if(TimedLock.reconcile(MainActivity.this)){refreshManagedSession();loadAllowedApps();}if(TimedLock.active(MainActivity.this))refreshManagedSession();handler.postDelayed(this,5000L);}};
     private String discoveryStatus="Đang đồng bộ danh tính";
     private static final int LOCAL_MAINTENANCE=4202;
     private final Runnable setupRetry=()->trySetupEnrollment();
@@ -87,8 +92,6 @@ public class MainActivity extends Activity {
             updateGuardPauseUi();
             syncEnterprisePolicy();
             ManagedNetworkPolicy.maintain(MainActivity.this,false);
-            syncManaged(false);
-            discoverIfNeeded(false);
             LauncherDiagnostics.tick(MainActivity.this);
             // Reuse the visible clock tick, but the existing 60-minute cache
             // prevents any extra network polling or background wakeups.
@@ -171,6 +174,7 @@ public class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        OfflineSessionJournal.prefs(this).registerOnSharedPreferenceChangeListener(journalUiListener);
         if(!packageReceiverRegistered){
             if(android.os.Build.VERSION.SDK_INT>=33)registerReceiver(packageReceiver,AndroidAppState.changes(),Context.RECEIVER_NOT_EXPORTED);
             else registerReceiver(packageReceiver,AndroidAppState.changes());
@@ -199,6 +203,7 @@ public class MainActivity extends Activity {
 
         handler.removeCallbacks(clockTick);
         handler.post(clockTick);
+        handler.removeCallbacks(managedTick);handler.post(managedTick);
 
         if (!timeReceiverRegistered) {
             IntentFilter timeFilter = new IntentFilter();
@@ -224,8 +229,9 @@ public class MainActivity extends Activity {
 
     @Override protected void onPause() {
         super.onPause();
+        OfflineSessionJournal.prefs(this).unregisterOnSharedPreferenceChangeListener(journalUiListener);handler.removeCallbacks(managedUiRefresh);
         if(packageReceiverRegistered){unregisterReceiver(packageReceiver);packageReceiverRegistered=false;}
-        handler.removeCallbacks(clockTick);
+        handler.removeCallbacks(clockTick);handler.removeCallbacks(managedTick);ManagedEvents.clearDiscovery();
         if (timeReceiverRegistered) {
             try { unregisterReceiver(timeReceiver); } catch (Exception ignored) { }
             timeReceiverRegistered = false;
@@ -291,7 +297,7 @@ public class MainActivity extends Activity {
         int settingsSize = dp(compact ? 42 : 44);
 
         ImageView update = new ImageView(this);
-        update.setImageResource(android.R.drawable.ic_popup_sync);
+        update.setImageResource(R.drawable.ic_supra_update);
         update.setPadding(dp(10), dp(10), dp(10), dp(10));
         update.setBackground(roundRect(0xFFFFFFFF, 12f, true));
         update.setContentDescription("Kiểm tra cập nhật");
@@ -304,9 +310,12 @@ public class MainActivity extends Activity {
                 new LinearLayout.LayoutParams(settingsSize, settingsSize);
         updateLp.setMargins(0, 0, dp(7), 0);
         topRow.addView(update, updateLp);
+        ImageView sync=new ImageView(this);sync.setImageResource(R.drawable.ic_supra_sync);sync.setPadding(dp(10),dp(10),dp(10),dp(10));sync.setBackground(roundRect(0xFFFFFFFF,12f,true));sync.setContentDescription("Đồng bộ dữ liệu Launcher");
+        sync.setOnClickListener(v->{if(OfflineSessionJournal.enrolled(this))syncManaged(true);else discoverIfNeeded(true);});
+        LinearLayout.LayoutParams syncLp=new LinearLayout.LayoutParams(settingsSize,settingsSize);syncLp.setMargins(0,0,dp(7),0);topRow.addView(sync,syncLp);
 
         guardPauseIcon = new ImageView(this);
-        guardPauseIcon.setImageResource(android.R.drawable.ic_media_pause);
+        guardPauseIcon.setImageResource(R.drawable.ic_supra_shield);
         guardPauseIcon.setPadding(dp(11), dp(11), dp(11), dp(11));
         guardPauseIcon.setBackground(roundRect(0xFFFFFFFF, 12f, true));
         guardPauseIcon.setContentDescription("Tạm hoãn chống lách 5 phút");
@@ -319,7 +328,7 @@ public class MainActivity extends Activity {
         topRow.addView(guardPauseIcon, pauseLp);
 
         ImageView settings = new ImageView(this);
-        settings.setImageResource(android.R.drawable.ic_menu_preferences);
+        settings.setImageResource(R.drawable.ic_supra_settings);
         settings.setPadding(dp(10), dp(10), dp(10), dp(10));
         settings.setBackground(roundRect(0xFFFFFFFF, 12f, true));
         settings.setContentDescription("Cài đặt quản trị");
@@ -362,6 +371,8 @@ public class MainActivity extends Activity {
         managedSessionButton.setAllCaps(false);managedSessionButton.setTextSize(compact?12f:14f);
         managedSessionButton.setOnClickListener(v -> submitManagedEmployee());
         managedEmployeeRow.addView(managedSessionButton,new LinearLayout.LayoutParams(0,dp(44),1f));
+        managedEmployeeInfo=new TextView(this);managedEmployeeInfo.setTextSize(compact?13f:15f);managedEmployeeInfo.setTextColor(0xFF263445);managedEmployeeInfo.setGravity(Gravity.CENTER_VERTICAL);managedEmployeeInfo.setVisibility(View.GONE);
+        managedEmployeeRow.addView(managedEmployeeInfo,new LinearLayout.LayoutParams(0,dp(44),1f));
         root.addView(managedEmployeeRow);
 
         timeWarningCard = new LinearLayout(this);
@@ -497,7 +508,7 @@ public class MainActivity extends Activity {
     private void discoverIfNeeded(boolean manual){
         if(OfflineSessionJournal.enrolled(this)||discoveryRunning||setupRunning||setupTicket!=null)return;
         long now=android.os.SystemClock.elapsedRealtime();
-        if(!manual&&now-lastDiscovery<30_000L)return;
+        if(!manual&&now-lastDiscovery<(ManagedEvents.connected()?Math.max(30_000L,discoveryInterval):discoveryInterval))return;
         lastDiscovery=now;discoveryRunning=true;
         DeviceRegistryClient.syncIfNeeded(this);
         MANAGED_IO.execute(()->{
@@ -510,6 +521,7 @@ public class MainActivity extends Activity {
             final String message=status;
             runOnUiThread(()->{
                 discoveryRunning=false;discoveryStatus=message;
+                discoveryInterval=message.startsWith("Chưa kết nối")||message.startsWith("Chờ mạng")?Math.min(60_000L,discoveryInterval*2):5000L;
                 if(isFinishing()||isDestroyed())return;
                 refreshManagedSession();loadAllowedApps();ManagedSync.schedule(this);
             });
@@ -517,6 +529,8 @@ public class MainActivity extends Activity {
     }
     private void refreshManagedSession() {
         if(managedSessionButton==null)return;
+        managedSessionButton.setVisibility(View.VISIBLE);managedEmployeeInfo.setVisibility(View.GONE);
+        if(TimedLock.active(this)){managedEmployeeRow.setVisibility(View.VISIBLE);managedEmployeeInput.setVisibility(View.GONE);managedSessionButton.setEnabled(false);managedSessionButton.setText("Đang khóa APP • "+((TimedLock.remaining(this)+59999)/60000)+" phút");return;}
         if(OfflineSessionJournal.maintenanceLocked(this)){
             managedEmployeeRow.setVisibility(View.VISIBLE);
             managedEmployeeInput.setVisibility(View.GONE);
@@ -545,7 +559,12 @@ public class MainActivity extends Activity {
             if(managedBusy)managedSessionButton.setText("Đang xử lý");
             else if(local.optBoolean("conflict"))managedSessionButton.setText("Xung đột • Đồng bộ");
             else if(local.has("return_ack"))managedSessionButton.setText("Chờ trả • Đồng bộ");
-            else if(state.active()){managedEmployeeInput.setText("");managedSessionButton.setText("Đang sử dụng • "+state.employee);}
+            else if(state.active()){
+                managedEmployeeInput.setText("");managedSessionButton.setVisibility(View.GONE);
+                managedEmployeeInfo.setVisibility(View.VISIBLE);
+                String name=local.optString("employee_full_name",""),ncc=local.optString("employee_contractor","");
+                managedEmployeeInfo.setText(state.employee+" • "+(ncc.isEmpty()?"Chưa đồng bộ NCC":ncc)+" • "+(name.isEmpty()?"Chưa đồng bộ họ tên":name));
+            }
             else managedSessionButton.setText("Xác nhận mã nhân viên");
         }catch(Exception e){
             managedEmployeeInput.setVisibility(View.GONE);
@@ -620,7 +639,7 @@ public class MainActivity extends Activity {
         if (allowedKey.equals(lastAllowedKey) && appArea.getChildCount() > 0) return;
         appArea.removeAllViews();
         lastAllowedKey = allowedKey;
-        if(awaitingBorrow)return;
+        // Visible installed apps remain dimmed until a valid employee session.
         List<ResolveInfo> visible = new ArrayList<ResolveInfo>();
         Set<String> seen = new HashSet<String>();
 
@@ -648,7 +667,7 @@ public class MainActivity extends Activity {
         for(ResolveInfo app:visible){
             if(allowed.contains(app.activityInfo.packageName))approvedApps.add(app);else lockedApps.add(app);
         }
-        visible=approvedApps;
+        visible=approvedApps;visible.addAll(lockedApps);
 
         final int tileHeight = calculateTileHeightDp();
         LinearLayout row = null;
@@ -677,30 +696,6 @@ public class MainActivity extends Activity {
                 filler.setMargins(dp(3), 0, dp(3), 0);
                 row.addView(new View(this), filler);
             }
-        }
-        if(!lockedApps.isEmpty()){
-            Button folder=new Button(this);
-            folder.setAllCaps(false);folder.setTextSize(isCompactWidth()?12f:14f);
-            folder.setText("Ứng dụng không được phê duyệt ("+lockedApps.size()+")");
-            folder.setOnClickListener(v->{
-                ScrollView folderScroll=new ScrollView(this);
-                LinearLayout grid=new LinearLayout(this);grid.setOrientation(LinearLayout.VERTICAL);
-                grid.setPadding(dp(8),dp(8),dp(8),dp(8));folderScroll.addView(grid);
-                LinearLayout line=null;
-                for(int i=0;i<lockedApps.size();i++){
-                    if(i%GRID_COLUMNS==0){line=new LinearLayout(this);grid.addView(line);}
-                    View tile=createTile(lockedApps.get(i));
-                    tile.setOnClickListener(t->Toast.makeText(this,"Ứng dụng đang khóa",Toast.LENGTH_SHORT).show());
-                    line.addView(tile,new LinearLayout.LayoutParams(0,dp(calculateTileHeightDp()),1f));
-                }
-                int folderRemainder=lockedApps.size()%GRID_COLUMNS;
-                if(line!=null&&folderRemainder!=0)for(int i=folderRemainder;i<GRID_COLUMNS;i++)
-                    line.addView(new View(this),new LinearLayout.LayoutParams(0,1,1f));
-                new AlertDialog.Builder(this).setTitle("Ứng dụng không được phê duyệt")
-                    .setView(folderScroll).setPositiveButton("Đóng",null).show();
-            });
-            appArea.addView(folder,new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,LinearLayout.LayoutParams.WRAP_CONTENT));
         }
     }
 
@@ -760,6 +755,7 @@ public class MainActivity extends Activity {
                 }
                 try {
                     Intent launch = getPackageManager().getLaunchIntentForPackage(pkg);
+                    if(launch==null&&"com.android.settings".equals(pkg))launch=new Intent(Settings.ACTION_SETTINGS).setPackage(pkg);
                     if (launch == null) throw new IllegalStateException("No launch intent");
                     launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                     LauncherDiagnostics.recordAppLaunch(MainActivity.this, pkg);
@@ -776,8 +772,7 @@ public class MainActivity extends Activity {
     private List<ResolveInfo> queryLauncherApps() {
         Intent i = new Intent(Intent.ACTION_MAIN);
         i.addCategory(Intent.CATEGORY_LAUNCHER);
-        List<ResolveInfo> result = new ArrayList<ResolveInfo>(
-                getPackageManager().queryIntentActivities(i, 0));
+        List<ResolveInfo> result = AndroidAppState.visibleApps(this);
         result.removeIf(r -> !AndroidAppState.activityEnabled(this,r.activityInfo));
         Collections.sort(result, new Comparator<ResolveInfo>() {
             @Override public int compare(ResolveInfo a, ResolveInfo b) {
@@ -847,7 +842,8 @@ public class MainActivity extends Activity {
     private void showFleetAdminOtp(String title,Runnable onSuccess){
         EditText input=new EditText(this);
         input.setSingleLine(true);input.setInputType(InputType.TYPE_CLASS_NUMBER|InputType.TYPE_NUMBER_VARIATION_PASSWORD);
-        input.setHint("OTP 6 số hoặc mã khôi phục 8 số");
+        input.setHint("OTP 6 số");
+        final boolean[] recoveryMode={false};
         AlertDialog dialog=new AlertDialog.Builder(this).setTitle(title)
             .setMessage("Nhập OTP 30 giây trên PDA Manager. Nếu đồng hồ PDA sai, chọn Mã khôi phục.")
             .setView(input).setNegativeButton("Hủy",null).setNeutralButton("Mã khôi phục",null)
@@ -856,12 +852,13 @@ public class MainActivity extends Activity {
             dialog.getButton(DialogInterface.BUTTON_NEUTRAL).setOnClickListener(v->{
                 try{
                     String challenge=AdminOtp.challenge(this);
-                    dialog.setMessage("Mã yêu cầu: "+challenge+"\\nChọn PDA này trên Manager, nhập mã yêu cầu và sinh mã khôi phục 8 số.");
+                    recoveryMode[0]=true;input.setText("");input.setHint("Mã khôi phục 6 số");
+                    dialog.setMessage("Mã yêu cầu: "+challenge+"\\nChọn PDA này trên Manager, nhập mã yêu cầu và sinh mã khôi phục 6 số.");
                 }catch(Exception e){input.setError("Không tạo được mã yêu cầu");}
             });
             dialog.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener(v->{
                 try{
-                    if(AdminOtp.verify(this,input.getText().toString().trim())){
+                    if(AdminOtp.verify(this,input.getText().toString().trim(),recoveryMode[0])){
                         LauncherDiagnostics.recordSecurityEvent(this,"fleet_admin_otp",true);
                         dialog.dismiss();onSuccess.run();
                     }else{

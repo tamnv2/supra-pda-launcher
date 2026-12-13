@@ -39,7 +39,7 @@ final class ManagedApps {
     }
     static JSONArray snapshot(Context c)throws Exception{
         PackageManager pm=c.getPackageManager();
-        List<ResolveInfo> apps=pm.queryIntentActivities(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER),0);
+        List<ResolveInfo> apps=AndroidAppState.visibleApps(c);
         TreeMap<String,JSONObject> result=new TreeMap<>();
         for(ResolveInfo app:apps){
             if(app.activityInfo==null||!AndroidAppState.activityEnabled(c,app.activityInfo))continue;
@@ -54,6 +54,10 @@ final class ManagedApps {
             }catch(PackageManager.NameNotFoundException ignored){}
         }
         return new JSONArray(result.values());
+    }
+    static boolean defaultBusinessApp(String pkg,String cert){
+        return ("com.supra.fulfillment.prod".equals(pkg)&&"91dc66cfe45d1bd8713a29601ccd72c37a089a009505783c42ea8f90ed8dd03c".equals(cert))
+            ||("com.ov.sft_rural.prod".equals(pkg)&&"0c0fba12123f6f1b4974336050c6820902cd7dd61fc358ae825b16a4c023a509".equals(cert));
     }
     static Set<String> approved(String device,JSONArray policy,JSONArray apps)throws Exception{
         Map<String,Boolean> global=new HashMap<>(),local=new HashMap<>();
@@ -70,7 +74,7 @@ final class ManagedApps {
         for(int i=0;i<apps.length();i++){
             JSONObject a=apps.getJSONObject(i);
             String pkg=a.getString("package_name"),id=pkg+":"+a.getString("cert_hash");
-            if(Boolean.TRUE.equals(local.containsKey(id)?local.get(id):global.get(id)))out.add(id);
+            if(Boolean.TRUE.equals(local.containsKey(id)?local.get(id):global.containsKey(id)?global.get(id):defaultBusinessApp(pkg,a.getString("cert_hash"))))out.add(id);
         }
         return out;
     }

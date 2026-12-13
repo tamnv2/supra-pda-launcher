@@ -4,6 +4,8 @@ mod vault;
 #[cfg(windows)]
 mod gui;
 #[cfg(windows)]
+mod desktop;
+#[cfg(windows)]
 fn main(){
     let _=env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).try_init();
     let args:Vec<_>=std::env::args_os().collect();
@@ -16,6 +18,7 @@ fn main(){
     if std::env::args().any(|a|a=="--self-test"){
         std::process::exit(if gui::self_test().is_ok(){0}else{1});
     }
+    let _single=if gui::review_path().is_none(){match desktop::SingleInstance::acquire(){Ok(Some(lock))=>Some(lock),Ok(None)=>return,Err(e)=>{native_windows_gui::simple_message("SUPRA PDA Manager",&e);return;}}}else{None};
     if let Err(error)=gui::run(){
         if let Some(path)=gui::review_path(){
             let _=std::fs::write(path.with_extension("error.txt"),&error);

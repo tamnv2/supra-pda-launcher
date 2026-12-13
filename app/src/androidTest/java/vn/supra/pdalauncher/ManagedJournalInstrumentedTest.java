@@ -33,6 +33,24 @@ public class ManagedJournalInstrumentedTest {
         String otp=OfflineUnlockCode.response(key,device,request.challenge,"NV001");
         OfflineSessionState borrowed=OfflineSessionJournal.verify(c,otp);
         assertTrue(borrowed.active());assertTrue(ManagedAccess.sessionAllows(c));
+        TimedLock.accept(c,new JSONObject().put("revision",1).put("remaining_ms",60000));
+        assertTrue(TimedLock.active(c));assertFalse(ManagedAccess.sessionAllows(c));assertTrue(OfflineSessionJournal.active(c));
+        TimedLock.accept(c,new JSONObject().put("revision",0).put("remaining_ms",0));
+        assertTrue("stale unlock rejected",TimedLock.active(c));
+        TimedLock.accept(c,new JSONObject().put("revision",2).put("remaining_ms",0));
+        assertFalse(TimedLock.active(c));assertTrue(ManagedAccess.sessionAllows(c));assertEquals(borrowed.session,OfflineSessionJournal.current(c).session);
+        TimedLock.accept(c,new JSONObject().put("revision",3).put("remaining_ms",40));
+        android.os.SystemClock.sleep(80);
+        assertFalse("lease expires without a network request",TimedLock.active(c));assertTrue(ManagedAccess.sessionAllows(c));
+        byte[] adminKey=new byte[32];Arrays.fill(adminKey,(byte)7);
+        AdminOtp.observe(c,new JSONObject().put("fleet_version",1).put("fleet_secret",ManagedApps.hex(adminKey)).put("server_now_ms",System.currentTimeMillis()));
+        String shortChallenge=AdminOtp.challenge(c);assertTrue(shortChallenge.matches("[0-9]{4}"));assertEquals(shortChallenge,AdminOtp.challenge(c));
+        javax.crypto.Mac mac=javax.crypto.Mac.getInstance("HmacSHA256");mac.init(new javax.crypto.spec.SecretKeySpec(adminKey,"HmacSHA256"));
+        byte[] digest=mac.doFinal(("SUPRA-PDA-ADMIN-RECOVERY-V2\n"+device+"\n"+shortChallenge).getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        long n=0;for(int ix=0;ix<8;ix++)n=(n*256+(digest[ix]&255))%1_000_000L;
+        String response=String.format(java.util.Locale.ROOT,"%06d",n);
+        assertTrue(AdminOtp.verify(c,response,true));assertFalse("recovery replay rejected",AdminOtp.verify(c,response,true));
+        assertNotEquals(shortChallenge,AdminOtp.challenge(c));
         String maintenanceId="11111111-1111-4111-8111-111111111111";
         try{OfflineSessionJournal.prepareMaintenance(c,maintenanceId);fail("active loan allowed maintenance");}catch(IllegalStateException expected){}
         assertFalse(OfflineSessionJournal.maintenanceLocked(c));

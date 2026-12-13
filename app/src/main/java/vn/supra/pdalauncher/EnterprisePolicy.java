@@ -138,7 +138,7 @@ final class EnterprisePolicy {
         }
     }
     private static void reconcile(Context c) {
-        if(Prefs.isGuardPaused(c)) { releasePackages(c);return; }
+        if(Prefs.isGuardPaused(c)&&!TimedLock.active(c)) { releasePackages(c);return; }
         Set<String> desired=new HashSet<>(prefs(c).getStringSet(APPROVED,Collections.emptySet()));
         desired.retainAll(candidates(c));desired.removeAll(Prefs.getAllowed(c));
         if(OfflineSessionJournal.enrolled(c)) {

@@ -41,7 +41,14 @@ jobs:
           java -cp /tmp/launcher-otp-test vn.supra.pdalauncher.OfflineSessionStateTest
 
       - name: Build debug and release variants
-        run: gradle :app:assembleDebug :app:assembleRelease --no-daemon --stacktrace
+        shell: bash
+        run: |
+          set -o pipefail
+          for attempt in 1 2 3; do
+            if gradle :app:assembleDebug :app:assembleRelease --no-daemon --stacktrace 2>&1 | tee build.log; then exit 0; fi
+            if ! grep -Eq 'Received status code 429|Too Many Requests' build.log || [ "$attempt" = 3 ]; then exit 1; fi
+            sleep $((15 * attempt))
+          done
 
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
@@ -120,7 +127,7 @@ jobs:
 
   managed-emulator:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -146,7 +153,7 @@ jobs:
           target: default
           arch: x86_64
           disable-animations: true
-          script: gradle :package-state-fixture:assembleDebug --no-daemon && adb install -t -r package-state-fixture/build/outputs/apk/debug/package-state-fixture-debug.apk && gradle :app:connectedDebugAndroidTest --no-daemon --stacktrace
+          script: bash tools/test-ota-upgrade.sh
       - uses: actions/upload-artifact@v4
         if: always()
         with:
