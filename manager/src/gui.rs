@@ -79,13 +79,15 @@ fn table_line(ui:&mut egui::Ui,cols:&[(f32,&str,C)],selected:bool,head:bool,chec
     res
 }
 fn checkbox_hit(r:&egui::Response)->bool{r.interact_pointer_pos().is_some_and(|p|p.x<r.rect.left()+36.0)}
+fn header_column(r:&egui::Response,widths:&[f32])->Option<usize>{let p=r.interact_pointer_pos()?;let left=r.rect.left()+36.0;let w=(r.rect.right()-left).max(1.0);let mut edge=left;for (i,f) in widths.iter().enumerate(){let next=edge+w*f;if p.x>=edge&&p.x<next{return Some(i);}edge=next;}None}
+fn sort_label(s:&str,col:usize,sort:(usize,bool))->String{if col==sort.0{format!("{s} {}",if sort.1{"↑"}else{"↓"})}else{s.into()}}
 fn header_partial(ui:&egui::Ui,r:&egui::Response,partial:bool){if partial{let c=egui::pos2(r.rect.left()+18.0,r.rect.center().y);ui.painter().line_segment([c-egui::vec2(5.0,0.0),c+egui::vec2(5.0,0.0)],Stroke::new(2.0,ACCENT));}}
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum Page{Overview,Pda,Sessions,History,Settings}
 struct Dashboard{
     tx:Option<mpsc::Sender<Cmd>>,rx:Option<mpsc::Receiver<Update>>,fleet:FleetState,
     rows:Vec<Value>,history:Vec<Value>,history_offset:u32,selected:BTreeSet<String>,app_selected:BTreeSet<model::AppKey>,
-    focused_device:Option<String>,focused_app:Option<model::AppKey>,apps:Vec<AppRow>,drafts:BTreeMap<RuleKey,bool>,draft_rev:Option<i64>,revision:i64,
+    focused_device:Option<String>,focused_app:Option<model::AppKey>,device_sort:(usize,bool),app_sort:(usize,bool),apps:Vec<AppRow>,drafts:BTreeMap<RuleKey,bool>,draft_rev:Option<i64>,revision:i64,
     online:bool,busy:bool,common_only:bool,active_only:bool,filter_status:u8,page:Page,
     user:String,proof:String,search:String,status:String,latency:Option<u128>,last_sync:Option<Instant>,
     challenge:String,recovery:String,confirm:Option<(String,String)>,global_scope:bool,review:bool,maintenance_proof:String,maintenance_results:BTreeMap<String,Value>,
@@ -95,7 +97,7 @@ struct Dashboard{
     #[cfg(test)] approval_bounds:Option<(egui::Rect,egui::Rect)>,
 }
 impl Dashboard{
-    fn empty()->Self{Self{tx:None,rx:None,fleet:Arc::new(Mutex::new(None)),rows:Vec::new(),history:Vec::new(),history_offset:0,selected:BTreeSet::new(),app_selected:BTreeSet::new(),focused_device:None,focused_app:None,apps:Vec::new(),drafts:BTreeMap::new(),draft_rev:None,revision:-1,online:false,busy:false,common_only:true,active_only:false,filter_status:0,page:Page::Pda,user:String::new(),proof:String::new(),search:String::new(),status:"Chưa đăng nhập".into(),latency:None,last_sync:None,challenge:String::new(),recovery:String::new(),confirm:None,global_scope:false,review:false,maintenance_proof:String::new(),maintenance_results:BTreeMap::new(),lock_targets:Vec::new(),lock_minutes:15,tray:None,hidden:false,exiting:false,startup:false,capture:None,capture_requested:false,capture_start:Instant::now(),#[cfg(test)] approval_bounds:None}}
+    fn empty()->Self{Self{tx:None,rx:None,fleet:Arc::new(Mutex::new(None)),rows:Vec::new(),history:Vec::new(),history_offset:0,selected:BTreeSet::new(),app_selected:BTreeSet::new(),focused_device:None,focused_app:None,device_sort:(0,true),app_sort:(0,true),apps:Vec::new(),drafts:BTreeMap::new(),draft_rev:None,revision:-1,online:false,busy:false,common_only:true,active_only:false,filter_status:0,page:Page::Pda,user:String::new(),proof:String::new(),search:String::new(),status:"Chưa đăng nhập".into(),latency:None,last_sync:None,challenge:String::new(),recovery:String::new(),confirm:None,global_scope:false,review:false,maintenance_proof:String::new(),maintenance_results:BTreeMap::new(),lock_targets:Vec::new(),lock_minutes:15,tray:None,hidden:false,exiting:false,startup:false,capture:None,capture_requested:false,capture_start:Instant::now(),#[cfg(test)] approval_bounds:None}}
     fn production(ctx:&egui::Context,path:PathBuf)->Self{
         let mut d=Self::empty();let (tx,rx)=mpsc::channel();let (out,updates)=mpsc::channel();let fleet=d.fleet.clone();let ctx=ctx.clone();
         let wake=tx.clone();thread::spawn(move||worker(path,rx,out,ctx,fleet,wake));d.tx=Some(tx);d.rx=Some(updates);d
@@ -285,10 +287,12 @@ impl Dashboard{
     }
     fn visible(&self)->Vec<usize>{
         let q=self.search.trim().to_lowercase();
-        self.rows.iter().enumerate().filter(|(_,r)|{
+        let mut result:Vec<usize>=self.rows.iter().enumerate().filter(|(_,r)|{
             let status=if pending(r){3}else if !string(r,"conflict_session").is_empty(){4}else if number(r,"return_pending")!=0{5}else if string(r,"session").is_empty(){2}else{1};
             (self.filter_status==0||self.filter_status==status)&&(!self.active_only||pending(r)||!string(r,"session").is_empty())&&(q.is_empty()||["serial","employee","full_name","contractor","model"].iter().any(|k|string(r,k).to_lowercase().contains(&q)))
-        }).map(|(i,_)|i).collect()
+        }).map(|(i,_)|i).collect();
+        let key=|r:&Value|match self.device_sort.0{0=>string(r,"serial").to_lowercase(),1=>string(r,"employee").to_lowercase(),2=>string(r,"full_name").to_lowercase(),3=>string(r,"contractor").to_lowercase(),_=>format!("{}:{}:{}:{}",pending(r),!string(r,"conflict_session").is_empty(),number(r,"return_pending"),string(r,"session").is_empty())};
+        result.sort_by(|a,b|{let ord=key(&self.rows[*a]).cmp(&key(&self.rows[*b])).then_with(||identity(&self.rows[*a]).cmp(&identity(&self.rows[*b])));if self.device_sort.1{ord}else{ord.reverse()}});result
     }
     fn devices_panel(&mut self,ui:&mut egui::Ui,h:f32){
         card(PANEL).show(ui,|ui|{
@@ -331,11 +335,12 @@ impl Dashboard{
             #[cfg(not(test))]
             let _=(actions,action_clip);
             ui.add_space(8.0);
-            let cols=[(0.25,"Serial / ID",MUTED),(0.15,"MNV",MUTED),(0.25,"Nhân viên",MUTED),(0.11,"NCC",MUTED),(0.24,"Trạng thái",MUTED)];
+            let names=["Serial / ID","MNV","Nhân viên","NCC","Trạng thái"].map(|v|v.to_owned());let labels:Vec<_>=names.iter().enumerate().map(|(i,v)|sort_label(v,i,self.device_sort)).collect();let widths=[0.25,0.15,0.25,0.11,0.24];let cols:Vec<_>=widths.iter().zip(&labels).map(|(w,l)|(*w,l.as_str(),MUTED)).collect();
             ui.spacing_mut().item_spacing.y=0.0;
             let visible=self.visible();let count=visible.iter().filter(|i|self.selected.contains(&identity(&self.rows[**i]))).count();let all=!visible.is_empty()&&count==visible.len();
             let header=table_line(ui,&cols,false,true,Some(all));header_partial(ui,&header,count>0&&!all);
-            if header.clicked()&&checkbox_hit(&header)&&!self.busy{for i in &visible{let id=identity(&self.rows[*i]);if all{self.selected.remove(&id);}else{self.selected.insert(id);}}self.focused_device=None;self.rebuild_apps();}
+            if header.clicked()&&checkbox_hit(&header)&&!self.busy{for i in &visible{let id=identity(&self.rows[*i]);if all{self.selected.remove(&id);}else{self.selected.insert(id);}}self.focused_device=None;self.app_selected.clear();self.rebuild_apps();}else if header.clicked()&&!self.busy{if let Some(col)=header_column(&header,&widths){self.device_sort=(col,if self.device_sort.0==col{!self.device_sort.1}else{true});}}
+            let visible=self.visible();
             egui::ScrollArea::vertical().id_salt("devices-scroll").max_height(h.min((ui.available_height()-16.0).max(72.0))).auto_shrink([false,false]).show_rows(ui,36.0,visible.len(),|ui,range|{
                 for ix in range{
                     let r=&self.rows[visible[ix]];let id=identity(r);let checked=self.selected.contains(&id);
@@ -344,7 +349,7 @@ impl Dashboard{
                     let detail=format!("{}\n{} • {} • {}\n{}",string(r,"serial"),string(r,"employee"),string(r,"full_name"),string(r,"contractor"),status);
                     let response=table_line(ui,&cols,self.focused_device.as_ref()==Some(&id),false,Some(checked)).on_hover_text(detail);
                     if response.clicked()&&!self.busy{
-                        if checkbox_hit(&response){if checked{self.selected.remove(&id);}else{self.selected.insert(id);}self.focused_device=None;}else{self.focused_device=Some(id);}self.recovery.clear();self.challenge.clear();self.maintenance_proof.zeroize();self.confirm=None;self.rebuild_apps();
+                        if checkbox_hit(&response){if checked{self.selected.remove(&id);}else{self.selected.insert(id);}self.focused_device=None;}else{self.focused_device=Some(id);}self.app_selected.clear();self.focused_app=None;self.recovery.clear();self.challenge.clear();self.maintenance_proof.zeroize();self.confirm=None;self.rebuild_apps();
                     }
                 }
             });
@@ -362,14 +367,14 @@ impl Dashboard{
                 ui.label(T::new(if count==0{"Chọn PDA đã đăng ký để xem ứng dụng".into()}else{format!("{} PDA • Nhấp đúp để bật / tắt • {} ứng dụng",count,self.apps.len())}).color(AMBER).size(13.0));
             });
             ui.add_space(6.0);ui.spacing_mut().item_spacing.y=0.0;
-            let cols=[(0.28,"Tên ứng dụng",MUTED),(0.30,"Package",MUTED),(0.25,"Trạng thái",MUTED),(0.17,"Đồng nhất",MUTED)];
+            let names=["Tên ứng dụng","Package","Trạng thái","Đồng nhất"];let labels:Vec<_>=names.iter().enumerate().map(|(i,v)|sort_label(v,i,self.app_sort)).collect();let widths=[0.28,0.30,0.25,0.17];let cols:Vec<_>=widths.iter().zip(&labels).map(|(w,l)|(*w,l.as_str(),MUTED)).collect();
             let count=self.apps.iter().filter(|a|self.app_selected.contains(&a.key)).count();let all=!self.apps.is_empty()&&count==self.apps.len();
             let header=table_line(ui,&cols,false,true,Some(all));header_partial(ui,&header,count>0&&!all);
-            if header.clicked()&&checkbox_hit(&header)&&!self.busy{if all{self.app_selected.clear();}else{self.app_selected=self.apps.iter().map(|a|a.key.clone()).collect();}}
-            let len=self.apps.len();
+            if header.clicked()&&checkbox_hit(&header)&&!self.busy{if all{self.app_selected.clear();}else{self.app_selected=self.apps.iter().map(|a|a.key.clone()).collect();}}else if header.clicked()&&!self.busy{if let Some(col)=header_column(&header,&widths){self.app_sort=(col,if self.app_sort.0==col{!self.app_sort.1}else{true});}}
+            let mut indices:Vec<usize>=(0..self.apps.len()).collect();let key=|a:&AppRow|match self.app_sort.0{0=>a.label.to_lowercase(),1=>a.key.0.to_lowercase(),2=>self.draft_state(a).0,_=>format!("{}:{}",a.devices.len()!=a.total,a.state(&BTreeMap::new())==AppState::Mixed)};indices.sort_by(|i,j|{let ord=key(&self.apps[*i]).cmp(&key(&self.apps[*j])).then_with(||self.apps[*i].key.cmp(&self.apps[*j].key));if self.app_sort.1{ord}else{ord.reverse()}});let len=indices.len();
             egui::ScrollArea::vertical().id_salt("apps-scroll").max_height((h-36.0).max(100.0)).auto_shrink([false,false]).show_rows(ui,36.0,len,|ui,range|{
                 for i in range{
-                    let a=self.apps[i].clone();let selected=self.app_selected.contains(&a.key);
+                    let a=self.apps[indices[i]].clone();let selected=self.app_selected.contains(&a.key);
                     let (s,c)=self.draft_state(&a);
                     let actual=a.state(&BTreeMap::new());
                     let (same,sc)=if a.devices.len()!=a.total{(format!("{}/{} PDA",a.devices.len(),a.total),AMBER)}else if actual==AppState::Mixed{("Khác quyền".into(),AMBER)}else if actual==AppState::Unknown{("Chưa rõ".into(),MUTED)}else{("Đồng nhất".into(),GREEN)};
