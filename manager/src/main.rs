@@ -6,6 +6,13 @@ mod gui;
 #[cfg(windows)]
 fn main(){
     let _=env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).try_init();
+    let args:Vec<_>=std::env::args_os().collect();
+    if let Some(i)=args.iter().position(|a|a=="--maintenance-capabilities"){
+        let Some(path)=args.get(i+1)else{std::process::exit(2);};
+        let value=serde_json::json!({"version":env!("CARGO_PKG_VERSION"),"protocol":"OWNER_MAINTENANCE_GUI_V1","minimum_apk":"0.4.3","status":"CANDIDATE"});
+        // Capability discovery is read-only; never an authorization or a revoke command.
+        std::process::exit(if std::fs::write(path,value.to_string()).is_ok(){0}else{2});
+    }
     if std::env::args().any(|a|a=="--self-test"){
         std::process::exit(if gui::self_test().is_ok(){0}else{1});
     }

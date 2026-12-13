@@ -48,7 +48,7 @@ impl FleetClock{
     }
 }
 type FleetState=Arc<Mutex<Option<FleetClock>>>;
-struct Worker{store:Store,client_id:String,relay:Option<RelayClient>,policy_rev:i64,fleet:FleetState,pending:Vec<Value>,discovery_available:bool,maintenance_session:Option<RelayClient>}
+struct Worker{store:Store,client_id:String,relay:Option<RelayClient>,policy_rev:i64,fleet:FleetState,pending:Vec<Value>,discovery_available:bool,maintenance_session:Option<(String,RelayClient)>}
 impl Worker{
     fn open(path:PathBuf,fleet:FleetState)->Result<Self,String>{
         let store=Store::open(path).map_err(|_|"Không mở được dữ liệu local")?;
@@ -112,7 +112,7 @@ impl Worker{
                 Ok("Đã đăng nhập và đồng bộ".into())
             }
             Cmd::RequestCode(name)=>{RelayClient::request_code(&name).map_err(err)?;Ok("Đã yêu cầu gửi OTP Email".into())}
-            Cmd::Logout=>{if let Some(relay)=self.maintenance_session.take(){relay.logout();}*self.fleet.lock().map_err(|_|"Lỗi OTP")?=None;self.pending.clear();if let Some(relay)=self.relay.take(){relay.logout();}out.rows=Some(Vec::new());Ok("Đã đăng xuất".into())}
+            Cmd::Logout=>{if let Some((_,relay))=self.maintenance_session.take(){relay.logout();}*self.fleet.lock().map_err(|_|"Lỗi OTP")?=None;self.pending.clear();if let Some(relay)=self.relay.take(){relay.logout();}out.rows=Some(Vec::new());Ok("Đã đăng xuất".into())}
             Cmd::Sync=>{self.sync()?;out.rows=Some(self.devices()?);let relay=self.relay()?;let fleet=relay.fleet_key().map_err(err)?;let next=FleetClock::from_reply(&fleet,relay.session_deadline())?;*self.fleet.lock().map_err(|_|"Lỗi OTP")?=Some(next);Ok("Đã đồng bộ".into())}
             Cmd::RefreshState=>{self.sync()?;out.rows=Some(self.devices()?);Ok("Đã làm mới trạng thái PDA".into())}
             Cmd::Approve(device,credential)=>{
@@ -153,8 +153,8 @@ impl Worker{
                     Err(e)=>{client.logout();return Err(e);}
                 };
                 let id=string(&response,"requestId");
+                self.maintenance_session=Some((device.clone(),client));
                 self.store.save_setting(&format!("owner_maintenance:{device}"),id.as_bytes()).map_err(|_|"Không lưu được mã yêu cầu; tra cứu bằng Manager trước khi tiếp tục")?;
-                self.maintenance_session=Some(client);
                 out.maintenance=Some((device,response));
                 Ok("IN_PROGRESS • Đã gửi yêu cầu; chưa xác nhận thu hồi".into())
             }
@@ -163,11 +163,11 @@ impl Worker{
                     Some(v)=>String::from_utf8(v).map_err(|_|"Mã yêu cầu lỗi")?,
                     None=>String::new()
                 };
-                let client=self.maintenance_session.as_ref().or(self.relay.as_ref()).ok_or("AUTH_REQUIRED")?;
+                let client=self.maintenance_session.as_ref().filter(|(key,_)|key==&device).map(|(_,c)|c).or(self.relay.as_ref()).ok_or("AUTH_REQUIRED")?;
                 let response=client.owner_maintenance_status(&device,&id)?;
                 let status=string(&response,"status").to_owned();
                 out.maintenance=Some((device,response));
-                if status!="IN_PROGRESS"{if let Some(session)=self.maintenance_session.take(){session.logout();}}
+                if status!="IN_PROGRESS"&&self.maintenance_session.as_ref().is_some_and(|(key,_)|key==&device){if let Some((_,session))=self.maintenance_session.take(){session.logout();}}
                 Ok(status)
             }
             Cmd::Exit=>Ok(String::new()),

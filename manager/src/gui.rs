@@ -432,7 +432,10 @@ impl Dashboard{
                     let status=string(value,"status");
                     ui.label(T::new(format!("{}  |  {}",status,string(value,"requestId"))).color(if status=="REVOKE_PASS"{GREEN}else{AMBER}));
                     if status=="REVOKE_PASS"{muted(ui,"CMD vẫn phải xác minh đúng thiết bị, Device Owner/Admin và HOME trước khi gỡ.");}
-                    if button(ui,"Sao chép kết quả JSON",true,false){ctx.copy_text(value.to_string());}
+                    if button(ui,"Sao chép kết quả JSON",true,false){
+                        ctx.copy_text(serde_json::json!({"requestId":value["requestId"],"status":value["status"],"errorCode":value["errorCode"]}).to_string());
+                    }
+                    if button(ui,"Sao chép ánh xạ thiết bị",status=="REVOKE_PASS",false){ctx.copy_text(value["target"].to_string());}
                 }
                 if !string(&r,"conflict_session").is_empty(){
                     let id=identity(&r);
