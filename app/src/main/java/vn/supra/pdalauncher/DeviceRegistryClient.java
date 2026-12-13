@@ -173,7 +173,10 @@ final class DeviceRegistryClient {
                 return;
             }
 
-            // Durable Object registration is not enough. Only mark success after
+            Prefs.markRegistryCoreAccepted(context,snapshot.deviceKey);
+            // Durable Object registration is enough for Relay discovery, but
+            // the existing Sheet audit success still requires its own receipt.
+            // Only mark success after
             // Google Sheet persistence is acknowledged by the service.
             if (!response.optBoolean("sheet_synced", false)) {
                 LauncherDiagnostics.recordOperationalEvent(

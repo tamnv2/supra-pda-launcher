@@ -1,6 +1,6 @@
 [package]
 name = "supra-pda-manager-core"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2021"
 publish = false
 
@@ -17,7 +17,7 @@ name = "SUPRA-PDA-Manager"
 path = "src/main.rs"
 
 [target.'cfg(windows)'.dependencies]
-native-windows-gui = { version = "1.0.13", default-features = false, features = ["notice", "listbox"] }
+native-windows-gui = { version = "1.0.13", default-features = false, features = ["notice", "list-view"] }
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
 rand = "0.8"
 uuid = { version = "1", features = ["v4"] }

@@ -263,6 +263,12 @@ final class Prefs {
                 .apply();
     }
 
+    // Core accepted the identity; Sheets remains an independent audit mirror.
+    static void markRegistryCoreAccepted(Context c,String deviceKey){
+        if(!OfflineSessionJournal.enrolled(c))
+            preferences(c).edit().putString(KEY_REG_DEVICE_KEY,deviceKey).apply();
+    }
+
     static void markRegistrySuccess(Context c, String deviceKey, String payloadHash, int schemaVersion, long at) {
         SharedPreferences prefs = c.getSharedPreferences(NAME, Context.MODE_PRIVATE);
         long registeredAt = prefs.getLong(KEY_REG_REGISTERED_AT, 0L);

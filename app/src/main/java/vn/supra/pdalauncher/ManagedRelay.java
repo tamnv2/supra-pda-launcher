@@ -61,6 +61,44 @@ final class ManagedRelay {
         }
         return value;
     }
+    static String discoveryFingerprint(Context c){
+        try{
+            String key=Prefs.getRegistryDeviceKey(c);
+            return ManagedApps.hash(ManagedCredential.load(c,key).getBytes(StandardCharsets.US_ASCII)).substring(0,12).toUpperCase(java.util.Locale.ROOT);
+        }catch(Exception e){return "";}
+    }
+    static synchronized boolean discover(Context c)throws Exception{
+        if(OfflineSessionJournal.enrolled(c))return true;
+        String device=Prefs.getRegistryDeviceKey(c);
+        if(!device.matches("[0-9a-f]{64}")||!device.equals(DeviceRegistryClient.currentDeviceKey(c)))return false;
+        String token;
+        try{token=ManagedCredential.load(c,device);}
+        catch(Exception missing){
+            byte[] raw=new byte[32];new java.security.SecureRandom().nextBytes(raw);
+            token=ManagedApps.hex(raw);java.util.Arrays.fill(raw,(byte)0);
+            ManagedCredential.store(c,device,token);
+        }
+        JSONObject payload=new JSONObject().put("device_key",device).put("device_token",token);
+        byte[] bytes=payload.toString().getBytes(StandardCharsets.UTF_8);
+        HttpsURLConnection conn=(HttpsURLConnection)new URL("https://inventory.supra.cc.cd/api/pda-manager/setup/request").openConnection();
+        boolean approved;
+        try{
+            conn.setInstanceFollowRedirects(false);conn.setConnectTimeout(5000);conn.setReadTimeout(10000);
+            conn.setUseCaches(false);conn.setRequestMethod("POST");conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type","application/json");conn.setFixedLengthStreamingMode(bytes.length);
+            try(OutputStream out=conn.getOutputStream()){out.write(bytes);}
+            int status=conn.getResponseCode();
+            if(status!=200)throw new Rejected(status);
+            try(InputStream in=conn.getInputStream();ByteArrayOutputStream out=new ByteArrayOutputStream()){
+                byte[] buf=new byte[1024];int n;
+                while((n=in.read(buf))!=-1){if(out.size()+n>4096)throw new IllegalStateException("Discovery response too large");out.write(buf,0,n);}
+                approved=new JSONObject(new String(out.toByteArray(),StandardCharsets.UTF_8)).getBoolean("approved");
+            }
+        }finally{conn.disconnect();}
+        if(!approved)return false;
+        completeEnrollment(c,device,token);
+        return true;
+    }
     static synchronized void enrollFromSetup(Context c,String ticket)throws Exception{
         if(OfflineSessionJournal.enrolled(c)){
             if(EnterprisePolicy.isOwner(c))EnterprisePolicy.ensureOwnerDefaults(c);
@@ -91,6 +129,9 @@ final class ManagedRelay {
             try(OutputStream out=conn.getOutputStream()){out.write(bytes);}
             if(conn.getResponseCode()!=200)throw new Rejected(conn.getResponseCode());
         }finally{conn.disconnect();}
+        completeEnrollment(c,device,token);
+    }
+    private static void completeEnrollment(Context c,String device,String token)throws Exception{
         JSONObject result=call(c,device,token,"sync",new JSONObject().put("policy_rev",-1).put("employee_directory",true).put("fleet_version",0));
         if(!device.equals(result.getString("device_key"))||!result.getString("session").isEmpty()
             ||result.getLong("loan_rev")!=0||result.optJSONArray("policy")==null)
@@ -102,7 +143,9 @@ final class ManagedRelay {
         directoryUpdated=SystemClock.elapsedRealtime();
         byte[] localKey=new byte[32];new java.security.SecureRandom().nextBytes(localKey);
         OfflineSessionJournal.provisionVerified(c,device,localKey,result,ManagedApps.snapshot(c));
-        if(EnterprisePolicy.isOwner(c))EnterprisePolicy.activateManagedProvisioned(c);
+        // Enrollment/OTP must not depend on the guard already being active.
+        // Employee admission still requires enforcementReady.
+        if(EnterprisePolicy.isOwner(c)&&EnterprisePolicy.isDefaultHome(c))EnterprisePolicy.activateManagedProvisioned(c);
         sync(c);
     }
 
