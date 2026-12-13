@@ -1,7 +1,7 @@
 //! Per-user Windows integration. No service, elevation or scheduled task.
 use tray_icon::{TrayIcon,TrayIconBuilder,Icon,TrayIconEvent,MouseButton,menu::{Menu,MenuItem,MenuEvent}};
 use std::{sync::mpsc,thread};
-use windows_sys::Win32::{Foundation::{HANDLE,HWND,CloseHandle,GetLastError,ERROR_ALREADY_EXISTS},System::Threading::{CreateMutexW,CreateEventW,OpenEventW,SetEvent,WaitForMultipleObjects},UI::WindowsAndMessaging::{FindWindowW,ShowWindowAsync,SetForegroundWindow,IsIconic,IsWindow,SW_RESTORE,SW_SHOW}};
+use windows_sys::Win32::{Foundation::{HANDLE,HWND,CloseHandle,GetLastError,ERROR_ALREADY_EXISTS},System::Threading::{CreateMutexW,CreateEventW,OpenEventW,SetEvent,WaitForMultipleObjects},UI::WindowsAndMessaging::{FindWindowW,ShowWindowAsync,SetForegroundWindow,IsIconic,IsWindow,IsWindowVisible,SendMessageTimeoutW,SMTO_ABORTIFHUNG,SMTO_BLOCK,WM_NULL,SW_RESTORE,SW_SHOW}};
 const TITLE:&str="SUPRA PDA Manager | Pick Pack 1291";
 const NAME:&str="SUPRA PDA Manager";
 fn wide(s:&str)->Vec<u16>{s.encode_utf16().chain(std::iter::once(0)).collect()}
@@ -22,13 +22,13 @@ impl SingleInstance{
                         // Also restore the native HWND, independent of an egui paint.
                         let hwnd=FindWindowW(std::ptr::null(),wide(TITLE).as_ptr());
                         reveal(hwnd as usize);
-                        return Ok(None);
+                        return if wait_for_visible_manager(){Ok(None)}else{Err("Manager đang chạy nhưng cửa sổ không phản hồi. Không tạo tiến trình thứ hai để tránh xung đột dữ liệu.".into())};
                     }
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
             let hwnd=FindWindowW(std::ptr::null(),wide(TITLE).as_ptr());
-            if reveal(hwnd as usize){return Ok(None);}
+            if reveal(hwnd as usize)&&wait_for_visible_manager(){return Ok(None);}
             return Err("Manager đang chạy nhưng chưa nhận được yêu cầu mở cửa sổ. Thử lại; không khởi tạo phiên trùng.".into());
         }
         let event=CreateEventW(std::ptr::null(),0,0,wide(SHOW_EVENT).as_ptr());
@@ -58,6 +58,21 @@ pub fn set_startup(on:bool)->Result<(),String>{
     }else{
         if key.get_value::<String,_>(NAME).is_ok(){key.delete_value(NAME).map_err(|_|"Không tắt được Startup".to_string())?;}cfg.set_value("Startup",&0u32).map_err(|_|"Không lưu được tùy chọn".into())
     }
+}
+// Only the duplicate launcher waits here, not the primary UI or sync worker.
+fn wait_for_visible_manager()->bool{
+    let deadline=std::time::Instant::now()+std::time::Duration::from_secs(5);
+    while std::time::Instant::now()<deadline{
+        unsafe{
+            let hwnd=FindWindowW(std::ptr::null(),wide(TITLE).as_ptr());
+            if !hwnd.is_null()&&IsWindowVisible(hwnd)!=0&&IsIconic(hwnd)==0{
+                let mut result=0usize;
+                if SendMessageTimeoutW(hwnd,WM_NULL,0,0,SMTO_ABORTIFHUNG|SMTO_BLOCK,500,&mut result)!=0{return true;}
+            }
+        }
+        thread::sleep(std::time::Duration::from_millis(100));
+    }
+    false
 }
 /// Native visibility is independent of WGPU/egui paint scheduling.
 /// Keep the HWND as an integer when crossing threads; never own/destroy it.
