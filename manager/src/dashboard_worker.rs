@@ -1,0 +1,176 @@
+use eframe::egui;
+use std::collections::{BTreeMap,BTreeSet};
+use supra_pda_manager_core::{fleet_totp,admin_recovery,relay::{RelayClient,RelayError,cached_policy},store::Store};
+use crate::vault::{Vault,unhex32};
+use serde_json::Value;
+use std::{path::PathBuf,sync::{mpsc,Arc,Mutex},time::{Duration,Instant,SystemTime,UNIX_EPOCH},thread};
+use zeroize::Zeroizing;
+
+fn now()->i64{SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis().min(i64::MAX as u128) as i64}
+fn err(e:RelayError)->String{match e{
+    RelayError::Auth=>"Cần xác thực lại tài khoản quản trị".into(),
+    RelayError::HistoryBootstrap=>"Thiếu lịch sử đồng bộ; cần phục hồi dữ liệu quản lý".into(),
+    RelayError::Http(n)=>format!("Service từ chối (HTTP {n})"),
+    RelayError::Transport=>"Không kết nối được service".into(),
+    RelayError::Malformed=>"Phản hồi service không hợp lệ".into(),
+    RelayError::LocalStorage=>"Lỗi dữ liệu local".into(),
+}}
+fn data_path()->Result<PathBuf,String>{
+    let base=std::env::var_os("LOCALAPPDATA").ok_or("Thiếu thư mục LOCALAPPDATA")?;
+    let dir=PathBuf::from(base).join("SUPRA PDA Manager");
+    std::fs::create_dir_all(&dir).map_err(|_|"Không tạo được thư mục dữ liệu")?;
+    Ok(dir.join("manager.sqlite"))
+}
+fn string<'a>(v:&'a Value,key:&str)->&'a str{v.get(key).and_then(Value::as_str).unwrap_or("")}
+fn number(v:&Value,key:&str)->i64{v.get(key).and_then(Value::as_i64).unwrap_or(0)}
+enum Cmd{
+    Login(String,Zeroizing<String>),RequestCode(String),Logout,Sync,RefreshState,
+    Otp(String,String),Save(Vec<Edit>,i64),History(u32),
+    Approve(String,String),ResolveConflict(String,String,i64),Exit,
+}
+struct Update{
+    status:String, rows:Option<Vec<Value>>,
+    output:Option<String>,online:bool,policy_rev:i64,history:Option<Vec<Value>>,saved:Vec<RuleKey>,latency:Option<u128>,command_done:bool,
+}
+type RuleKey=(String,String,String);
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct Edit{key:RuleKey,allow:bool}
+struct FleetClock{key:Zeroizing<[u8;32]>,epoch_ms:u64,anchor:Instant,deadline:Instant}
+impl FleetClock{
+    fn from_reply(v:&Value,deadline:Instant)->Result<Self,String>{
+        let epoch_ms=v.get("server_now_ms").and_then(Value::as_u64).filter(|n|*n>=1704067200000&&*n<=4102444800000).ok_or("Relay chưa cung cấp giờ OTP tin cậy")?;
+        Ok(Self{key:Zeroizing::new(unhex32(string(v,"secret"))?),epoch_ms,anchor:Instant::now(),deadline})
+    }
+    fn display(&self)->Option<String>{
+        if Instant::now()>=self.deadline{return None;}
+        let t=(self.epoch_ms+self.anchor.elapsed().as_millis() as u64)/1000;
+        Some(format!("{}    |    {:02}s",fleet_totp(&self.key,t/30),30-t%30))
+    }
+}
+type FleetState=Arc<Mutex<Option<FleetClock>>>;
+struct Worker{store:Store,client_id:String,relay:Option<RelayClient>,policy_rev:i64,fleet:FleetState,pending:Vec<Value>,discovery_available:bool}
+impl Worker{
+    fn open(path:PathBuf,fleet:FleetState)->Result<Self,String>{
+        let store=Store::open(path).map_err(|_|"Không mở được dữ liệu local")?;
+        let id=match store.setting("manager_id").map_err(|_|"Lỗi SQLite")?{
+            Some(x)=>String::from_utf8(x).map_err(|_|"Manager ID lỗi")?,
+            None=>{let id=uuid::Uuid::new_v4().to_string();store.save_setting("manager_id",id.as_bytes()).map_err(|_|"Lỗi SQLite")?;id}
+        };
+        Ok(Self{store,client_id:id,relay:None,policy_rev:0,fleet,pending:Vec::new(),discovery_available:false})
+    }
+    fn relay(&self)->Result<&RelayClient,String>{self.relay.as_ref().ok_or("Cần đăng nhập quản trị online".into())}
+    fn devices(&self)->Result<Vec<Value>,String>{
+        let mut all=Vec::new();let mut offset=0;
+        loop{
+            let page=self.store.device_page(200,offset).map_err(|_|"Lỗi SQLite")?;
+            let n=page.len();
+            for item in page{all.push(serde_json::from_str(&item).map_err(|_|"Dữ liệu PDA lỗi")?);}
+            if n<200||all.len()>=5000{break;}offset+=200;
+        }
+        let (rev,rules)=cached_policy(&self.store).map_err(err)?;
+        let map:std::collections::HashMap<_,_>=rules.iter().map(|r|((string(r,"device_key"),string(r,"package_name"),string(r,"cert_hash")),number(r,"allowed")==1)).collect();
+        for row in &mut all{
+            let device=string(row,"device_key").to_owned();
+            if let Some(apps)=row.get_mut("apps").and_then(Value::as_array_mut){
+                for a in apps{
+                    let p=string(a,"package_name");let c=string(a,"cert_hash");
+                    let local=map.get(&(device.as_str(),p,c));let global=map.get(&("",p,c));
+                    a["effective_allowed"]=if rev<0{Value::Null}else{Value::Bool(local.or(global).copied().unwrap_or(false))};
+                }
+            }
+        }
+        for item in &self.pending{let mut row=item.clone();row["pending"]=Value::Bool(true);all.push(row);}
+        all.sort_by(|a,b|b.get("pending").is_some().cmp(&a.get("pending").is_some()).then_with(||string(a,"session").is_empty().cmp(&string(b,"session").is_empty())).then_with(||string(a,"serial").cmp(string(b,"serial"))));
+        Ok(all)
+    }
+    fn sync(&mut self)->Result<(),String>{
+        let relay=self.relay.as_ref().ok_or("Chưa đăng nhập")?;
+        for _ in 0..50{
+            let (more,rev)=relay.pull(&mut self.store).map_err(err)?;self.policy_rev=rev;
+            if !more{
+                match relay.pending_devices(){
+                    Ok(p)=>{self.pending=p;self.discovery_available=true;}
+                    Err(RelayError::Http(404))=>{self.pending.clear();self.discovery_available=false;}
+                    Err(e)=>return Err(err(e))
+                }
+                return Ok(());
+            }
+        }
+        Err("Còn dữ liệu đang chờ; đồng bộ tiếp".into())
+    }
+    fn action(&mut self,cmd:Cmd,out:&mut Update)->Result<String,String>{
+        match cmd{
+            Cmd::Login(name,proof)=>{
+                self.relay=None;self.pending.clear();*self.fleet.lock().map_err(|_|"Lỗi OTP")?=None;
+                let client=RelayClient::login_privileged(&name,&proof,self.client_id.clone()).map_err(err)?;
+                client.register(&self.store).map_err(err)?;
+                let fleet=client.fleet_key().map_err(err)?;
+                *self.fleet.lock().map_err(|_|"Lỗi OTP")?=Some(FleetClock::from_reply(&fleet,client.session_deadline())?);
+                self.relay=Some(client);
+                self.sync()?;
+                out.rows=Some(self.devices()?);
+                Ok("Đã đăng nhập và đồng bộ".into())
+            }
+            Cmd::RequestCode(name)=>{RelayClient::request_code(&name).map_err(err)?;Ok("Đã yêu cầu gửi OTP Email".into())}
+            Cmd::Logout=>{*self.fleet.lock().map_err(|_|"Lỗi OTP")?=None;self.pending.clear();if let Some(relay)=self.relay.take(){relay.logout();}out.rows=Some(Vec::new());Ok("Đã đăng xuất".into())}
+            Cmd::Sync=>{self.sync()?;out.rows=Some(self.devices()?);let relay=self.relay()?;let fleet=relay.fleet_key().map_err(err)?;let next=FleetClock::from_reply(&fleet,relay.session_deadline())?;*self.fleet.lock().map_err(|_|"Lỗi OTP")?=Some(next);Ok("Đã đồng bộ".into())}
+            Cmd::RefreshState=>{self.sync()?;out.rows=Some(self.devices()?);Ok("Đã làm mới trạng thái PDA".into())}
+            Cmd::Approve(device,credential)=>{
+                self.relay()?.approve_device(&device,&credential).map_err(err)?;
+                self.sync()?;out.rows=Some(self.devices()?);Ok("Đã duyệt thiết bị; PDA tự đồng bộ OTP".into())
+            }
+            Cmd::Otp(device,challenge)=>{
+                if !self.relay.as_ref().is_some_and(|r|r.session_valid()){return Err("Cần đăng nhập quản trị".into());}
+                let fleet=self.fleet.lock().map_err(|_|"Lỗi OTP")?;
+                let key=fleet.as_ref().ok_or("Chưa đồng bộ khóa OTP")?;
+                let response=admin_recovery(&key.key,&device,&challenge).map_err(|_|"Mã yêu cầu không hợp lệ")?;
+                out.output=Some(response);
+                Ok("Mã khôi phục riêng cho PDA, không phụ thuộc giờ máy".into())
+            }
+            Cmd::Save(edits,rev)=>{
+                if edits.is_empty()||edits.len()>1000||rev<0{return Err("Danh sách thay đổi không hợp lệ".into());}
+                let total=edits.len();let mut expected=rev;let mut failure=None;
+                for e in edits{
+                    match self.relay()?.set_policy(&e.key.0,&e.key.1,&e.key.2,e.allow,expected){
+                        Ok(r)=>{let next=r.get("policy_rev").and_then(Value::as_i64).filter(|n|*n>=expected).ok_or("Revision phản hồi không hợp lệ")?;expected=next;self.policy_rev=next;out.saved.push(e.key);}
+                        Err(e)=>{failure=Some(err(e));break;}
+                    }
+                }
+                let accepted=out.saved.len();
+                match self.sync(){Ok(())=>out.rows=Some(self.devices()?),Err(e)=>{return Err(format!("Đã gửi {accepted}/{total}; chưa xác minh đồng bộ: {e}"));}}
+                if let Some(reason)=failure{Err(format!("Đã gửi {accepted}/{total}; còn lại chưa lưu: {reason}"))}
+                else{Ok(format!("Đã gửi {accepted}/{total} thay đổi • chờ PDA áp dụng"))}
+            }
+            Cmd::History(offset)=>{out.history=Some(self.store.history_page(200,offset).map_err(|_|"Không đọc được lịch sử local")?);Ok(if self.store.history_incomplete().map_err(|_|"Lỗi lịch sử")?{"Lịch sử local chưa đầy đủ".into()}else{"Lịch sử local".into()})}
+            Cmd::ResolveConflict(device,session,rev)=>{self.relay()?.resolve_conflict(&device,&session,rev).map_err(err)?;self.sync()?;out.rows=Some(self.devices()?);Ok("Đã yêu cầu hủy phiên xung đột; chờ PDA xác nhận".into())}
+            Cmd::Exit=>Ok(String::new()),
+        }
+    }
+}
+fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,ctx:egui::Context,fleet:FleetState){
+    let mut worker=match Worker::open(path,fleet.clone()){
+        Ok(w)=>w,Err(e)=>{let _=tx.send(Update{status:e,rows:None,output:None,online:false,policy_rev:0,history:None,saved:Vec::new(),latency:None,command_done:true});ctx.request_repaint();return;}
+    };
+    let _=tx.send(Update{status:"Chưa đăng nhập".into(),rows:Some(Vec::new()),output:None,online:false,policy_rev:0,history:None,saved:Vec::new(),latency:None,command_done:true});ctx.request_repaint();
+    let mut last_sync=Instant::now();let mut last_key=Instant::now();
+    loop{
+        let (cmd,manual)=match rx.recv_timeout(Duration::from_secs(30)){
+            Ok(Cmd::Exit)|Err(mpsc::RecvTimeoutError::Disconnected)=>break,
+            Ok(c)=>(c,true),
+            Err(mpsc::RecvTimeoutError::Timeout)=>{
+                if !worker.relay.as_ref().is_some_and(|r|r.session_valid()){if worker.relay.is_some(){(Cmd::Logout,false)}else{continue;}}else if last_sync.elapsed()<Duration::from_secs(30){continue;}else{
+                last_sync=Instant::now();
+                (if last_key.elapsed()>=Duration::from_secs(120){last_key=Instant::now();Cmd::Sync}else{Cmd::RefreshState},false)}
+            }
+        };
+        let mut u=Update{status:String::new(),rows:None,output:None,online:false,policy_rev:0,history:None,saved:Vec::new(),latency:None,command_done:true};
+        u.command_done=manual;
+        let started=Instant::now();let net=matches!(&cmd,Cmd::Sync|Cmd::RefreshState|Cmd::Login(..));
+        u.status=match worker.action(cmd,&mut u){Ok(s)=>{if net{u.latency=Some(started.elapsed().as_millis());}s},Err(e)=>e};
+        u.online=worker.relay.as_ref().is_some_and(|r|r.session_valid());u.policy_rev=worker.policy_rev;
+        if u.online&&!worker.discovery_available{u.status.push_str(" | Relay chưa hỗ trợ tự đăng ký.");}
+        if !u.online{u.rows=Some(Vec::new());if let Ok(mut f)=fleet.lock(){*f=None;}}
+        if tx.send(u).is_err(){break;}ctx.request_repaint();
+    }
+    if let Ok(mut f)=fleet.lock(){*f=None;}
+}
