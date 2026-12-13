@@ -20,6 +20,18 @@ const GREEN:C=C::from_rgb(91,226,158);
 const AMBER:C=C::from_rgb(255,204,100);
 const RED:C=C::from_rgb(255,124,143);
 
+// One classification drives display, filtering and sorting. Use one clock snapshot per list.
+fn device_status(r:&Value,at:i64)->(u8,&'static str,C){
+    if pending(r){
+        if number(r,"recovery")==1{(6,"Chờ khôi phục",AMBER)}else{(3,"Chờ duyệt",AMBER)}
+    }else if number(r,"lock_received_revision")<number(r,"lock_revision"){(7,"Chờ PDA nhận",AMBER)}
+    else if number(r,"lock_applied_revision")<number(r,"lock_revision"){(8,"Chờ áp dụng",AMBER)}
+    else if number(r,"lock_until_ms")>at{(9,"Đã khóa APP",AMBER)}
+    else if !string(r,"conflict_session").is_empty(){(4,"Xung đột",RED)}
+    else if number(r,"return_pending")!=0{(5,"Chờ trả",AMBER)}
+    else if string(r,"session").is_empty(){(2,"Chưa mượn",MUTED)}
+    else{(1,"Đang dùng",GREEN)}
+}
 fn card(fill:C)->egui::Frame{egui::Frame::default().fill(fill).stroke(Stroke::new(1.0_f32,BORDER)).corner_radius(8).inner_margin(12)}
 fn title(ui:&mut egui::Ui,s:&str){ui.label(T::new(s).size(15.0).strong().color(WHITE));}
 fn muted(ui:&mut egui::Ui,s:impl Into<String>){ui.label(T::new(s.into()).size(13.0).color(MUTED));}
@@ -278,7 +290,7 @@ impl Dashboard{
             ui.horizontal(|ui|{
                 let width=(ui.available_width()-170.0).clamp(100.0,360.0);
                 ui.add_sized([width,32.0],egui::TextEdit::singleline(&mut self.search).hint_text("Serial, MNV, tên nhân viên…"));
-                let labels=["Tất cả","Đang dùng","Chưa mượn","Chờ duyệt","Xung đột","Chờ trả"];
+                let labels=["Tất cả","Đang dùng","Chưa mượn","Chờ duyệt","Xung đột","Chờ trả","Chờ khôi phục","Chờ PDA nhận","Chờ áp dụng","Đã khóa APP"];
                 egui::ComboBox::from_id_salt("pda-status").selected_text(labels[self.filter_status as usize]).width(130.0).show_ui(ui,|ui|{
                     for (i,label) in labels.iter().enumerate(){ui.selectable_value(&mut self.filter_status,i as u8,*label);}
                 });
@@ -293,11 +305,12 @@ impl Dashboard{
     }
     fn visible(&self)->Vec<usize>{
         let q=self.search.trim().to_lowercase();
+        let at=now();
         let mut result:Vec<usize>=self.rows.iter().enumerate().filter(|(_,r)|{
-            let status=if pending(r){3}else if !string(r,"conflict_session").is_empty(){4}else if number(r,"return_pending")!=0{5}else if string(r,"session").is_empty(){2}else{1};
+            let status=device_status(r,at).0;
             (self.filter_status==0||self.filter_status==status)&&(!self.active_only||pending(r)||!string(r,"session").is_empty())&&(q.is_empty()||["serial","employee","full_name","contractor","model"].iter().any(|k|string(r,k).to_lowercase().contains(&q)))
         }).map(|(i,_)|i).collect();
-        let key=|r:&Value|match self.device_sort.0{0=>string(r,"serial").to_lowercase(),1=>string(r,"employee").to_lowercase(),2=>string(r,"full_name").to_lowercase(),3=>string(r,"contractor").to_lowercase(),_=>format!("{}:{}:{}:{}",pending(r),!string(r,"conflict_session").is_empty(),number(r,"return_pending"),string(r,"session").is_empty())};
+        let key=|r:&Value|match self.device_sort.0{0=>string(r,"serial").to_lowercase(),1=>string(r,"employee").to_lowercase(),2=>string(r,"full_name").to_lowercase(),3=>string(r,"contractor").to_lowercase(),_=>device_status(r,at).1.to_lowercase()};
         result.sort_by(|a,b|{let ord=key(&self.rows[*a]).cmp(&key(&self.rows[*b])).then_with(||identity(&self.rows[*a]).cmp(&identity(&self.rows[*b])));if self.device_sort.1{ord}else{ord.reverse()}});result
     }
     fn devices_panel(&mut self,ui:&mut egui::Ui,h:f32){
@@ -351,7 +364,7 @@ impl Dashboard{
             egui::ScrollArea::vertical().id_salt("devices-scroll").max_height(h.min((ui.available_height()-16.0).max(72.0))).auto_shrink([false,false]).show_rows(ui,36.0,visible.len(),|ui,range|{
                 for ix in range{
                     let r=&self.rows[visible[ix]];let id=identity(r);let checked=self.selected.contains(&id);
-                    let (status,c)=if pending(r){(if number(r,"recovery")==1{"Chờ khôi phục"}else{"Chờ duyệt"},AMBER)}else if number(r,"lock_received_revision")<number(r,"lock_revision"){("Chờ PDA nhận",AMBER)}else if number(r,"lock_applied_revision")<number(r,"lock_revision"){("Chờ áp dụng",AMBER)}else if number(r,"lock_until_ms")>now(){("Đã khóa APP",AMBER)}else if !string(r,"conflict_session").is_empty(){("Xung đột",RED)}else if number(r,"return_pending")!=0{("Chờ trả",AMBER)}else if string(r,"session").is_empty(){("Chưa mượn",MUTED)}else{("Đang dùng",GREEN)};
+                    let (_,status,c)=device_status(r,now());
                     let cols=[(0.25,string(r,"serial"),WHITE),(0.12,string(r,"employee"),WHITE),(0.23,string(r,"full_name"),WHITE),(0.10,string(r,"contractor"),MUTED),(0.23,status,c),(0.07,"⋯",WHITE)];
                     let detail=format!("{}\n{} • {} • {}\n{}",string(r,"serial"),string(r,"employee"),string(r,"full_name"),string(r,"contractor"),status);
                     let response=table_line(ui,&cols,self.focused_device.as_ref()==Some(&id),false,Some(checked)).on_hover_text(detail);
@@ -743,6 +756,32 @@ mod dashboard_tests{
                     serde_json::json!({"device_key":"a".repeat(64),"session":"","loan_rev":7})]{
             assert!(Dashboard::return_item(&bad).is_none());
         }
+    }
+    #[test]fn device_status_filters_match_display_and_sort(){
+        let mut d=Dashboard::fixture();d.active_only=false;d.search.clear();
+        let at=now();
+        d.rows=vec![
+            serde_json::json!({"serial":"A","session":"loan"}),
+            serde_json::json!({"serial":"B"}),
+            serde_json::json!({"serial":"C","pending":true}),
+            serde_json::json!({"serial":"D","conflict_session":"conflict"}),
+            serde_json::json!({"serial":"E","return_pending":1}),
+            serde_json::json!({"serial":"F","pending":true,"recovery":1}),
+            serde_json::json!({"serial":"G","lock_revision":2,"lock_received_revision":1}),
+            serde_json::json!({"serial":"H","lock_revision":2,"lock_received_revision":2,"lock_applied_revision":1}),
+            serde_json::json!({"serial":"I","lock_until_ms":at+600000,"lock_revision":2,"lock_received_revision":2,"lock_applied_revision":2}),
+        ];
+        for status in 1u8..=9{
+            d.filter_status=status;
+            assert_eq!(d.visible(),vec![(status-1) as usize]);
+            assert_eq!(device_status(&d.rows[(status-1) as usize],at).0,status);
+        }
+        d.filter_status=0;d.device_sort=(4,true);
+        let asc=d.visible();assert_eq!(asc.len(),9);
+        let names:Vec<_>=asc.iter().map(|i|device_status(&d.rows[*i],at).1.to_lowercase()).collect();
+        assert!(names.windows(2).all(|w|w[0]<=w[1]));
+        d.device_sort=(4,false);assert_eq!(d.visible(),asc.into_iter().rev().collect::<Vec<_>>());
+        assert_eq!(device_status(&d.rows[8],at+600001).0,2);
     }
     #[test]fn stale_revision_blocks_save_and_selection_change_does_not_retarget(){
         let mut d=Dashboard::fixture();d.review=false;let (tx,rx)=mpsc::channel();d.tx=Some(tx);
