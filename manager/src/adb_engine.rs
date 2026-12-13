@@ -77,7 +77,18 @@ pub fn parse_signer(s:&str)->Result<String,String>{
     if hashes.len()!=1{return Err("Exactly one verified APK signer required".into())}
     Ok(hashes.remove(0))
 }
-const OPTIONAL_GOOGLE:[&str;5]=["com.google.android.youtube","com.google.android.music","com.google.android.videos","com.google.android.play.games","com.google.android.apps.youtube.music"];
+// Exact UI package allowlists from the supplied Unified R7. No providers, sync adapters or security packages.
+const OPTIONAL_GOOGLE:[&str;17]=["com.google.android.youtube","com.google.android.music","com.google.android.videos","com.google.android.play.games","com.google.android.apps.youtube.music","com.google.android.apps.books","com.google.android.apps.magazines","com.google.android.apps.podcasts","com.google.android.apps.tv","com.google.android.contacts","com.android.contacts","com.google.android.apps.docs","com.google.android.googlequicksearchbox","com.google.android.apps.googleassistant","com.google.android.apps.photos","com.google.android.calendar","com.android.calendar"];
+const CORE_OPTIONAL_COUNT:usize=9;
+fn package_enabled_state(raw:&str)->Result<u8,String>{
+    let mut rows=raw.lines().map(str::trim).filter(|l|l.starts_with("User 0:"));
+    let row=rows.next().ok_or("Missing user-0 package state")?;
+    if rows.next().is_some(){return Err("Ambiguous package state".into())}
+    row.split_whitespace().find_map(|f|f.strip_prefix("enabled=")).and_then(|s|s.parse::<u8>().ok()).filter(|s|*s<=4).ok_or("Unknown package enabled state".into())
+}
+fn backup_fingerprint(raw:&str)->Result<&str,String>{
+    if raw.is_empty()||raw.eq_ignore_ascii_case("unknown")||raw.chars().any(char::is_control){Err("Firmware fingerprint unconfirmed".into())}else{Ok(raw)}
+}
 fn package_list(raw:&str)->std::collections::BTreeSet<&str>{
     raw.lines().filter_map(|l|l.trim().strip_prefix("package:")).filter(|p|valid_package(p)).collect()
 }
@@ -87,10 +98,56 @@ fn optional_reason(pkg:&str,all:&std::collections::BTreeSet<&str>,disabled:&std:
     else if disabled.contains(pkg){"ALREADY_DISABLED"}
     else{"CANDIDATE"}
 }
+// R7 discovery: exact online endpoint, including a uniquely matching mDNS transport.
+pub fn discover_adb()->Option<PathBuf>{
+    let mut paths=Vec::new();
+    if let Ok(exe)=std::env::current_exe(){if let Some(root)=exe.parent(){paths.push(root.join("platform-tools").join("adb.exe"));paths.push(root.join("adb.exe"));}}
+    #[cfg(windows)] paths.push(PathBuf::from(r"C:\ADB\platform-tools\adb.exe"));
+    if let Some(path)=std::env::var_os("PATH"){paths.extend(std::env::split_paths(&path).map(|p|p.join(if cfg!(windows){"adb.exe"}else{"adb"})));}
+    paths.into_iter().find(|p|p.is_absolute()&&p.is_file())
+}
+fn online_endpoint(address:&str,devices:&[Device],mdns:&str)->Option<String>{
+    let endpoint=address.parse::<std::net::SocketAddr>().ok()?;
+    if devices.iter().any(|d|d.serial==address&&d.state=="device"){return Some(address.to_owned())}
+    let mut aliases=std::collections::BTreeSet::new();
+    for line in mdns.lines(){
+        let f:Vec<_>=line.split_whitespace().collect();
+        if f.len()!=3||f[1].trim_end_matches('.')!="_adb-tls-connect._tcp"||f[2].parse::<std::net::SocketAddr>().ok()!=Some(endpoint){continue}
+        let name=f[0];let service=f[1].trim_end_matches('.');
+        for candidate in [name.to_owned(),format!("{name}.{service}"),format!("{name}.{service}.local"),format!("{name}.{service}.local.")]{if devices.iter().any(|d|d.serial==candidate&&d.state=="device"){aliases.insert(candidate);}}
+    }
+    if aliases.len()==1{aliases.into_iter().next()}else{None}
+}
+pub fn connect_address(pair:&str,entered:&str)->Option<String>{
+    let entered=entered.trim();
+    let addr=if let Ok(port)=entered.parse::<u16>(){
+        let mut ep=pair.trim().parse::<std::net::SocketAddr>().ok()?;ep.set_port(port);ep.to_string()
+    }else{entered.to_owned()};
+    if !valid_debug_address(&addr)||addr.parse::<std::net::SocketAddr>().ok()==pair.trim().parse::<std::net::SocketAddr>().ok(){None}else{Some(addr)}
+}
+fn owner_preflight(policy:&str,users:&str)->&'static str{
+    if has_launcher_owner(policy){return "OWNER"}
+    if !policy.lines().any(|l|l.trim().starts_with("Current Device Policy Manager state")){return "UNKNOWN_POLICY"}
+    if policy.lines().any(|l|{let l=l.trim();l.starts_with("Device Owner:")||l.starts_with("Profile Owner")}){return "OTHER_OWNER"}
+    if !users.lines().any(|l|l.trim()=="Users:"){return "UNKNOWN_USERS"}
+    let mut ids=Vec::new();
+    for l in users.lines().map(str::trim).filter(|l|l.starts_with("UserInfo{")){
+        let Some(id)=l.strip_prefix("UserInfo{").and_then(|s|s.split(':').next()).and_then(|s|s.parse::<u32>().ok())else{return "UNKNOWN_USERS"};
+        ids.push(id);
+    }
+    if ids.len()>1{"MULTIPLE_USERS"}else if ids==[0]{"ELIGIBLE_TO_TRY"}else{"UNKNOWN_USERS"}
+}
+// R7: no raw account names/tokens in diagnostics.
+fn account_summary(raw:&str)->(Vec<u32>,std::collections::BTreeSet<String>){
+    let counts=raw.lines().filter_map(|l|l.trim().strip_prefix("Accounts:")?.trim().parse().ok()).collect();
+    let types=raw.lines().filter_map(|l|l.trim().strip_prefix("Account {")?.rsplit_once(", type=")?.1.strip_suffix('}')).filter(|s|!s.is_empty()&&s.len()<=128&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b"_.-".contains(&b))).map(str::to_owned).collect();
+    (counts,types)
+}
 pub struct Engine { adb:PathBuf, aapt:PathBuf }
 impl Engine {
     pub fn new(adb:PathBuf,aapt:PathBuf)->Result<Self,String>{
-        if !adb.is_absolute()||!adb.is_file()||!aapt.is_absolute()||!aapt.is_file(){return Err("Select absolute paths to existing Android SDK adb and aapt executables".into())}
+        if !adb.is_absolute()||!adb.is_file(){return Err("Select an absolute path to existing ADB".into())}
+        if !aapt.as_os_str().is_empty()&&(!aapt.is_absolute()||!aapt.is_file()){return Err("Invalid optional AAPT path".into())}
         Ok(Self{adb,aapt})
     }
     fn output(exe:&Path,args:&[OsString])->Result<(bool,String),String>{
@@ -152,11 +209,23 @@ impl Engine {
     }
     pub fn connect(adb:&Path,address:&str)->Result<(),String>{
         if !adb.is_absolute()||!adb.is_file()||!valid_debug_address(address){return Err("Invalid adb path or debug address".into())}
-        let (ok,_)=Self::output(adb,&["connect".into(),address.into()])?;
-        if !ok{return Err("ADB connect command failed".into())}
-        let (ok,devices)=Self::output(adb,&["devices".into(),"-l".into()])?;
-        if ok&&parse_devices(&devices).iter().any(|d|d.serial==address&&d.state=="device"){Ok(())}
-        else{Err("Connection not confirmed online; use the debugging main-screen port, not the pairing port.".into())}
+        let find=||->Result<Option<String>,String>{
+            let (ok,raw)=Self::output(adb,&["devices".into(),"-l".into()])?;
+            if !ok{return Err("Cannot read ADB transports".into())}
+            let devices=parse_devices(&raw);
+            if let Some(serial)=online_endpoint(address,&devices,""){return Ok(Some(serial))}
+            let mdns=Self::output(adb,&["mdns".into(),"services".into()]).ok().filter(|r|r.0).map(|r|r.1).unwrap_or_default();
+            Ok(online_endpoint(address,&devices,&mdns))
+        };
+        if find()?.is_some(){return Ok(())}
+        let _=Self::output(adb,&["connect".into(),address.into()])?;
+        for _ in 0..6{
+            if find()?.is_some(){return Ok(())}
+            thread::sleep(Duration::from_millis(500));
+        }
+        let ep=address.parse::<std::net::SocketAddr>().map_err(|_|"Invalid CONNECT endpoint")?;
+        let tcp=match std::net::TcpStream::connect_timeout(&ep,Duration::from_secs(3)){Ok(_)=>"REACHABLE".into(),Err(e)=>format!("{:?}",e.kind())};
+        Err(format!("Connection not confirmed (TCP {tcp}); check current CONNECT port, pairing, Wi-Fi/NAT and authorization. No other PDA selected."))
     }
     pub fn devices(&self)->Result<Vec<Device>,String>{
         let (ok,text)=self.adb(&["devices","-l"])?;
@@ -215,7 +284,11 @@ impl Engine {
             InstallResult::Blocked{reason}|InstallResult::Failed{reason}=>return Err(reason)
         }
         let owners=self.shell(serial,&["dumpsys","device_policy"])?;
-        if !has_launcher_owner(&owners){
+        let users=self.shell(serial,&["pm","list","users"]).unwrap_or_default();
+        let preflight=owner_preflight(&owners,&users);
+        lines.push(format!("Owner preflight: {preflight}"));
+        if matches!(preflight,"OTHER_OWNER"|"UNKNOWN_POLICY"){return Err("Other or unconfirmed Android management policy; configuration stopped".into())}
+        if preflight=="ELIGIBLE_TO_TRY"{
             let command=self.shell(serial,&["dpm","set-device-owner","--user","0",ADMIN]);
             if command.as_ref().err().is_some_and(|e|{let s=e.to_ascii_lowercase();s.contains("unknown option")||s.contains("invalid option")||s.contains("unknown command")||s.contains("usage:")}){
                 if let Err(e)=self.shell(serial,&["dpm","set-device-owner",ADMIN]){lines.push(format!("Owner compatibility result: {e}"));}
@@ -223,6 +296,12 @@ impl Engine {
         }
         let owner=has_launcher_owner(&self.shell(serial,&["dumpsys","device_policy"])?);
         lines.push(if owner{"Device Owner PASS".into()}else{"Device Owner NOT_CONFIRMED • Standard fallback; no reset/account removal".into()});
+        if !owner{
+            if let Ok(raw)=self.shell(serial,&["dumpsys","account"]){
+                let (counts,types)=account_summary(&raw);
+                lines.push(format!("Owner diagnostics • account counts {counts:?} • types {types:?} (no account names)"));
+            }
+        }
         let current=self.shell(serial,&["settings","get","secure","enabled_accessibility_services"])?;
         let mut services:Vec<&str>=current.split(':').filter(|s|!s.is_empty()&&*s!="null").collect();
         if services.iter().any(|s|!valid_component(s)){return Err("Existing accessibility component malformed; preserved".into())}
@@ -260,25 +339,37 @@ impl Engine {
             if all.is_empty(){return Err("OPTIMIZER_NOT_CONFIRMED: empty package inventory; no packages changed".into())}
             let mut protected=business_packages.clone();
             protected.insert(PKG.into());
-            let home=self.shell(serial,&["cmd","package","resolve-activity","--brief","-a","android.intent.action.MAIN","-c","android.intent.category.HOME"])?;
-            let imes=self.shell(serial,&["ime","list","-s"])?;
+            let home=self.shell(serial,&["cmd","package","query-activities","--brief","--components","--user","0","-a","android.intent.action.MAIN","-c","android.intent.category.HOME"])?;
+            let imes=self.shell(serial,&["ime","list","-a","-s"])?;
+            if !home.lines().any(|l|valid_component(l.trim()))||!imes.lines().any(|l|valid_component(l.trim())){return Err("HOME/IME inventory not verified; no optimizer mutation".into())}
             let admins=self.shell(serial,&["dumpsys","device_policy"])?;
             let services=self.shell(serial,&["settings","get","secure","enabled_accessibility_services"])?;
+            if !admins.lines().any(|l|l.contains("Device Policy Manager state")){return Err("Device policy not verified; no optimizer mutation".into())}
             for pkg in OPTIONAL_GOOGLE{
                 let marker=format!("{pkg}/");
-                if [&home,&imes,&admins,&services].iter().any(|s|s.contains(&marker)){protected.insert(pkg.into());}
+                if [&home,&imes,&services].iter().any(|s|s.contains(&marker))||admins.contains(pkg){protected.insert(pkg.into());}
             }
+            let fingerprint_raw=self.shell(serial,&["getprop","ro.build.fingerprint"])?;
+            let fingerprint=backup_fingerprint(&fingerprint_raw)?;
+            let warehouse=model.eq_ignore_ascii_case("NLS-MT90")||model.eq_ignore_ascii_case("MT90")||model.eq_ignore_ascii_case("DT50")||serial.starts_with("emulator-");
+            let prior=if restore.exists(){std::fs::read_to_string(restore).map_err(|e|e.to_string())?}else{String::new()};
             let mut log=std::fs::OpenOptions::new().create(true).append(true).open(restore).map_err(|e|e.to_string())?;
             let mut candidates=0;let mut verified=0;
-            for pkg in OPTIONAL_GOOGLE{
+            for (index,pkg) in OPTIONAL_GOOGLE.into_iter().enumerate(){
+                if index>=CORE_OPTIONAL_COUNT&&!warehouse{lines.push(format!("OPTIMIZER_SKIP {pkg} KEEP_USER_CHOICE"));continue;}
                 let reason=optional_reason(pkg,&all,&disabled,&protected);
                 if reason!="CANDIDATE"{lines.push(format!("OPTIMIZER_SKIP {pkg} {reason}"));continue}
                 candidates+=1;
                 // Check physical identity again before mutation and keep a durable restore record.
                 if self.hardware_serial(serial)?!=hardware{return Err("Hardware serial changed; stop setup".into())}
-                writeln!(log,"{hardware}\t{pkg}").map_err(|e|e.to_string())?;log.sync_all().map_err(|e|e.to_string())?;
+                let state=package_enabled_state(&self.shell(serial,&["dumpsys","package",pkg])?)?;
+                if !matches!(state,0|1){lines.push(format!("OPTIMIZER_SKIP {pkg} ORIGINAL_DISABLED_STATE"));candidates-=1;continue}
+                if self.shell(serial,&["getprop","ro.build.fingerprint"])?!=fingerprint{return Err("Firmware changed; stop optimizer".into())}
+                let records:Vec<_>=prior.lines().map(|l|l.split('\t').collect::<Vec<_>>()).filter(|v|v.first()==Some(&hardware.as_str())&&(v.get(1)==Some(&pkg)||v.get(2)==Some(&pkg))).collect();
+                if records.iter().any(|v|v.len()!=4||v[1]!=fingerprint||!matches!(v[3],"0"|"1")){return Err("Legacy or mismatched backup; choose a new restore log before changing packages".into())}
+                if records.is_empty(){writeln!(log,"{hardware}\t{fingerprint}\t{pkg}\t{state}").map_err(|e|e.to_string())?;log.sync_all().map_err(|e|e.to_string())?;}
                 let result=self.shell(serial,&["pm","disable-user","--user","0",pkg]);
-                let ok=result.is_ok()&&self.shell(serial,&["pm","list","packages","-d","--user","0"]).is_ok_and(|v|package_list(&v).contains(pkg));
+                let ok=result.is_ok()&&self.shell(serial,&["pm","list","packages","-d","--user","0"]).is_ok_and(|v|package_list(&v).contains(pkg))&&self.shell(serial,&["dumpsys","package",pkg]).is_ok_and(|v|package_enabled_state(&v)==Ok(3));
                 if ok{verified+=1;}
                 lines.push(format!("OPTIMIZER {} {pkg}",if ok{"PASS"}else{"NOT_CONFIRMED"}));
                 if let Err(e)=result{lines.push(format!("Disable result: {e}"));}
@@ -294,15 +385,46 @@ impl Engine {
     }
     pub fn restore_optional(&self,serial:&str,restore:&Path)->Result<Vec<String>,String>{
         let hardware=self.hardware_serial(serial)?;
+        let fingerprint_raw=self.shell(serial,&["getprop","ro.build.fingerprint"])?;
+        let fingerprint=backup_fingerprint(&fingerprint_raw)?;
         let data=std::fs::read_to_string(restore).map_err(|e|e.to_string())?;
-        let mut results=Vec::new();let mut seen=std::collections::BTreeSet::new();
+        let mut plan=std::collections::BTreeMap::new();
         for line in data.lines(){
-            let Some((s,p))=line.split_once('\t')else{continue};
-            if s!=hardware||!OPTIONAL_GOOGLE.contains(&p)||!seen.insert(p){continue}
-            let ok=self.shell(serial,&["pm","enable","--user","0",p]).is_ok()&&self.shell(serial,&["pm","list","packages","-e","--user","0"]).is_ok_and(|v|v.lines().any(|l|l.trim()==format!("package:{p}")));
+            let v:Vec<_>=line.split('\t').collect();
+            if v.first()!=Some(&hardware.as_str()){continue}
+            if v.len()!=4||v[1]!=fingerprint||!OPTIONAL_GOOGLE.contains(&v[2])||!matches!(v[3],"0"|"1"){return Err("Legacy, invalid or firmware-mismatched restore log; no changes".into())}
+            if plan.insert(v[2],v[3]).is_some_and(|old|old!=v[3]){return Err("Conflicting original package states; no changes".into())}
+        }
+        if plan.is_empty(){return Err("No restore entries for this hardware serial and firmware".into())}
+        let mut results=Vec::new();
+        for (p,state) in plan{
+            if self.hardware_serial(serial)?!=hardware||self.shell(serial,&["getprop","ro.build.fingerprint"])?!=fingerprint{return Err("Device identity changed; stop restore".into())}
+            let original=state.parse::<u8>().map_err(|_|"Invalid original state")?;
+            let current=package_enabled_state(&self.shell(serial,&["dumpsys","package",p])?)?;
+            if current==original{results.push(format!("{p} ALREADY_RESTORED"));continue}
+            if current!=3{results.push(format!("{p} NOT_CONFIRMED • current state changed outside optimizer"));continue}
+            let verb=if original==0{"default-state"}else{"enable"};
+            let ok=self.shell(serial,&["pm",verb,"--user","0",p]).is_ok()&&self.shell(serial,&["dumpsys","package",p]).is_ok_and(|v|package_enabled_state(&v)==Ok(original));
             results.push(format!("{p} {}",if ok{"RESTORED"}else{"NOT_CONFIRMED"}));
         }
-        if results.is_empty(){return Err("No recorded restore entries for this hardware serial".into())}Ok(results)
+        Ok(results)
+    }
+    // R7 menu 8: read-only audit, never emit the raw account dump.
+    pub fn audit(&self,serial:&str)->Result<Vec<String>,String>{
+        let model=self.shell(serial,&["getprop","ro.product.model"])?;
+        let sdk=self.shell(serial,&["getprop","ro.build.version.sdk"])?;
+        let firmware=self.shell(serial,&["getprop","ro.build.fingerprint"])?;
+        let policy=self.shell(serial,&["dumpsys","device_policy"])?;
+        let users=self.shell(serial,&["pm","list","users"])?;
+        let mut lines=vec![format!("{model} | SDK {sdk}"),format!("Firmware: {firmware}"),format!("Owner: {}",owner_preflight(&policy,&users))];
+        if let Ok(raw)=self.shell(serial,&["dumpsys","account"]){let (counts,types)=account_summary(&raw);lines.push(format!("Account counts: {counts:?}; types: {types:?}"));}
+        for (label,args) in [("SYSTEM PACKAGES",vec!["pm","list","packages","-s","--user","0"]),("THIRD PARTY PACKAGES",vec!["pm","list","packages","-3","--user","0"]),("DISABLED PACKAGES",vec!["pm","list","packages","-d","--user","0"])]{
+            let raw=self.shell(serial,&args)?;
+            let packages=package_list(&raw);
+            lines.push(format!("{label}: {}",packages.len()));lines.extend(packages.into_iter().map(str::to_owned));
+        }
+        lines.push("APK verification: preserved; actual PDA warnings require inspection.".into());
+        Ok(lines)
     }
     fn installed(&self,serial:&str,package:&str)->Result<Option<u64>,String>{
         let (ok,text)=self.adb(&["-s",serial,"shell","pm","list","packages","--show-versioncode","--user","0",package])?;
@@ -318,7 +440,7 @@ impl Engine {
             if installed>=info.version{return Ok(InstallResult::Skipped{installed})}
         }
         self.require_device(serial)?;
-        let (ok,text)=Self::output(&self.adb,&["-s".into(),serial.into(),"install".into(),"-r".into(),path.as_os_str().to_owned()])?;
+        let (ok,text)=Self::output(&self.adb,&["-s".into(),serial.into(),"install".into(),"-r".into(),"--user".into(),"0".into(),path.as_os_str().to_owned()])?;
         if !ok||!text.lines().any(|l|l.trim()=="Success"){
             if ["VERIFICATION","BLOCKED","USER_RESTRICTED","INSTALL_FAILED_ABORTED"].iter().any(|x|text.contains(x)){
                 return Ok(InstallResult::Blocked{reason:text})
@@ -356,6 +478,24 @@ mod tests{
         assert_eq!(optional_reason(OPTIONAL_GOOGLE[1],&all,&disabled,&protected),"ALREADY_DISABLED");
         assert_eq!(optional_reason(OPTIONAL_GOOGLE[2],&all,&disabled,&protected),"CANDIDATE");
         assert_eq!(optional_reason(OPTIONAL_GOOGLE[3],&all,&disabled,&protected),"NOT_INSTALLED");
+    }
+    #[test]fn r7_endpoint_and_owner_diagnostics(){
+        let ds=parse_devices("adb-one._adb-tls-connect._tcp device\nadb-two._adb-tls-connect._tcp device\nemulator-5554 device");
+        let mdns="adb-one _adb-tls-connect._tcp. 192.168.31.160:44675\nadb-two _adb-tls-connect._tcp. 192.168.31.161:44675";
+        assert_eq!(online_endpoint("192.168.31.160:44675",&ds,mdns).as_deref(),Some("adb-one._adb-tls-connect._tcp"));
+        assert!(online_endpoint("192.168.31.160:37751",&ds,mdns).is_none());
+        assert!(online_endpoint("192.168.31.160:44675",&ds,&format!("{mdns}\nadb-two _adb-tls-connect._tcp. 192.168.31.160:44675")).is_none());
+        assert_eq!(connect_address("127.0.0.1:45001","45002").as_deref(),Some("127.0.0.1:45002"));
+        assert!(connect_address("127.0.0.1:45001","45001").is_none());
+        let policy="Current Device Policy Manager state:";
+        assert_eq!(owner_preflight(policy,"Users:\n UserInfo{0:Owner:13} running"),"ELIGIBLE_TO_TRY");
+        assert_eq!(owner_preflight(policy,"Users:\n UserInfo{0:Owner:13}\n UserInfo{10:Work:30}"),"MULTIPLE_USERS");
+        assert_eq!(owner_preflight("unknown","Users:"),"UNKNOWN_POLICY");
+        let (counts,types)=account_summary("Accounts: 1\n Account {name=private@example.com, type=com.google}");
+        assert_eq!(counts,vec![1]);assert!(types.contains("com.google"));assert!(!format!("{types:?}").contains('@'));
+        assert_eq!(package_enabled_state("  User 0: installed=true enabled=3").unwrap(),3);
+        assert!(package_enabled_state("User 10: enabled=1").is_err());
+        assert_eq!(OPTIONAL_GOOGLE.len(),17);
     }
     #[test]fn metadata_requires_exact_package(){
         assert_eq!(parse_badging("package: name='vn.supra.test' versionCode='19' versionName='1.9'").unwrap(),ApkInfo{package:"vn.supra.test".into(),version:19});
