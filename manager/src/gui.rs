@@ -730,6 +730,20 @@ mod dashboard_tests{
         assert_eq!(rev,7);assert_eq!(edits.len(),3);assert!(edits.iter().all(|e|e.allow&&a.devices.contains_key(&e.key.0)));
         d.save();assert!(matches!(rx.try_recv(),Err(mpsc::TryRecvError::Empty)));
     }
+    #[test]fn row_focus_does_not_change_bulk_selection_or_return_target(){
+        let mut d=Dashboard::fixture();d.drafts.clear();d.draft_rev=None;
+        let checked=d.selected.clone();let first=identity(&d.rows[0]);
+        d.focused_device=Some(first.clone());d.rebuild_apps();
+        assert_eq!(d.selected,checked);
+        assert_eq!(d.view_ids(),[first].into_iter().collect::<BTreeSet<_>>());
+        let r=serde_json::json!({"device_key":"a".repeat(64),"session":"loan-a","loan_rev":7,"return_pending":0});
+        assert_eq!(Dashboard::return_item(&r),Some(("a".repeat(64),"loan-a".into(),7)));
+        for bad in [serde_json::json!({"device_key":"a".repeat(64),"session":"loan-a","loan_rev":7,"return_pending":1}),
+                    serde_json::json!({"device_key":"a".repeat(64),"session":"loan-a"}),
+                    serde_json::json!({"device_key":"a".repeat(64),"session":"","loan_rev":7})]{
+            assert!(Dashboard::return_item(&bad).is_none());
+        }
+    }
     #[test]fn stale_revision_blocks_save_and_selection_change_does_not_retarget(){
         let mut d=Dashboard::fixture();d.review=false;let (tx,rx)=mpsc::channel();d.tx=Some(tx);
         let before=d.drafts.clone();d.selected.clear();d.selected.insert(identity(&d.rows[0]));d.rebuild_apps();
