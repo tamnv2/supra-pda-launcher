@@ -116,13 +116,13 @@ struct Dashboard{
     user:String,proof:String,search:String,status:String,latency:Option<u128>,last_sync:Option<Instant>,
     challenge:String,recovery:String,confirm:Option<(String,String)>,global_scope:bool,review:bool,maintenance_proof:String,maintenance_results:BTreeMap<String,Value>,
     apk_panel:RemotePanel,
-    lock_targets:Vec<String>,lock_minutes:u32,row_action:Option<String>,return_targets:Vec<(String,String,i64)>,panel_fraction:f32,adb_panel:adb_panel::Panel,notice_targets:Vec<String>,notice_text:String,notice_id:String,notice_ttl:u32,notice_result:Option<Value>,notice_open:bool,notice_sent:bool,notice_attempted:bool,
+    lock_targets:Vec<String>,lock_minutes:u32,row_action:Option<String>,approval_target:Option<(String,String)>,return_targets:Vec<(String,String,i64)>,panel_fraction:f32,adb_panel:adb_panel::Panel,notice_targets:Vec<String>,notice_text:String,notice_id:String,notice_ttl:u32,notice_result:Option<Value>,notice_open:bool,notice_sent:bool,notice_attempted:bool,
     tray:Option<crate::desktop::Tray>,hidden:bool,initial_hide:bool,exiting:bool,startup:bool,
     capture:Option<PathBuf>,capture_requested:bool,capture_start:Instant,lifecycle_marker:Option<PathBuf>,lifecycle_frames:u64,
     #[cfg(test)] approval_bounds:Option<(egui::Rect,egui::Rect)>,
 }
 impl Dashboard{
-    fn empty()->Self{Self{apk_panel:RemotePanel::default(),tx:None,rx:None,fleet:Arc::new(Mutex::new(None)),rows:Vec::new(),history:Vec::new(),history_offset:0,selected:BTreeSet::new(),app_selected:BTreeSet::new(),focused_device:None,focused_app:None,device_sort:(0,true),app_sort:(0,true),apps:Vec::new(),drafts:BTreeMap::new(),draft_rev:None,revision:-1,online:false,busy:false,common_only:true,active_only:false,filter_status:0,page:Page::Pda,user:String::new(),proof:String::new(),search:String::new(),status:"Chưa đăng nhập".into(),latency:None,last_sync:None,challenge:String::new(),recovery:String::new(),confirm:None,global_scope:false,review:false,maintenance_proof:String::new(),maintenance_results:BTreeMap::new(),lock_targets:Vec::new(),lock_minutes:15,row_action:None,return_targets:Vec::new(),panel_fraction:0.60,adb_panel:adb_panel::Panel::default(),notice_targets:Vec::new(),notice_text:String::new(),notice_id:String::new(),notice_ttl:60,notice_result:None,notice_open:false,notice_sent:false,notice_attempted:false,tray:None,hidden:false,initial_hide:false,exiting:false,startup:false,capture:None,capture_requested:false,capture_start:Instant::now(),lifecycle_marker:None,lifecycle_frames:0,#[cfg(test)] approval_bounds:None}}
+    fn empty()->Self{Self{apk_panel:RemotePanel::default(),tx:None,rx:None,fleet:Arc::new(Mutex::new(None)),rows:Vec::new(),history:Vec::new(),history_offset:0,selected:BTreeSet::new(),app_selected:BTreeSet::new(),focused_device:None,focused_app:None,device_sort:(0,true),app_sort:(0,true),apps:Vec::new(),drafts:BTreeMap::new(),draft_rev:None,revision:-1,online:false,busy:false,common_only:true,active_only:false,filter_status:0,page:Page::Pda,user:String::new(),proof:String::new(),search:String::new(),status:"Chưa đăng nhập".into(),latency:None,last_sync:None,challenge:String::new(),recovery:String::new(),confirm:None,global_scope:false,review:false,maintenance_proof:String::new(),maintenance_results:BTreeMap::new(),lock_targets:Vec::new(),lock_minutes:15,row_action:None,approval_target:None,return_targets:Vec::new(),panel_fraction:0.60,adb_panel:adb_panel::Panel::default(),notice_targets:Vec::new(),notice_text:String::new(),notice_id:String::new(),notice_ttl:60,notice_result:None,notice_open:false,notice_sent:false,notice_attempted:false,tray:None,hidden:false,initial_hide:false,exiting:false,startup:false,capture:None,capture_requested:false,capture_start:Instant::now(),lifecycle_marker:None,lifecycle_frames:0,#[cfg(test)] approval_bounds:None}}
     fn production(ctx:&egui::Context,path:PathBuf)->Self{
         let mut d=Self::empty();let (tx,rx)=mpsc::channel();let (out,updates)=mpsc::channel();let fleet=d.fleet.clone();let ctx=ctx.clone();
         let wake=tx.clone();thread::spawn(move||worker(path,rx,out,ctx,fleet,wake));d.tx=Some(tx);d.rx=Some(updates);d
@@ -165,7 +165,7 @@ impl Dashboard{
             if let Some(value)=u.notice{if string(&value,"message_id")==self.notice_id{self.notice_sent=true;self.notice_result=Some(value);}}
             for k in u.saved{self.drafts.remove(&k);}
             if self.drafts.is_empty(){self.draft_rev=None;}else if u.saved_rev==Some(self.revision){self.draft_rev=Some(self.revision);}
-            if !self.online{self.maintenance_proof.zeroize();self.maintenance_results.clear();self.global_scope=false;self.confirm=None;self.selected.clear();self.app_selected.clear();self.focused_device=None;self.focused_app=None;self.row_action=None;self.return_targets.clear();self.lock_targets.clear();self.notice_targets.clear();self.notice_text.clear();self.notice_id.clear();self.notice_result=None;self.notice_open=false;self.notice_sent=false;self.notice_attempted=false;self.drafts.clear();self.draft_rev=None;self.challenge.clear();self.recovery.clear();self.history.clear();self.last_sync=None;self.latency=None;}
+            if !self.online{self.maintenance_proof.zeroize();self.maintenance_results.clear();self.global_scope=false;self.confirm=None;self.selected.clear();self.app_selected.clear();self.focused_device=None;self.focused_app=None;self.row_action=None;self.approval_target=None;self.return_targets.clear();self.lock_targets.clear();self.notice_targets.clear();self.notice_text.clear();self.notice_id.clear();self.notice_result=None;self.notice_open=false;self.notice_sent=false;self.notice_attempted=false;self.drafts.clear();self.draft_rev=None;self.challenge.clear();self.recovery.clear();self.history.clear();self.last_sync=None;self.latency=None;}
             self.rebuild_apps();
         }
     }
@@ -354,25 +354,6 @@ impl Dashboard{
                 let returns:Vec<_>=self.selected_rows().into_iter().filter_map(Self::return_item).collect();
                 if button(ui,"Trả PDA",self.online&&!self.busy&&!returns.is_empty(),false){self.return_targets=returns;}
             });
-            let action_clip=ui.clip_rect();
-            let actions=ui.vertical(|ui|{
-            if let Some(r)=self.one(){
-                if pending(&r){
-                    let recover=number(&r,"recovery")==1;
-                    if recover{ui.label(T::new("Khôi phục PDA cũ • đối chiếu mã trên thiết bị trước khi thay khóa kết nối").color(AMBER));}
-                    let code=string(&r,"credential_hash").chars().take(12).collect::<String>().to_uppercase();
-                    ui.label(T::new(format!("Đối chiếu mã PDA: {code}")).color(AMBER));
-                    let id=identity(&r);
-                    if self.confirm.as_ref()==Some(&("approve".into(),id.clone())){
-                        ui.horizontal(|ui|{if button(ui,"Xác nhận duyệt",self.online&&!self.busy,true){self.confirm=None;self.send(Cmd::Approve(string(&r,"device_key").into(),string(&r,"credential_hash").into(),recover));}if button(ui,"Hủy",true,false){self.confirm=None;}});
-                    }else if button(ui,if recover{"Khôi phục PDA"}else{"Duyệt PDA"},self.online&&!self.busy,true){self.confirm=Some(("approve".into(),id));}
-                }
-            }
-            }).response;
-            #[cfg(test)]
-            {if self.one().as_ref().is_some_and(pending){self.approval_bounds=Some((actions.rect,action_clip));}}
-            #[cfg(not(test))]
-            let _=(actions,action_clip);
             ui.add_space(4.0);
             let names=["Serial / ID","MNV","Nhân viên","NCC","Trạng thái","Thao tác"].map(|v|v.to_owned());let labels:Vec<_>=names.iter().enumerate().map(|(i,v)|sort_label(v,i,self.device_sort)).collect();let action_fraction=(150.0/(ui.available_width()-36.0).max(150.0)).clamp(0.26,0.58);
             let scale=(1.0-action_fraction)/0.74;
@@ -427,7 +408,7 @@ impl Dashboard{
                                 3=>self.open_notice(vec![key.clone()]),
                                 4=>{self.challenge.clear();self.recovery.clear();self.row_action=Some(id.clone());},
                                 5=>{self.focused_device=Some(id.clone());self.rebuild_apps();self.maintenance_proof.zeroize();self.confirm=None;self.page=Page::Settings;},
-                                6=>{self.focused_device=Some(id.clone());self.confirm=None;self.rebuild_apps();},
+                                6=>self.open_approval(&id),
                                 _=>{}
                             }
                         }
@@ -585,6 +566,39 @@ impl Dashboard{
             }else{muted(ui,"Chọn đúng một PDA đã đăng ký ở danh sách PDA.");}
         });
     }
+    // Approval is bound to the row action and the credential shown on screen,
+    // never to the current table focus or checkbox selection.
+    fn open_approval(&mut self,id:&str){
+        if !self.online||self.busy{return;}
+        if let Some(r)=self.rows.iter().find(|r|identity(r)==id&&pending(r)){
+            let credential=string(r,"credential_hash");
+            if !credential.is_empty(){self.approval_target=Some((id.to_owned(),credential.to_owned()));}
+        }
+    }
+    fn approval_dialog(&mut self,ctx:&egui::Context){
+        let Some((id,credential))=self.approval_target.clone()else{return;};
+        let Some(r)=self.rows.iter().find(|r|identity(r)==id&&pending(r)&&string(r,"credential_hash")==credential).cloned()else{self.approval_target=None;return;};
+        let recover=number(&r,"recovery")==1;
+        let mut open=true;let mut close=false;
+        egui::Window::new(if recover{"Khôi phục PDA"}else{"Duyệt PDA"}).id(egui::Id::new("device-approval")).open(&mut open).collapsible(false).resizable(false).default_width(420.0).show(ctx,|ui|{
+            let clip=ui.clip_rect();
+            let actions=ui.vertical(|ui|{
+                title(ui,string(&r,"serial"));
+                muted(ui,string(&r,"model"));
+                ui.label(if recover{"Đối chiếu mã trên thiết bị trước khi thay khóa kết nối."}else{"Đối chiếu mã trên PDA trước khi xác nhận đăng ký."});
+                ui.label(T::new(credential.chars().take(12).collect::<String>().to_uppercase()).monospace().size(22.0).color(AMBER));
+                ui.horizontal(|ui|{
+                    if button(ui,if recover{"Xác nhận khôi phục"}else{"Xác nhận duyệt"},self.online&&!self.busy,true){
+                        self.send(Cmd::Approve(string(&r,"device_key").into(),credential.clone(),recover));close=true;
+                    }
+                    if button(ui,"Hủy",true,false){close=true;}
+                });
+            }).response;
+            #[cfg(test)] {self.approval_bounds=Some((actions.rect,clip));}
+            #[cfg(not(test))] let _=(actions,clip);
+        });
+        if !open||close{self.approval_target=None;}
+    }
     fn render(&mut self,ctx:&egui::Context){
         #[cfg(test)] {self.approval_bounds=None;}
         self.footer(ctx);
@@ -602,6 +616,7 @@ impl Dashboard{
         self.adb_panel.show(ctx,self.online&&!self.review);
         // Remote APK distribution is deferred by Owner; keep the implementation dormant.
         self.apk_panel.open=false;
+        self.approval_dialog(ctx);
         if let Some(id)=self.row_action.clone(){
             let row=self.rows.iter().find(|r|identity(r)==id).cloned();
             if let Some(r)=row{
@@ -802,15 +817,23 @@ mod dashboard_tests{
     use super::*;
     #[test]fn pending_approval_and_confirmation_are_inside_visible_clip(){
         for (w,h) in [(1600.0,900.0),(1280.0,800.0),(1200.0,720.0)]{
-            for confirmed in [false,true]{
+            for recover in [false,true]{
                 let ctx=egui::Context::default();configure(&ctx);
                 let mut d=Dashboard::fixture();
-                d.rows=vec![serde_json::json!({"device_key":"c".repeat(64),"credential_hash":"d".repeat(64),"serial":"SYNTHETIC-PDA","model":"NLS-MT90","pending":true})];
+                d.rows=vec![serde_json::json!({"device_key":"c".repeat(64),"credential_hash":"d".repeat(64),"serial":"SYNTHETIC-PDA","model":"NLS-MT90","pending":true,"recovery":if recover{1}else{0}})];
                 let id=identity(&d.rows[0]);d.selected.clear();d.selected.insert(id.clone());d.drafts.clear();d.draft_rev=None;d.rebuild_apps();
-                if confirmed{d.confirm=Some(("approve".into(),id));}
-                for _ in 0..3{let _=ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(w,h))),..Default::default()},|ctx|d.render(ctx));}
-                let (rect,clip)=d.approval_bounds.expect("pending action group rendered");
-                assert!(clip.expand(1.0).contains(rect.min)&&clip.expand(1.0).contains(rect.max),"approval clipped at {w}x{h}, confirm={confirmed}: {rect:?} vs {clip:?}");
+                let render=|d:&mut Dashboard|{let _=ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(w,h))),..Default::default()},|ctx|d.render(ctx));};
+                render(&mut d);
+                assert!(d.approval_bounds.is_none(),"selection alone must not open approval");
+                d.open_approval(&id);
+                d.selected.clear();d.focused_device=None;
+                for _ in 0..3{render(&mut d);}
+                let (rect,clip)=d.approval_bounds.expect("explicit approval dialog rendered");
+                assert!(clip.expand(1.0).contains(rect.min)&&clip.expand(1.0).contains(rect.max),"approval clipped at {w}x{h}, recovery={recover}: {rect:?} vs {clip:?}");
+                assert_eq!(d.approval_target.as_ref().map(|(target,_)|target),Some(&id));
+                d.rows[0]["credential_hash"]=serde_json::json!("e".repeat(64));
+                render(&mut d);
+                assert!(d.approval_target.is_none(),"changed credential must require a new explicit review");
             }
         }
     }
