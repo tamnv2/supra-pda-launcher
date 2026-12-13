@@ -74,6 +74,8 @@ public class MainActivity extends Activity {
     private boolean discoveryRunning;
     private long lastDiscovery=-60_000L;
     private long discoveryInterval=5000L;
+    private final Runnable managedUiRefresh=()->{if(!isFinishing()&&!isDestroyed()){refreshManagedSession();loadAllowedApps();}};
+    private final android.content.SharedPreferences.OnSharedPreferenceChangeListener journalUiListener=(prefs,key)->{handler.removeCallbacks(managedUiRefresh);handler.post(managedUiRefresh);};
     private final Runnable managedTick=new Runnable(){public void run(){syncManaged(false);discoverIfNeeded(false);handler.postDelayed(this,5000L);}};
     private String discoveryStatus="Đang đồng bộ danh tính";
     private static final int LOCAL_MAINTENANCE=4202;
@@ -171,6 +173,7 @@ public class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        OfflineSessionJournal.prefs(this).registerOnSharedPreferenceChangeListener(journalUiListener);
         if(!packageReceiverRegistered){
             if(android.os.Build.VERSION.SDK_INT>=33)registerReceiver(packageReceiver,AndroidAppState.changes(),Context.RECEIVER_NOT_EXPORTED);
             else registerReceiver(packageReceiver,AndroidAppState.changes());
@@ -225,6 +228,7 @@ public class MainActivity extends Activity {
 
     @Override protected void onPause() {
         super.onPause();
+        OfflineSessionJournal.prefs(this).unregisterOnSharedPreferenceChangeListener(journalUiListener);handler.removeCallbacks(managedUiRefresh);
         if(packageReceiverRegistered){unregisterReceiver(packageReceiver);packageReceiverRegistered=false;}
         handler.removeCallbacks(clockTick);handler.removeCallbacks(managedTick);
         if (timeReceiverRegistered) {

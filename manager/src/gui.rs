@@ -317,6 +317,8 @@ impl Dashboard{
         card(PANEL).show(ui,|ui|{
             ui.horizontal_wrapped(|ui|{title(ui,"ỨNG DỤNG TRÊN PDA");if ui.checkbox(&mut self.common_only,"Chỉ hiển thị ứng dụng chung").changed(){self.rebuild_apps();}});
             let count=self.selected_enrolled();
+            let applied=self.selected_rows().iter().filter(|r|!pending(r)&&self.revision>=0&&r.get("policy_applied_rev").and_then(Value::as_i64).unwrap_or(-1)>=self.revision).count();
+            if count>0{ui.label(T::new(format!("PDA xác nhận chính sách: {applied}/{count}")).size(13.0).color(if applied==count{GREEN}else{AMBER}));}
             egui::Frame::default().fill(C::from_rgb(57,46,29)).corner_radius(4).inner_margin(7).show(ui,|ui|{
                 ui.label(T::new(if count==0{"Chọn PDA đã đăng ký để xem ứng dụng".into()}else{format!("{} PDA • Nhấp đúp để bật / tắt • {} ứng dụng",count,self.apps.len())}).color(AMBER).size(13.0));
             });

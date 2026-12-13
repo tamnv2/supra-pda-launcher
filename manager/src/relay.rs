@@ -26,7 +26,7 @@ fn decode(r:reqwest::blocking::Response)->Result<Value,RelayError>{
                     "INVALID_CREDENTIALS"=>Some("INVALID_CREDENTIALS"),
                     "PRIVILEGED_CODE_EMAIL_FAILED"=>Some("PRIVILEGED_CODE_EMAIL_FAILED"),
                     "PRIVILEGED_AUTH_RATE_LIMITED"=>Some("PRIVILEGED_AUTH_RATE_LIMITED"),
-                    "PRIVILEGED_CODE_COOLDOWN"=>Some("PRIVILEGED_CODE_COOLDOWN"),
+                    "ISSUE_COOLDOWN"|"PRIVILEGED_CODE_COOLDOWN"=>Some("PRIVILEGED_CODE_COOLDOWN"),
                     "MANAGER_ID_CONFLICT"=>Some("MANAGER_ID_CONFLICT"),
                     "PRIVILEGED_AUTH_UNAVAILABLE"=>Some("PRIVILEGED_AUTH_UNAVAILABLE"),
                     _=>None,
@@ -112,6 +112,7 @@ impl RelayClient{
             .bearer_auth(&self.session.borrow().bearer).header("Content-Type","application/json")
             .body(raw).send().map_err(|_|RelayError::Transport)?)
     }
+    pub fn use_new_registration_id(&mut self,id:String){self.client_id=id;}
     pub fn register(&self,store:&Store)->Result<(),RelayError>{
         let cursor=store.history_cursor().map_err(|_|RelayError::LocalStorage)?;
         let reply=match self.call("register",json!({"history_cursor":cursor})){

@@ -120,8 +120,19 @@ impl Worker{
         match cmd{
             Cmd::Login(name,proof)=>{
                 self.relay=None;self.pending.clear();*self.fleet.lock().map_err(|_|"Lỗi OTP")?=None;
-                let client=RelayClient::login_privileged(&name,&proof,self.client_id_for(&name)?).map_err(|e|format!("Xác thực: {}",err(e)))?;
-                if let Err(e)=client.register(&self.store){client.logout();return Err(format!("Đăng ký Manager: {}",err(e)));}
+                let mut client=RelayClient::login_privileged(&name,&proof,self.client_id_for(&name)?).map_err(|e|format!("Xác thực: {}",err(e)))?;
+                let registration=match client.register(&self.store){
+                    Err(RelayError::AuthDetail("MANAGER_ID_CONFLICT",_))=>{
+                        // Legacy installations may have been registered by a different operator.
+                        // Reuse this verified session; do not consume a second email OTP.
+                        let id=uuid::Uuid::new_v4().to_string();
+                        let key=format!("manager_id_v2:{}",name.trim().to_ascii_lowercase());
+                        if self.store.save_setting(&key,id.as_bytes()).is_err(){client.logout();return Err("Không lưu được Manager ID riêng".into());}
+                        client.use_new_registration_id(id);client.register(&self.store)
+                    },
+                    other=>other,
+                };
+                if let Err(e)=registration{client.logout();return Err(format!("Đăng ký Manager: {}",err(e)));}
                 let fleet=match client.fleet_key(){Ok(v)=>v,Err(e)=>{client.logout();return Err(format!("Khóa OTP PDA: {}",err(e)));}};
                 *self.fleet.lock().map_err(|_|"Lỗi OTP")?=Some(FleetClock::from_reply(&fleet,client.session_deadline())?);
                 self.relay=Some(client);
@@ -129,7 +140,7 @@ impl Worker{
                 out.rows=Some(self.devices()?);
                 Ok("Đã đăng nhập và đồng bộ".into())
             }
-            Cmd::RequestCode(name)=>{RelayClient::request_code(&name).map_err(err)?;Ok("Đã yêu cầu gửi OTP Email".into())}
+            Cmd::RequestCode(name)=>{RelayClient::request_code(&name).map_err(|e|format!("Gửi OTP: {}",err(e)))?;Ok("Đã yêu cầu gửi OTP Email".into())}
             Cmd::Logout=>{if let Some((_,relay))=self.maintenance_session.take(){relay.logout();}*self.fleet.lock().map_err(|_|"Lỗi OTP")?=None;self.pending.clear();if let Some(relay)=self.relay.take(){relay.logout();}out.rows=Some(Vec::new());Ok("Đã đăng xuất".into())}
             Cmd::Sync=>{self.sync()?;out.rows=Some(self.devices()?);let relay=self.relay()?;let fleet=relay.fleet_key().map_err(err)?;let next=FleetClock::from_reply(&fleet,relay.session_deadline())?;*self.fleet.lock().map_err(|_|"Lỗi OTP")?=Some(next);Ok("Đã đồng bộ".into())}
             Cmd::RefreshState=>{self.sync()?;out.rows=Some(self.devices()?);Ok("Đã làm mới trạng thái PDA".into())}

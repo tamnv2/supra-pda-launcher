@@ -306,7 +306,8 @@ final class OfflineSessionJournal {
             j.remove("discarded_wait");j.put("loan_rev",revision).put("conflict",false);
             save(c,j,OfflineSessionState.empty(before.deviceKey));return;
         }
-        if(j.optBoolean("discarded_wait")){
+        boolean discardedWait=j.optBoolean("discarded_wait");
+        if(discardedWait){
             if(!session.isEmpty()){j.put("conflict",true);save(c,j,before);return;}
             j.remove("discarded_wait");
         }
@@ -315,6 +316,7 @@ final class OfflineSessionJournal {
         }
         if(!session.isEmpty()&&!employee.matches("[A-Za-z0-9_-]{1,64}"))
             throw new IllegalStateException("Invalid server employee");
+        if(!discardedWait&&!j.optBoolean("conflict")&&revision==j.optLong("loan_rev",0)&&session.equals(before.session)&&(session.isEmpty()||employee.equals(before.employee)))return;
         j.put("loan_rev",revision).put("conflict",false);
         OfflineSessionState next=session.isEmpty()?before:new OfflineSessionState(before.deviceKey,employee,"",session,0,0,SystemClock.elapsedRealtime());
         save(c,j,next);
