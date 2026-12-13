@@ -65,7 +65,8 @@ public class MainActivity extends Activity {
     private boolean timeReceiverRegistered;
     private String lastAllowedKey;
     private Button managedSessionButton;
-    private TextView managedEmployeeInfo;
+    private LinearLayout managedEmployeeInfo;
+    private TextView managedEmployeeCode, managedEmployeeContractor, managedEmployeeName;
     private EditText managedEmployeeInput;
     private LinearLayout managedEmployeeRow;
     private boolean managedBusy;
@@ -371,8 +372,14 @@ public class MainActivity extends Activity {
         managedSessionButton.setAllCaps(false);managedSessionButton.setTextSize(compact?12f:14f);
         managedSessionButton.setOnClickListener(v -> submitManagedEmployee());
         managedEmployeeRow.addView(managedSessionButton,new LinearLayout.LayoutParams(0,dp(44),1f));
-        managedEmployeeInfo=new TextView(this);managedEmployeeInfo.setTextSize(compact?13f:15f);managedEmployeeInfo.setTextColor(0xFF263445);managedEmployeeInfo.setGravity(Gravity.CENTER_VERTICAL);managedEmployeeInfo.setVisibility(View.GONE);
-        managedEmployeeRow.addView(managedEmployeeInfo,new LinearLayout.LayoutParams(0,dp(44),1f));
+        managedEmployeeInfo=new LinearLayout(this);
+        managedEmployeeInfo.setOrientation(LinearLayout.HORIZONTAL);
+        managedEmployeeInfo.setGravity(Gravity.CENTER_VERTICAL);
+        managedEmployeeInfo.setVisibility(View.GONE);
+        managedEmployeeCode=addEmployeeCell("Mã nhân viên",compact);
+        managedEmployeeContractor=addEmployeeCell("NCC",compact);
+        managedEmployeeName=addEmployeeCell("Họ và tên",compact);
+        managedEmployeeRow.addView(managedEmployeeInfo,new LinearLayout.LayoutParams(0,LinearLayout.LayoutParams.WRAP_CONTENT,1f));
         root.addView(managedEmployeeRow);
 
         timeWarningCard = new LinearLayout(this);
@@ -505,6 +512,29 @@ public class MainActivity extends Activity {
         setContentView(root);
     }
 
+    private TextView addEmployeeCell(String label,boolean compact){
+        LinearLayout cell=new LinearLayout(this);
+        cell.setOrientation(LinearLayout.VERTICAL);
+        cell.setGravity(Gravity.CENTER);
+        cell.setPadding(dp(4),dp(7),dp(4),dp(7));
+        cell.setMinimumHeight(dp(66));
+        cell.setBackground(roundRect(0xFFFFFFFF,10f,true));
+        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,LinearLayout.LayoutParams.WRAP_CONTENT,1f);
+        if(managedEmployeeInfo.getChildCount()>0)lp.leftMargin=dp(6);
+        managedEmployeeInfo.addView(cell,lp);
+        TextView caption=new TextView(this);
+        caption.setText(label);caption.setGravity(Gravity.CENTER);
+        caption.setTextSize(compact?10f:11f);caption.setTextColor(0xFF64748B);
+        cell.addView(caption,new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,LinearLayout.LayoutParams.WRAP_CONTENT));
+        TextView value=new TextView(this);
+        value.setGravity(Gravity.CENTER);value.setTextColor(0xFF263445);
+        value.setTextSize(compact?12f:14f);value.setTypeface(Typeface.DEFAULT,Typeface.BOLD);
+        value.setMaxLines(2);value.setMinLines(2);value.setEllipsize(TextUtils.TruncateAt.END);
+        value.setPadding(0,dp(2),0,0);
+        cell.addView(value,new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,LinearLayout.LayoutParams.WRAP_CONTENT));
+        return value;
+    }
+
     private void discoverIfNeeded(boolean manual){
         if(OfflineSessionJournal.enrolled(this)||discoveryRunning||setupRunning||setupTicket!=null)return;
         long now=android.os.SystemClock.elapsedRealtime();
@@ -563,7 +593,9 @@ public class MainActivity extends Activity {
                 managedEmployeeInput.setText("");managedSessionButton.setVisibility(View.GONE);
                 managedEmployeeInfo.setVisibility(View.VISIBLE);
                 String name=local.optString("employee_full_name",""),ncc=local.optString("employee_contractor","");
-                managedEmployeeInfo.setText(state.employee+" • "+(ncc.isEmpty()?"Chưa đồng bộ NCC":ncc)+" • "+(name.isEmpty()?"Chưa đồng bộ họ tên":name));
+                managedEmployeeCode.setText(state.employee);
+                managedEmployeeContractor.setText(ncc.isEmpty()?"—":ncc);
+                managedEmployeeName.setText(name.isEmpty()?"—":name);
             }
             else managedSessionButton.setText("Xác nhận mã nhân viên");
         }catch(Exception e){
@@ -1045,7 +1077,7 @@ public class MainActivity extends Activity {
 
         if (result.isAvailable()) {
             deviceIdText.setText(result.label + ": " + result.value);
-            deviceIdHint.setText("Quét mã vạch hoặc đọc trực tiếp số thiết bị");
+            deviceIdHint.setVisibility(View.GONE);
             deviceBarcode.setVisibility(View.VISIBLE);
 
             if (!result.value.equals(lastDeviceBarcodeValue)) {
@@ -1058,6 +1090,7 @@ public class MainActivity extends Activity {
                 } catch (Exception e) {
                     deviceBarcode.setImageDrawable(null);
                     deviceBarcode.setVisibility(View.GONE);
+                    deviceIdHint.setVisibility(View.VISIBLE);
                     deviceIdHint.setText("Đã đọc được số thiết bị nhưng chưa tạo được mã vạch");
                 }
             }
@@ -1069,6 +1102,7 @@ public class MainActivity extends Activity {
         deviceBarcode.setVisibility(View.GONE);
         deviceIdText.setText(result.label + ": Không đọc được");
 
+        deviceIdHint.setVisibility(View.VISIBLE);
         deviceIdHint.setText("Không đọc được S/N thiết bị • chạm để thử lại");
     }
 
