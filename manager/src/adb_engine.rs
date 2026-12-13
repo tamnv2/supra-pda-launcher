@@ -142,6 +142,31 @@ pub fn connect_address(pair:&str,entered:&str)->Option<String>{
 }
 // Match the R7 warehouse model families without treating arbitrary model
 // strings as warehouse devices. The generic profile keeps extra personal apps.
+// R7 HOME candidates must be genuine system launchers, not setup/resolver
+// activities or a third-party HOME that could disappear during maintenance.
+fn stock_home_candidates<'a>(homes:&'a str,system:&str)->Vec<&'a str>{
+    let packages=package_list(system);
+    let mut result:Vec<_>=homes.lines().map(str::trim).filter(|v|{
+        if !valid_component(v){return false}
+        let Some((pkg,_))=v.split_once('/')else{return false};
+        let lower=v.to_ascii_lowercase();
+        pkg!="vn.supra.pdalauncher"&&packages.contains(pkg)&&
+            !["fallbackhome","resolveractivity","setupwizard","provision"].iter().any(|x|lower.contains(x))
+    }).collect();
+    result.sort_unstable();result.dedup();result
+}
+fn normalized_component(v:&str)->Option<String>{
+    if !valid_component(v){return None}
+    let (p,c)=v.split_once('/')?;
+    Some(if c.starts_with('.') {format!("{p}/{p}{c}")}else{v.to_owned()})
+}
+fn resolved_home(raw:&str)->Option<&str>{
+    let mut values=raw.lines().map(str::trim).filter(|v|valid_component(v));
+    let value=values.next()?;if values.next().is_some(){None}else{Some(value)}
+}
+fn no_launch_activity(raw:&str,pkg:&str)->bool{
+    raw.to_ascii_lowercase().contains("no activity found")&&!raw.contains(&format!("{pkg}/"))
+}
 fn warehouse_model(model:&str)->bool{
     let m=model.trim().to_ascii_uppercase();
     ["MT90","NLS-MT90","NLS MT90","NLSMT90","DT50"].into_iter().any(|prefix|
@@ -355,11 +380,12 @@ impl Engine {
         }
         // R7 preserves a verified stock HOME before changing Launcher.
         let homes=self.shell(serial,&["cmd","package","query-activities","--brief","--components","--user","0","-a","android.intent.action.MAIN","-c","android.intent.category.HOME"])?;
-        let stock:Vec<_>=homes.lines().map(str::trim).filter(|v|valid_component(v)&&!v.starts_with("vn.supra.pdalauncher/")).collect();
+        let system=self.shell(serial,&["pm","list","packages","-s","--user","0"])?;
+        let stock=stock_home_candidates(&homes,&system);
         if stock.is_empty(){return Err("No verified fallback HOME; Launcher configuration stopped".into())}
         let original=self.shell(serial,&["cmd","package","resolve-activity","--brief","--user","0","-a","android.intent.action.MAIN","-c","android.intent.category.HOME"])?;
         if restore.is_absolute(){
-            let current=original.lines().map(str::trim).find(|v|stock.contains(v));
+            let current=resolved_home(&original).filter(|v|stock.iter().any(|candidate|normalized_component(candidate)==normalized_component(v)));
             if let Some(current)=current{
                 let fp_raw=self.shell(serial,&["getprop","ro.build.fingerprint"])?;
                 let fp=backup_fingerprint(&fp_raw)?;
@@ -486,7 +512,8 @@ impl Engine {
             if records.iter().any(|v|v.len()!=4||v[1]!=fingerprint||!matches!(v[3],"0"|"1")){return Err("Legacy or mismatched backup; choose a new restore log before changing packages".into())}
             if records.is_empty(){writeln!(log,"{hardware}\t{fingerprint}\t{pkg}\t{state}").map_err(|e|e.to_string())?;log.sync_all().map_err(|e|e.to_string())?;}
             let result=self.shell(serial,&["pm","disable-user","--user","0",pkg]);
-            let ok=result.is_ok()&&self.shell(serial,&["pm","list","packages","-d","--user","0"]).is_ok_and(|v|package_list(&v).contains(pkg))&&self.shell(serial,&["dumpsys","package",pkg]).is_ok_and(|v|package_enabled_state(&v)==Ok(3));
+            let ok=result.is_ok()&&self.shell(serial,&["pm","list","packages","-d","--user","0"]).is_ok_and(|v|package_list(&v).contains(pkg))&&self.shell(serial,&["dumpsys","package",pkg]).is_ok_and(|v|package_enabled_state(&v)==Ok(3))
+                &&self.shell(serial,&["cmd","package","resolve-activity","--brief","--user","0","-a","android.intent.action.MAIN","-c","android.intent.category.LAUNCHER","-p",pkg]).is_ok_and(|v|no_launch_activity(&v,pkg));
             if ok{verified+=1;}
             lines.push(format!("OPTIMIZER {} {pkg}",if ok{"PASS"}else{"NOT_CONFIRMED"}));
             if let Err(e)=result{lines.push(format!("Disable result: {e}"));}
@@ -794,6 +821,17 @@ mod tests{
         assert!(!warehouse_model("DT500"));assert!(!warehouse_model("generic"));
         assert!(verified_setup(true,true,true,true,true,true,true));
         for i in 0..7{let mut v=[true;7];v[i]=false;assert!(!verified_setup(v[0],v[1],v[2],v[3],v[4],v[5],v[6]));}
+    }
+    #[test]fn r7_stock_home_and_disabled_activity_are_verified(){
+        let homes="com.vendor.home/.Home\ncom.vendor.home/.Home\ncom.android.settings/.FallbackHome\ncom.android.setupwizard/.SetupWizard\ncom.third.party/.Home\nvn.supra.pdalauncher/.MainActivity";
+        let system="package:com.vendor.home\npackage:com.android.settings\npackage:com.android.setupwizard\npackage:vn.supra.pdalauncher";
+        assert_eq!(stock_home_candidates(homes,system),vec!["com.vendor.home/.Home"]);
+        assert!(stock_home_candidates(homes,"").is_empty());
+        assert_eq!(normalized_component("com.vendor.home/.Home"),normalized_component("com.vendor.home/com.vendor.home.Home"));
+        assert!(resolved_home("com.vendor.home/.Home\ncom.other.home/.Main").is_none());
+        assert!(no_launch_activity("No activity found","com.google.android.youtube"));
+        assert!(!no_launch_activity("No activity found\ncom.google.android.youtube/.Main","com.google.android.youtube"));
+        assert!(!no_launch_activity("","com.google.android.youtube"));
     }
     #[test]fn metadata_requires_exact_package(){
         assert_eq!(parse_badging("package: name='vn.supra.test' versionCode='19' versionName='1.9'").unwrap(),ApkInfo{package:"vn.supra.test".into(),version:19});
