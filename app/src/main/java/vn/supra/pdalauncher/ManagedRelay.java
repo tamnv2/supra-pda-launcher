@@ -53,6 +53,8 @@ final class ManagedRelay {
         boolean refresh=now-directoryUpdated<0||now-directoryUpdated>=DIRECTORY_PERIOD;
         JSONObject request=new JSONObject().put("policy_rev",local.optLong("policy_rev",-1))
             .put("employee_directory",refresh).put("fleet_version",AdminOtp.version(c)).put("timed_lock_v1",true).put("lock_received_revision",TimedLock.revision(c));
+        long locallyReleased=TimedLock.localUnlockRevision(c);
+        if(locallyReleased>0)request.put("lock_local_unlock_revision",locallyReleased);
         if(OwnerMaintenance.eligible(c))request.put("maintenance_v1",true).put("owner_present",EnterprisePolicy.ownerPresentVerified(c));
         JSONObject value=call(c,"sync",request);
         if(!local.getString("device").equals(value.getString("device_key")))throw new IllegalStateException("Wrong PDA");
@@ -251,7 +253,7 @@ final class ManagedRelay {
         // Application means platform policy is reconciled, not an unverified promise
         // that every OEM allows a foreground activity launch.
         if(EnterprisePolicy.isOwner(c))EnterprisePolicy.sync(c);
-        boolean applied=ManagedAccess.enforcementReady(c)&&!Prefs.isAdminSession(c);
+        boolean applied=ManagedAccess.enforcementReady(c)&&!Prefs.isAdminSession(c)&&((lease.optLong("remaining_ms",0)>0)==TimedLock.active(c));
         if(lease.optLong("received_revision",-1)>=revision&&(!applied||lease.optLong("applied_revision",-1)>=revision))return;
         JSONObject request=new JSONObject().put("policy_rev",OfflineSessionJournal.syncState(c).optLong("policy_rev",-1))
             .put("fleet_version",AdminOtp.version(c)).put("timed_lock_v1",true).put("lock_received_revision",revision);
