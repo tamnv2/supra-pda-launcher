@@ -156,7 +156,7 @@ impl Tray{
         let wake=self.wake.clone();
         thread::spawn(move||{
             let deadline=std::time::Instant::now()+std::time::Duration::from_secs(90);
-            let _=std::fs::write(marker.with_extension("ready"),"ready");
+            let _=std::fs::write(marker.with_extension("ready"),wake.window.to_string());
             while std::time::Instant::now()<deadline{
                 if let Ok(command)=std::fs::read_to_string(&marker){
                     let _=std::fs::remove_file(&marker);
