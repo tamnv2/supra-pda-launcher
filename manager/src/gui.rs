@@ -542,16 +542,15 @@ impl eframe::App for Dashboard{
         if self.tray.is_some(){
             let actions=self.tray.as_ref().unwrap().actions();
             for action in actions{match action{
-                crate::desktop::Action::Show=>{self.hidden=false;ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));ctx.send_viewport_cmd(egui::ViewportCommand::Focus);}
-                crate::desktop::Action::Sync=>{if self.online&&!self.busy{self.send(Cmd::Sync);}}
-                crate::desktop::Action::Exit=>{self.exiting=true;ctx.send_viewport_cmd(egui::ViewportCommand::Close);}
+                crate::desktop::Action::Show=>{if !self.exiting{self.hidden=false;ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));ctx.send_viewport_cmd(egui::ViewportCommand::Focus);}}
+                crate::desktop::Action::Exit=>{self.exiting=true;self.hidden=false;if let Some(tx)=&self.tx{let _=tx.send(Cmd::Exit);}ctx.send_viewport_cmd(egui::ViewportCommand::Close);}
             }}
             if ctx.input(|i|i.viewport().close_requested())&&!self.exiting{
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);self.hidden=true;ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             }
-            // Keep the event loop responsive, but do not render hidden UI.
-            ctx.request_repaint_after(Duration::from_millis(400));
-            if self.hidden&&!self.exiting{return;}
+            // The tray and named-event listener restore the native window before
+            // asking egui to repaint. No redraw polling while hidden.
+            if self.hidden||self.exiting{return;}
         }
         self.render(ctx);
         if self.online{ctx.request_repaint_after(Duration::from_secs(1));}
@@ -596,9 +595,14 @@ pub fn review_path()->Option<PathBuf>{
     let args:Vec<_>=std::env::args_os().collect();
     args.iter().position(|a|a=="--ui-review").and_then(|i|args.get(i+1)).map(PathBuf::from)
 }
+fn lifecycle_review_path()->Option<PathBuf>{
+    let args:Vec<_>=std::env::args_os().collect();
+    args.iter().position(|a|a=="--lifecycle-review").and_then(|i|args.get(i+1)).map(PathBuf::from)
+}
 pub fn run()->Result<(),String>{
     let capture=review_path();
-    let path=if capture.is_none(){Some(data_path()?)}else{None};
+    let lifecycle=lifecycle_review_path();
+    let path=if capture.is_none()&&lifecycle.is_none(){Some(data_path()?)}else{None};
     let compact=std::env::args_os().any(|a|a=="--ui-review-compact");
     let size=if compact&&capture.is_some(){[1280.0,800.0]}else{[1600.0,900.0]};
     let start_hidden=capture.is_none()&&std::env::args_os().any(|a|a=="--background");
@@ -609,8 +613,21 @@ pub fn run()->Result<(),String>{
         let mut d=if let Some(path)=path{Dashboard::production(&cc.egui_ctx,path)}else{Dashboard::fixture()};
         d.capture=capture;
         if d.capture.is_none(){
-            d.startup=crate::desktop::startup_enabled().unwrap_or(false);
-            if let Ok(tray)=crate::desktop::Tray::new(){d.tray=Some(tray);d.hidden=start_hidden;}else{cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));d.status="Không tạo được icon khay hệ thống".into();}
+            use raw_window_handle::{HasWindowHandle,RawWindowHandle};
+            let hwnd=cc.window_handle().ok().and_then(|h|match h.as_raw(){RawWindowHandle::Win32(w)=>Some(w.hwnd.get() as usize),_=>None}).unwrap_or(0);
+            if lifecycle.is_none(){d.startup=crate::desktop::startup_enabled().unwrap_or(false);}
+            let tx=d.tx.clone();
+            match crate::desktop::Tray::new(&cc.egui_ctx,hwnd,move||{if let Some(tx)=&tx{let _=tx.send(Cmd::RefreshState);}}){
+                Ok(tray)=>{
+                    if let Some(marker)=lifecycle.as_ref(){tray.start_review(marker.clone());}
+                    d.tray=Some(tray);d.hidden=start_hidden;
+                }
+                Err(e)=>{
+                    crate::desktop::reveal(hwnd);cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    d.hidden=false;d.status=e;
+                    if lifecycle.is_some(){std::process::exit(6);}
+                }
+            }
         }
         Ok(Box::new(d))
     })).map_err(|e|format!("Không khởi tạo được giao diện Rust: {e}"))
