@@ -9,11 +9,11 @@ import java.util.Set;
 final class ManagedAccess {
     private ManagedAccess() {}
     static boolean enforcementReady(Context c){
-        if(!EnterprisePolicy.isDefaultHome(c)||Prefs.isGuardPaused(c))return false;
+        if(OfflineSessionJournal.maintenanceLocked(c)||!EnterprisePolicy.isDefaultHome(c)||Prefs.isGuardPaused(c))return false;
         return EnterprisePolicy.isOwner(c)?EnterprisePolicy.enabled(c):GuardService.isConnected();
     }
     static boolean sessionAllows(Context c) {
-        return !OfflineSessionJournal.enrolled(c) || OfflineSessionJournal.active(c);
+        return !OfflineSessionJournal.maintenanceLocked(c)&&(!OfflineSessionJournal.enrolled(c) || OfflineSessionJournal.active(c));
     }
     static Set<String> effectivePackages(Context c) {
         if(!sessionAllows(c))return Collections.emptySet();

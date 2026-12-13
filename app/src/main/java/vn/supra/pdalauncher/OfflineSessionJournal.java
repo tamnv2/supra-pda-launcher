@@ -51,7 +51,7 @@ final class OfflineSessionJournal {
         j.put("device",s.deviceKey).put("employee",s.employee).put("challenge",s.challenge)
             .put("session",s.session).put("failures",s.failures)
             .put("blocked",s.blockedUntil).put("elapsed",s.lastElapsed);
-        if(!prefs(c).edit().putString(RECORD,j.toString()).commit())
+        if(!prefs(c).edit().putString(RECORD,j.toString()).putBoolean("maintenance_lock",j.has("owner_maintenance")).commit())
             throw new IllegalStateException("Session state could not be persisted");
         cached=s;
         cachedApprovals=approvalSet(j);
@@ -96,9 +96,39 @@ final class OfflineSessionJournal {
         if(!enrolled(c))return false;
         try {return current(c).active()&&!cachedConflict;} catch(Exception e){return false;}
     }
+    static boolean maintenanceLocked(Context c){return prefs(c).getBoolean("maintenance_lock",false);}
+    static synchronized JSONObject maintenance(Context c)throws Exception{
+        JSONObject m=read(c).optJSONObject("owner_maintenance");
+        return m==null?null:new JSONObject(m.toString());
+    }
+    static synchronized void prepareMaintenance(Context c,String id)throws Exception{
+        JSONObject j=read(c);
+        if(!id.matches("[a-f0-9-]{36}")||state(j).active()||j.getJSONArray("pending").length()!=0||
+            localPolicyQueue(j).length()!=0||j.has("return_ack")||j.has("discard_ack")||j.optBoolean("conflict")||
+            Prefs.isAdminSession(c))throw new IllegalStateException("Local session or policy pending");
+        JSONObject prior=j.optJSONObject("owner_maintenance");
+        if(prior!=null){
+            if(id.equals(prior.getString("requestId"))&&"PREPARED".equals(prior.getString("phase")))return;
+            throw new IllegalStateException("Maintenance already locked");
+        }
+        j.put("owner_maintenance",new JSONObject().put("requestId",id).put("phase","PREPARED"));
+        save(c,j,state(j));
+    }
+    static synchronized void maintenancePhase(Context c,String id,String phase,boolean released)throws Exception{
+        JSONObject j=read(c),m=j.getJSONObject("owner_maintenance");
+        if(!id.equals(m.getString("requestId")))throw new IllegalStateException("Maintenance identity changed");
+        m.put("phase",phase).put("policy_released",released);save(c,j,state(j));
+    }
+    static synchronized void cancelPreparedMaintenance(Context c,String id)throws Exception{
+        JSONObject j=read(c),m=j.getJSONObject("owner_maintenance");
+        if(!id.equals(m.getString("requestId"))||!"PREPARED".equals(m.getString("phase")))
+            throw new IllegalStateException("Maintenance may have executed");
+        j.remove("owner_maintenance");save(c,j,state(j));
+    }
     /** Employee code identifies a borrower, not an administrator. Offline
      * admission is provisional and reconciled against the central limit later. */
     static synchronized OfflineSessionState borrowLocal(Context c,String employee) throws Exception {
+        if(maintenanceLocked(c))throw new IllegalStateException("Maintenance locked");
         JSONObject j=read(c);
         if(j.optBoolean("conflict")||j.has("return_ack")||j.has("discard_ack")||j.optLong("policy_rev",-1)<0)
             throw new IllegalStateException("Synchronization required");
@@ -116,6 +146,7 @@ final class OfflineSessionJournal {
         return after;
     }
     static synchronized OfflineSessionState request(Context c,String employee) throws Exception {
+        if(maintenanceLocked(c))throw new IllegalStateException("Maintenance locked");
         JSONObject j=read(c);
         if(j.optBoolean("conflict")||j.has("return_ack")||j.optLong("policy_rev",-1)<0)throw new IllegalStateException("Synchronization required");
         OfflineSessionState s=state(j).request(employee,SystemClock.elapsedRealtime());
@@ -123,6 +154,7 @@ final class OfflineSessionJournal {
         return s;
     }
     static synchronized OfflineSessionState verify(Context c,String response) throws Exception {
+        if(maintenanceLocked(c))throw new IllegalStateException("Maintenance locked");
         JSONObject j=read(c);
         if(j.optBoolean("conflict")||j.has("return_ack")||j.optLong("policy_rev",-1)<0)throw new IllegalStateException("Synchronization required");
         OfflineSessionState before=state(j);
@@ -175,6 +207,7 @@ final class OfflineSessionJournal {
         return result;
     }
     static synchronized void queueLocalPolicy(Context c,String pkg,boolean allowed)throws Exception{
+        if(maintenanceLocked(c))throw new IllegalStateException("Maintenance locked");
         if(!Prefs.isAdminSession(c))throw new IllegalStateException("Admin session required");
         JSONObject j=read(c);JSONArray queue=localPolicyQueue(j);
         if(queue.length()>=100)throw new IllegalStateException("Pending policy queue full");
