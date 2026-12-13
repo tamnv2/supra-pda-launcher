@@ -35,3 +35,6 @@ tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
 argon2 = "0.5"
 aes-gcm = "0.10"
+
+[build-dependencies]
+embed-resource = "=3.0.12"
