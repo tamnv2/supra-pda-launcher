@@ -107,7 +107,7 @@ public class GuardService extends AccessibilityService {
             return;
         }
 
-        if (isAlwaysAllowedSystem(pkg)) return;
+        if (isAlwaysAllowedSystem(pkg)||RemoteApkInstall.confirmationAllowed(this,pkg,className)) return;
         // Before management enrollment, allow only the network panel and
         // Android's own credential confirmation, not arbitrary settings.
         if(!OfflineSessionJournal.enrolled(this)&&"com.android.settings".equals(pkg)

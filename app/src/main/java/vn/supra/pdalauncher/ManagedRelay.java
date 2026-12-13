@@ -53,6 +53,7 @@ final class ManagedRelay {
         boolean refresh=now-directoryUpdated<0||now-directoryUpdated>=DIRECTORY_PERIOD;
         JSONObject request=new JSONObject().put("policy_rev",local.optLong("policy_rev",-1))
             .put("employee_directory",refresh).put("fleet_version",AdminOtp.version(c)).put("notice_v1",true).put("timed_lock_v1",true).put("lock_received_revision",TimedLock.revision(c));
+        if(android.os.Build.VERSION.SDK_INT>=29)request.put("apk_v1",true);
         long locallyReleased=TimedLock.localUnlockRevision(c);
         if(locallyReleased>0)request.put("lock_local_unlock_revision",locallyReleased);
         if(OwnerMaintenance.eligible(c))request.put("maintenance_v1",true).put("owner_present",EnterprisePolicy.ownerPresentVerified(c));
@@ -244,6 +245,10 @@ final class ManagedRelay {
         }
         reportPolicyReceipt(c,server);
         reportLockReceipt(c,server);
+        if(android.os.Build.VERSION.SDK_INT>=29){
+            String device=OfflineSessionJournal.current(c).deviceKey,token=ManagedCredential.load(c,device);
+            RemoteApkInstall.accept(c,server,(op,body)->call(c,device,token,op,body));
+        }
     }
     /** Report durable receipt separately from verified local enforcement.
      * A maintenance pause or unresolved local policy never becomes an applied

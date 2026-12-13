@@ -1,0 +1,244 @@
+package vn.supra.pdalauncher;
+
+import android.app.Activity;
+import android.app.PendingIntent;
+import android.content.*;
+import android.content.pm.*;
+import android.net.Uri;
+import android.os.Build;
+import android.os.SystemClock;
+import android.util.Base64;
+import org.json.*;
+import java.io.*;
+import java.security.MessageDigest;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/** Business APK jobs use the existing authenticated sync channel. No independent polling. */
+final class RemoteApkInstall {
+    private static final String PREF="remote_apk_v1";
+    private static final int CHUNK=96*1024,MAX=64*1024*1024;
+    private static final AtomicBoolean RUNNING=new AtomicBoolean();
+    private static final ExecutorService IO=Executors.newSingleThreadExecutor(r->{Thread t=new Thread(r,"pda-apk-transfer");t.setDaemon(true);return t;});
+    private static Intent confirmation;
+    private static String confirmationJob="",confirmationPackage="",confirmationClass="";
+    private static long confirmationUntil=0;
+    private RemoteApkInstall(){}
+    interface Transport{JSONObject call(String operation,JSONObject body)throws Exception;}
+    static final class Invalid extends Exception{Invalid(String code){super(code);}}
+    static void validateManifest(JSONObject m,String own)throws Exception{
+        String id=m.getString("job_id"),pkg=m.getString("package_name");
+        long size=m.getLong("byte_size"),version=m.getLong("version_code"),remaining=m.getLong("remaining_ms");
+        if(!id.matches("[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}")||
+            !pkg.matches("[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)+")||pkg.length()>200||pkg.equals(own)||version<1||
+            size<1||size>MAX||m.getInt("chunk_bytes")!=CHUNK||m.getInt("chunk_count")!=(size+CHUNK-1)/CHUNK||
+            !m.getString("sha256").matches("[a-f0-9]{64}")||!m.getString("cert_hash").matches("[a-f0-9]{64}")||
+            remaining<=0||remaining>86400000L||!m.getString("status").matches("pending|downloading|installing|awaiting_confirmation"))
+            throw new Invalid("INVALID_APK_MANIFEST");
+    }
+    private static SharedPreferences prefs(Context c){return c.getSharedPreferences(PREF,Context.MODE_PRIVATE);}
+    private static synchronized JSONObject read(Context c)throws Exception{
+        String v=prefs(c).getString("job","");return v.isEmpty()?null:new JSONObject(v);
+    }
+    private static synchronized void save(Context c,JSONObject j)throws Exception{
+        if(!prefs(c).edit().putString("job",j.toString()).commit())throw new IOException("APK journal write");
+    }
+    private static File file(Context c){return new File(c.getCacheDir(),"remote-apk-v1.apk");}
+    private static synchronized void clear(Context c,JSONObject j){
+        if(j!=null&&j.optInt("session",-1)>=0)try{c.getPackageManager().getPackageInstaller().abandonSession(j.optInt("session"));}catch(Exception ignored){}
+        prefs(c).edit().remove("job").commit();file(c).delete();
+        confirmation=null;confirmationJob="";confirmationPackage="";confirmationClass="";confirmationUntil=0;
+    }
+    private static boolean idle(Context c){
+        try{return OfflineSessionJournal.enrolled(c)&&!OfflineSessionJournal.maintenanceLocked(c)&&!TimedLock.active(c)&&
+            !OfflineSessionJournal.current(c).active()&&OfflineSessionJournal.pending(c).length()==0&&OfflineSessionJournal.pendingPolicy(c).length()==0;}
+        catch(Exception e){return false;}
+    }
+    private static JSONObject receipt(JSONObject j,String status)throws Exception{
+        return new JSONObject().put("job_id",j.getString("job_id")).put("status",status).put("error_code",j.optString("error_code"))
+            .put("installed_version",j.optLong("installed_version",-1)).put("installed_cert",j.optString("installed_cert"));
+    }
+    private static boolean terminal(String status){return status.matches("installed|skipped|failed|declined");}
+    private static void report(Transport t,JSONObject j,String status)throws Exception{
+        JSONObject reply=t.call("apk-result",receipt(j,status));
+        if(!status.equals(reply.optString("status")))throw new IOException("APK receipt mismatch");
+    }
+    private static long version(PackageInfo p){return Build.VERSION.SDK_INT>=28?p.getLongVersionCode():p.versionCode;}
+    private static int flags(){return Build.VERSION.SDK_INT>=28?PackageManager.GET_SIGNING_CERTIFICATES:PackageManager.GET_SIGNATURES;}
+    private static PackageInfo installed(Context c,String pkg)throws Exception{
+        try{return c.getPackageManager().getPackageInfo(pkg,flags());}catch(PackageManager.NameNotFoundException e){return null;}
+    }
+    static String fileHash(File f)throws Exception{
+        MessageDigest d=MessageDigest.getInstance("SHA-256");
+        try(InputStream in=new FileInputStream(f)){byte[] b=new byte[32768];int n;while((n=in.read(b))!=-1)d.update(b,0,n);}
+        return ManagedApps.hex(d.digest());
+    }
+    static void verifyArchive(Context c,File f,JSONObject j)throws Exception{
+        if(f.length()!=j.getLong("byte_size")||!fileHash(f).equals(j.getString("sha256")))throw new Invalid("APK_HASH_MISMATCH");
+        PackageInfo p=c.getPackageManager().getPackageArchiveInfo(f.getAbsolutePath(),flags());
+        if(p==null||!j.getString("package_name").equals(p.packageName)||version(p)!=j.getLong("version_code")||!ManagedApps.cert(p).equals(j.getString("cert_hash")))
+            throw new Invalid("APK_IDENTITY_MISMATCH");
+    }
+    private static void finish(Context c,JSONObject j,String status,String error,PackageInfo p)throws Exception{
+        j.put("phase",status).put("error_code",error);
+        if(p!=null)j.put("installed_version",version(p)).put("installed_cert",ManagedApps.cert(p));
+        save(c,j);file(c).delete();
+    }
+    private static boolean installedMatches(Context c,JSONObject j,boolean atLeast)throws Exception{
+        PackageInfo p=installed(c,j.getString("package_name"));
+        if(p==null||!ManagedApps.cert(p).equals(j.getString("cert_hash")))return false;
+        long v=version(p),expected=j.getLong("version_code");
+        if(atLeast?v>=expected:v==expected){finish(c,j,atLeast?"skipped":"installed","",p);return true;}
+        return false;
+    }
+    static void accept(Context context,JSONObject server,Transport transport){
+        Context c=context.getApplicationContext();
+        if(!RUNNING.compareAndSet(false,true))return;
+        IO.execute(()->{
+            try{run(c,server,transport);}
+            catch(Exception e){LauncherDiagnostics.recordOperationalEvent(c,"remote_apk","retry_required");}
+            finally{RUNNING.set(false);}
+        });
+    }
+    private static void run(Context c,JSONObject server,Transport t)throws Exception{
+        String key=server.getString("device_key");
+        if(!key.equals(OfflineSessionJournal.current(c).deviceKey))return;
+        JSONObject j=read(c);
+        JSONArray jobs=server.optJSONArray("apk_jobs");
+        JSONObject m=jobs==null||jobs.length()==0?null:jobs.getJSONObject(0);
+        if(j!=null&&!key.equals(j.optString("device_key"))){clear(c,j);j=null;}
+        if(j!=null&&terminal(j.optString("phase"))){
+            try{report(t,j,j.getString("phase"));}catch(ManagedRelay.Rejected e){if(e.status!=404&&e.status!=409)throw e;}
+            clear(c,j);j=null;
+        }
+        if(j!=null&&m==null){
+            if(server.optLong("server_now_ms")>=j.optLong("expires_at",Long.MAX_VALUE))clear(c,j);
+            return;
+        }
+        if(m==null||!idle(c))return;
+        validateManifest(m,c.getPackageName());
+        String id=m.getString("job_id"),wire=m.getString("status");
+        if(j!=null&&!id.equals(j.optString("job_id"))){clear(c,j);j=null;}
+        if(j==null){
+            j=new JSONObject(m.toString()).put("device_key",key).put("phase","new");save(c,j);
+        }
+        // Manifest is immutable across retries; do not trust a changed payload.
+        for(String field:new String[]{"job_id","package_name","version_code","sha256","cert_hash","byte_size","chunk_count"})
+            if(!j.getString(field).equals(m.getString(field)))throw new Invalid("APK_MANIFEST_CHANGED");
+        String phase=j.optString("phase");
+        if(terminal(phase))return;
+        if(phase.equals("verify")){
+            if(!installedMatches(c,j,false))finish(c,j,"failed","INSTALL_NOT_VERIFIED",null);
+        }else if(phase.equals("installing")||phase.equals("awaiting_confirmation")){
+            if(!installedMatches(c,j,false)){
+                if(phase.equals("awaiting_confirmation")&&!wire.equals("awaiting_confirmation"))report(t,j,"awaiting_confirmation");
+                PackageInstaller.SessionInfo s=c.getPackageManager().getPackageInstaller().getSessionInfo(j.optInt("session",-1));
+                if(s==null||server.optLong("server_now_ms")>=j.optLong("install_deadline",Long.MAX_VALUE))
+                    finish(c,j,"failed","INSTALL_RESULT_MISSING",null);
+                else return;
+            }
+        }else if(wire.equals("installing")||wire.equals("awaiting_confirmation")){
+            // Lost local journal after reinstall: verify actual install, never blindly recommit.
+            if(!installedMatches(c,j,false))finish(c,j,"failed","LOCAL_INSTALL_STATE_LOST",null);
+        }else{
+            try{
+                PackageInfo p=installed(c,j.getString("package_name"));
+                if(p!=null){
+                    if(p.applicationInfo!=null&&(p.applicationInfo.flags&(ApplicationInfo.FLAG_SYSTEM|ApplicationInfo.FLAG_UPDATED_SYSTEM_APP))!=0)
+                        throw new Invalid("SYSTEM_PACKAGE_DENIED");
+                    android.app.admin.DevicePolicyManager d=(android.app.admin.DevicePolicyManager)c.getSystemService(Context.DEVICE_POLICY_SERVICE);
+                    java.util.List<ComponentName> admins=d==null?null:d.getActiveAdmins();
+                    if(admins!=null)for(ComponentName admin:admins)if(p.packageName.equals(admin.getPackageName()))throw new Invalid("ADMIN_PACKAGE_DENIED");
+                    if(!ManagedApps.cert(p).equals(j.getString("cert_hash")))throw new Invalid("SIGNER_MISMATCH");
+                    if(installedMatches(c,j,true)){report(t,j,"skipped");clear(c,j);return;}
+                }
+                j.put("phase","downloading");save(c,j);
+                report(t,j,"downloading");
+                long size=j.getLong("byte_size"),deadline=SystemClock.elapsedRealtime()+m.getLong("remaining_ms");
+                File f=file(c);
+                try(RandomAccessFile out=new RandomAccessFile(f,"rw")){
+                    long offset=out.length();if(offset>size)offset=0;
+                    if(offset!=size)offset=offset/CHUNK*CHUNK;
+                    out.setLength(offset);out.seek(offset);
+                    for(int i=(int)(offset/CHUNK);offset<size;i++){
+                        if(!idle(c)||SystemClock.elapsedRealtime()>=deadline)return;
+                        JSONObject response=t.call("apk-chunk",new JSONObject().put("job_id",id).put("chunk_index",i));
+                        byte[] data;
+                        try{data=Base64.decode(response.getString("data"),Base64.NO_WRAP);}catch(Exception e){throw new Invalid("APK_CHUNK_INVALID");}
+                        if(response.getInt("chunk_index")!=i||data.length!=Math.min(CHUNK,size-offset))throw new Invalid("APK_CHUNK_INVALID");
+                        out.write(data);out.getFD().sync();offset+=data.length;
+                    }
+                }
+                verifyArchive(c,f,j);
+                if(!idle(c)||SystemClock.elapsedRealtime()>=deadline)return;
+                install(c,j,f,t,server.getLong("server_now_ms")+Math.min(m.getLong("remaining_ms"),300000L));
+                return;
+            }catch(Invalid e){finish(c,j,"failed",e.getMessage(),null);}
+        }
+        if(terminal(j.optString("phase"))){report(t,j,j.getString("phase"));clear(c,j);}
+    }
+    private static void install(Context c,JSONObject j,File f,Transport t,long installDeadline)throws Exception{
+        PackageInstaller pi=c.getPackageManager().getPackageInstaller();
+        PackageInstaller.SessionParams params=new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
+        params.setAppPackageName(j.getString("package_name"));params.setSize(f.length());
+        if(Build.VERSION.SDK_INT>=31)params.setRequireUserAction(EnterprisePolicy.isOwner(c)?PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED:PackageInstaller.SessionParams.USER_ACTION_REQUIRED);
+        // No verifier/Play Protect bypass, no uninstall or downgrade.
+        int sid=pi.createSession(params);
+        try(PackageInstaller.Session session=pi.openSession(sid)){
+            try(InputStream in=new FileInputStream(f);OutputStream out=session.openWrite("base.apk",0,f.length())){
+                byte[] buf=new byte[32768];int n;while((n=in.read(buf))!=-1)out.write(buf,0,n);session.fsync(out);
+            }
+            if(!idle(c)){pi.abandonSession(sid);return;}
+            // Server authorization precedes the actual commit; journal before mutation.
+            report(t,j,"installing");
+            j.put("phase","installing").put("session",sid).put("install_deadline",installDeadline);save(c,j);
+            if(!idle(c)){pi.abandonSession(sid);finish(c,j,"failed","PDA_NOT_IDLE",null);return;}
+            Intent callback=new Intent(c,RemoteApkResultReceiver.class).setAction("vn.supra.pdalauncher.APK_RESULT")
+                .setData(Uri.parse("supra-apk-result:"+j.getString("job_id")));
+            int pf=PendingIntent.FLAG_UPDATE_CURRENT;
+            if(Build.VERSION.SDK_INT>=31)pf|=PendingIntent.FLAG_MUTABLE;
+            PendingIntent pending=PendingIntent.getBroadcast(c,sid,callback,pf);
+            session.commit(pending.getIntentSender());
+        }catch(Exception e){
+            try{pi.abandonSession(sid);}catch(Exception ignored){}
+            if("installing".equals(j.optString("phase")))finish(c,j,"failed","INSTALL_COMMIT_FAILED",null);
+            else throw e;
+        }
+    }
+    static synchronized void onResult(Context c,Intent event){
+        try{
+            JSONObject j=read(c);if(j==null||terminal(j.optString("phase"))||
+                !"vn.supra.pdalauncher.APK_RESULT".equals(event.getAction())||event.getData()==null||
+                !j.getString("job_id").equals(event.getData().getSchemeSpecificPart())||
+                j.optInt("session",-1)!=event.getIntExtra(PackageInstaller.EXTRA_SESSION_ID,-2))return;
+            int status=event.getIntExtra(PackageInstaller.EXTRA_STATUS,PackageInstaller.STATUS_FAILURE);
+            if(status==PackageInstaller.STATUS_PENDING_USER_ACTION){
+                Intent next=event.getParcelableExtra(Intent.EXTRA_INTENT);
+                if(next==null){finish(c,j,"failed","CONFIRMATION_MISSING",null);}
+                else{
+                    ResolveInfo resolved=c.getPackageManager().resolveActivity(next,0);
+                    if(resolved==null||resolved.activityInfo==null||resolved.activityInfo.applicationInfo==null||
+                        (resolved.activityInfo.applicationInfo.flags&(ApplicationInfo.FLAG_SYSTEM|ApplicationInfo.FLAG_UPDATED_SYSTEM_APP))==0){
+                        finish(c,j,"failed","CONFIRMATION_UNTRUSTED",null);
+                    }else{
+                        confirmation=next;confirmationJob=j.getString("job_id");confirmationPackage=resolved.activityInfo.packageName;
+                        confirmationClass=resolved.activityInfo.name;j.put("phase","awaiting_confirmation");save(c,j);
+                    }
+                }
+            }else if(status==PackageInstaller.STATUS_SUCCESS){j.put("phase","verify");save(c,j);}
+            else finish(c,j,status==PackageInstaller.STATUS_FAILURE_ABORTED?"declined":"failed","INSTALL_STATUS_"+Math.max(0,status),null);
+            ManagedSync.invalidate(c);
+        }catch(Exception ignored){LauncherDiagnostics.recordOperationalEvent(c,"remote_apk","callback_invalid");}
+    }
+    static synchronized void showConfirmation(Activity c){
+        if(confirmation==null||c.isFinishing()||c.isDestroyed()||!idle(c))return;
+        try{
+            JSONObject j=read(c);if(j==null||!confirmationJob.equals(j.optString("job_id"))||!"awaiting_confirmation".equals(j.optString("phase")))return;
+            Intent next=confirmation;confirmation=null;confirmationUntil=SystemClock.elapsedRealtime()+180000L;
+            try{c.startActivity(next);}catch(RuntimeException e){finish(c,j,"failed","CONFIRMATION_UNAVAILABLE",null);ManagedSync.invalidate(c);}
+        }catch(Exception ignored){}
+    }
+    static synchronized boolean confirmationAllowed(Context c,String pkg,String cls){
+        return confirmationUntil>SystemClock.elapsedRealtime()&&idle(c)&&pkg.equals(confirmationPackage)&&cls.equals(confirmationClass);
+    }
+}
