@@ -39,6 +39,8 @@ run_phase() {
   ! grep -Eq 'FAILURES!!!|INSTRUMENTATION_FAILED' <<<"$result"
 }
 run_phase prepare prepare
+adb shell am force-stop vn.supra.pdalauncher
+run_phase before verifyBeforeUpgrade
 adb install -t -r app/build/outputs/apk/debug/app-debug.apk
 run_phase verify verifyUpgrade
 echo 'OTA_DEBUG_BASE_043_TO_CANDIDATE_OWNER_AND_SESSION_PASS'
