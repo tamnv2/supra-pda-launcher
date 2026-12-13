@@ -43,6 +43,14 @@ public class AdminActivity extends Activity {
     private TextView statusGuard;
     private TextView enterpriseStatus;
     private LinearLayout uninstallList;
+    private AlertDialog approvalDialog;
+    private boolean packageReceiverRegistered;
+    private final android.content.BroadcastReceiver packageReceiver=new android.content.BroadcastReceiver(){
+        @Override public void onReceive(Context c,Intent event){
+            if(approvalDialog!=null&&approvalDialog.isShowing()){approvalDialog.dismiss();showAppApproval();}
+            refreshUninstallableApps();
+        }
+    };
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -55,6 +63,16 @@ public class AdminActivity extends Activity {
         super.onResume();
         if(!Prefs.isAdminSession(this)){finish();return;}
         refreshStatus();
+        if(!packageReceiverRegistered){
+            if(android.os.Build.VERSION.SDK_INT>=33)registerReceiver(packageReceiver,AndroidAppState.changes(),Context.RECEIVER_NOT_EXPORTED);
+            else registerReceiver(packageReceiver,AndroidAppState.changes());
+            packageReceiverRegistered=true;
+        }
+    }
+    @Override protected void onPause(){
+        if(packageReceiverRegistered){unregisterReceiver(packageReceiver);packageReceiverRegistered=false;}
+        if(approvalDialog!=null){approvalDialog.dismiss();approvalDialog=null;}
+        super.onPause();
     }
 
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
@@ -189,7 +207,7 @@ public class AdminActivity extends Activity {
             String pkg=r.activityInfo.packageName;
             if(!pkg.equals(getPackageName())&&seen.add(pkg))list.addView(appRow(r,pkg));
         }
-        new AlertDialog.Builder(this).setTitle("Quản lý ứng dụng").setView(scroll)
+        approvalDialog=new AlertDialog.Builder(this).setTitle("Quản lý ứng dụng").setView(scroll)
             .setPositiveButton("Đóng",null).show();
     }
 
@@ -209,7 +227,8 @@ public class AdminActivity extends Activity {
         row.addView(icon, iconLp);
 
         TextView name = new TextView(this);
-        name.setText(info.loadLabel(getPackageManager()));
+        boolean androidEnabled=AndroidAppState.hasEnabledLauncher(this,pkg);
+        name.setText(String.valueOf(info.loadLabel(getPackageManager()))+(androidEnabled?"":" • Android đã tắt"));
         name.setTextSize(isCompactWidth() ? 13f : 14f);
         name.setTextColor(0xFF263445);
         name.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
@@ -219,13 +238,17 @@ public class AdminActivity extends Activity {
         row.addView(name, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
         final Switch toggle = new Switch(this);
-        toggle.setChecked(OfflineSessionJournal.enrolled(this)?
-            ManagedApps.stillMatches(this,pkg,OfflineSessionJournal.approved(this)):allowed.contains(pkg));
+        toggle.setEnabled(androidEnabled);
+        toggle.setChecked(androidEnabled&&(OfflineSessionJournal.enrolled(this)?
+            ManagedApps.stillMatches(this,pkg,OfflineSessionJournal.approved(this)):allowed.contains(pkg)));
         toggle.setContentDescription("Cho phép hiển thị " + info.loadLabel(getPackageManager()));
         final boolean[] restoring={false};
         toggle.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
             @Override public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
                 if(restoring[0])return;
+                if(!AndroidAppState.hasEnabledLauncher(AdminActivity.this,pkg)){
+                    restoring[0]=true;toggle.setChecked(false);toggle.setEnabled(false);restoring[0]=false;return;
+                }
                 if(!Prefs.isAdminSession(AdminActivity.this)){
                     restoring[0]=true;toggle.setChecked(!isChecked);restoring[0]=false;finish();return;
                 }
@@ -592,7 +615,7 @@ public class AdminActivity extends Activity {
     private List<ResolveInfo> queryLauncherApps() {
         Intent i = new Intent(Intent.ACTION_MAIN);
         i.addCategory(Intent.CATEGORY_LAUNCHER);
-        List<ResolveInfo> list = new ArrayList<ResolveInfo>(getPackageManager().queryIntentActivities(i, PackageManager.MATCH_ALL));
+        List<ResolveInfo> list = new ArrayList<ResolveInfo>(getPackageManager().queryIntentActivities(i, PackageManager.MATCH_DISABLED_COMPONENTS));
         Collections.sort(list, new Comparator<ResolveInfo>() {
             @Override public int compare(ResolveInfo a, ResolveInfo b) {
                 return String.valueOf(a.loadLabel(getPackageManager())).compareToIgnoreCase(String.valueOf(b.loadLabel(getPackageManager())));

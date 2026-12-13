@@ -17,7 +17,10 @@ final class ManagedAccess {
     }
     static Set<String> effectivePackages(Context c) {
         if(!sessionAllows(c))return Collections.emptySet();
-        if(!OfflineSessionJournal.enrolled(c))return Prefs.getAllowed(c);
+        if(!OfflineSessionJournal.enrolled(c)){
+            Set<String> enabled=new HashSet<>(Prefs.getAllowed(c));
+            enabled.removeIf(pkg->!AndroidAppState.hasEnabledLauncher(c,pkg));return enabled;
+        }
         Set<String> result=new HashSet<>();
         Set<String> approved=OfflineSessionJournal.approved(c);
         for(String id:approved){
@@ -30,7 +33,7 @@ final class ManagedAccess {
         return result;
     }
     static boolean mayLaunch(Context c,String pkg) {
-        if(!sessionAllows(c))return false;
+        if(!sessionAllows(c)||!AndroidAppState.launchable(c,pkg))return false;
         return OfflineSessionJournal.enrolled(c)?
             ManagedApps.stillMatches(c,pkg,OfflineSessionJournal.approved(c)):Prefs.getAllowed(c).contains(pkg);
     }
