@@ -64,7 +64,7 @@ final class RemoteApkInstall {
         if(!status.equals(reply.optString("status")))throw new IOException("APK receipt mismatch");
     }
     private static long version(PackageInfo p){return Build.VERSION.SDK_INT>=28?p.getLongVersionCode():p.versionCode;}
-    private static int flags(){return Build.VERSION.SDK_INT>=28?PackageManager.GET_SIGNING_CERTIFICATES:PackageManager.GET_SIGNATURES;}
+    private static int flags(){return Build.VERSION.SDK_INT>=28?(PackageManager.GET_SIGNING_CERTIFICATES|PackageManager.GET_SIGNATURES):PackageManager.GET_SIGNATURES;}
     private static PackageInfo installed(Context c,String pkg)throws Exception{
         try{return c.getPackageManager().getPackageInfo(pkg,flags());}catch(PackageManager.NameNotFoundException e){return null;}
     }

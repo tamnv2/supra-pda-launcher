@@ -13,7 +13,7 @@ import static org.junit.Assert.*;
 public class RemoteApkInstallInstrumentedTest {
     @Test public void signedFixtureMustMatchExactManifestAndHash() throws Exception {
         Context c=InstrumentationRegistry.getInstrumentation().getTargetContext();
-        PackageInfo p=c.getPackageManager().getPackageInfo("vn.supra.pkgstatefixture",PackageManager.GET_SIGNING_CERTIFICATES);
+        PackageInfo p=c.getPackageManager().getPackageInfo("vn.supra.pkgstatefixture",PackageManager.GET_SIGNING_CERTIFICATES|PackageManager.GET_SIGNATURES);
         File f=new File(p.applicationInfo.sourceDir);
         JSONObject m=new JSONObject().put("job_id","12345678-1234-4321-abcd-123456789012").put("package_name",p.packageName)
             .put("version_code",p.getLongVersionCode()).put("byte_size",f.length()).put("sha256",RemoteApkInstall.fileHash(f))

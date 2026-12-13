@@ -52,6 +52,16 @@ pub fn parse_installed(s:&str,package:&str)->Result<Option<u64>,String>{
     }
     Ok(found)
 }
+fn valid_component(s:&str)->bool{
+    s.split_once('/').is_some_and(|(p,c)|valid_package(p)&&!c.is_empty()&&c.bytes().all(|b|b.is_ascii_alphanumeric()||b"._$".contains(&b)))
+}
+fn has_launcher_owner(s:&str)->bool{
+    let mut block=false;
+    for l in s.lines(){let line=l.trim();if line.starts_with("Device Owner:"){block=true;}
+        else if line.starts_with("Profile Owner")||line.starts_with("Active admin")||line.starts_with("Enabled Device Admins"){block=false;}
+        if block&&(line.contains("vn.supra.pdalauncher/.LauncherAdminReceiver")||line.contains("vn.supra.pdalauncher/vn.supra.pdalauncher.LauncherAdminReceiver")){return true}
+    }false
+}
 pub fn parse_signer(s:&str)->Result<String,String>{
     let mut hashes=Vec::new();
     for l in s.lines(){
@@ -161,6 +171,95 @@ impl Engine {
         if !ok{return Err("APK signature verification failed".into())}
         parse_signer(&out)
     }
+    fn shell(&self,serial:&str,args:&[&str])->Result<String,String>{
+        self.require_device(serial)?;
+        let mut command=vec!["-s",serial,"shell"];command.extend_from_slice(args);
+        let (ok,out)=self.adb(&command)?;
+        if !ok||out.lines().any(|l|l.trim_start().starts_with("Error:")||l.contains("SecurityException")||l.contains("Exception occurred")){return Err(out)}
+        Ok(out.trim().to_owned())
+    }
+    pub fn setup_launcher(&self,serial:&str,path:&Path,keyboard:Option<&str>,optimize:bool,battery:bool,restore:&Path)->Result<Vec<String>,String>{
+        const PKG:&str="vn.supra.pdalauncher";
+        const ADMIN:&str="vn.supra.pdalauncher/.LauncherAdminReceiver";
+        const HOME:&str="vn.supra.pdalauncher/.MainActivity";
+        const GUARD:&str="vn.supra.pdalauncher/.GuardService";
+        if self.inspect_apk(path)?.package!=PKG{return Err("Setup requires Launcher APK".into())}
+        if let Some(ime)=keyboard{if !valid_component(ime){return Err("Invalid keyboard component".into())}}
+        let hardware=self.shell(serial,&["getprop","ro.serialno"])?;
+        if hardware.is_empty()||hardware=="unknown"||!valid_serial(&hardware){return Err("Hardware serial unconfirmed".into())}
+        let model=self.shell(serial,&["getprop","ro.product.model"])?;
+        let sdk=self.shell(serial,&["getprop","ro.build.version.sdk"])?;
+        if sdk.parse::<u32>().unwrap_or(0)<29{return Err("Setup requires Android 10+".into())}
+        let mut lines=vec![format!("Serial {hardware} • {model} • API {sdk}")];
+        match self.install(serial,path)?{
+            InstallResult::Installed{version}=>lines.push(format!("Launcher installed {version}")),
+            InstallResult::Skipped{installed}=>lines.push(format!("Launcher retained {installed}")),
+            InstallResult::Blocked{reason}|InstallResult::Failed{reason}=>return Err(reason)
+        }
+        let owners=self.shell(serial,&["dumpsys","device_policy"])?;
+        if !has_launcher_owner(&owners){
+            let command=self.shell(serial,&["dpm","set-device-owner","--user","0",ADMIN]);
+            if command.as_ref().err().is_some_and(|e|e.contains("Unknown option")||e.contains("unknown option")||e.contains("usage:")){let _=self.shell(serial,&["dpm","set-device-owner",ADMIN]);}
+        }
+        let owner=has_launcher_owner(&self.shell(serial,&["dumpsys","device_policy"])?);
+        lines.push(if owner{"Device Owner PASS".into()}else{"Device Owner NOT_CONFIRMED • Standard fallback; no reset/account removal".into()});
+        let current=self.shell(serial,&["settings","get","secure","enabled_accessibility_services"])?;
+        let mut services:Vec<&str>=current.split(':').filter(|s|!s.is_empty()&&*s!="null").collect();
+        if services.iter().any(|s|!valid_component(s)){return Err("Existing accessibility component malformed; preserved".into())}
+        if !services.contains(&GUARD){services.push(GUARD);}
+        let combined=services.join(":");
+        self.shell(serial,&["settings","put","secure","enabled_accessibility_services",&combined])?;
+        self.shell(serial,&["settings","put","secure","accessibility_enabled","1"])?;
+        let verified=self.shell(serial,&["settings","get","secure","enabled_accessibility_services"])?;
+        lines.push(if verified.split(':').any(|v|v==GUARD){"Guard PASS".into()}else{"Guard NOT_CONFIRMED".into()});
+        let permission=self.shell(serial,&["pm","grant",PKG,"android.permission.READ_PHONE_STATE"]);
+        lines.push(if permission.is_ok(){"READ_PHONE_STATE request accepted".into()}else{"READ_PHONE_STATE NOT_CONFIRMED".into()});
+        for k in ["auto_time","auto_time_zone"]{
+            let ok=self.shell(serial,&["settings","put","global",k,"1"]).is_ok()&&self.shell(serial,&["settings","get","global",k]).is_ok_and(|v|v=="1");
+            lines.push(format!("{k} {}",if ok{"PASS"}else{"NOT_CONFIRMED"}));
+        }
+        if let Some(ime)=keyboard{
+            let list=self.shell(serial,&["ime","list","-s"])?;
+            if !list.lines().any(|l|l.trim()==ime){lines.push("Keyboard NOT_INSTALLED".into());}
+            else{
+                let ok=self.shell(serial,&["ime","enable",ime]).is_ok()&&self.shell(serial,&["ime","set",ime]).is_ok()&&self.shell(serial,&["settings","get","secure","default_input_method"]).is_ok_and(|v|v==ime);
+                lines.push(format!("Keyboard {}",if ok{"PASS"}else{"NOT_CONFIRMED"}));
+            }
+        }
+        if battery{
+            let ok=self.shell(serial,&["dumpsys","deviceidle","whitelist","+vn.supra.pdalauncher"]).is_ok()&&self.shell(serial,&["dumpsys","deviceidle","whitelist"]).is_ok_and(|v|v.lines().any(|l|l.split(',').any(|p|p==PKG)));
+            lines.push(format!("Battery exemption {}",if ok{"PASS"}else{"NOT_CONFIRMED"}));
+        }
+        if optimize{
+            let all=self.shell(serial,&["pm","list","packages","--user","0"])?;
+            let disabled=self.shell(serial,&["pm","list","packages","-d","--user","0"])?;
+            let mut log=std::fs::OpenOptions::new().create(true).append(true).open(restore).map_err(|e|e.to_string())?;
+            for pkg in ["com.google.android.youtube","com.google.android.music","com.google.android.videos","com.google.android.play.games","com.google.android.apps.youtube.music"]{
+                let item=format!("package:{pkg}");
+                if !all.lines().any(|l|l.trim()==item)||disabled.lines().any(|l|l.trim()==item){continue}
+                writeln!(log,"{hardware}\t{pkg}").map_err(|e|e.to_string())?;log.sync_all().map_err(|e|e.to_string())?;
+                let ok=self.shell(serial,&["pm","disable-user","--user","0",pkg]).is_ok()&&self.shell(serial,&["pm","list","packages","-d","--user","0"]).is_ok_and(|v|v.lines().any(|l|l.trim()==item));
+                lines.push(format!("{pkg} {}",if ok{"PASS"}else{"NOT_CONFIRMED"}));
+            }
+        }
+        let _=self.shell(serial,&["cmd","package","set-home-activity","--user","0",HOME]);
+        let home=self.shell(serial,&["cmd","package","resolve-activity","--brief","-a","android.intent.action.MAIN","-c","android.intent.category.HOME"])?;
+        lines.push(if home.lines().any(|l|l.trim()==HOME||l.trim()=="vn.supra.pdalauncher/vn.supra.pdalauncher.MainActivity"){"HOME PASS".into()}else{"HOME NOT_CONFIRMED • select default Home".into()});
+        let _=self.shell(serial,&["am","start","-n",HOME])?;
+        Ok(lines)
+    }
+    pub fn restore_optional(&self,serial:&str,restore:&Path)->Result<Vec<String>,String>{
+        let hardware=self.shell(serial,&["getprop","ro.serialno"])?;
+        let data=std::fs::read_to_string(restore).map_err(|e|e.to_string())?;
+        let mut results=Vec::new();let mut seen=std::collections::BTreeSet::new();
+        for line in data.lines(){
+            let Some((s,p))=line.split_once('\t')else{continue};
+            if s!=hardware||!matches!(p,"com.google.android.youtube"|"com.google.android.music"|"com.google.android.videos"|"com.google.android.play.games"|"com.google.android.apps.youtube.music")||!seen.insert(p){continue}
+            let ok=self.shell(serial,&["pm","enable","--user","0",p]).is_ok()&&self.shell(serial,&["pm","list","packages","-e","--user","0"]).is_ok_and(|v|v.lines().any(|l|l.trim()==format!("package:{p}")));
+            results.push(format!("{p} {}",if ok{"RESTORED"}else{"NOT_CONFIRMED"}));
+        }
+        if results.is_empty(){return Err("No recorded restore entries for this hardware serial".into())}Ok(results)
+    }
     fn installed(&self,serial:&str,package:&str)->Result<Option<u64>,String>{
         let (ok,text)=self.adb(&["-s",serial,"shell","pm","list","packages","--show-versioncode","--user","0",package])?;
         if !ok||text.lines().any(|l|l.trim_start().starts_with("Error:")||l.contains("Unknown option")){return Err(text)}
@@ -199,6 +298,11 @@ mod tests{
         for good in ["192.168.1.20:37001","127.0.0.1:45002","[fe80::1234]:4567"]{assert!(valid_debug_address(good));}
         for bad in ["192.168.1.20","192.168.1.20:0","192.168.1.20:65536","-s","1.2.3.4:55;cmd","0.0.0.0:123","224.0.0.1:123"]{assert!(!valid_debug_address(bad));}
         assert!(valid_pair_code("001234"));assert!(!valid_pair_code("12345"));assert!(!valid_pair_code("12a456"));
+    }
+    #[test]fn owner_and_component_validation(){
+        assert!(has_launcher_owner("Device Owner:\n admin=ComponentInfo{vn.supra.pdalauncher/.LauncherAdminReceiver}"));
+        assert!(!has_launcher_owner("Profile Owner:\n admin=ComponentInfo{vn.supra.pdalauncher/.LauncherAdminReceiver}"));
+        assert!(valid_component("com.example.ime/.Keyboard"));assert!(!valid_component("com.example.ime/.Keyboard;id"));
     }
     #[test]fn metadata_requires_exact_package(){
         assert_eq!(parse_badging("package: name='vn.supra.test' versionCode='19' versionName='1.9'").unwrap(),ApkInfo{package:"vn.supra.test".into(),version:19});
