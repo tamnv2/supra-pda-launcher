@@ -88,6 +88,10 @@ jobs:
           $proc = Start-Process -FilePath $exe -ArgumentList '--self-test' -Wait -PassThru
           if ($proc.ExitCode -ne 0) { throw "Manager self-test failed" }
           New-Item -ItemType Directory -Force dist | Out-Null
+          $review = Join-Path (Resolve-Path dist) 'SUPRA-PDA-Manager-UI-review.png'
+          $ui = Start-Process -FilePath $exe -ArgumentList @('--ui-review', ('"' + $review + '"')) -PassThru
+          if (-not $ui.WaitForExit(60000)) { $ui.Kill(); throw "Actual EXE dashboard screenshot timed out" }
+          if ($ui.ExitCode -ne 0 -or -not (Test-Path $review)) { throw "Actual EXE dashboard screenshot failed" }
           Copy-Item $exe dist/SUPRA-PDA-Manager-CANDIDATE.exe
           $hash = (Get-FileHash dist/SUPRA-PDA-Manager-CANDIDATE.exe -Algorithm SHA256).Hash.ToLower()
           "$hash  SUPRA-PDA-Manager-CANDIDATE.exe" | Set-Content -Encoding ascii dist/SHA256SUMS.txt
