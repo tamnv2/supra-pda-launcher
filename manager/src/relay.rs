@@ -149,6 +149,7 @@ impl RelayClient{
     pub fn set_limit(&self,employee_code:&str,max_devices:u32)->Result<Value,RelayError>{
         self.call("limit",json!({"employee_code":employee_code,"max_devices":max_devices}))
     }
+    pub fn timed_lock(&self,keys:&[String],minutes:u32)->Result<Value,RelayError>{self.call("timed-lock",json!({"device_keys":keys,"minutes":minutes}))}
     pub fn set_policy(&self,device_key:&str,package_name:&str,cert_hash:&str,allowed:bool,expected_revision:i64)->Result<Value,RelayError>{
         self.call("policy",json!({"device_key":device_key,"package_name":package_name,"cert_hash":cert_hash,"allowed":allowed,"expected_revision":expected_revision}))
     }

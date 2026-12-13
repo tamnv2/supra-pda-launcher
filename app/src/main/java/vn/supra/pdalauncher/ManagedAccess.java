@@ -13,7 +13,7 @@ final class ManagedAccess {
         return EnterprisePolicy.isOwner(c)?EnterprisePolicy.enabled(c):GuardService.isConnected();
     }
     static boolean sessionAllows(Context c) {
-        return !OfflineSessionJournal.maintenanceLocked(c)&&(!OfflineSessionJournal.enrolled(c) || OfflineSessionJournal.active(c));
+        return !TimedLock.active(c)&&!OfflineSessionJournal.maintenanceLocked(c)&&(!OfflineSessionJournal.enrolled(c) || OfflineSessionJournal.active(c));
     }
     static Set<String> effectivePackages(Context c) {
         if(!sessionAllows(c))return Collections.emptySet();

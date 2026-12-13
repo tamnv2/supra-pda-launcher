@@ -32,7 +32,7 @@ fn string<'a>(v:&'a Value,key:&str)->&'a str{v.get(key).and_then(Value::as_str).
 fn number(v:&Value,key:&str)->i64{v.get(key).and_then(Value::as_i64).unwrap_or(0)}
 enum Cmd{
     Login(String,Zeroizing<String>),RequestCode(String),Logout,Sync,RefreshState,
-    Otp(String,String),Save(Vec<Edit>,i64),History(u32),
+    Otp(String,String),TimedLock(Vec<String>,u32),Save(Vec<Edit>,i64),History(u32),
     Approve(String,String),ResolveConflict(String,String,i64),MaintenanceRequest(String,String,String,Zeroizing<String>),MaintenanceStatus(String),Exit,
 }
 struct Update{
@@ -155,6 +155,13 @@ impl Worker{
                 let response=admin_recovery(&key.key,&device,&challenge).map_err(|_|"Mã yêu cầu không hợp lệ")?;
                 out.output=Some(response);
                 Ok("Mã khôi phục riêng cho PDA, không phụ thuộc giờ máy".into())
+            }
+            Cmd::TimedLock(keys,minutes)=>{
+                if keys.is_empty()||keys.len()>1000||minutes>60{return Err("Lệnh khóa không hợp lệ".into());}
+                let reply=self.relay()?.timed_lock(&keys,minutes).map_err(err)?;
+                if reply.get("accepted").and_then(Value::as_u64)!=Some(keys.len() as u64){return Err("Service chưa xác nhận đủ thiết bị".into());}
+                self.sync()?;out.rows=Some(self.devices()?);
+                Ok(format!("Đã gửi lệnh {} cho {} PDA; chờ thiết bị xác nhận",if minutes==0{"mở khóa"}else{"khóa"},keys.len()))
             }
             Cmd::Save(edits,rev)=>{
                 if edits.is_empty()||edits.len()>1000||rev<0{return Err("Danh sách thay đổi không hợp lệ".into());}

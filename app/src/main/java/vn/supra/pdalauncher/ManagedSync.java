@@ -44,6 +44,7 @@ final class ManagedSync {
             catch(Exception e){retryInterval=Math.min(60_000L,Math.max(ACTIVE_INTERVAL_MS,retryInterval*2));LauncherDiagnostics.recordOperationalEvent(c,"managed_sync","retry_required");}
             finally{
                 try{EnterprisePolicy.sync(c);}catch(RuntimeException ignored){}
+                TimedLock.reconcile(c);
                 RUNNING.set(false);
                 if(done!=null)done.completed(ok);
             }

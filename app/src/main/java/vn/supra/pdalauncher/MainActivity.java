@@ -77,7 +77,7 @@ public class MainActivity extends Activity {
     private long discoveryInterval=5000L;
     private final Runnable managedUiRefresh=()->{if(!isFinishing()&&!isDestroyed()){refreshManagedSession();loadAllowedApps();}};
     private final android.content.SharedPreferences.OnSharedPreferenceChangeListener journalUiListener=(prefs,key)->{handler.removeCallbacks(managedUiRefresh);handler.post(managedUiRefresh);};
-    private final Runnable managedTick=new Runnable(){public void run(){syncManaged(false);discoverIfNeeded(false);handler.postDelayed(this,5000L);}};
+    private final Runnable managedTick=new Runnable(){public void run(){syncManaged(false);discoverIfNeeded(false);if(TimedLock.reconcile(MainActivity.this)){refreshManagedSession();loadAllowedApps();}if(TimedLock.active(MainActivity.this))refreshManagedSession();handler.postDelayed(this,5000L);}};
     private String discoveryStatus="Đang đồng bộ danh tính";
     private static final int LOCAL_MAINTENANCE=4202;
     private final Runnable setupRetry=()->trySetupEnrollment();
@@ -530,6 +530,7 @@ public class MainActivity extends Activity {
     private void refreshManagedSession() {
         if(managedSessionButton==null)return;
         managedSessionButton.setVisibility(View.VISIBLE);managedEmployeeInfo.setVisibility(View.GONE);
+        if(TimedLock.active(this)){managedEmployeeRow.setVisibility(View.VISIBLE);managedEmployeeInput.setVisibility(View.GONE);managedSessionButton.setEnabled(false);managedSessionButton.setText("Đang khóa APP • "+((TimedLock.remaining(this)+59999)/60000)+" phút");return;}
         if(OfflineSessionJournal.maintenanceLocked(this)){
             managedEmployeeRow.setVisibility(View.VISIBLE);
             managedEmployeeInput.setVisibility(View.GONE);

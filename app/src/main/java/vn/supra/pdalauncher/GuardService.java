@@ -13,7 +13,7 @@ import java.util.Set;
 
 public class GuardService extends AccessibilityService {
     private static volatile boolean connected;
-    private SharedPreferences.OnSharedPreferenceChangeListener managedListener;
+    private SharedPreferences.OnSharedPreferenceChangeListener managedListener,lockListener;
     private String lastMeaningfulPackage;
     private final android.os.Handler maintenanceHandler=new android.os.Handler(android.os.Looper.getMainLooper());
     private final Runnable activeSync=new Runnable(){public void run(){
@@ -54,6 +54,8 @@ public class GuardService extends AccessibilityService {
         Prefs.preferences(this).registerOnSharedPreferenceChangeListener(preferenceListener);
         managedListener=(prefs,key)->{if(releaseRequested())disableSelf();else enforceManagedRevocation();};
         OfflineSessionJournal.prefs(this).registerOnSharedPreferenceChangeListener(managedListener);
+        lockListener=(prefs,key)->{if(TimedLock.active(this)&&!EnterprisePolicy.isOwner(this)&&EnterprisePolicy.isDefaultHome(this))performGlobalAction(GLOBAL_ACTION_HOME);};
+        getSharedPreferences("managed_timed_lock",Context.MODE_PRIVATE).registerOnSharedPreferenceChangeListener(lockListener);
         scheduleMaintenanceExpiry();
         maintenanceHandler.removeCallbacks(activeSync);maintenanceHandler.post(activeSync);
     }
@@ -63,6 +65,7 @@ public class GuardService extends AccessibilityService {
     @Override public void onDestroy() {
         connected=false;
         maintenanceHandler.removeCallbacks(maintenanceExpiry);maintenanceHandler.removeCallbacks(activeSync);
+        if(lockListener!=null){getSharedPreferences("managed_timed_lock",Context.MODE_PRIVATE).unregisterOnSharedPreferenceChangeListener(lockListener);lockListener=null;}
         if(managedListener!=null){OfflineSessionJournal.prefs(this).unregisterOnSharedPreferenceChangeListener(managedListener);managedListener=null;}
         if (preferenceListener != null) {
             try {
@@ -88,6 +91,7 @@ public class GuardService extends AccessibilityService {
         // Never run the legacy HOME loop in Device Owner mode or when our HOME is not active.
         if (EnterprisePolicy.isOwner(this) || !EnterprisePolicy.isDefaultHome(this)) return;
 
+        if (TimedLock.active(this)&&!pkg.equals(getPackageName())&&!isAlwaysAllowedSystem(pkg)){performGlobalAction(GLOBAL_ACTION_HOME);return;}
         if (Prefs.isGuardPaused(this)) {
             return;
         }
@@ -142,11 +146,11 @@ public class GuardService extends AccessibilityService {
 
     private void enforceManagedRevocation() {
         if (EnterprisePolicy.isOwner(this) || !EnterprisePolicy.isDefaultHome(this)) return;
-        if(Prefs.isGuardPaused(this))return;
+        if(Prefs.isGuardPaused(this)&&!TimedLock.active(this))return;
         String foreground=lastMeaningfulPackage;
         if(foreground!=null&&!foreground.equals(getPackageName())&&!isAlwaysAllowedSystem(foreground)
             &&!ManagedAccess.mayLaunch(this,foreground)&&
-            !Prefs.isAdminSession(this)){
+            (!Prefs.isAdminSession(this)||TimedLock.active(this))){
             lastMeaningfulPackage=getPackageName();
             performGlobalAction(GLOBAL_ACTION_HOME);
         }
