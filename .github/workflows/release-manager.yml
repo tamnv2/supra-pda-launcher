@@ -1,0 +1,119 @@
+name: Release PDA Manager EXE (Owner approval required)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Exact Manager version in manager/Cargo.toml"
+        required: true
+        type: string
+      owner_confirmation:
+        description: "DUYET MANAGER <version>"
+        required: true
+        type: string
+      visual_confirmation:
+        description: "UI PASS <version> after inspecting actual Windows EXE screenshot"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: pda-manager-release-${{ inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify owner, exact main CI and visual acceptance
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          OWNER_CONFIRM: ${{ inputs.owner_confirmation }}
+          UI_CONFIRM: ${{ inputs.visual_confirmation }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = tamnv2/supra-pda-launcher
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_ACTOR" = tamnv2
+          test "$GITHUB_TRIGGERING_ACTOR" = tamnv2
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(python3 -c 'import tomllib; print(tomllib.load(open("manager/Cargo.toml","rb"))["package"]["version"])')" = "$VERSION"
+          test "$OWNER_CONFIRM" = "DUYET MANAGER $VERSION"
+          test "$UI_CONFIRM" = "UI PASS $VERSION"
+          python3 tools/verify_release_ci.py
+          if gh release view "manager-v$VERSION" >/dev/null 2>&1; then exit 1; fi
+  build:
+    needs: preflight
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and test approved Manager source
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
+          WGPU_BACKEND: dx12
+        run: |
+          cargo test --manifest-path manager/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw "Tests failed" }
+          cargo build --release --manifest-path manager/Cargo.toml --bin SUPRA-PDA-Manager
+          if ($LASTEXITCODE -ne 0) { throw "Build failed" }
+          $exe = Resolve-Path manager/target/release/SUPRA-PDA-Manager.exe
+          $test = Start-Process -FilePath $exe -ArgumentList '--self-test' -Wait -PassThru
+          if ($test.ExitCode -ne 0) { throw "Self-test failed" }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $review = Join-Path (Resolve-Path dist) 'UI-review.png'
+          $ui = Start-Process -FilePath $exe -ArgumentList @('--ui-review', ('"' + $review + '"')) -PassThru
+          if (-not $ui.WaitForExit(60000)) { $ui.Kill(); throw "UI capture timed out" }
+          if ($ui.ExitCode -ne 0 -or -not (Test-Path $review)) { throw "UI capture failed" }
+          Remove-Item $review
+          $name = "SUPRA-PDA-Manager-v$env:VERSION.exe"
+          Copy-Item $exe "dist/$name"
+          $hash = (Get-FileHash "dist/$name" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $name" | Set-Content -Encoding ascii "dist/$name.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: approved-manager
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+  publish:
+    needs: [preflight, build]
+    runs-on: ubuntu-latest
+    environment: launcher-production
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: approved-manager
+          path: dist
+      - name: Publish only Manager EXE and checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_ACTOR" = tamnv2
+          test "$GITHUB_TRIGGERING_ACTOR" = tamnv2
+          test "$GITHUB_REF" = refs/heads/main
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          TAG="manager-v$VERSION"
+          NAME="SUPRA-PDA-Manager-v$VERSION.exe"
+          if gh release view "$TAG" >/dev/null 2>&1; then exit 1; fi
+          if git ls-remote --tags --exit-code origin "refs/tags/$TAG" >/dev/null 2>&1; then exit 1; fi
+          (cd dist && sha256sum -c "$NAME.sha256")
+          gh release create "$TAG" "dist/$NAME" "dist/$NAME.sha256" --target "$GITHUB_SHA" \
+            --title "SUPRA PDA Manager $VERSION" --notes "Owner approved Manager-only desktop release. No Launcher APK, Inventory deployment or PDA rollout change." --latest=false
