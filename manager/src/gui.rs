@@ -584,7 +584,7 @@ pub fn run()->Result<(),String>{
     let compact=std::env::args_os().any(|a|a=="--ui-review-compact");
     let size=if compact&&capture.is_some(){[1280.0,800.0]}else{[1600.0,900.0]};
     let start_hidden=capture.is_none()&&std::env::args_os().any(|a|a=="--background");
-    let viewport=egui::ViewportBuilder::default().with_visible(!start_hidden).with_inner_size(size).with_min_inner_size([960.0,640.0]).with_clamp_size_to_monitor_size(capture.is_none());
+    let viewport=egui::ViewportBuilder::default().with_visible(!start_hidden).with_inner_size(size).with_min_inner_size([960.0,640.0]).with_clamp_size_to_monitor_size(capture.is_none()).with_icon(egui::IconData{rgba:crate::brand_icon::rgba(64),width:64,height:64});
     let options=eframe::NativeOptions{viewport,renderer:eframe::Renderer::Wgpu,..Default::default()};
     eframe::run_native("SUPRA PDA Manager | Pick Pack 1291",options,Box::new(move|cc|{
         configure(&cc.egui_ctx);
