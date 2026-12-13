@@ -31,6 +31,8 @@ public class AndroidPackageStateInstrumentedTest {
             shell("pm disable-user --user 0 "+PKG);awaitState(c,false);
             assertFalse(AndroidAppState.launchable(c,PKG));
             assertFalse(ManagedAccess.mayLaunch(c,PKG));
+            assertFalse(ManagedAccess.policyPackages(c).contains(PKG));
+            assertFalse(AndroidAppState.visibleApps(c).stream().anyMatch(a->PKG.equals(a.activityInfo.packageName)));
             assertEquals(prior,Prefs.getAllowed(c));
             shell("pm enable --user 0 "+PKG);awaitState(c,true);
             assertTrue(AndroidAppState.launchable(c,PKG));

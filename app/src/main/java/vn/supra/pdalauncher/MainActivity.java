@@ -714,7 +714,7 @@ public class MainActivity extends Activity {
     private void loadAllowedApps() {
         if (appArea == null) return;
 
-        Set<String> allowed = ManagedAccess.effectivePackages(this);
+        Set<String> allowed = ManagedAccess.policyPackages(this);
         List<String> allowedSorted = new ArrayList<String>(allowed);
         Collections.sort(allowedSorted);
         List<ResolveInfo> apps = queryLauncherApps();
@@ -724,7 +724,7 @@ public class MainActivity extends Activity {
                 installedKeys.add(r.activityInfo.packageName + "/" + r.activityInfo.name + ":" + AndroidAppState.launchable(this,r.activityInfo.packageName));
         }
         Collections.sort(installedKeys);
-        boolean awaitingBorrow=OfflineSessionJournal.enrolled(this)&&!OfflineSessionJournal.active(this);
+        boolean awaitingBorrow=!ManagedAccess.sessionAllows(this);
         String allowedKey = (awaitingBorrow?"LOCKED|":"READY|")+TextUtils.join("|", allowedSorted) + "\\n" + TextUtils.join("|", installedKeys);
         if (allowedKey.equals(lastAllowedKey) && appArea.getChildCount() > 0) return;
         if(otherAppsDialog!=null){otherAppsDialog.dismiss();otherAppsDialog=null;}
@@ -756,7 +756,7 @@ public class MainActivity extends Activity {
 
         List<ResolveInfo> approvedApps=new ArrayList<>(),lockedApps=new ArrayList<>();
         for(ResolveInfo app:visible){
-            if(allowed.contains(app.activityInfo.packageName)&&AndroidAppState.launchable(this,app.activityInfo.packageName))approvedApps.add(app);else lockedApps.add(app);
+            if(allowed.contains(app.activityInfo.packageName))approvedApps.add(app);else lockedApps.add(app);
         }
         visible=approvedApps;
         final int tileCount=visible.size()+(lockedApps.isEmpty()?0:1);
@@ -813,9 +813,10 @@ public class MainActivity extends Activity {
     }
     private void showOtherFolder(){
         List<ResolveInfo> locked=new ArrayList<>();Set<String> seen=new HashSet<>();
+        Set<String> allowed=ManagedAccess.policyPackages(this);
         for(ResolveInfo r:queryLauncherApps()){
             String pkg=r.activityInfo.packageName;
-            if(!pkg.equals(getPackageName())&&seen.add(pkg)&&!ManagedAccess.mayLaunch(this,pkg))locked.add(r);
+            if(!pkg.equals(getPackageName())&&seen.add(pkg)&&!allowed.contains(pkg))locked.add(r);
         }
         if(locked.isEmpty()){lastAllowedKey="";loadAllowedApps();return;}
         ScrollView scroll=new ScrollView(this);LinearLayout grid=new LinearLayout(this);grid.setOrientation(LinearLayout.VERTICAL);

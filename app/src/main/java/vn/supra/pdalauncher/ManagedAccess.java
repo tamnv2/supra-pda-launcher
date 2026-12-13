@@ -17,6 +17,10 @@ final class ManagedAccess {
     }
     static Set<String> effectivePackages(Context c) {
         if(!sessionAllows(c))return Collections.emptySet();
+        return policyPackages(c);
+    }
+    /** UI grouping only: never grants launch permission or bypasses a lock. */
+    static Set<String> policyPackages(Context c) {
         if(!OfflineSessionJournal.enrolled(c)){
             Set<String> enabled=new HashSet<>(Prefs.getAllowed(c));
             enabled.removeIf(pkg->!AndroidAppState.hasEnabledLauncher(c,pkg));return enabled;

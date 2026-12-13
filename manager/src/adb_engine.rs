@@ -1,6 +1,6 @@
 //! Native ADB command core. The caller must select an authorized device and
 //! run these blocking operations on a worker thread, not the UI thread.
-use std::{ffi::{OsStr,OsString},path::{Path,PathBuf},process::Command};
+use std::{ffi::{OsStr,OsString},path::{Path,PathBuf},process::{Command,Stdio},io::Read,thread,time::{Duration,Instant}};
 
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct Device { pub serial:String, pub state:String }
@@ -56,10 +56,37 @@ impl Engine {
         let mut cmd=Command::new(exe);
         cmd.args(args);
         #[cfg(windows)] {use std::os::windows::process::CommandExt;cmd.creation_flags(0x08000000);}
-        let o=cmd.output().map_err(|e|e.to_string())?;
-        let mut text=String::from_utf8_lossy(&o.stdout).into_owned();
-        if !o.stderr.is_empty(){text.push('\n');text.push_str(&String::from_utf8_lossy(&o.stderr));}
-        Ok((o.status.success(),text))
+        let is_install=args.iter().any(|a|a==OsStr::new("install"));
+        let timeout=if is_install{Duration::from_secs(300)}else{Duration::from_secs(45)};
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child=cmd.spawn().map_err(|e|e.to_string())?;
+        let stdout=child.stdout.take().expect("piped stdout");
+        let stderr=child.stderr.take().expect("piped stderr");
+        // Drain both streams concurrently so a verbose adb process cannot block on a pipe.
+        let read=|mut r:Box<dyn Read+Send>|{
+            let mut bytes=Vec::new();r.read_to_end(&mut bytes).map(|_|bytes)
+        };
+        let out=thread::spawn(move||read(Box::new(stdout)));
+        let err=thread::spawn(move||read(Box::new(stderr)));
+        let deadline=Instant::now()+timeout;
+        let status=loop{
+            match child.try_wait(){
+                Ok(Some(status))=>break status,
+                Ok(None) if Instant::now()<deadline=>thread::sleep(Duration::from_millis(50)),
+                Ok(None)=>{let _=child.kill();let _=child.wait();return Err("ADB/SDK command timed out; device result unconfirmed, rescan before retry".into())},
+                Err(e)=>{let _=child.kill();let _=child.wait();return Err(e.to_string())}
+            }
+        };
+        // A spawned daemon can retain a pipe even after the command exits.
+        while !out.is_finished()||!err.is_finished(){
+            if Instant::now()>=deadline{return Err("ADB/SDK output timed out; device result unconfirmed".into())}
+            thread::sleep(Duration::from_millis(20));
+        }
+        let out=out.join().map_err(|_|"ADB stdout reader failed")?.map_err(|e|e.to_string())?;
+        let err=err.join().map_err(|_|"ADB stderr reader failed")?.map_err(|e|e.to_string())?;
+        let mut text=String::from_utf8_lossy(&out).into_owned();
+        if !err.is_empty(){text.push('\n');text.push_str(&String::from_utf8_lossy(&err));}
+        Ok((status.success(),text))
     }
     fn adb(&self,args:&[&str])->Result<(bool,String),String>{
         Self::output(&self.adb,&args.iter().map(|s|OsString::from(*s)).collect::<Vec<_>>())
