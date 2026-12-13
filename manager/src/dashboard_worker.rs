@@ -166,8 +166,8 @@ impl Worker{
                 let client=self.maintenance_session.as_ref().filter(|(key,_)|key==&device).map(|(_,c)|c).or(self.relay.as_ref()).ok_or("AUTH_REQUIRED")?;
                 let response=client.owner_maintenance_status(&device,&id)?;
                 let status=string(&response,"status").to_owned();
-                out.maintenance=Some((device,response));
                 if status!="IN_PROGRESS"&&self.maintenance_session.as_ref().is_some_and(|(key,_)|key==&device){if let Some((_,session))=self.maintenance_session.take(){session.logout();}}
+                out.maintenance=Some((device,response));
                 Ok(status)
             }
             Cmd::Exit=>Ok(String::new()),
