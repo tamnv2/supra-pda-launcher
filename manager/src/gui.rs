@@ -153,8 +153,9 @@ impl Dashboard{
             if let Some(output)=u.output{self.recovery=output;}
             if let Some((key,value))=u.maintenance{self.maintenance_results.insert(key,value);}
             if let Some(m)=u.apk_manifest{self.apk_panel.manifest=Some(m);}
-            if let Some(v)=u.apk{self.apk_panel.result=Some(v);}
-            if !u.online{self.apk_panel.proof.zeroize();self.apk_panel.open=false;}
+            if let Some(v)=u.apk{if string(&v,"job_id")==self.apk_panel.id{self.apk_panel.result=Some(v);}}
+            if let Some(id)=u.apk_last_id{self.apk_panel.lookup_id=id;}
+            if !u.online||!self.user.eq_ignore_ascii_case("tamnv2"){self.apk_panel=RemotePanel::default();}
             if let Some(value)=u.notice{if string(&value,"message_id")==self.notice_id{self.notice_sent=true;self.notice_result=Some(value);}}
             for k in u.saved{self.drafts.remove(&k);}
             if self.drafts.is_empty(){self.draft_rev=None;}else if u.saved_rev==Some(self.revision){self.draft_rev=Some(self.revision);}
@@ -856,7 +857,7 @@ mod dashboard_tests{
 
 #[derive(Default)]
 struct RemotePanel{
-    open:bool,aapt:String,java:String,jar:String,path:String,proof:String,id:String,ttl:u32,
+    open:bool,aapt:String,java:String,jar:String,path:String,proof:String,id:String,lookup_id:String,ttl:u32,
     manifest:Option<supra_pda_manager_core::remote_apk::Manifest>,result:Option<Value>,targets:Vec<String>,attempted:bool,
 }
 impl Drop for RemotePanel{fn drop(&mut self){self.proof.zeroize();}}
@@ -884,6 +885,13 @@ impl RemotePanel{
             }
             if !self.attempted{self.targets=selected.to_vec();}
             ui.label(format!("{} PDA đã chọn • Job {}",self.targets.len(),self.id));
+            ui.horizontal(|ui|{
+                ui.add_enabled(ready,egui::TextEdit::singleline(&mut self.lookup_id).hint_text("Mã job cũ"));
+                if ui.add_enabled(ready&&valid_apk_job_id(self.lookup_id.trim()),egui::Button::new("Mở job cũ")).clicked(){
+                    self.id=self.lookup_id.trim().to_owned();self.attempted=true;self.manifest=None;self.targets.clear();self.result=None;
+                    cmd=Some(Cmd::ApkStatus(self.id.clone(),false,Zeroizing::new(std::mem::take(&mut self.proof))));
+                }
+            });
             ui.add_enabled(ready,egui::TextEdit::singleline(&mut self.proof).password(true).hint_text("OTP OWNER (khi cần xác thực mới)"));
             if ui.add_enabled(ready,egui::Button::new("Gửi OTP Email")).clicked(){cmd=Some(Cmd::RequestCode("tamnv2".into()));}
             if ui.add_enabled(ready&&self.manifest.is_some()&&!self.targets.is_empty()&&(!self.proof.is_empty()||self.attempted),egui::Button::new("Xác nhận đẩy / thử lại cùng mã")).clicked(){
@@ -894,9 +902,10 @@ impl RemotePanel{
             if ui.add_enabled(ready&&self.attempted,egui::Button::new("Hủy job chưa cài")).clicked(){cmd=Some(Cmd::ApkStatus(self.id.clone(),true,Zeroizing::new(std::mem::take(&mut self.proof))));}
             if let Some(v)=&self.result{
                 ui.label(format!("Đã tải {}/{} phần • Dispatch: {}",v["uploaded_chunks"],v["chunk_count"],v["dispatched"]));
+                ui.label(format!("{} • versionCode {}",string(v,"package_name"),v["version_code"]));
                 if let Some(rows)=v["targets"].as_array(){for row in rows{ui.label(format!("{} • {} • {}",string(row,"device_key"),string(row,"status"),string(row,"error_code")));}}
             }
-            if ui.add_enabled(ready,egui::Button::new("Job mới")).clicked(){self.id=uuid::Uuid::new_v4().to_string();self.attempted=false;self.result=None;}
+            if ui.add_enabled(ready,egui::Button::new("Job mới")).clicked(){self.id=uuid::Uuid::new_v4().to_string();self.attempted=false;self.result=None;self.manifest=None;}
         });
         self.open=open;if !open{self.proof.zeroize();}cmd
     }
