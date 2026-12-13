@@ -277,14 +277,14 @@ impl Dashboard{
                 }
                 muted(ui,format!("{} thiết bị",self.selected.len()));
             });
-            let cols=[(0.27,"Serial / ID",MUTED),(0.15,"MNV",MUTED),(0.27,"Nhân viên",MUTED),(0.12,"NCC",MUTED),(0.19,"Trạng thái",MUTED)];
+            let cols=[(0.25,"Serial / ID",MUTED),(0.15,"MNV",MUTED),(0.25,"Nhân viên",MUTED),(0.11,"NCC",MUTED),(0.24,"Trạng thái",MUTED)];
             ui.spacing_mut().item_spacing.y=0.0;table_line(ui,&cols,false,true,Some(false));
             let visible=self.visible();
             egui::ScrollArea::vertical().id_salt("devices-scroll").max_height(h).auto_shrink([false,false]).show_rows(ui,36.0,visible.len(),|ui,range|{
                 for ix in range{
                     let r=&self.rows[visible[ix]];let id=identity(r);let checked=self.selected.contains(&id);
                     let (status,c)=if pending(r){("Chờ duyệt",AMBER)}else if !string(r,"conflict_session").is_empty(){("Xung đột",RED)}else if number(r,"return_pending")!=0{("Chờ trả",AMBER)}else if string(r,"session").is_empty(){("Chưa mượn",MUTED)}else{("Đang dùng",GREEN)};
-                    let cols=[(0.27,string(r,"serial"),WHITE),(0.15,string(r,"employee"),WHITE),(0.27,string(r,"full_name"),WHITE),(0.12,string(r,"contractor"),MUTED),(0.19,status,c)];
+                    let cols=[(0.25,string(r,"serial"),WHITE),(0.15,string(r,"employee"),WHITE),(0.25,string(r,"full_name"),WHITE),(0.11,string(r,"contractor"),MUTED),(0.24,status,c)];
                     let detail=format!("{}\n{} • {} • {}\n{}",string(r,"serial"),string(r,"employee"),string(r,"full_name"),string(r,"contractor"),status);
                     if table_line(ui,&cols,checked,false,Some(checked)).on_hover_text(detail).clicked()&&!self.busy{
                         if checked{self.selected.remove(&id);}else{self.selected.insert(id);}self.recovery.clear();self.challenge.clear();self.maintenance_proof.zeroize();self.confirm=None;self.rebuild_apps();
@@ -371,13 +371,17 @@ impl Dashboard{
     }
     fn main_panels(&mut self,ui:&mut egui::Ui){
         self.filter(ui);ui.add_space(8.0);
-        let width=ui.available_width();let height=(ui.available_height()-145.0).max(200.0);let left=(width*0.43-5.0).max(360.0);
+        let width=ui.available_width();
+        // A zero-height child leaves ScrollArea with only its minimum viewport.
+        // Reserve the remaining dashboard height before constructing the tables.
+        let panel_h=ui.available_height().min(ui.ctx().screen_rect().height()).max(240.0);
+        let height=(panel_h-145.0).max(100.0);let left=(width*0.43-5.0).max(360.0);
         if width<950.0{
             self.devices_panel(ui,220.0);ui.add_space(8.0);self.apps_panel(ui,250.0);
         }else{
             ui.horizontal_top(|ui|{
-                ui.allocate_ui_with_layout(Vec2::new(left,0.0),Layout::top_down(Align::Min),|ui|{ui.set_width(left);self.devices_panel(ui,height);});
-                let right=ui.available_width();ui.allocate_ui_with_layout(Vec2::new(right,0.0),Layout::top_down(Align::Min),|ui|{ui.set_width(right);self.apps_panel(ui,height);});
+                ui.allocate_ui_with_layout(Vec2::new(left,panel_h),Layout::top_down(Align::Min),|ui|{ui.set_width(left);self.devices_panel(ui,height);});
+                let right=ui.available_width();ui.allocate_ui_with_layout(Vec2::new(right,panel_h),Layout::top_down(Align::Min),|ui|{ui.set_width(right);self.apps_panel(ui,height);});
             });
         }
     }
