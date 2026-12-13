@@ -33,11 +33,12 @@ fn number(v:&Value,key:&str)->i64{v.get(key).and_then(Value::as_i64).unwrap_or(0
 enum Cmd{
     Login(String,Zeroizing<String>),Resume,RequestCode(String),Logout,Sync,RefreshState,RealtimeWake,
     Otp(String,String),TimedLock(Vec<String>,u32),Return(Vec<(String,String,i64)>),Save(Vec<Edit>,i64),History(u32),
+    NoticeSend(String,Vec<String>,String,u32),NoticeStatus(String),
     Approve(String,String,bool),ResolveConflict(String,String,i64),MaintenanceRequest(String,String,String,Zeroizing<String>),MaintenanceStatus(String),Exit,
 }
 struct Update{
     operator:Option<String>,status:String, rows:Option<Vec<Value>>,
-    output:Option<String>,online:bool,policy_rev:i64,history:Option<Vec<Value>>,saved:Vec<RuleKey>,saved_rev:Option<i64>,latency:Option<u128>,command_done:bool,maintenance:Option<(String,Value)>,
+    output:Option<String>,online:bool,policy_rev:i64,history:Option<Vec<Value>>,saved:Vec<RuleKey>,saved_rev:Option<i64>,latency:Option<u128>,command_done:bool,maintenance:Option<(String,Value)>,notice:Option<Value>,
 }
 type RuleKey=(String,String,String);
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -171,6 +172,18 @@ impl Worker{
                 out.output=Some(response);
                 Ok("Mã khôi phục riêng cho PDA, không phụ thuộc giờ máy".into())
             }
+            Cmd::NoticeSend(id,keys,message,ttl)=>{
+                if keys.is_empty()||keys.len()>1000||keys.iter().collect::<BTreeSet<_>>().len()!=keys.len()||message.trim().is_empty()||message.encode_utf16().count()>500||!(1..=1440).contains(&ttl){return Err("Thông báo không hợp lệ".into());}
+                let reply=self.relay()?.notice_send(&id,&keys,&message,ttl).map_err(err)?;
+                if reply.get("message_id").and_then(Value::as_str)!=Some(id.as_str())||reply.get("accepted").and_then(Value::as_u64)!=Some(keys.len() as u64){return Err("Chưa xác nhận đủ PDA; giữ nguyên mã để thử lại".into());}
+                out.notice=Some(serde_json::json!({"message_id":id,"accepted":keys.len()}));
+                Ok(format!("Service đã nhận thông báo cho {} PDA; chưa xác nhận hiển thị",keys.len()))
+            }
+            Cmd::NoticeStatus(id)=>{
+                let reply=self.relay()?.notice_status(&id).map_err(err)?;
+                if reply.get("message_id").and_then(Value::as_str)!=Some(id.as_str())||reply.get("targets").and_then(Value::as_array).is_none(){return Err("Phản hồi thông báo không hợp lệ".into());}
+                out.notice=Some(reply);Ok("Đã kiểm tra trạng thái thông báo".into())
+            }
             Cmd::TimedLock(keys,minutes)=>{
                 if keys.is_empty()||keys.len()>1000||minutes>60{return Err("Lệnh khóa không hợp lệ".into());}
                 let reply=self.relay()?.timed_lock(&keys,minutes).map_err(err)?;
@@ -299,9 +312,9 @@ impl EventWatch{
 impl Drop for EventWatch{fn drop(&mut self){self.stop.store(true,std::sync::atomic::Ordering::Release);}}
 fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,ctx:egui::Context,fleet:FleetState,wake:mpsc::Sender<Cmd>){
     let mut worker=match Worker::open(path,fleet.clone()){
-        Ok(w)=>w,Err(e)=>{let _=tx.send(Update{operator:None,status:e,rows:None,output:None,online:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None});ctx.request_repaint();return;}
+        Ok(w)=>w,Err(e)=>{let _=tx.send(Update{operator:None,status:e,rows:None,output:None,online:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None,notice:None});ctx.request_repaint();return;}
     };
-    let _=tx.send(Update{operator:None,status:"Chưa đăng nhập".into(),rows:Some(Vec::new()),output:None,online:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None});ctx.request_repaint();
+    let _=tx.send(Update{operator:None,status:"Chưa đăng nhập".into(),rows:Some(Vec::new()),output:None,online:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None,notice:None});ctx.request_repaint();
     let mut last_sync=Instant::now();let mut last_key=Instant::now();let mut delay=Duration::from_secs(3);let mut events:Option<EventWatch>=None;
     use std::sync::atomic::Ordering;
     let _=wake.send(Cmd::Resume);
@@ -316,7 +329,7 @@ fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,ctx:egui::
                 (if last_key.elapsed()>=Duration::from_secs(120){last_key=Instant::now();Cmd::Sync}else{Cmd::RefreshState},false)}
             }
         };
-        let mut u=Update{operator:None,status:String::new(),rows:None,output:None,online:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None};
+        let mut u=Update{operator:None,status:String::new(),rows:None,output:None,online:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None,notice:None};
         u.command_done=manual;
         let started=Instant::now();let login=matches!(&cmd,Cmd::Login(..)|Cmd::Resume);let logout=matches!(&cmd,Cmd::Logout);if login||logout{events.take();}
         let net=matches!(&cmd,Cmd::Sync|Cmd::RefreshState|Cmd::RealtimeWake|Cmd::Login(..)|Cmd::Resume);
