@@ -207,6 +207,14 @@ final class EnterprisePolicy {
         if(dpm(c).isDeviceOwnerApp(c.getPackageName()))throw new IllegalStateException("Owner remains");
         if(dpm(c).isAdminActive(admin(c)))dpm(c).removeActiveAdmin(admin(c));
     }
+    /** Recovery after a verified owner clear; never clears owner again. */
+    static synchronized void finishReleasedMaintenance(Context c,String requestId)throws Exception{
+        org.json.JSONObject m=OfflineSessionJournal.maintenance(c);
+        if(m==null||!requestId.equals(m.getString("requestId"))||!m.optBoolean("policy_released")
+            ||(!"EXECUTING".equals(m.optString("phase"))&&!"REVOKE_PARTIAL".equals(m.optString("phase")))
+            ||ownerPresentVerified(c))return;
+        if(adminPresentVerified(c))dpm(c).removeActiveAdmin(admin(c));
+    }
     static boolean hasSystemHome(Context c){
         for(ResolveInfo r:c.getPackageManager().queryIntentActivities(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME),0)){
             if(r.activityInfo!=null&&r.activityInfo.exported&&r.activityInfo.applicationInfo!=null&&
