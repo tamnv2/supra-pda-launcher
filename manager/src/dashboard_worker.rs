@@ -26,11 +26,11 @@ fn number(v:&Value,key:&str)->i64{v.get(key).and_then(Value::as_i64).unwrap_or(0
 enum Cmd{
     Login(String,Zeroizing<String>),RequestCode(String),Logout,Sync,RefreshState,
     Otp(String,String),Save(Vec<Edit>,i64),History(u32),
-    Approve(String,String),ResolveConflict(String,String,i64),Exit,
+    Approve(String,String),ResolveConflict(String,String,i64),MaintenanceRequest(String,String,String,Zeroizing<String>),MaintenanceStatus(String),Exit,
 }
 struct Update{
     status:String, rows:Option<Vec<Value>>,
-    output:Option<String>,online:bool,policy_rev:i64,history:Option<Vec<Value>>,saved:Vec<RuleKey>,saved_rev:Option<i64>,latency:Option<u128>,command_done:bool,
+    output:Option<String>,online:bool,policy_rev:i64,history:Option<Vec<Value>>,saved:Vec<RuleKey>,saved_rev:Option<i64>,latency:Option<u128>,command_done:bool,maintenance:Option<(String,Value)>,
 }
 type RuleKey=(String,String,String);
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -48,7 +48,7 @@ impl FleetClock{
     }
 }
 type FleetState=Arc<Mutex<Option<FleetClock>>>;
-struct Worker{store:Store,client_id:String,relay:Option<RelayClient>,policy_rev:i64,fleet:FleetState,pending:Vec<Value>,discovery_available:bool}
+struct Worker{store:Store,client_id:String,relay:Option<RelayClient>,policy_rev:i64,fleet:FleetState,pending:Vec<Value>,discovery_available:bool,maintenance_session:Option<RelayClient>}
 impl Worker{
     fn open(path:PathBuf,fleet:FleetState)->Result<Self,String>{
         let store=Store::open(path).map_err(|_|"Không mở được dữ liệu local")?;
@@ -56,7 +56,7 @@ impl Worker{
             Some(x)=>String::from_utf8(x).map_err(|_|"Manager ID lỗi")?,
             None=>{let id=uuid::Uuid::new_v4().to_string();store.save_setting("manager_id",id.as_bytes()).map_err(|_|"Lỗi SQLite")?;id}
         };
-        Ok(Self{store,client_id:id,relay:None,policy_rev:0,fleet,pending:Vec::new(),discovery_available:false})
+        Ok(Self{store,client_id:id,relay:None,policy_rev:0,fleet,pending:Vec::new(),discovery_available:false,maintenance_session:None})
     }
     fn relay(&self)->Result<&RelayClient,String>{self.relay.as_ref().ok_or("Cần đăng nhập quản trị online".into())}
     fn devices(&self)->Result<Vec<Value>,String>{
@@ -112,7 +112,7 @@ impl Worker{
                 Ok("Đã đăng nhập và đồng bộ".into())
             }
             Cmd::RequestCode(name)=>{RelayClient::request_code(&name).map_err(err)?;Ok("Đã yêu cầu gửi OTP Email".into())}
-            Cmd::Logout=>{*self.fleet.lock().map_err(|_|"Lỗi OTP")?=None;self.pending.clear();if let Some(relay)=self.relay.take(){relay.logout();}out.rows=Some(Vec::new());Ok("Đã đăng xuất".into())}
+            Cmd::Logout=>{if let Some(relay)=self.maintenance_session.take(){relay.logout();}*self.fleet.lock().map_err(|_|"Lỗi OTP")?=None;self.pending.clear();if let Some(relay)=self.relay.take(){relay.logout();}out.rows=Some(Vec::new());Ok("Đã đăng xuất".into())}
             Cmd::Sync=>{self.sync()?;out.rows=Some(self.devices()?);let relay=self.relay()?;let fleet=relay.fleet_key().map_err(err)?;let next=FleetClock::from_reply(&fleet,relay.session_deadline())?;*self.fleet.lock().map_err(|_|"Lỗi OTP")?=Some(next);Ok("Đã đồng bộ".into())}
             Cmd::RefreshState=>{self.sync()?;out.rows=Some(self.devices()?);Ok("Đã làm mới trạng thái PDA".into())}
             Cmd::Approve(device,credential)=>{
@@ -143,15 +143,42 @@ impl Worker{
             }
             Cmd::History(offset)=>{out.history=Some(self.store.history_page(200,offset).map_err(|_|"Không đọc được lịch sử local")?);Ok(if self.store.history_incomplete().map_err(|_|"Lỗi lịch sử")?{"Lịch sử local chưa đầy đủ".into()}else{"Lịch sử local".into()})}
             Cmd::ResolveConflict(device,session,rev)=>{self.relay()?.resolve_conflict(&device,&session,rev).map_err(err)?;self.sync()?;out.rows=Some(self.devices()?);Ok("Đã yêu cầu hủy phiên xung đột; chờ PDA xác nhận".into())}
+            Cmd::MaintenanceRequest(device,serial,model,proof)=>{
+                self.relay()?;
+                if self.maintenance_session.is_some(){return Err("Còn yêu cầu bảo trì đang theo dõi. Kiểm tra kết quả trước khi tạo yêu cầu mới.".into());}
+                let client=RelayClient::login_privileged("tamnv2",&proof,self.client_id.clone()).map_err(err)?;
+                if let Err(e)=client.register(&self.store){client.logout();return Err(err(e));}
+                let response=match client.request_owner_maintenance(&device,&serial,&model){
+                    Ok(v)=>v,
+                    Err(e)=>{client.logout();return Err(e);}
+                };
+                let id=string(&response,"requestId");
+                self.store.save_setting(&format!("owner_maintenance:{device}"),id.as_bytes()).map_err(|_|"Không lưu được mã yêu cầu; tra cứu bằng Manager trước khi tiếp tục")?;
+                self.maintenance_session=Some(client);
+                out.maintenance=Some((device,response));
+                Ok("IN_PROGRESS • Đã gửi yêu cầu; chưa xác nhận thu hồi".into())
+            }
+            Cmd::MaintenanceStatus(device)=>{
+                let id=match self.store.setting(&format!("owner_maintenance:{device}")).map_err(|_|"Lỗi SQLite")?{
+                    Some(v)=>String::from_utf8(v).map_err(|_|"Mã yêu cầu lỗi")?,
+                    None=>String::new()
+                };
+                let client=self.maintenance_session.as_ref().or(self.relay.as_ref()).ok_or("AUTH_REQUIRED")?;
+                let response=client.owner_maintenance_status(&device,&id)?;
+                let status=string(&response,"status").to_owned();
+                out.maintenance=Some((device,response));
+                if status!="IN_PROGRESS"{if let Some(session)=self.maintenance_session.take(){session.logout();}}
+                Ok(status)
+            }
             Cmd::Exit=>Ok(String::new()),
         }
     }
 }
 fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,ctx:egui::Context,fleet:FleetState){
     let mut worker=match Worker::open(path,fleet.clone()){
-        Ok(w)=>w,Err(e)=>{let _=tx.send(Update{status:e,rows:None,output:None,online:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true});ctx.request_repaint();return;}
+        Ok(w)=>w,Err(e)=>{let _=tx.send(Update{status:e,rows:None,output:None,online:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None});ctx.request_repaint();return;}
     };
-    let _=tx.send(Update{status:"Chưa đăng nhập".into(),rows:Some(Vec::new()),output:None,online:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true});ctx.request_repaint();
+    let _=tx.send(Update{status:"Chưa đăng nhập".into(),rows:Some(Vec::new()),output:None,online:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None});ctx.request_repaint();
     let mut last_sync=Instant::now();let mut last_key=Instant::now();
     loop{
         let (cmd,manual)=match rx.recv_timeout(Duration::from_secs(30)){
@@ -163,7 +190,7 @@ fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,ctx:egui::
                 (if last_key.elapsed()>=Duration::from_secs(120){last_key=Instant::now();Cmd::Sync}else{Cmd::RefreshState},false)}
             }
         };
-        let mut u=Update{status:String::new(),rows:None,output:None,online:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true};
+        let mut u=Update{status:String::new(),rows:None,output:None,online:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None};
         u.command_done=manual;
         let started=Instant::now();let net=matches!(&cmd,Cmd::Sync|Cmd::RefreshState|Cmd::Login(..));
         u.status=match worker.action(cmd,&mut u){Ok(s)=>{if net{u.latency=Some(started.elapsed().as_millis());}s},Err(e)=>e};

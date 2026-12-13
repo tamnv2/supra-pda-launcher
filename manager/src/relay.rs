@@ -136,6 +136,40 @@ impl RelayClient{
     pub fn resolve_conflict(&self,device_key:&str,session:&str,expected_revision:i64)->Result<Value,RelayError>{
         self.call("resolve-conflict",json!({"device_key":device_key,"session":session,"expected_revision":expected_revision}))
     }
+    /// Maintenance replies expose only a bounded protocol status; no secret or
+    /// arbitrary server response is copied into the Manager status bar.
+    fn maintenance_call(&self,operation:&str,mut body:Value)->Result<Value,String>{
+        if !self.session_valid(){return Err("AUTH_REQUIRED".into());}
+        body["client_id"]=json!(self.client_id);
+        let mut response=self.http.post(format!("{BASE}/api/agent/pda-manager/v1/{operation}"))
+            .bearer_auth(&self.session.borrow().bearer).header("Content-Type","application/json")
+            .body(body.to_string()).send().map_err(|_|"OFFLINE".to_string())?;
+        let status=response.status().as_u16();
+        let mut bytes=Vec::new();response.by_ref().take(8193).read_to_end(&mut bytes).map_err(|_|"OFFLINE".to_string())?;
+        if bytes.len()>8192{return Err("INVALID_RESPONSE".into());}
+        let reply:Value=serde_json::from_slice(&bytes).map_err(|_|if status==404{"UNSUPPORTED".to_string()}else{"INVALID_RESPONSE".to_string()})?;
+        if status!=200{
+            let code=reply.get("error").and_then(Value::as_str).unwrap_or("");
+            return Err(match code{
+                "AUTH_REQUIRED"|"AUTH_DENIED"|"DEVICE_MISMATCH"|"ACTIVE_LOAN"|"OFFLINE"|"EXPIRED"|"UNSUPPORTED"|"MAINTENANCE_ALREADY_PENDING"=>code,
+                "OWNER_REQUIRED"|"PDA_MANAGER_OPERATOR_REQUIRED"=>"AUTH_DENIED",
+                _=>match status{401=>"AUTH_REQUIRED",403=>"AUTH_DENIED",404=>"UNSUPPORTED",_=>"SERVICE_REJECTED"},
+            }.into());
+        }
+        let id=reply.get("requestId").and_then(Value::as_str).unwrap_or("");
+        let result=reply.get("status").and_then(Value::as_str).unwrap_or("");
+        if id.len()!=36||!id.bytes().all(|b|b.is_ascii_hexdigit()||b==b'-')||
+            !matches!(result,"IN_PROGRESS"|"REVOKE_PASS"|"REVOKE_PARTIAL"|"EXPIRED"|"ACTIVE_LOAN"){
+            return Err("INVALID_RESPONSE".into());
+        }
+        Ok(json!({"requestId":id,"status":result,"errorCode":reply.get("errorCode").and_then(Value::as_str).filter(|s|s.len()<=64&&s.bytes().all(|b|b.is_ascii_uppercase()||b==b'_')).unwrap_or("")}))
+    }
+    pub fn request_owner_maintenance(&self,key:&str,serial:&str,model:&str)->Result<Value,String>{
+        self.maintenance_call("maintenance-request",json!({"device_key":key,"serial":serial,"model":model}))
+    }
+    pub fn owner_maintenance_status(&self,key:&str,request_id:&str)->Result<Value,String>{
+        self.maintenance_call("maintenance-status",json!({"device_key":key,"request_id":request_id}))
+    }
     pub fn return_pda(&self,device_key:&str,session:&str,expected_revision:i64)->Result<Value,RelayError>{
         self.call("return",json!({"device_key":device_key,"session":session,"expected_revision":expected_revision}))
     }

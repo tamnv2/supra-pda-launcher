@@ -69,11 +69,11 @@ struct Dashboard{
     apps:Vec<AppRow>,drafts:BTreeMap<RuleKey,bool>,draft_rev:Option<i64>,revision:i64,
     online:bool,busy:bool,common_only:bool,active_only:bool,filter_status:u8,page:Page,
     user:String,proof:String,search:String,status:String,latency:Option<u128>,last_sync:Option<Instant>,
-    challenge:String,recovery:String,confirm:Option<(String,String)>,global_scope:bool,review:bool,
+    challenge:String,recovery:String,confirm:Option<(String,String)>,global_scope:bool,review:bool,maintenance_proof:String,maintenance_results:BTreeMap<String,Value>,
     capture:Option<PathBuf>,capture_requested:bool,capture_start:Instant,
 }
 impl Dashboard{
-    fn empty()->Self{Self{tx:None,rx:None,fleet:Arc::new(Mutex::new(None)),rows:Vec::new(),history:Vec::new(),history_offset:0,selected:BTreeSet::new(),app_selected:BTreeSet::new(),apps:Vec::new(),drafts:BTreeMap::new(),draft_rev:None,revision:-1,online:false,busy:false,common_only:true,active_only:false,filter_status:0,page:Page::Pda,user:String::new(),proof:String::new(),search:String::new(),status:"Chưa đăng nhập".into(),latency:None,last_sync:None,challenge:String::new(),recovery:String::new(),confirm:None,global_scope:false,review:false,capture:None,capture_requested:false,capture_start:Instant::now()}}
+    fn empty()->Self{Self{tx:None,rx:None,fleet:Arc::new(Mutex::new(None)),rows:Vec::new(),history:Vec::new(),history_offset:0,selected:BTreeSet::new(),app_selected:BTreeSet::new(),apps:Vec::new(),drafts:BTreeMap::new(),draft_rev:None,revision:-1,online:false,busy:false,common_only:true,active_only:false,filter_status:0,page:Page::Pda,user:String::new(),proof:String::new(),search:String::new(),status:"Chưa đăng nhập".into(),latency:None,last_sync:None,challenge:String::new(),recovery:String::new(),confirm:None,global_scope:false,review:false,maintenance_proof:String::new(),maintenance_results:BTreeMap::new(),capture:None,capture_requested:false,capture_start:Instant::now()}}
     fn production(ctx:&egui::Context,path:PathBuf)->Self{
         let mut d=Self::empty();let (tx,rx)=mpsc::channel();let (out,updates)=mpsc::channel();let fleet=d.fleet.clone();let ctx=ctx.clone();
         thread::spawn(move||worker(path,rx,out,ctx,fleet));d.tx=Some(tx);d.rx=Some(updates);d
@@ -108,9 +108,10 @@ impl Dashboard{
             if let Some(rows)=u.rows{self.rows=rows;let identities:BTreeSet<_>=self.rows.iter().map(identity).collect();self.selected.retain(|id|identities.contains(id));}
             if let Some(history)=u.history{self.history=history;}
             if let Some(output)=u.output{self.recovery=output;}
+            if let Some((key,value))=u.maintenance{self.maintenance_results.insert(key,value);}
             for k in u.saved{self.drafts.remove(&k);}
             if self.drafts.is_empty(){self.draft_rev=None;}else if u.saved_rev==Some(self.revision){self.draft_rev=Some(self.revision);}
-            if !self.online{self.global_scope=false;self.confirm=None;self.selected.clear();self.app_selected.clear();self.drafts.clear();self.draft_rev=None;self.challenge.clear();self.recovery.clear();self.history.clear();self.last_sync=None;self.latency=None;}
+            if !self.online{self.maintenance_proof.zeroize();self.maintenance_results.clear();self.global_scope=false;self.confirm=None;self.selected.clear();self.app_selected.clear();self.drafts.clear();self.draft_rev=None;self.challenge.clear();self.recovery.clear();self.history.clear();self.last_sync=None;self.latency=None;}
             self.rebuild_apps();
         }
     }
@@ -285,7 +286,7 @@ impl Dashboard{
                     let cols=[(0.27,string(r,"serial"),WHITE),(0.15,string(r,"employee"),WHITE),(0.27,string(r,"full_name"),WHITE),(0.12,string(r,"contractor"),MUTED),(0.19,status,c)];
                     let detail=format!("{}\n{} • {} • {}\n{}",string(r,"serial"),string(r,"employee"),string(r,"full_name"),string(r,"contractor"),status);
                     if table_line(ui,&cols,checked,false,Some(checked)).on_hover_text(detail).clicked()&&!self.busy{
-                        if checked{self.selected.remove(&id);}else{self.selected.insert(id);}self.recovery.clear();self.challenge.clear();self.confirm=None;self.rebuild_apps();
+                        if checked{self.selected.remove(&id);}else{self.selected.insert(id);}self.recovery.clear();self.challenge.clear();self.maintenance_proof.zeroize();self.confirm=None;self.rebuild_apps();
                     }
                 }
             });
@@ -402,6 +403,37 @@ impl Dashboard{
                     ui.label(T::new(&self.recovery).monospace().size(23.0));
                     if button(ui,"Sao chép",!self.recovery.is_empty()&&self.online,false){ctx.copy_text(self.recovery.clone());}
                 });
+                ui.separator();
+                title(ui,"THU HỒI QUYỀN LAUNCHER");
+                let device=string(&r,"device_key").to_owned();
+                let serial=string(&r,"serial").to_owned();
+                let model=string(&r,"model").to_owned();
+                let idle=string(&r,"session").is_empty()&&number(&r,"return_pending")==0&&string(&r,"conflict_session").is_empty();
+                ui.label(format!("Serial: {serial}  •  Model: {model}"));
+                ui.label(T::new(if idle{"Đã trả theo dữ liệu Manager; service sẽ kiểm tra lại"}else{"Còn phiên mượn / trả / xung đột: không được thu hồi"}).color(if idle{GREEN}else{AMBER}));
+                muted(ui,"Chỉ OWNER tamnv2. Không gỡ APK, không reset và không xóa registry. PDA cần online, còn Device Owner và có HOME hệ thống khả dụng.");
+                let can=self.online&&!self.busy&&self.user.trim().eq_ignore_ascii_case("tamnv2")&&idle&&self.drafts.is_empty();
+                if self.confirm.as_ref()==Some(&("owner-maintenance".into(),identity(&r))){
+                    ui.label(T::new("Xác nhận chỉ thu hồi quyền của Launcher trên đúng PDA này.").color(AMBER));
+                    ui.horizontal_wrapped(|ui|{
+                        if button(ui,"Gửi OTP Email",can,false){self.send(Cmd::RequestCode("tamnv2".into()));}
+                        ui.add_sized([180.0,32.0],egui::TextEdit::singleline(&mut self.maintenance_proof).password(true).hint_text("OTP xác thực lại"));
+                        if button(ui,"Xác nhận thu hồi",can&&!self.maintenance_proof.is_empty(),true){
+                            let proof=Zeroizing::new(std::mem::take(&mut self.maintenance_proof));
+                            self.confirm=None;self.send(Cmd::MaintenanceRequest(device.clone(),serial.clone(),model.clone(),proof));
+                        }
+                        if button(ui,"Hủy",!self.busy,false){self.confirm=None;self.maintenance_proof.zeroize();}
+                    });
+                }else if button(ui,"Thu hồi quyền Launcher",can,false){
+                    self.confirm=Some(("owner-maintenance".into(),identity(&r)));
+                }
+                if button(ui,"Kiểm tra kết quả thu hồi",self.online&&!self.busy&&self.user.trim().eq_ignore_ascii_case("tamnv2"),false){self.send(Cmd::MaintenanceStatus(device.clone()));}
+                if let Some(value)=self.maintenance_results.get(&device){
+                    let status=string(value,"status");
+                    ui.label(T::new(format!("{}  |  {}",status,string(value,"requestId"))).color(if status=="REVOKE_PASS"{GREEN}else{AMBER}));
+                    if status=="REVOKE_PASS"{muted(ui,"CMD vẫn phải xác minh đúng thiết bị, Device Owner/Admin và HOME trước khi gỡ.");}
+                    if button(ui,"Sao chép kết quả JSON",true,false){ctx.copy_text(value.to_string());}
+                }
                 if !string(&r,"conflict_session").is_empty(){
                     let id=identity(&r);
                     if self.confirm.as_ref()==Some(&("conflict".into(),id.clone())){
@@ -421,7 +453,7 @@ impl Dashboard{
         });
     }
 }
-impl Drop for Dashboard{fn drop(&mut self){if let Some(tx)=&self.tx{let _=tx.send(Cmd::Exit);}self.proof.zeroize();self.recovery.zeroize();}}
+impl Drop for Dashboard{fn drop(&mut self){if let Some(tx)=&self.tx{let _=tx.send(Cmd::Exit);}self.proof.zeroize();self.recovery.zeroize();self.maintenance_proof.zeroize();}}
 use zeroize::Zeroize;
 impl eframe::App for Dashboard{
     fn update(&mut self,ctx:&egui::Context,_frame:&mut eframe::Frame){
