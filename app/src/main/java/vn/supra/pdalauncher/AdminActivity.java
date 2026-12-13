@@ -168,15 +168,9 @@ public class AdminActivity extends Activity {
         enterpriseStatus.setTextSize(12f);enterpriseStatus.setPadding(dp(10),dp(4),dp(10),dp(12));
         root.addView(enterpriseStatus);
         root.addView(actionRow(android.R.drawable.ic_menu_view,"Quản lý ứng dụng",v->showAppApproval()));
-        root.addView(actionRow(android.R.drawable.ic_menu_preferences,"Cài đặt PDA",v->openSystemSettings(Settings.ACTION_SETTINGS)));
+        root.addView(actionRow(R.drawable.ic_supra_settings,"Cài đặt PDA",v->openSystemSettings(Settings.ACTION_SETTINGS)));
         root.addView(actionRow(android.R.drawable.ic_menu_manage,"Debug Wi-Fi",v->
             openSystemSettings(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)));
-        root.addView(actionRow(android.R.drawable.ic_popup_sync,"Đồng bộ dữ liệu",v->{
-            if(!Prefs.isAdminSession(this)){finish();return;}
-            if(!ManagedSync.run(this,true,ok->runOnUiThread(()->Toast.makeText(this,ok?"Đã đồng bộ":"Chưa đồng bộ được",Toast.LENGTH_SHORT).show())))
-                Toast.makeText(this,"Đang đồng bộ hoặc chưa kết nối Manager",Toast.LENGTH_SHORT).show();
-        }));
-        root.addView(actionRow(android.R.drawable.ic_menu_info_details,"Kiểm tra cập nhật",v->UpdateManager.check(this,true)));
         LinearLayout maintenance=new LinearLayout(this);maintenance.setOrientation(LinearLayout.VERTICAL);
         maintenance.setVisibility(View.GONE);
         root.addView(actionRow(android.R.drawable.ic_menu_manage,"Bảo trì thiết bị",v->

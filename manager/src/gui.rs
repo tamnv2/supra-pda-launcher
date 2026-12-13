@@ -28,6 +28,23 @@ fn button(ui:&mut egui::Ui,s:&str,enabled:bool,primary:bool)->bool{
         .fill(if primary&&enabled{PURPLE}else{PANEL}).stroke(Stroke::new(1.0_f32,if primary&&enabled{PURPLE}else{BORDER})).corner_radius(5);
     ui.add_enabled(enabled,b).clicked()
 }
+fn icon_button(ui:&mut egui::Ui,kind:&str,label:&str,enabled:bool)->bool{
+    let (rect,response)=ui.allocate_exact_size(egui::vec2(34.0,32.0),if enabled{Sense::click()}else{Sense::hover()});
+    let p=ui.painter();let c=rect.center();let color=if enabled{WHITE}else{MUTED.gamma_multiply(0.6)};
+    p.rect_filled(rect,5.0,if enabled&&response.hovered(){HEADER}else{PANEL});
+    let s=Stroke::new(1.8,color);
+    let line=|a:(f32,f32),b:(f32,f32)|{p.line_segment([c+egui::vec2(a.0,a.1),c+egui::vec2(b.0,b.1)],s);};
+    match kind{
+        "sync"=>{let pts=(0..=22).map(|i|{let a=0.45+i as f32*5.0/22.0;c+egui::vec2(a.cos()*8.0,a.sin()*8.0)}).collect::<Vec<_>>();p.add(egui::Shape::line(pts,s));line((8.0,-2.0),(8.0,-8.0));line((8.0,-2.0),(2.0,-2.0));},
+        "lock"|"unlock"=>{let body=egui::Rect::from_center_size(c+egui::vec2(0.0,3.0),egui::vec2(15.0,11.0));p.rect_stroke(body,2.0,s,egui::StrokeKind::Inside);line((-5.0,-2.0),(-5.0,-6.0));line((-5.0,-6.0),(-2.0,-9.0));line((-2.0,-9.0),(3.0,-9.0));line((3.0,-9.0),(6.0,-6.0));if kind=="lock"{line((6.0,-6.0),(6.0,-2.0));}p.circle_filled(c+egui::vec2(0.0,3.0),1.4,color);},
+        "history"=>{p.circle_stroke(c,8.0,s);line((0.0,-5.0),(0.0,0.0));line((0.0,0.0),(4.0,3.0));},
+        "settings"=>{p.circle_stroke(c,6.0,s);p.circle_stroke(c,2.0,s);for i in 0..8{let a=i as f32*std::f32::consts::TAU/8.0;let u=egui::vec2(a.cos(),a.sin());p.line_segment([c+u*6.0,c+u*9.0],s);}},
+        "save"=>{p.rect_stroke(egui::Rect::from_center_size(c,egui::vec2(17.0,17.0)),2.0,s,egui::StrokeKind::Inside);line((-5.0,-8.0),(-5.0,-2.0));line((-5.0,-2.0),(5.0,-2.0));line((5.0,-2.0),(5.0,-8.0));line((-5.0,5.0),(5.0,5.0));},
+        "undo"=>{line((-8.0,-3.0),(5.0,-3.0));line((-8.0,-3.0),(-3.0,-8.0));line((-8.0,-3.0),(-3.0,2.0));line((5.0,-3.0),(8.0,1.0));line((8.0,1.0),(5.0,6.0));line((5.0,6.0),(-4.0,6.0));},
+        _=>{p.circle_stroke(c,8.0,s);line((-4.0,0.0),(4.0,0.0));if kind=="on"{line((0.0,-4.0),(0.0,4.0));}}
+    }
+    response.on_hover_text(label).clicked()&&enabled
+}
 fn state_text(s:AppState)->(&'static str,C){match s{AppState::On=>("Bật",GREEN),AppState::Off=>("Tắt",RED),AppState::Mixed=>("Không đồng nhất",AMBER),AppState::Missing=>("Thiếu APP",AMBER),AppState::Unknown=>("Chờ đồng bộ",MUTED)}}
 fn td(ui:&egui::Ui,rect:egui::Rect,text:&str,color:C,strong:bool){
     let font=egui::FontId::proportional(if strong{13.5}else{13.0});
@@ -168,7 +185,7 @@ impl Dashboard{
     fn footer(&mut self,ctx:&egui::Context){
         egui::TopBottomPanel::bottom("footer").frame(egui::Frame::default().fill(SIDE).inner_margin(10)).show(ctx,|ui|{
             ui.horizontal_wrapped(|ui|{
-                ui.label(T::new(if self.online{"● Đã đăng nhập"}else{"○ Chưa đăng nhập"}).color(if self.online{GREEN}else{MUTED}));
+                let (r,_)=ui.allocate_exact_size(egui::vec2(9.0,16.0),Sense::hover());ui.painter().circle_filled(r.center(),4.0,if self.online{GREEN}else{MUTED});ui.label(T::new(if self.online{"Đã đăng nhập"}else{"Chưa đăng nhập"}).color(if self.online{GREEN}else{MUTED}));
                 ui.separator();ui.label(T::new(&self.status).color(WHITE));
                 if !self.drafts.is_empty(){ui.separator();ui.label(T::new(format!("{} thay đổi chưa lưu",self.drafts.len())).color(AMBER));}
                 ui.with_layout(Layout::right_to_left(Align::Center),|ui|{ui.label(T::new(self.latency.map_or("—".into(),|n|format!("{n} ms"))).color(GREEN));});
@@ -190,7 +207,7 @@ impl Dashboard{
         ui.horizontal_wrapped(|ui|{
             ui.label(T::new("SUPRA PDA Manager").size(23.0).strong().color(WHITE));
             ui.label(T::new("Pick Pack 1291").size(15.0).color(MUTED));
-            ui.with_layout(Layout::right_to_left(Align::Center),|ui|{if button(ui,"Cài đặt",true,false){self.page=Page::Settings;}if button(ui,"Nhật ký",self.online&&!self.busy,false){self.page=Page::History;self.history_offset=0;self.send(Cmd::History(0));}muted(ui,format!("v{}",env!("CARGO_PKG_VERSION")));});
+            ui.with_layout(Layout::right_to_left(Align::Center),|ui|{if icon_button(ui,"settings","Cài đặt",true){self.page=Page::Settings;}if icon_button(ui,"history","Nhật ký",self.online&&!self.busy){self.page=Page::History;self.history_offset=0;self.send(Cmd::History(0));}muted(ui,format!("v{}",env!("CARGO_PKG_VERSION")));});
         });
         ui.add_space(8.0);
         let entries=[("","Tổng PDA",if self.online{total.to_string()}else{"—".into()},ACCENT),("","Chờ duyệt",if self.online{pending_count.to_string()}else{"—".into()},AMBER),("","Đang mượn",if self.online{active.to_string()}else{"—".into()},GREEN),("","APP chờ lưu",self.drafts.len().to_string(),C::from_rgb(85,181,240)),("","Đồng bộ",self.latency.map_or("—".into(),|n|format!("{n} ms")),C::from_rgb(104,157,248))];
@@ -218,7 +235,7 @@ impl Dashboard{
                 ui.horizontal_wrapped(|ui|{
                     if button(ui,"Đăng nhập",!self.online&&!self.busy&&!self.user.trim().is_empty()&&!self.proof.is_empty(),true){self.login();}
                     if button(ui,"Đăng xuất",self.online&&!self.busy&&self.drafts.is_empty(),false){self.send(Cmd::Logout);}
-                    if button(ui,"Làm mới",self.online&&!self.busy,false){self.send(Cmd::RefreshState);}
+                    if icon_button(ui,"sync","Đồng bộ dữ liệu",self.online&&!self.busy){self.send(Cmd::RefreshState);}
                     if self.review{ui.label(T::new("KIỂM THỬ").color(AMBER));}
                 });
             });
@@ -275,8 +292,8 @@ impl Dashboard{
                 muted(ui,format!("{} thiết bị",self.selected.len()));
                 let targets:Vec<String>=self.selected_rows().iter().filter(|r|!pending(r)).map(|r|string(r,"device_key").to_owned()).collect();
                 let ready=self.online&&!self.busy&&!targets.is_empty()&&targets.len()==self.selected.len()&&self.selected_rows().iter().all(|r|r.get("timed_lock_supported").and_then(Value::as_bool)==Some(true));
-                if button(ui,"Khóa APP",ready,false){self.lock_targets=targets.clone();}
-                if button(ui,"Mở khóa",ready&&self.selected_rows().iter().any(|r|number(r,"lock_until_ms")>now()),false){self.send(Cmd::TimedLock(targets,0));}
+                if icon_button(ui,"lock","Khóa toàn bộ APP",ready){self.lock_targets=targets.clone();}
+                if icon_button(ui,"unlock","Mở khóa trước hạn",ready&&self.selected_rows().iter().any(|r|number(r,"lock_until_ms")>now())){self.send(Cmd::TimedLock(targets,0));}
             });
             let action_clip=ui.clip_rect();
             let actions=ui.vertical(|ui|{
@@ -353,11 +370,11 @@ impl Dashboard{
             let selected:Vec<_>=self.apps.iter().filter(|a|self.app_selected.contains(&a.key)&&a.editable()).cloned().collect();
             let can=self.can_stage()&&!selected.is_empty();
             ui.horizontal_wrapped(|ui|{
-                if button(ui,"▶  Bật APP",can,false){for a in &selected{self.stage_app(a,true);}}
-                if button(ui,"○  Tắt APP",can,false){for a in &selected{self.stage_app(a,false);}}
+                if icon_button(ui,"on","Bật APP đã chọn",can){for a in &selected{self.stage_app(a,true);}}
+                if icon_button(ui,"off","Tắt APP đã chọn",can){for a in &selected{self.stage_app(a,false);}}
                 ui.label(T::new(format!("{} thay đổi chưa lưu",self.drafts.len())).color(ACCENT));
-                if button(ui,"▣  Lưu thay đổi",self.can_stage()&&!self.drafts.is_empty(),true){self.save();}
-                if button(ui,"↶  Hoàn tác",!self.busy&&!self.drafts.is_empty(),false){self.drafts.clear();self.draft_rev=None;}
+                if icon_button(ui,"save","Lưu thay đổi",self.can_stage()&&!self.drafts.is_empty()){self.save();}
+                if icon_button(ui,"undo","Hoàn tác",!self.busy&&!self.drafts.is_empty()){self.drafts.clear();self.draft_rev=None;}
             });
             if !self.drafts.is_empty(){
                 let devices=self.drafts.keys().filter(|k|!k.0.is_empty()).map(|k|k.0.as_str()).collect::<BTreeSet<_>>().len();

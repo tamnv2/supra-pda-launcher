@@ -55,7 +55,7 @@ public class GuardService extends AccessibilityService {
         Prefs.preferences(this).registerOnSharedPreferenceChangeListener(preferenceListener);
         managedListener=(prefs,key)->{if(releaseRequested())disableSelf();else enforceManagedRevocation();};
         OfflineSessionJournal.prefs(this).registerOnSharedPreferenceChangeListener(managedListener);
-        lockListener=(prefs,key)->{if(TimedLock.active(this)&&!EnterprisePolicy.isOwner(this)&&EnterprisePolicy.isDefaultHome(this))performGlobalAction(GLOBAL_ACTION_HOME);};
+        lockListener=(prefs,key)->enforceTimedLock();
         getSharedPreferences("managed_timed_lock",Context.MODE_PRIVATE).registerOnSharedPreferenceChangeListener(lockListener);
         scheduleMaintenanceExpiry();
         maintenanceHandler.removeCallbacks(activeSync);maintenanceHandler.post(activeSync);
@@ -145,6 +145,7 @@ public class GuardService extends AccessibilityService {
         performGlobalAction(GLOBAL_ACTION_HOME);
     }
 
+    private void enforceTimedLock(){if (EnterprisePolicy.isOwner(this) || !EnterprisePolicy.isDefaultHome(this)) return;if(TimedLock.active(this))performGlobalAction(GLOBAL_ACTION_HOME);}
     private void enforceManagedRevocation() {
         if (EnterprisePolicy.isOwner(this) || !EnterprisePolicy.isDefaultHome(this)) return;
         if(Prefs.isGuardPaused(this)&&!TimedLock.active(this))return;

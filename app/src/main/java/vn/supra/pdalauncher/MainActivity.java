@@ -297,7 +297,7 @@ public class MainActivity extends Activity {
         int settingsSize = dp(compact ? 42 : 44);
 
         ImageView update = new ImageView(this);
-        update.setImageResource(android.R.drawable.ic_popup_sync);
+        update.setImageResource(R.drawable.ic_supra_update);
         update.setPadding(dp(10), dp(10), dp(10), dp(10));
         update.setBackground(roundRect(0xFFFFFFFF, 12f, true));
         update.setContentDescription("Kiểm tra cập nhật");
@@ -310,12 +310,12 @@ public class MainActivity extends Activity {
                 new LinearLayout.LayoutParams(settingsSize, settingsSize);
         updateLp.setMargins(0, 0, dp(7), 0);
         topRow.addView(update, updateLp);
-        ImageView sync=new ImageView(this);sync.setImageResource(android.R.drawable.ic_popup_sync);sync.setPadding(dp(10),dp(10),dp(10),dp(10));sync.setBackground(roundRect(0xFFFFFFFF,12f,true));sync.setContentDescription("Đồng bộ dữ liệu Launcher");
+        ImageView sync=new ImageView(this);sync.setImageResource(R.drawable.ic_supra_sync);sync.setPadding(dp(10),dp(10),dp(10),dp(10));sync.setBackground(roundRect(0xFFFFFFFF,12f,true));sync.setContentDescription("Đồng bộ dữ liệu Launcher");
         sync.setOnClickListener(v->{if(OfflineSessionJournal.enrolled(this))syncManaged(true);else discoverIfNeeded(true);});
         LinearLayout.LayoutParams syncLp=new LinearLayout.LayoutParams(settingsSize,settingsSize);syncLp.setMargins(0,0,dp(7),0);topRow.addView(sync,syncLp);
 
         guardPauseIcon = new ImageView(this);
-        guardPauseIcon.setImageResource(android.R.drawable.ic_media_pause);
+        guardPauseIcon.setImageResource(R.drawable.ic_supra_shield);
         guardPauseIcon.setPadding(dp(11), dp(11), dp(11), dp(11));
         guardPauseIcon.setBackground(roundRect(0xFFFFFFFF, 12f, true));
         guardPauseIcon.setContentDescription("Tạm hoãn chống lách 5 phút");
@@ -328,7 +328,7 @@ public class MainActivity extends Activity {
         topRow.addView(guardPauseIcon, pauseLp);
 
         ImageView settings = new ImageView(this);
-        settings.setImageResource(android.R.drawable.ic_menu_preferences);
+        settings.setImageResource(R.drawable.ic_supra_settings);
         settings.setPadding(dp(10), dp(10), dp(10), dp(10));
         settings.setBackground(roundRect(0xFFFFFFFF, 12f, true));
         settings.setContentDescription("Cài đặt quản trị");
@@ -639,7 +639,7 @@ public class MainActivity extends Activity {
         if (allowedKey.equals(lastAllowedKey) && appArea.getChildCount() > 0) return;
         appArea.removeAllViews();
         lastAllowedKey = allowedKey;
-        if(awaitingBorrow)return;
+        // Visible installed apps remain dimmed until a valid employee session.
         List<ResolveInfo> visible = new ArrayList<ResolveInfo>();
         Set<String> seen = new HashSet<String>();
 
@@ -755,6 +755,7 @@ public class MainActivity extends Activity {
                 }
                 try {
                     Intent launch = getPackageManager().getLaunchIntentForPackage(pkg);
+                    if(launch==null&&"com.android.settings".equals(pkg))launch=new Intent(Settings.ACTION_SETTINGS).setPackage(pkg);
                     if (launch == null) throw new IllegalStateException("No launch intent");
                     launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                     LauncherDiagnostics.recordAppLaunch(MainActivity.this, pkg);
@@ -771,8 +772,7 @@ public class MainActivity extends Activity {
     private List<ResolveInfo> queryLauncherApps() {
         Intent i = new Intent(Intent.ACTION_MAIN);
         i.addCategory(Intent.CATEGORY_LAUNCHER);
-        List<ResolveInfo> result = new ArrayList<ResolveInfo>(
-                getPackageManager().queryIntentActivities(i, 0));
+        List<ResolveInfo> result = AndroidAppState.visibleApps(this);
         result.removeIf(r -> !AndroidAppState.activityEnabled(this,r.activityInfo));
         Collections.sort(result, new Comparator<ResolveInfo>() {
             @Override public int compare(ResolveInfo a, ResolveInfo b) {

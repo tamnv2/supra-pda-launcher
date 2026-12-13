@@ -40,7 +40,7 @@ final class AdminOtp {
                 k.setEntry(ALIAS+next,new KeyStore.SecretKeyEntry(new SecretKeySpec(secret,"HmacSHA256")),
                     new KeyProtection.Builder(KeyProperties.PURPOSE_SIGN|KeyProperties.PURPOSE_VERIFY)
                     .setDigests(KeyProperties.DIGEST_SHA256).build());
-                if(!p.edit().putLong("version",next).remove("last_step").remove("challenge").commit())
+                if(!p.edit().putLong("version",next).remove("last_step").remove("challenge").remove("used_challenges").commit())
                     throw new IllegalStateException("OTP persist failed");
                 if(old>0)try{k.deleteEntry(ALIAS+old);}catch(Exception ignored){}
             }finally{java.util.Arrays.fill(secret,(byte)0);}
@@ -76,7 +76,13 @@ final class AdminOtp {
         return MessageDigest.isEqual(a.getBytes(StandardCharsets.US_ASCII),b.getBytes(StandardCharsets.US_ASCII));
     }
     static synchronized String challenge(Context c)throws Exception{
-        SharedPreferences p=prefs(c);String n=String.format(Locale.ROOT,"%04d",new java.security.SecureRandom().nextInt(10000));
+        SharedPreferences p=prefs(c);String current=p.getString("challenge","");long elapsed=SystemClock.elapsedRealtime();
+        if(current.matches("[0-9]{4}")&&p.getInt("challenge_boot",-2)==boot(c)&&elapsed>=p.getLong("challenge_elapsed",-1)&&elapsed-p.getLong("challenge_elapsed",-1)<=LOCK)return current;
+        java.util.BitSet used=java.util.BitSet.valueOf(android.util.Base64.decode(p.getString("used_challenges",""),android.util.Base64.NO_WRAP));
+        if(used.cardinality()>=10000)throw new IllegalStateException("Recovery codes exhausted; rotate fleet key");
+        int start=new java.security.SecureRandom().nextInt(10000),index=used.nextClearBit(start);if(index>=10000)index=used.nextClearBit(0);used.set(index);
+        String n=String.format(Locale.ROOT,"%04d",index);
+        if(!p.edit().putString("used_challenges",android.util.Base64.encodeToString(used.toByteArray(),android.util.Base64.NO_WRAP)).commit())throw new IllegalStateException("Recovery nonce persist failed");
         if(!p.edit().putString("challenge",n).putLong("challenge_elapsed",SystemClock.elapsedRealtime())
             .putInt("challenge_boot",boot(c)).commit())throw new IllegalStateException("Challenge persist failed");
         return n;

@@ -28,7 +28,9 @@ final class TimedLock {
         return Math.max(0,duration-(now-start));
     }
     static boolean active(Context c){return remaining(c)>0;}
-    static synchronized void accept(Context c,JSONObject value)throws Exception{
+    static void accept(Context c,JSONObject value)throws Exception{
+        boolean changedToLocked;
+        synchronized(TimedLock.class){
         if(value==null)return;
         long rev=value.getLong("revision"),duration=value.getLong("remaining_ms");
         if(rev<0||duration<0||duration>MAX)throw new IllegalStateException("Invalid lock lease");
@@ -38,7 +40,9 @@ final class TimedLock {
         SharedPreferences p=prefs(c);
         if(rev==old&&duration==remaining(c))return;
         if(!p.edit().putLong("revision",rev).putLong("duration",duration).putLong("start",SystemClock.elapsedRealtime()).putInt("boot",boot(c)).commit())throw new IllegalStateException("Lock persist failed");
-        if(!before&&duration>0){
+        changedToLocked=!before&&duration>0;
+        }
+        if(changedToLocked){
             try{EnterprisePolicy.sync(c);}catch(RuntimeException ignored){}
             if(EnterprisePolicy.isOwner(c)&&EnterprisePolicy.isDefaultHome(c)){
                 try{c.startActivity(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));}catch(RuntimeException ignored){}
@@ -46,10 +50,8 @@ final class TimedLock {
         }
     }
     private static boolean lastActive;
-    static synchronized boolean reconcile(Context c){
-        boolean current=active(c);
-        if(current==lastActive)return false;
-        lastActive=current;
+    static boolean reconcile(Context c){
+        synchronized(TimedLock.class){boolean current=active(c);if(current==lastActive)return false;lastActive=current;}
         try{EnterprisePolicy.sync(c);}catch(RuntimeException ignored){}
         return true;
     }

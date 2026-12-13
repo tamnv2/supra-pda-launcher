@@ -39,7 +39,7 @@ final class ManagedApps {
     }
     static JSONArray snapshot(Context c)throws Exception{
         PackageManager pm=c.getPackageManager();
-        List<ResolveInfo> apps=pm.queryIntentActivities(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER),0);
+        List<ResolveInfo> apps=AndroidAppState.visibleApps(c);
         TreeMap<String,JSONObject> result=new TreeMap<>();
         for(ResolveInfo app:apps){
             if(app.activityInfo==null||!AndroidAppState.activityEnabled(c,app.activityInfo))continue;
