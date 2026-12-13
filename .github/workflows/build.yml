@@ -75,8 +75,11 @@ jobs:
         shell: powershell
         run: |
           $tokens=$null; $errors=$null
-          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path setup/SETUP_PDA.ps1).Path,[ref]$tokens,[ref]$errors)
-          if($errors.Count -gt 0){$errors | ForEach-Object {Write-Error $_.Message};exit 1}
+          foreach($scriptPath in @('setup/SETUP_PDA.ps1','setup/PDA_OWNER_MAINTENANCE.ps1')){
+            $tokens=$null; $errors=$null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $scriptPath).Path,[ref]$tokens,[ref]$errors)
+            if($errors.Count -gt 0){$errors | ForEach-Object {Write-Error $_.Message};exit 1}
+          }
       - name: Test Rust manager and Windows vault
         run: cargo test --manifest-path manager/Cargo.toml
       - name: Build native Manager candidate
