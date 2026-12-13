@@ -158,6 +158,7 @@ fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,notice:nwg
         let mut u=Update{status:String::new(),rows:None,history:None,output:None,online:false,policy_rev:0,otp_display:None,tick_only:false};
         u.status=match worker.action(cmd,&mut u){Ok(s)=>s,Err(e)=>e};
         u.online=worker.relay.as_ref().is_some_and(|r|r.session_valid());u.policy_rev=worker.policy_rev;
+        if worker.store.history_incomplete().unwrap_or(true){u.status.push_str(" | Lịch sử cũ không đầy đủ; trạng thái PDA hiện tại vẫn đồng bộ.");}
         if tx.send(u).is_err(){break;}notice.notice();
     }
     if let Ok(mut f)=fleet.lock(){*f=None;}
@@ -223,7 +224,9 @@ impl Ui{
         self.advanced.set_text(if show{"Thu gọn bảo trì"}else{"Bảo trì"});
         self.resolve.set_visible(show);
         self.challenge.set_visible(show);self.otp.set_visible(show);self.output.set_visible(show);
-        self.backup_path.set_visible(show);self.backup_pass.set_visible(show);self.backup.set_visible(show);self.restore.set_visible(show);
+        // Lending history is no longer an operator function. Retain its
+        // local data and compatibility code, not a misleading backup UI.
+        self.backup_path.set_visible(false);self.backup_pass.set_visible(false);self.backup.set_visible(false);self.restore.set_visible(false);
         self.global_allow.set_visible(show);self.global_deny.set_visible(show);
     }
     fn selected(&self)->Option<Value>{self.devices.selection().and_then(|i|self.visible_rows.borrow().get(i).cloned())}
@@ -248,7 +251,12 @@ impl Ui{
         if let Some(row)=self.selected(){
             let apps=row.get("apps").and_then(Value::as_array).cloned().unwrap_or_default();
             let labels=apps.iter().map(|a|format!("[{}]  {}  |  v{}",match a.get("effective_allowed").and_then(Value::as_bool){Some(true)=>"BẬT",Some(false)=>"TẮT",None=>"CHƯA SYNC"},string(a,"label"),number(a,"version_code"))).collect();
-            self.device_detail.set_text(&format!("Serial: {}   |   Model: {}\nMNV: {}  •  {}",string(&row,"serial"),string(&row,"model"),string(&row,"employee"),string(&row,"full_name")));
+            let sent=row.get("policy_sent_rev").and_then(Value::as_i64).unwrap_or(-1);
+            let received=row.get("policy_received_rev").and_then(Value::as_i64).unwrap_or(-1);
+            let applied=row.get("policy_applied_rev").and_then(Value::as_i64).unwrap_or(-1);
+            let target=self.policy_rev.get();
+            let status=if applied>=target&&target>=0{"Đã áp dụng"}else if received>=target&&target>=0{"Đã nhận, chờ áp dụng"}else if sent>=target&&target>=0{"Đã gửi, chờ xác nhận"}else{"Chờ PDA đồng bộ"};
+            self.device_detail.set_text(&format!("Serial: {}  |  {}  |  MNV: {}\n{}  •  APP: {}",string(&row,"serial"),string(&row,"model"),string(&row,"employee"),string(&row,"full_name"),status));
             *self.app_rows.borrow_mut()=apps;self.apps.set_collection(labels);
         }else{self.app_rows.borrow_mut().clear();self.apps.set_collection(Vec::new());self.device_detail.set_text("Chọn một PDA để xem thông tin");}
     }

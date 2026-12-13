@@ -45,6 +45,7 @@ impl Store {
             sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
             payload BLOB NOT NULL);
           CREATE TABLE IF NOT EXISTS local_settings(key TEXT PRIMARY KEY, value BLOB NOT NULL);
+          CREATE TABLE IF NOT EXISTS retained_relay_events(seq INTEGER PRIMARY KEY, payload TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS employee_cache(code TEXT PRIMARY KEY, name TEXT NOT NULL, contractor TEXT NOT NULL, verified_at INTEGER NOT NULL);
           CREATE TABLE IF NOT EXISTS sync_meta(id INTEGER PRIMARY KEY CHECK(id=1), state_cursor INTEGER NOT NULL);
           INSERT OR IGNORE INTO sync_meta VALUES(1,0);
@@ -148,8 +149,35 @@ impl Store {
         if self.history_cursor()?!=expected||next<expected{return Err(rusqlite::Error::InvalidQuery);}
         self.save_setting("history_cursor",&next.to_le_bytes())
     }
+    /// A server retention gap does not prevent current-device management.
+    /// Preserve all surviving events as raw authenticated records, without
+    /// inventing missing per-device revisions or closing historical loans.
+    pub fn retain_gap_page(&mut self,expected:i64,floor:i64,events:&[(i64,String)])->rusqlite::Result<i64>{
+        if self.history_cursor()?!=expected||floor<0||events.len()>100{return Err(rusqlite::Error::InvalidQuery);}
+        let t=self.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut next=expected.max(floor);
+        let mut previous=None;
+        for (seq,payload) in events{
+            if *seq<=floor||previous.is_some_and(|n:i64|n.checked_add(1)!=Some(*seq))||*seq>next.saturating_add(1){
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            previous=Some(*seq);
+            if *seq<=expected{
+                let saved:Option<String>=t.query_row("SELECT payload FROM retained_relay_events WHERE seq=?1",[seq],|r|r.get(0)).optional()?;
+                if let Some(v)=saved{if v!=*payload{return Err(rusqlite::Error::InvalidQuery);}}
+                continue;
+            }
+            t.execute("INSERT INTO retained_relay_events(seq,payload) VALUES(?1,?2)",params![seq,payload])?;
+            next=*seq;
+        }
+        t.execute("INSERT OR IGNORE INTO local_settings VALUES('history_incomplete',?1)",[&floor.to_le_bytes()[..]])?;
+        t.execute("INSERT INTO local_settings VALUES('history_cursor',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[&next.to_le_bytes()[..]])?;
+        t.commit()?;Ok(next)
+    }
+    pub fn history_incomplete(&self)->rusqlite::Result<bool>{Ok(self.setting("history_incomplete")?.is_some())}
     /// Export only the immutable loan ledger, not operator identity or secrets.
     pub fn export_history(&self)->rusqlite::Result<serde_json::Value>{
+        if self.history_incomplete()?{return Err(rusqlite::Error::InvalidQuery);}
         let cursor=self.history_cursor()?;
         let mut stmt=self.0.prepare("SELECT id,device,revision,session,employee,name,contractor,at,returned FROM inbox ORDER BY device,revision")?;
         let rows=stmt.query_map([],|r|Ok(serde_json::json!({
@@ -291,5 +319,22 @@ mod tests {
         db.0.execute("INSERT INTO device_policy VALUES ('d','test.app',0)",[]).unwrap();
         assert!(!db.app_allowed("d","test.app").unwrap());
         assert!(db.app_allowed("d2","test.app").unwrap());
+    }
+}
+
+#[cfg(test)]
+mod retention_tests{
+    use super::*;
+    #[test]
+    fn retained_gap_does_not_fabricate_ledger(){
+        let mut s=Store::open(":memory:").unwrap();
+        assert_eq!(s.retain_gap_page(0,20,&[(21,"one".into()),(22,"two".into())]).unwrap(),22);
+        assert!(s.history_incomplete().unwrap());
+        assert_eq!(s.history_cursor().unwrap(),22);
+        assert!(s.export_history().is_err());
+        assert!(s.retain_gap_page(22,20,&[(22,"different".into())]).is_err());
+        assert!(s.retain_gap_page(22,20,&[(24,"gap".into())]).is_err());
+        assert_eq!(s.retain_gap_page(22,20,&[(22,"two".into()),(23,"three".into())]).unwrap(),23);
+        assert_eq!(s.0.query_row("SELECT count(*) FROM inbox",[],|r|r.get::<_,i64>(0)).unwrap(),0);
     }
 }

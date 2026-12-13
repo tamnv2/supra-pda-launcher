@@ -2,7 +2,7 @@
 //! Calls belong on a worker thread; never persist or log bearer tokens.
 use crate::{directory::Employee,store::{Apply,LoanEvent,Store}};
 use reqwest::blocking::Client;
-use serde::Deserialize;
+use serde::{Deserialize,Serialize};
 use serde_json::{json,Value};
 use std::{cell::RefCell,io::Read,time::{Duration,Instant}};
 
@@ -35,15 +35,15 @@ impl Session{
     }
 }
 pub struct RelayClient{http:Client,session:RefCell<Session>,client_id:String}
-#[derive(Deserialize)]
+#[derive(Deserialize,Serialize)]
 struct WireEvent {seq:i64,event:WireLoan}
-#[derive(Deserialize)]
+#[derive(Deserialize,Serialize)]
 struct WireLoan {
     id:String,device:String,revision:i64,session:String,employee:String,
     name:String,contractor:String,at:i64,returned:bool,
 }
 #[derive(Deserialize)]
-struct SyncPage {events:Vec<WireEvent>,devices:Vec<Value>,state_cursor:i64,policy_rev:i64,policy:Option<Vec<Value>>,more:bool}
+struct SyncPage {events:Vec<WireEvent>,devices:Vec<Value>,state_cursor:i64,policy_rev:i64,policy:Option<Vec<Value>>,history_floor:i64,history_gap:bool,more:bool}
 pub fn cached_policy(store:&Store)->Result<(i64,Vec<Value>),RelayError>{
     match store.setting("relay_policy_v1").map_err(|_|RelayError::LocalStorage)?{
         None=>Ok((-1,Vec::new())),
@@ -100,7 +100,8 @@ impl RelayClient{
             Err(RelayError::Http(409))=>return Err(RelayError::HistoryBootstrap),other=>other?,
         };
         let ack=reply.get("ack_seq").and_then(Value::as_i64).ok_or(RelayError::Malformed)?;
-        if ack<0||ack>cursor{return Err(RelayError::HistoryBootstrap);}
+        let floor=reply.get("history_floor").and_then(Value::as_i64).filter(|v|*v>=0).ok_or(RelayError::Malformed)?;
+        if ack<0||ack>cursor.max(floor){return Err(RelayError::HistoryBootstrap);}
         store.save_setting("relay_registered",b"1").map_err(|_|RelayError::LocalStorage)
     }
     pub fn employee(&self,code:&str)->Result<Option<Employee>,RelayError>{
@@ -141,6 +142,15 @@ impl RelayClient{
             store.save_setting("relay_policy_v1",&raw).map_err(|_|RelayError::LocalStorage)?;
         }else if page.policy_rev!=policy_rev{return Err(RelayError::Malformed);}
         let history=store.history_cursor().map_err(|_|RelayError::LocalStorage)?;
+        if page.history_floor<0{return Err(RelayError::Malformed);}
+        if page.history_gap||page.history_floor>history||store.history_incomplete().map_err(|_|RelayError::LocalStorage)?{
+            let records=page.events.iter().map(|e|serde_json::to_string(e).map(|v|(e.seq,v))).collect::<Result<Vec<_>,_>>().map_err(|_|RelayError::Malformed)?;
+            let next=store.retain_gap_page(history,page.history_floor,&records).map_err(|_|RelayError::LocalStorage)?;
+            store.save_device_page(cursor,page.state_cursor,&page.devices).map_err(|_|RelayError::LocalStorage)?;
+            let delivered=page.events.last().map(|e|e.seq).unwrap_or(page.history_floor);
+            if delivered>0&&delivered<=next{self.call("ack",json!({"seq":delivered}))?;}
+            return Ok((page.more,page.policy_rev));
+        }
         let mut last=0i64;
         for wire in page.events{
             if wire.seq<=0||(last>0&&last.checked_add(1)!=Some(wire.seq))||
