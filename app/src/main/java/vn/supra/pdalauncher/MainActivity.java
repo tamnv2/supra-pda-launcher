@@ -49,6 +49,7 @@ public class MainActivity extends Activity {
     private static final int GRID_COLUMNS = 3;
 
     private LinearLayout appArea;
+    private AlertDialog otherAppsDialog;
     private TextView clock;
     private TextView battery;
     private LinearLayout timeWarningCard;
@@ -720,12 +721,13 @@ public class MainActivity extends Activity {
         List<String> installedKeys = new ArrayList<>();
         for (ResolveInfo r : apps) {
             if (r.activityInfo != null)
-                installedKeys.add(r.activityInfo.packageName + "/" + r.activityInfo.name);
+                installedKeys.add(r.activityInfo.packageName + "/" + r.activityInfo.name + ":" + AndroidAppState.launchable(this,r.activityInfo.packageName));
         }
         Collections.sort(installedKeys);
         boolean awaitingBorrow=OfflineSessionJournal.enrolled(this)&&!OfflineSessionJournal.active(this);
         String allowedKey = (awaitingBorrow?"LOCKED|":"READY|")+TextUtils.join("|", allowedSorted) + "\\n" + TextUtils.join("|", installedKeys);
         if (allowedKey.equals(lastAllowedKey) && appArea.getChildCount() > 0) return;
+        if(otherAppsDialog!=null){otherAppsDialog.dismiss();otherAppsDialog=null;}
         appArea.removeAllViews();
         lastAllowedKey = allowedKey;
         // Visible installed apps remain dimmed until a valid employee session.
@@ -754,14 +756,15 @@ public class MainActivity extends Activity {
 
         List<ResolveInfo> approvedApps=new ArrayList<>(),lockedApps=new ArrayList<>();
         for(ResolveInfo app:visible){
-            if(allowed.contains(app.activityInfo.packageName))approvedApps.add(app);else lockedApps.add(app);
+            if(allowed.contains(app.activityInfo.packageName)&&AndroidAppState.launchable(this,app.activityInfo.packageName))approvedApps.add(app);else lockedApps.add(app);
         }
-        visible=approvedApps;visible.addAll(lockedApps);
+        visible=approvedApps;
+        final int tileCount=visible.size()+(lockedApps.isEmpty()?0:1);
 
         final int tileHeight = calculateTileHeightDp();
         LinearLayout row = null;
 
-        for (int index = 0; index < visible.size(); index++) {
+        for (int index = 0; index < tileCount; index++) {
             if (index % GRID_COLUMNS == 0) {
                 row = new LinearLayout(this);
                 row.setOrientation(LinearLayout.HORIZONTAL);
@@ -775,10 +778,10 @@ public class MainActivity extends Activity {
             LinearLayout.LayoutParams tileLp =
                     new LinearLayout.LayoutParams(0, dp(tileHeight), 1f);
             tileLp.setMargins(dp(3), 0, dp(3), 0);
-            row.addView(createTile(visible.get(index)), tileLp);
+            row.addView(index<visible.size()?createTile(visible.get(index)):createOtherFolder(lockedApps), tileLp);
         }
 
-        int remainder = visible.size() % GRID_COLUMNS;
+        int remainder = tileCount % GRID_COLUMNS;
         if (row != null && remainder != 0) {
             for (int i = remainder; i < GRID_COLUMNS; i++) {
                 LinearLayout.LayoutParams filler = new LinearLayout.LayoutParams(0, dp(1), 1f);
@@ -788,7 +791,48 @@ public class MainActivity extends Activity {
         }
     }
 
-    private View createTile(final ResolveInfo info) {
+    private View createOtherFolder(List<ResolveInfo> lockedApps){
+        LinearLayout tile=new LinearLayout(this);tile.setOrientation(LinearLayout.VERTICAL);tile.setGravity(Gravity.CENTER);
+        tile.setPadding(dp(5),dp(8),dp(5),dp(7));tile.setBackground(roundRect(0xFFFFFFFF,15f,true));
+        LinearLayout folder=new LinearLayout(this);folder.setOrientation(LinearLayout.VERTICAL);
+        folder.setPadding(dp(4),dp(4),dp(4),dp(4));folder.setBackground(roundRect(0xFFE2E7EC,10f,false));
+        int size=calculateIconSizeDp();
+        for(int y=0;y<2;y++){LinearLayout row=new LinearLayout(this);row.setOrientation(LinearLayout.HORIZONTAL);
+            for(int x=0;x<2;x++){int i=y*2+x;ImageView image=new ImageView(this);
+                image.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                if(i<lockedApps.size())image.setImageDrawable(lockedApps.get(i).loadIcon(getPackageManager()));
+                LinearLayout.LayoutParams cell=new LinearLayout.LayoutParams(0,0,1f);cell.height=LinearLayout.LayoutParams.MATCH_PARENT;
+                cell.setMargins(dp(1),dp(1),dp(1),dp(1));row.addView(image,cell);}
+            folder.addView(row,new LinearLayout.LayoutParams(-1,0,1f));}
+        tile.addView(folder,new LinearLayout.LayoutParams(dp(size),dp(size)));
+        TextView label=new TextView(this);label.setText("Khác");label.setTextSize(isCompactWidth()?11.2f:12f);
+        label.setTypeface(Typeface.DEFAULT,Typeface.BOLD);label.setTextColor(0xFF263445);label.setGravity(Gravity.CENTER);
+        label.setPadding(0,dp(7),0,0);tile.addView(label,new LinearLayout.LayoutParams(-1,-2));
+        tile.setContentDescription("Khác • ứng dụng đang khóa");tile.setFocusable(true);tile.setOnClickListener(v->showOtherFolder());
+        return tile;
+    }
+    private void showOtherFolder(){
+        List<ResolveInfo> locked=new ArrayList<>();Set<String> seen=new HashSet<>();
+        for(ResolveInfo r:queryLauncherApps()){
+            String pkg=r.activityInfo.packageName;
+            if(!pkg.equals(getPackageName())&&seen.add(pkg)&&!ManagedAccess.mayLaunch(this,pkg))locked.add(r);
+        }
+        if(locked.isEmpty()){lastAllowedKey="";loadAllowedApps();return;}
+        ScrollView scroll=new ScrollView(this);LinearLayout grid=new LinearLayout(this);grid.setOrientation(LinearLayout.VERTICAL);
+        grid.setPadding(dp(8),dp(4),dp(8),dp(4));scroll.addView(grid);
+        LinearLayout row=null;
+        for(int i=0;i<locked.size();i++){
+            if(i%GRID_COLUMNS==0){row=new LinearLayout(this);row.setOrientation(LinearLayout.HORIZONTAL);row.setBaselineAligned(false);
+                grid.addView(row,new LinearLayout.LayoutParams(-1,-2));}
+            row.addView(createTile(locked.get(i),true),new LinearLayout.LayoutParams(0,dp(calculateTileHeightDp()),1f));
+        }
+        int rem=locked.size()%GRID_COLUMNS;
+        if(row!=null&&rem!=0)for(int i=rem;i<GRID_COLUMNS;i++)row.addView(new View(this),new LinearLayout.LayoutParams(0,1,1f));
+        otherAppsDialog=new AlertDialog.Builder(this).setTitle("Khác").setView(scroll).setPositiveButton("Đóng",null).create();
+        otherAppsDialog.setOnDismissListener(d->otherAppsDialog=null);otherAppsDialog.show();
+    }
+    private View createTile(final ResolveInfo info){return createTile(info,false);}
+    private View createTile(final ResolveInfo info,boolean inFolder) {
         final boolean compact = isCompactWidth();
         final int iconDp = calculateIconSizeDp();
 
@@ -822,7 +866,7 @@ public class MainActivity extends Activity {
 
         final String pkg = info.activityInfo.packageName;
         final boolean approved = ManagedAccess.mayLaunch(this,pkg);
-        if (!approved) {
+        if (!approved && !inFolder) {
             icon.setAlpha(0.35f);
             label.setAlpha(0.55f);
         }
