@@ -229,7 +229,11 @@ public class AdminActivity extends Activity {
 
         TextView name = new TextView(this);
         boolean androidEnabled=AndroidAppState.hasEnabledLauncher(this,pkg);
-        name.setText(String.valueOf(info.loadLabel(getPackageManager()))+(androidEnabled?"":" • Android đã tắt"));
+        String appStatus="";
+        if(!androidEnabled)appStatus=" • Android đã tắt";
+        else if(!AndroidAppState.launchable(this,pkg))appStatus=" • Đang bị khóa Android";
+        else if(!(OfflineSessionJournal.enrolled(this)?ManagedApps.stillMatches(this,pkg,OfflineSessionJournal.approved(this)):allowed.contains(pkg)))appStatus=" • Ẩn / chưa duyệt";
+        name.setText(String.valueOf(info.loadLabel(getPackageManager()))+appStatus);
         name.setTextSize(isCompactWidth() ? 13f : 14f);
         name.setTextColor(0xFF263445);
         name.setTypeface(Typeface.DEFAULT, Typeface.BOLD);

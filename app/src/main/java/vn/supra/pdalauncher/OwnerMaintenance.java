@@ -59,7 +59,7 @@ final class OwnerMaintenance {
             !"REVOKE_LAUNCHER_OWNER".equals(grant.getString("action"))||ttl<=elapsed||ttl>30_000)
             throw new IllegalStateException("Invalid maintenance grant");
         OfflineSessionJournal.maintenancePhase(c,id,"EXECUTING",false);
-        try{EnterprisePolicy.releaseVerifiedMaintenance(c,id);}
+        try{EnterprisePolicy.releaseVerifiedMaintenance(c,id,start+ttl);}
         catch(Exception e){LauncherDiagnostics.recordOperationalEvent(c,"owner_maintenance","local_release_failed");}
         JSONObject after=OfflineSessionJournal.maintenance(c);
         finish(c,transport,id,after.optBoolean("policy_released"));

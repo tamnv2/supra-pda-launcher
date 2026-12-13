@@ -130,7 +130,7 @@ public class MainActivity extends Activity {
     }
 
     @Override protected void onNewIntent(Intent intent){
-        super.onNewIntent(intent);acceptSetupIntent(intent);trySetupEnrollment();
+        super.onNewIntent(intent);acceptSetupIntent(intent);trySetupEnrollment();syncManaged(false);
     }
     private void acceptSetupIntent(Intent intent){
         if(intent==null)return;
@@ -517,6 +517,17 @@ public class MainActivity extends Activity {
     }
     private void refreshManagedSession() {
         if(managedSessionButton==null)return;
+        if(OfflineSessionJournal.maintenanceLocked(this)){
+            managedEmployeeRow.setVisibility(View.VISIBLE);
+            managedEmployeeInput.setVisibility(View.GONE);
+            managedSessionButton.setEnabled(false);
+            try{
+                org.json.JSONObject maintenance=OfflineSessionJournal.maintenance(this);
+                String phase=maintenance==null?"":maintenance.optString("phase");
+                managedSessionButton.setText("REVOKE_PASS".equals(phase)?"Đã thu hồi quyền Launcher":"REVOKE_PARTIAL".equals(phase)?"Thu hồi chưa hoàn tất • Liên hệ OWNER":"Đang bảo trì • Chờ xác nhận");
+            }catch(Exception e){managedSessionButton.setText("Đang khóa bảo trì");}
+            return;
+        }
         if(!OfflineSessionJournal.enrolled(this)){
             managedEmployeeRow.setVisibility(View.VISIBLE);
             managedEmployeeInput.setVisibility(View.VISIBLE);managedEmployeeInput.setEnabled(false);

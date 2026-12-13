@@ -187,10 +187,10 @@ final class EnterprisePolicy {
     }
     /** Only the non-exported authenticated relay invokes this path after a
      * one-shot server claim and durable local session lock. */
-    static synchronized void releaseVerifiedMaintenance(Context c,String requestId)throws Exception{
+    static synchronized void releaseVerifiedMaintenance(Context c,String requestId,long deadline)throws Exception{
         {
             org.json.JSONObject m=OfflineSessionJournal.maintenance(c);
-            if(m==null||!requestId.equals(m.getString("requestId"))||!"EXECUTING".equals(m.getString("phase"))||
+            if(android.os.SystemClock.elapsedRealtime()>=deadline||m==null||!requestId.equals(m.getString("requestId"))||!"EXECUTING".equals(m.getString("phase"))||
                 !dpm(c).isDeviceOwnerApp(c.getPackageName())||!hasSystemHome(c))
                 throw new IllegalStateException("Maintenance prerequisites not met");
         }
@@ -198,6 +198,9 @@ final class EnterprisePolicy {
         if(!journal(c).isEmpty())throw new IllegalStateException("Suspension journal not empty");
         dpm(c).clearPackagePersistentPreferredActivities(admin(c),c.getPackageName());
         if(Build.VERSION.SDK_INT==29)dpm(c).setAutoTimeRequired(admin(c),false);
+        if(android.os.SystemClock.elapsedRealtime()>=deadline)throw new IllegalStateException("Maintenance lease expired");
+        android.net.ConnectivityManager network=(android.net.ConnectivityManager)c.getSystemService(Context.CONNECTIVITY_SERVICE);
+        if(network==null||network.getActiveNetwork()==null)throw new IllegalStateException("Maintenance network unavailable");
         // Commit before clearDeviceOwnerApp, which can terminate the process.
         OfflineSessionJournal.maintenancePhase(c,requestId,"EXECUTING",true);
         dpm(c).clearDeviceOwnerApp(c.getPackageName());
