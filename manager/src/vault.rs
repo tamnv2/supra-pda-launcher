@@ -128,6 +128,14 @@ pub fn import_history(store:&mut Store,path:&std::path::Path,pass:&str)->Result<
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn remembered_session_is_dpapi_wrapped_and_forgettable(){
+        let s=Store::open(":memory:").unwrap();let token="a".repeat(64);let value=serde_json::json!({"token":token,"expires_at":1});
+        remember_session(&s,"admin",&value).unwrap();
+        let bytes=s.setting("remembered_session_v1").unwrap().unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains(&token));
+        assert_eq!(remembered_session(&s).unwrap().unwrap()["username"],"admin");
+        forget_session(&s).unwrap();assert!(remembered_session(&s).unwrap().is_none());
+    }
     #[test]fn encrypted_history_roundtrip(){
         let s=Store::open(":memory:").unwrap();
         let path=std::env::temp_dir().join(format!("supra-history-test-{}.backup",uuid::Uuid::new_v4()));

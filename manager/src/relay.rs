@@ -42,14 +42,16 @@ fn decode(r:reqwest::blocking::Response)->Result<Value,RelayError>{
     if bytes.len() as u64>MAX_BODY{return Err(RelayError::Malformed);}
     serde_json::from_slice(&bytes).map_err(|_|RelayError::Malformed)
 }
-struct Session{bearer:String,expires:Instant,expires_at:u64}
+struct Session{bearer:String,expires:Instant,expires_at:u64,remember:Option<String>,remember_expires:u64}
 impl Session{
     fn from_reply(reply:&Value)->Result<Self,RelayError>{
         let bearer=reply.get("token").and_then(Value::as_str).filter(|v|v.len()==64&&v.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))).ok_or(RelayError::Malformed)?.to_owned();
         let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_|RelayError::Malformed)?.as_millis() as u64;
         let expires=reply.get("expires_at").and_then(Value::as_u64).ok_or(RelayError::Malformed)?;
         let remaining=expires.checked_sub(now).filter(|v|*v>0&&*v<=13*60*60_000).ok_or(RelayError::Malformed)?;
-        Ok(Self{bearer,expires:Instant::now()+Duration::from_millis(remaining),expires_at:expires})
+        let remember=reply.get("remember_token").and_then(Value::as_str).filter(|v|v.len()==64&&v.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))).map(str::to_owned);
+        let remember_expires=reply.get("remember_expires_at").and_then(Value::as_u64).unwrap_or(0);
+        Ok(Self{bearer,expires:Instant::now()+Duration::from_millis(remaining),expires_at:expires,remember,remember_expires})
     }
 }
 pub struct RelayClient{http:Client,session:RefCell<Session>,client_id:String}
@@ -89,14 +91,24 @@ impl RelayClient{
     /// Dedicated opaque PDA Manager session; no Inventory interactive/Agent session.
     pub fn login_privileged(username:&str,proof:&str,client_id:String)->Result<Self,RelayError>{
         let http=client()?;
-        let body=serde_json::to_vec(&json!({"username":username,"password":proof})).map_err(|_|RelayError::Malformed)?;
+        let body=serde_json::to_vec(&json!({"username":username,"password":proof,"remember":true})).map_err(|_|RelayError::Malformed)?;
         let reply=decode(http.post(format!("{BASE}/api/pda-manager/auth/login"))
             .header("Content-Type","application/json").body(body).send().map_err(|_|RelayError::Transport)?)?;
         Ok(Self{http,session:RefCell::new(Session::from_reply(&reply)?),client_id})
     }
-    pub fn saved_session(&self)->Value{let s=self.session.borrow();json!({"token":s.bearer,"expires_at":s.expires_at})}
+    pub fn saved_session(&self)->Value{let s=self.session.borrow();json!({"token":s.bearer,"expires_at":s.expires_at,"remember_token":s.remember,"remember_expires_at":s.remember_expires})}
     pub fn resume_session(reply:&Value,client_id:String)->Result<Self,RelayError>{
-        Ok(Self{http:client()?,session:RefCell::new(Session::from_reply(reply)?),client_id})
+        let http=client()?;
+        let session=if let Some(token)=reply.get("remember_token").and_then(Value::as_str).filter(|v|v.len()==64){
+            let response=decode(http.post(format!("{BASE}/api/pda-manager/auth/restore")).bearer_auth(token).header("Content-Type","application/json").body("{}").send().map_err(|_|RelayError::Transport)?)?;
+            Session::from_reply(&response)?
+        }else{Session::from_reply(reply)?};
+        Ok(Self{http,session:RefCell::new(session),client_id})
+    }
+    pub fn forget_remembered(reply:&Value){
+        if let Some(token)=reply.get("remember_token").and_then(Value::as_str).filter(|v|v.len()==64){
+            if let Ok(http)=client(){let _=http.post(format!("{BASE}/api/pda-manager/auth/forget")).bearer_auth(token).header("Content-Type","application/json").body("{}").send();}
+        }
     }
     pub fn realtime_token(&self)->Option<String>{if self.session_valid(){Some(self.session.borrow().bearer.clone())}else{None}}
     pub fn session_valid(&self)->bool{Instant::now()<self.session.borrow().expires}

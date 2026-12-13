@@ -121,13 +121,16 @@ impl Worker{
             Cmd::Resume=>{
                 let Some(saved)=crate::vault::remembered_session(&self.store)? else{return Ok("Chưa đăng nhập".into());};
                 let name=string(&saved,"username").to_owned();
-                let client=match RelayClient::resume_session(&saved["session"],self.client_id_for(&name)?){Ok(c)=>c,Err(_)=>{crate::vault::forget_session(&self.store)?;return Err("Phiên đã hết hạn; cần đăng nhập lại".into());}};
+                self.relay=None;
+                let client=match RelayClient::resume_session(&saved["session"],self.client_id_for(&name)?){Ok(c)=>c,Err(RelayError::Auth|RelayError::Malformed)=>{crate::vault::forget_session(&self.store)?;return Err("Phiên đã hết hạn; cần đăng nhập lại".into());},Err(e)=>return Err(err(e))};
                 // Never enable administrative actions on the basis of disk data alone.
                 let fleet=match client.fleet_key(){Ok(v)=>v,Err(RelayError::Auth)=>{crate::vault::forget_session(&self.store)?;return Err("Phiên đã bị thu hồi".into());},Err(e)=>return Err(err(e))};
                 *self.fleet.lock().map_err(|_|"Lỗi OTP")?=Some(FleetClock::from_reply(&fleet,client.session_deadline())?);
+                crate::vault::remember_session(&self.store,&name,&client.saved_session())?;
                 self.relay=Some(client);self.sync()?;out.rows=Some(self.devices()?);out.operator=Some(name);Ok("Đã khôi phục phiên đăng nhập".into())
             }
             Cmd::Login(name,proof)=>{
+                if let Some(saved)=crate::vault::remembered_session(&self.store).ok().flatten(){RelayClient::forget_remembered(&saved["session"]);}
                 crate::vault::forget_session(&self.store)?;
                 self.relay=None;self.pending.clear();*self.fleet.lock().map_err(|_|"Lỗi OTP")?=None;
                 let mut client=RelayClient::login_privileged(&name,&proof,self.client_id_for(&name)?).map_err(|e|format!("Xác thực: {}",err(e)))?;
@@ -153,7 +156,7 @@ impl Worker{
                 Ok("Đã đăng nhập và đồng bộ".into())
             }
             Cmd::RequestCode(name)=>{RelayClient::request_code(&name).map_err(|e|format!("Gửi OTP: {}",err(e)))?;Ok("Đã yêu cầu gửi OTP Email".into())}
-            Cmd::Logout=>{crate::vault::forget_session(&self.store)?;if let Some((_,relay))=self.maintenance_session.take(){relay.logout();}*self.fleet.lock().map_err(|_|"Lỗi OTP")?=None;self.pending.clear();if let Some(relay)=self.relay.take(){relay.logout();}out.rows=Some(Vec::new());Ok("Đã đăng xuất".into())}
+            Cmd::Logout=>{let saved=crate::vault::remembered_session(&self.store).ok().flatten();crate::vault::forget_session(&self.store)?;if let Some(saved)=saved{RelayClient::forget_remembered(&saved["session"]);}if let Some((_,relay))=self.maintenance_session.take(){relay.logout();}*self.fleet.lock().map_err(|_|"Lỗi OTP")?=None;self.pending.clear();if let Some(relay)=self.relay.take(){relay.logout();}out.rows=Some(Vec::new());Ok("Đã đăng xuất".into())}
             Cmd::Sync=>{self.sync()?;out.rows=Some(self.devices()?);let relay=self.relay()?;let fleet=relay.fleet_key().map_err(err)?;let next=FleetClock::from_reply(&fleet,relay.session_deadline())?;*self.fleet.lock().map_err(|_|"Lỗi OTP")?=Some(next);Ok("Đã đồng bộ".into())}
             Cmd::RefreshState|Cmd::RealtimeWake=>{self.sync()?;out.rows=Some(self.devices()?);Ok("Đã làm mới trạng thái PDA".into())}
             Cmd::Approve(device,credential,recover)=>{
@@ -289,7 +292,7 @@ fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,ctx:egui::
             Ok(Cmd::RealtimeWake)=>{if let Some(e)=&events{e.queued.store(false,Ordering::Release);}if !worker.relay.as_ref().is_some_and(|r|r.session_valid()){continue;}(Cmd::RealtimeWake,false)},
             Ok(c)=>(c,true),
             Err(mpsc::RecvTimeoutError::Timeout)=>{
-                if !worker.relay.as_ref().is_some_and(|r|r.session_valid()){if worker.relay.is_some(){(Cmd::Logout,false)}else if worker.store.setting("remembered_session_v1").ok().flatten().is_some_and(|v|!v.is_empty()){(Cmd::Resume,false)}else{continue;}}else if last_sync.elapsed()<delay{continue;}else{
+                if !worker.relay.as_ref().is_some_and(|r|r.session_valid()){if worker.store.setting("remembered_session_v1").ok().flatten().is_some_and(|v|!v.is_empty()){(Cmd::Resume,false)}else if worker.relay.is_some(){(Cmd::Logout,false)}else{continue;}}else if last_sync.elapsed()<delay{continue;}else{
                 last_sync=Instant::now();
                 (if last_key.elapsed()>=Duration::from_secs(120){last_key=Instant::now();Cmd::Sync}else{Cmd::RefreshState},false)}
             }
