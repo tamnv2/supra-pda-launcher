@@ -137,6 +137,8 @@ public class AdminActivity extends Activity {
         statusCard.setBackground(cardBackground(0xFFFFFFFF, 16f));
         statusLauncher = statusChip("Màn hình chính");
         statusGuard = statusChip("Chống lách");
+        statusLauncher.setOnClickListener(v->{if(!isDefaultHome())openSystemSettings(Settings.ACTION_HOME_SETTINGS);});
+        statusGuard.setOnClickListener(v->{if(!EnterprisePolicy.isOwner(this)&&!GuardService.isConnected())openSystemSettings(Settings.ACTION_ACCESSIBILITY_SETTINGS);});
         statusCard.addView(statusLauncher, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         statusCard.addView(statusGuard, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         LinearLayout.LayoutParams statusLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -576,13 +578,13 @@ public class AdminActivity extends Activity {
         if (enterpriseStatus != null) enterpriseStatus.setText(EnterprisePolicy.status(this));
         if (statusLauncher != null) {
             boolean on = isDefaultHome();
-            statusLauncher.setText("Màn hình chính\n" + (on ? "ĐÃ CHỌN" : "CHƯA CHỌN"));
+            statusLauncher.setText("Màn hình chính\n" + (on ? "ĐÃ CHỌN" : "CHẠM ĐỂ CHỌN"));
             statusLauncher.setTextColor(on ? 0xFF16784A : 0xFFC46A1A);
         }
         if (statusGuard != null) {
             boolean owner = EnterprisePolicy.isOwner(this);
-            boolean on = owner ? EnterprisePolicy.enabled(this) : isGuardEnabled();
-            statusGuard.setText((owner ? "Device Owner" : "Chống lách") + "\n" + (on ? "ĐÃ BẬT" : "CHƯA BẬT"));
+            boolean on = owner ? EnterprisePolicy.enabled(this) : GuardService.isConnected();
+            statusGuard.setText((owner ? "Device Owner" : "Chống lách") + "\n" + (on ? "ĐÃ BẬT" : (owner?"CHƯA BẬT":"CHẠM ĐỂ BẬT")));
             statusGuard.setTextColor(on ? 0xFF16784A : 0xFFC46A1A);
         }
     }

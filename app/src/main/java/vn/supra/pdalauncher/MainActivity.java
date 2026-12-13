@@ -777,19 +777,17 @@ public class MainActivity extends Activity {
         final String fp=ManagedRelay.discoveryFingerprint(this);
         new AlertDialog.Builder(this).setTitle("Thiết lập PDA")
             .setMessage("PDA tự gửi danh tính khi có mạng. Duyệt thiết bị một lần trên Manager.\n"+(fp.isEmpty()?discoveryStatus:"Mã đối chiếu: "+fp)+"\nChưa có OTP? Dùng khóa màn hình Android nếu đã được thiết lập.")
-            .setItems(new String[]{"Kết nối Wi-Fi","Đồng bộ ngay","Cài đặt (khóa màn hình Android)"},(d,which)->{
-                if(which==0){
-                    try{
-                        startActivity(new Intent(Settings.Panel.ACTION_WIFI));
-                    }catch(Exception e){Toast.makeText(this,"Mở Wi-Fi từ thanh trạng thái Android.",Toast.LENGTH_LONG).show();}
-                }else if(which==1){discoverIfNeeded(true);refreshManagedSession();}
-                else{
-                    android.app.KeyguardManager km=(android.app.KeyguardManager)getSystemService(Context.KEYGUARD_SERVICE);
-                    Intent auth=km==null?null:km.createConfirmDeviceCredentialIntent("Xác thực quản trị","Dùng khóa màn hình đã thiết lập");
-                    if(auth!=null)startActivityForResult(auth,LOCAL_MAINTENANCE);
-                    else Toast.makeText(this,"Chưa có khóa màn hình. Kết nối mạng và duyệt trên Manager.",Toast.LENGTH_LONG).show();
-                }
-            }).setNegativeButton("Đóng",null).show();
+            .setNeutralButton("Wi-Fi",(d,w)->{
+                try{startActivity(new Intent(Settings.Panel.ACTION_WIFI));}
+                catch(Exception e){Toast.makeText(this,"Mở Wi-Fi từ thanh trạng thái Android.",Toast.LENGTH_LONG).show();}
+            })
+            .setNegativeButton("Đồng bộ",(d,w)->{discoverIfNeeded(true);refreshManagedSession();})
+            .setPositiveButton("Cài đặt",(d,w)->{
+                android.app.KeyguardManager km=(android.app.KeyguardManager)getSystemService(Context.KEYGUARD_SERVICE);
+                Intent auth=km==null?null:km.createConfirmDeviceCredentialIntent("Xác thực quản trị","Dùng khóa màn hình đã thiết lập");
+                if(auth!=null)startActivityForResult(auth,LOCAL_MAINTENANCE);
+                else Toast.makeText(this,"Chưa có khóa màn hình. Kết nối mạng và duyệt trên Manager.",Toast.LENGTH_LONG).show();
+            }).show();
     }
     @Override protected void onActivityResult(int requestCode,int resultCode,Intent data){
         super.onActivityResult(requestCode,resultCode,data);
@@ -848,54 +846,6 @@ public class MainActivity extends Activity {
                 }catch(Exception e){input.setError("Không xác thực được OTP");}
             });
         });dialog.show();
-    }
-
-    private void verifyAdminCredential(
-            final EditText input,
-            final AlertDialog dialog,
-            final Button actionButton,
-            final String eventName,
-            final Runnable onSuccess) {
-        final String value = input.getText().toString().trim();
-
-        if (!value.matches("\\d{4}")) {
-            LauncherDiagnostics.recordSecurityEvent(this, eventName, false);
-            input.setError("Nhập mã quản trị 4 chữ số đã cấp.");
-            return;
-        }
-
-        actionButton.setEnabled(false);
-        LauncherPasswordClient.verify(this, value, new LauncherPasswordClient.Callback() {
-            @Override public void onResult(LauncherPasswordClient.Result result) {
-                actionButton.setEnabled(true);
-                if (result.requestOk && result.valid) {
-                    LauncherDiagnostics.recordSecurityEvent(MainActivity.this, eventName, true);
-                    dialog.dismiss();
-                    onSuccess.run();
-                    return;
-                }
-
-                LauncherDiagnostics.recordSecurityEvent(MainActivity.this, eventName, false);
-                if ("too_many_attempts".equalsIgnoreCase(result.error) || result.retryAfterSeconds > 0) {
-                    input.setError("Sai quá nhiều lần. Thử lại sau "
-                            + formatCooldown(result.retryAfterSeconds) + ".");
-                } else if ("device_not_registered".equalsIgnoreCase(result.error)
-                        || "PDA_NOT_REGISTERED".equalsIgnoreCase(result.error)) {
-                    input.setError("PDA chưa đồng bộ danh tính. Kết nối mạng rồi thử lại hoặc hoàn tất thiết lập Manager.");
-                } else if (!result.requestOk) {
-                    input.setError("Không xác thực được mã ngày. Kiểm tra mạng hoặc hoàn tất thiết lập Manager.");
-                } else {
-                    input.setError("Mã quản trị hôm nay không đúng.");
-                }
-            }
-        });
-    }
-
-    private String formatCooldown(int seconds) {
-        int value = Math.max(0, seconds);
-        if (value < 60) return value + " giây";
-        int minutes = (value + 59) / 60;
-        return minutes + " phút";
     }
 
     private final java.util.concurrent.atomic.AtomicBoolean policyQueued=new java.util.concurrent.atomic.AtomicBoolean();

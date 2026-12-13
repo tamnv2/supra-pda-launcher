@@ -198,14 +198,14 @@ impl Ui{
         button!(login,"Đăng nhập",370,96,110);button!(request_code,"Gửi mã email",490,96,132);
         button!(logout,"Đăng xuất",794,96,114);button!(sync,"Làm mới",918,96,136);
         field!(search,"Tìm Serial, MNV, họ tên",22,96,420,None);
-        button!(filter,"Tất cả PDA",452,96,156);
+        button!(filter,"Có MNV",452,96,156);
         label!(device_header,"THIẾT BỊ",22,146,560,28,Some(&u.section_font));
         label!(app_header,"ỨNG DỤNG",616,146,438,28,Some(&u.section_font));
         let flags=nwg::ListViewFlags::VISIBLE|nwg::ListViewFlags::TAB_STOP|nwg::ListViewFlags::SINGLE_SELECTION|nwg::ListViewFlags::ALWAYS_SHOW_SELECTION;
         let ex=nwg::ListViewExFlags::FULL_ROW_SELECT;
         nwg::ListView::builder().position((22,180)).size((578,292)).list_style(nwg::ListViewStyle::Detailed).flags(flags).ex_flags(ex).double_buffer(true).background_color([255,255,255]).text_color([30,49,65]).parent(&u.window).build(&mut u.devices)?;
         nwg::ListView::builder().position((616,180)).size((438,292)).list_style(nwg::ListViewStyle::Detailed).flags(flags).ex_flags(ex).double_buffer(true).background_color([255,255,255]).text_color([30,49,65]).parent(&u.window).build(&mut u.apps)?;
-        for (name,width) in [("Serial",185),("MNV",90),("Nhân viên",174),("Trạng thái",110)]{col(&u.devices,name,width);}
+        for (name,width) in [("Serial / ID",185),("MNV",90),("Nhân viên",174),("Trạng thái",110)]{col(&u.devices,name,width);}
         for (name,width) in [("Ứng dụng",226),("Phiên bản",80),("Quyền",108)]{col(&u.apps,name,width);}
         label!(device_detail,"Chọn PDA để xem thông tin",22,480,578,46,None);
         button!(approve,"Duyệt PDA",22,530,138);button!(resolve,"Xử lý phiên",22,530,138);
@@ -215,6 +215,7 @@ impl Ui{
         nwg::TextInput::builder().position((922,524)).size((132,32)).readonly(true).parent(&u.window).build(&mut u.output)?;
         label!(status,"Chưa đăng nhập",22,570,1030,24,None);
         nwg::Notice::builder().parent(&u.window).build(&mut u.notice)?;
+        u.active_only.set(true);
         u.apply_visibility();
         Ok(Rc::new(u))
     }
@@ -370,5 +371,13 @@ pub fn self_test()->Result<(),String>{
     let d="a".repeat(64);let material=[21u8;64];v.save_device(&s,&d,&material)?;
     if *Vault::unlock(&s,"synthetic-test-password")?.device(&s,&d)?!=material{return Err("Vault roundtrip".into());}
     if Vault::unlock(&s,"wrong-test-password").is_ok(){return Err("Vault proof".into());}
+    nwg::init().map_err(|_|"Win32 init")?;
+    let ui=Ui::build().map_err(|_|"Win32 dashboard build")?;
+    ui.online.set(true);
+    *ui.rows.borrow_mut()=vec![serde_json::json!({"device_key":"a".repeat(64),"serial":"SYNTHETIC","session":"test","employee":"NV001","full_name":"Test","apps":[{"package_name":"test.app","label":"Test","version_code":1,"effective_allowed":true}]})];
+    ui.filter_rows();
+    if ui.devices.len()!=1||ui.devices.column_len()!=4{return Err("Device table".into());}
+    ui.devices.select_item(0,true);ui.selection_changed();
+    if ui.apps.len()!=1||ui.apps.column_len()!=3{return Err("App table".into());}
     Ok(())
 }
