@@ -32,7 +32,7 @@ fn string<'a>(v:&'a Value,key:&str)->&'a str{v.get(key).and_then(Value::as_str).
 fn number(v:&Value,key:&str)->i64{v.get(key).and_then(Value::as_i64).unwrap_or(0)}
 enum Cmd{
     Login(String,Zeroizing<String>),Resume,RequestCode(String),Logout,Sync,RefreshState,RealtimeWake,
-    Otp(String,String),TimedLock(Vec<String>,u32),Save(Vec<Edit>,i64),History(u32),
+    Otp(String,String),TimedLock(Vec<String>,u32),Return(Vec<(String,String,i64)>),Save(Vec<Edit>,i64),History(u32),
     Approve(String,String,bool),ResolveConflict(String,String,i64),MaintenanceRequest(String,String,String,Zeroizing<String>),MaintenanceStatus(String),Exit,
 }
 struct Update{
@@ -177,6 +177,25 @@ impl Worker{
                 if reply.get("accepted").and_then(Value::as_u64)!=Some(keys.len() as u64){return Err("Service chưa xác nhận đủ thiết bị".into());}
                 self.sync()?;out.rows=Some(self.devices()?);
                 Ok(format!("Đã gửi lệnh {} cho {} PDA; chờ thiết bị xác nhận",if minutes==0{"mở khóa"}else{"khóa"},keys.len()))
+            }
+            Cmd::Return(targets)=>{
+                if targets.is_empty()||targets.len()>1000||targets.iter().any(|(key,session,rev)|key.len()!=64||session.is_empty()||*rev<0){
+                    return Err("Danh sách trả PDA không hợp lệ".into());
+                }
+                let distinct:BTreeSet<_>=targets.iter().map(|(key,_,_)|key).collect();
+                if distinct.len()!=targets.len(){return Err("Trùng PDA trong yêu cầu trả".into());}
+                let total=targets.len();let mut accepted=0;let mut failed=Vec::new();
+                for (key,session,rev) in targets{
+                    match self.relay()?.return_pda(&key,&session,rev){
+                        Ok(reply) if reply.get("session").and_then(Value::as_str)==Some(session.as_str())
+                            && (reply.get("return_pending").and_then(Value::as_bool)==Some(true)||reply.get("returned").and_then(Value::as_bool)==Some(true))=>accepted+=1,
+                        Ok(_)=>failed.push("Phản hồi không khớp phiên".to_owned()),
+                        Err(e)=>failed.push(err(e)),
+                    }
+                }
+                match self.sync(){Ok(())=>out.rows=Some(self.devices()?),Err(e)=>return Err(format!("Service nhận {accepted}/{total}; chưa xác minh trạng thái: {e}"))}
+                if failed.is_empty(){Ok(format!("Đã yêu cầu trả {accepted}/{total} PDA; chờ PDA xác nhận"))}
+                else{Err(format!("Đã yêu cầu trả {accepted}/{total}; {} lỗi: {}",failed.len(),failed[0]))}
             }
             Cmd::Save(edits,rev)=>{
                 if edits.is_empty()||edits.len()>1000||rev<0{return Err("Danh sách thay đổi không hợp lệ".into());}
