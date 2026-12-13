@@ -148,7 +148,7 @@ impl RelayClient{
             let next=store.retain_gap_page(history,page.history_floor,&records).map_err(|_|RelayError::LocalStorage)?;
             store.save_device_page(cursor,page.state_cursor,&page.devices).map_err(|_|RelayError::LocalStorage)?;
             let delivered=page.events.last().map(|e|e.seq).unwrap_or(page.history_floor);
-            if delivered>0&&delivered<=next{self.call("ack",json!({"seq":delivered}))?;}
+            if (!page.events.is_empty()||page.history_gap)&&delivered>0&&delivered<=next{self.call("ack",json!({"seq":delivered}))?;}
             return Ok((page.more,page.policy_rev));
         }
         let mut last=0i64;

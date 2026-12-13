@@ -190,6 +190,35 @@ final class ManagedRelay {
             if(!hash.equals(answer.getString("app_hash")))throw new IllegalStateException("Snapshot mismatch");
             if(!p.edit().putString("app_hash",hash).commit())throw new IllegalStateException("Snapshot cursor failed");
         }
+        reportPolicyReceipt(c,server);
+    }
+    /** Report durable receipt separately from verified local enforcement.
+     * A maintenance pause or unresolved local policy never becomes an applied
+     * receipt. Report once per revision; retry on lost responses. */
+    private static void reportPolicyReceipt(Context c,JSONObject server)throws Exception{
+        JSONObject local=OfflineSessionJournal.syncState(c);
+        long rev=local.optLong("policy_rev",-1);
+        if(rev<0||server.optLong("policy_sent_rev",-1)<rev)return;
+        boolean received=server.optLong("policy_received_rev",-1)>=rev;
+        boolean applied=server.optLong("policy_applied_rev",-1)>=rev;
+        boolean ready=false;
+        if(!applied&&ManagedAccess.enforcementReady(c)&&!Prefs.isAdminSession(c)
+                &&OfflineSessionJournal.pendingPolicy(c).length()==0){
+            if(EnterprisePolicy.isOwner(c))EnterprisePolicy.sync(c);
+            ready=ManagedAccess.enforcementReady(c);
+        }
+        if(received&&(applied||!ready))return;
+        JSONObject receipt=new JSONObject().put("policy_rev",rev)
+            .put("received_policy_rev",rev).put("fleet_version",AdminOtp.version(c));
+        if(ready)receipt.put("applied_policy_rev",rev);
+        JSONObject reply=call(c,"sync",receipt);
+        if(!local.getString("device").equals(reply.getString("device_key"))
+                ||reply.optLong("policy_received_rev",-1)<rev
+                ||(ready&&reply.optLong("policy_applied_rev",-1)<rev))
+            throw new IllegalStateException("Policy receipt mismatch");
+        AdminOtp.observe(c,reply);
+        // A newer policy can arrive concurrently; the journal is intentionally
+        // not advanced here. The next normal sync will receive it again.
     }
     private static void requireLockedEnforcement(Context c)throws Exception{
         if(!ManagedAccess.enforcementReady(c)||OfflineSessionJournal.active(c))throw new IllegalStateException("Managed guard unavailable or session active");

@@ -136,7 +136,6 @@ public class MainActivity extends Activity {
     }
     private void trySetupEnrollment(){
         if(setupTicket==null||setupRunning||isFinishing()||isDestroyed())return;
-        if(OfflineSessionJournal.enrolled(this)){setupTicket=null;return;}
         if(android.os.SystemClock.elapsedRealtime()>=setupUntil){setupTicket=null;android.util.Log.w("SUPRA_SETUP","ENROLL_TIMEOUT");return;}
         setupRunning=true;final String ticket=setupTicket;
         MANAGED_IO.execute(()->{
