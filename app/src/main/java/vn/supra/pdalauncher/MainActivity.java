@@ -136,7 +136,6 @@ public class MainActivity extends Activity {
     }
     private void trySetupEnrollment(){
         if(setupTicket==null||setupRunning||isFinishing()||isDestroyed())return;
-        if(OfflineSessionJournal.enrolled(this)){setupTicket=null;return;}
         if(android.os.SystemClock.elapsedRealtime()>=setupUntil){setupTicket=null;android.util.Log.w("SUPRA_SETUP","ENROLL_TIMEOUT");return;}
         setupRunning=true;final String ticket=setupTicket;
         MANAGED_IO.execute(()->{
@@ -151,7 +150,7 @@ public class MainActivity extends Activity {
             final boolean ok=success;
             runOnUiThread(()->{
                 setupRunning=false;if(isFinishing()||isDestroyed())return;
-                if(ok||OfflineSessionJournal.enrolled(this)){
+                if(ok){
                     setupTicket=null;refreshManagedSession();loadAllowedApps();ManagedSync.schedule(this);
                 }else{handler.removeCallbacks(setupRetry);handler.postDelayed(setupRetry,10_000L);}
             });
@@ -160,6 +159,11 @@ public class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        Prefs.clearAdminSession(this);
+        if(EnterprisePolicy.isOwner(this))MANAGED_IO.execute(()->{
+            try{EnterprisePolicy.ensureOwnerDefaults(getApplicationContext());DeviceRegistryClient.syncIfNeeded(getApplicationContext());}
+            catch(RuntimeException e){android.util.Log.w("SUPRA_SETUP","OWNER_DEFAULTS_"+e.getClass().getSimpleName());}
+        });
         Prefs.clearTimeFixSession(this);
         syncEnterprisePolicy();
         loadAllowedApps();
@@ -474,7 +478,10 @@ public class MainActivity extends Activity {
     private void refreshManagedSession() {
         if(managedSessionButton==null)return;
         if(!OfflineSessionJournal.enrolled(this)){
-            managedEmployeeInput.setVisibility(View.GONE);managedEmployeeRow.setVisibility(View.GONE);return;
+            managedEmployeeRow.setVisibility(View.VISIBLE);
+            managedEmployeeInput.setVisibility(View.VISIBLE);managedEmployeeInput.setEnabled(false);
+            managedSessionButton.setEnabled(false);managedSessionButton.setText("Chưa kết nối quản lý PDA");
+            return;
         }
         managedEmployeeRow.setVisibility(View.VISIBLE);
         try{
@@ -482,13 +489,13 @@ public class MainActivity extends Activity {
             org.json.JSONObject local=OfflineSessionJournal.syncState(this);
             boolean idle=!state.active()&&!local.optBoolean("conflict")&&!local.has("return_ack")&&!local.has("discard_ack");
             managedEmployeeInput.setVisibility(idle?View.VISIBLE:View.GONE);
-            managedEmployeeInput.setEnabled(!managedBusy);
+            managedEmployeeInput.setEnabled(idle&&!managedBusy);
             managedSessionButton.setEnabled(!managedBusy);
             if(managedBusy)managedSessionButton.setText("Đang xử lý");
             else if(local.optBoolean("conflict"))managedSessionButton.setText("Xung đột • Đồng bộ");
             else if(local.has("return_ack"))managedSessionButton.setText("Chờ trả • Đồng bộ");
             else if(state.active()){managedEmployeeInput.setText("");managedSessionButton.setText("Đang sử dụng • "+state.employee);}
-            else managedSessionButton.setText("Nhận PDA");
+            else managedSessionButton.setText("Xác nhận mã nhân viên");
         }catch(Exception e){
             managedEmployeeInput.setVisibility(View.GONE);
             managedSessionButton.setText("Lỗi trạng thái quản lý");managedSessionButton.setEnabled(false);
@@ -502,7 +509,7 @@ public class MainActivity extends Activity {
         }));
     }
     private void submitManagedEmployee(){
-        if(managedBusy)return;
+        if(managedBusy||!OfflineSessionJournal.enrolled(this))return;
         try{
             org.json.JSONObject local=OfflineSessionJournal.syncState(this);
             if(OfflineSessionJournal.current(this).active()||local.has("return_ack")||local.optBoolean("conflict")){
@@ -624,11 +631,21 @@ public class MainActivity extends Activity {
             folder.setAllCaps(false);folder.setTextSize(isCompactWidth()?12f:14f);
             folder.setText("Ứng dụng không được phê duyệt ("+lockedApps.size()+")");
             folder.setOnClickListener(v->{
-                String[] names=new String[lockedApps.size()];
-                for(int i=0;i<names.length;i++)names[i]=String.valueOf(lockedApps.get(i).loadLabel(getPackageManager()));
+                ScrollView folderScroll=new ScrollView(this);
+                LinearLayout grid=new LinearLayout(this);grid.setOrientation(LinearLayout.VERTICAL);
+                grid.setPadding(dp(8),dp(8),dp(8),dp(8));folderScroll.addView(grid);
+                LinearLayout line=null;
+                for(int i=0;i<lockedApps.size();i++){
+                    if(i%GRID_COLUMNS==0){line=new LinearLayout(this);grid.addView(line);}
+                    View tile=createTile(lockedApps.get(i));
+                    tile.setOnClickListener(t->Toast.makeText(this,"Ứng dụng đang khóa",Toast.LENGTH_SHORT).show());
+                    line.addView(tile,new LinearLayout.LayoutParams(0,dp(calculateTileHeightDp()),1f));
+                }
+                int folderRemainder=lockedApps.size()%GRID_COLUMNS;
+                if(line!=null&&folderRemainder!=0)for(int i=folderRemainder;i<GRID_COLUMNS;i++)
+                    line.addView(new View(this),new LinearLayout.LayoutParams(0,1,1f));
                 new AlertDialog.Builder(this).setTitle("Ứng dụng không được phê duyệt")
-                    .setItems(names,(d,i)->Toast.makeText(this,"Ứng dụng đang khóa",Toast.LENGTH_SHORT).show())
-                    .setPositiveButton("Đóng",null).show();
+                    .setView(folderScroll).setPositiveButton("Đóng",null).show();
             });
             appArea.addView(folder,new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,LinearLayout.LayoutParams.WRAP_CONTENT));
@@ -725,51 +742,16 @@ public class MainActivity extends Activity {
                 startActivity(new Intent(this,AdminActivity.class));
             });return;
         }
-        final EditText input = new EditText(this);
-        input.setHint("Mã 4 số hôm nay hoặc mật khẩu khẩn cấp");
-        input.setSingleLine(true);
-        input.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
-        input.setPadding(dp(16), dp(6), dp(16), dp(6));
-
-        final AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle("Cài đặt quản trị")
-                .setMessage("Mã quản trị đổi lúc 05:00 mỗi ngày theo giờ Việt Nam. Quên mã có thể gửi lại qua email quản trị.")
-                .setView(input)
-                .setNegativeButton("Hủy", null)
-                .setNeutralButton("Gửi lại mã", null)
-                .setPositiveButton("Mở", null)
-                .create();
-
-        dialog.setOnShowListener(new DialogInterface.OnShowListener() {
-            @Override public void onShow(DialogInterface d) {
-                final Button openButton = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
-                final Button resetButton = dialog.getButton(AlertDialog.BUTTON_NEUTRAL);
-
-                openButton.setOnClickListener(new View.OnClickListener() {
-                    @Override public void onClick(View v) {
-                        verifyAdminCredential(
-                                input,
-                                dialog,
-                                openButton,
-                                "admin_login",
-                                new Runnable() {
-                                    @Override public void run() {
-                                        Prefs.beginAdminSession(MainActivity.this);
-                                        startActivity(new Intent(MainActivity.this, AdminActivity.class));
-                                    }
-                                });
-                    }
-                });
-
-                resetButton.setOnClickListener(new View.OnClickListener() {
-                    @Override public void onClick(View v) {
-                        requestDailyPasswordReset(dialog, resetButton);
-                    }
-                });
-
-                refreshDailyPasswordStatus(dialog, resetButton);
-            }
-        });
+        final EditText input=new EditText(this);input.setSingleLine(true);
+        input.setInputType(InputType.TYPE_CLASS_NUMBER|InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+        input.setHint("Mã quản trị đã cấp");
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Cài đặt quản trị")
+            .setMessage("PDA chưa đồng bộ khóa OTP. Dùng mã quản trị hiện có để bảo trì, hoặc hoàn tất thiết lập Manager.")
+            .setView(input).setNegativeButton("Hủy",null).setPositiveButton("Mở",null).create();
+        dialog.setOnShowListener(d->dialog.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener(v->
+            verifyAdminCredential(input,dialog,dialog.getButton(DialogInterface.BUTTON_POSITIVE),"admin_login",()->{
+                Prefs.beginAdminSession(this);startActivity(new Intent(this,AdminActivity.class));
+            })));
         dialog.show();
     }
 
@@ -792,14 +774,14 @@ public class MainActivity extends Activity {
             });return;
         }
         final EditText input = new EditText(this);
-        input.setHint("Mã 4 số hôm nay hoặc mật khẩu khẩn cấp");
+        input.setHint("Mã quản trị đã cấp");
         input.setSingleLine(true);
         input.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
         input.setPadding(dp(16), dp(6), dp(16), dp(6));
 
         final AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle("Tạm hoãn chống lách 5 phút")
-                .setMessage("Nhập mã quản trị hôm nay hoặc mật khẩu khẩn cấp. Trong 5 phút, Launcher sẽ không tự kéo về màn hình chính khi mở Cài đặt hoặc trình cài ứng dụng.")
+                .setMessage("Nhập mã quản trị đã cấp. Trong 5 phút, Launcher sẽ không tự kéo về màn hình chính khi mở Cài đặt hoặc trình cài ứng dụng.")
                 .setView(input)
                 .setNegativeButton("Hủy", null)
                 .setPositiveButton("Tạm hoãn", null)
@@ -869,16 +851,9 @@ public class MainActivity extends Activity {
             final Runnable onSuccess) {
         final String value = input.getText().toString().trim();
 
-        if (TimeCodeVerifier.verify(value)) {
-            LauncherDiagnostics.recordSecurityEvent(this, eventName, true);
-            dialog.dismiss();
-            onSuccess.run();
-            return;
-        }
-
         if (!value.matches("\\d{4}")) {
             LauncherDiagnostics.recordSecurityEvent(this, eventName, false);
-            input.setError("Nhập mã ngày gồm 4 chữ số hoặc mật khẩu khẩn cấp.");
+            input.setError("Nhập mã quản trị 4 chữ số đã cấp.");
             return;
         }
 
@@ -899,111 +874,14 @@ public class MainActivity extends Activity {
                             + formatCooldown(result.retryAfterSeconds) + ".");
                 } else if ("device_not_registered".equalsIgnoreCase(result.error)
                         || "PDA_NOT_REGISTERED".equalsIgnoreCase(result.error)) {
-                    input.setError("PDA chưa đồng bộ danh tính. Kết nối mạng rồi thử lại hoặc dùng mật khẩu khẩn cấp.");
+                    input.setError("PDA chưa đồng bộ danh tính. Kết nối mạng rồi thử lại hoặc hoàn tất thiết lập Manager.");
                 } else if (!result.requestOk) {
-                    input.setError("Không xác thực được mã ngày. Kiểm tra mạng hoặc dùng mật khẩu khẩn cấp.");
+                    input.setError("Không xác thực được mã ngày. Kiểm tra mạng hoặc hoàn tất thiết lập Manager.");
                 } else {
                     input.setError("Mã quản trị hôm nay không đúng.");
                 }
             }
         });
-    }
-
-    private void refreshDailyPasswordStatus(
-            final AlertDialog dialog,
-            final Button resetButton) {
-        LauncherPasswordClient.status(this, new LauncherPasswordClient.Callback() {
-            @Override public void onResult(LauncherPasswordClient.Result result) {
-                if (!result.requestOk) return;
-                StringBuilder message = new StringBuilder(
-                        "Mã quản trị đổi lúc 05:00 mỗi ngày theo giờ Việt Nam.");
-                if (!result.operationalDate.isEmpty()) {
-                    message.append("\nMã ngày: ").append(result.operationalDate);
-                }
-                if (!result.validUntilVn.isEmpty()) {
-                    message.append(" • hiệu lực đến ").append(result.validUntilVn);
-                }
-                if (result.resetCooldownSeconds > 0) {
-                    message.append("\nCó thể gửi lại sau ")
-                            .append(formatCooldown(result.resetCooldownSeconds))
-                            .append(".");
-                }
-                dialog.setMessage(message.toString());
-                applyResetCooldown(resetButton, result.resetCooldownSeconds);
-            }
-        });
-    }
-
-    private void requestDailyPasswordReset(
-            final AlertDialog dialog,
-            final Button resetButton) {
-        resetButton.setEnabled(false);
-        resetButton.setText("Đang gửi...");
-        LauncherPasswordClient.reset(this, new LauncherPasswordClient.Callback() {
-            @Override public void onResult(LauncherPasswordClient.Result result) {
-                LauncherDiagnostics.recordOperationalEvent(
-                        MainActivity.this,
-                        "admin_code_reset",
-                        result.requestOk ? "sent" : (result.error.isEmpty() ? "failed" : result.error));
-
-                if (result.requestOk) {
-                    Toast.makeText(MainActivity.this,
-                            "Đã gửi mã quản trị mới tới tam95.supra@gmail.com.",
-                            Toast.LENGTH_LONG).show();
-                    refreshDailyPasswordStatus(dialog, resetButton);
-                    applyResetCooldown(resetButton,
-                            Math.max(result.resetCooldownSeconds, 15 * 60));
-                    return;
-                }
-
-                if ("reset_cooldown".equalsIgnoreCase(result.error)
-                        || result.resetCooldownSeconds > 0) {
-                    applyResetCooldown(resetButton, result.resetCooldownSeconds);
-                    Toast.makeText(MainActivity.this,
-                            "Chưa thể gửi lại. Còn "
-                                    + formatCooldown(result.resetCooldownSeconds) + ".",
-                            Toast.LENGTH_LONG).show();
-                    return;
-                }
-
-                resetButton.setEnabled(true);
-                resetButton.setText("Gửi lại mã");
-                if ("MAIL_SEND_FAILED".equalsIgnoreCase(result.error)) {
-                    Toast.makeText(MainActivity.this,
-                            "Email chưa gửi thành công. Hệ thống sẽ tự thử lại; có thể dùng mật khẩu khẩn cấp.",
-                            Toast.LENGTH_LONG).show();
-                } else if ("device_not_registered".equalsIgnoreCase(result.error)
-                        || "PDA_NOT_REGISTERED".equalsIgnoreCase(result.error)) {
-                    Toast.makeText(MainActivity.this,
-                            "PDA chưa đồng bộ danh tính. Kết nối mạng rồi thử lại.",
-                            Toast.LENGTH_LONG).show();
-                } else {
-                    Toast.makeText(MainActivity.this,
-                            "Không gửi lại được mã. Kiểm tra mạng rồi thử lại.",
-                            Toast.LENGTH_LONG).show();
-                }
-            }
-        });
-    }
-
-    private void applyResetCooldown(final Button button, int seconds) {
-        if (button == null) return;
-        final int remaining = Math.max(0, seconds);
-        if (remaining <= 0) {
-            button.setEnabled(true);
-            button.setText("Gửi lại mã");
-            return;
-        }
-
-        button.setEnabled(false);
-        button.setText("Gửi lại sau " + formatCooldown(remaining));
-        handler.postDelayed(new Runnable() {
-            @Override public void run() {
-                if (!button.isAttachedToWindow()) return;
-                button.setEnabled(true);
-                button.setText("Gửi lại mã");
-            }
-        }, remaining * 1000L);
     }
 
     private String formatCooldown(int seconds) {
@@ -1013,12 +891,14 @@ public class MainActivity extends Activity {
         return minutes + " phút";
     }
 
+    private final java.util.concurrent.atomic.AtomicBoolean policyQueued=new java.util.concurrent.atomic.AtomicBoolean();
     private void syncEnterprisePolicy() {
-        if (!EnterprisePolicy.enabled(this)) return;
-        try { EnterprisePolicy.sync(this); }
-        catch (RuntimeException e) {
-            android.util.Log.e("LauncherEnterprise", "Native policy reconciliation failed", e);
-        }
+        if(!EnterprisePolicy.enabled(this)||!policyQueued.compareAndSet(false,true))return;
+        MANAGED_IO.execute(()->{
+            try{EnterprisePolicy.sync(getApplicationContext());}
+            catch(RuntimeException e){android.util.Log.e("LauncherEnterprise","Native policy reconciliation failed",e);}
+            finally{policyQueued.set(false);}
+        });
     }
 
     private void updateGuardPauseUi() {
@@ -1214,25 +1094,11 @@ public class MainActivity extends Activity {
     }
 
     private void applyImmersive() {
-        getWindow().setFlags(
-                WindowManager.LayoutParams.FLAG_FULLSCREEN,
-                WindowManager.LayoutParams.FLAG_FULLSCREEN);
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            WindowInsetsController controller = getWindow().getInsetsController();
-            if (controller != null) {
-                controller.hide(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
-                controller.setSystemBarsBehavior(
-                        WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
-            }
-        } else {
-            getWindow().getDecorView().setSystemUiVisibility(
-                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY |
-                    View.SYSTEM_UI_FLAG_FULLSCREEN |
-                    View.SYSTEM_UI_FLAG_HIDE_NAVIGATION |
-                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN |
-                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION |
-                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+        getWindow().getDecorView().setSystemUiVisibility(0);
+        if(Build.VERSION.SDK_INT>=30){
+            WindowInsetsController c=getWindow().getInsetsController();
+            if(c!=null)c.show(WindowInsets.Type.systemBars());
         }
     }
 

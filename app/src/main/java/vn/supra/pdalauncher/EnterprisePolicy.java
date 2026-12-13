@@ -73,6 +73,29 @@ final class EnterprisePolicy {
     }
     /** Only called after an authenticated setup ticket was redeemed and
      * the local journal was committed; never an exported admin command. */
+    static synchronized void ensureOwnerDefaults(Context c){
+        if(!isOwner(c))return;
+        DevicePolicyManager policy=dpm(c);
+        if(!isDefaultHome(c)||!prefs(c).getBoolean("owner_defaults",false)){
+            IntentFilter filter=new IntentFilter(Intent.ACTION_MAIN);
+            filter.addCategory(Intent.CATEGORY_HOME);filter.addCategory(Intent.CATEGORY_DEFAULT);
+            policy.addPersistentPreferredActivity(admin(c),filter,new ComponentName(c,MainActivity.class));
+        }
+        if(!isDefaultHome(c))throw new IllegalStateException("Persistent HOME not verified");
+        if(c.checkSelfPermission(android.Manifest.permission.READ_PHONE_STATE)!=PackageManager.PERMISSION_GRANTED)
+            policy.setPermissionGrantState(admin(c),c.getPackageName(),android.Manifest.permission.READ_PHONE_STATE,DevicePolicyManager.PERMISSION_GRANT_STATE_GRANTED);
+        if(Build.VERSION.SDK_INT>=30){
+            if(!policy.getAutoTimeEnabled(admin(c)))policy.setAutoTimeEnabled(admin(c),true);
+            if(!policy.getAutoTimeZoneEnabled(admin(c)))policy.setAutoTimeZoneEnabled(admin(c),true);
+        }else{
+            policy.setAutoTimeRequired(admin(c),true);
+        }
+        if(!prefs(c).getBoolean("owner_defaults",false)){
+            policy.setStatusBarDisabled(admin(c),false);
+            prefs(c).edit().putBoolean("owner_defaults",true).apply();
+        }
+        if(OfflineSessionJournal.enrolled(c)&&!enabled(c))activateManagedProvisioned(c);
+    }
     static void activateManagedProvisioned(Context c){
         if(!isOwner(c)||!isDefaultHome(c)||!OfflineSessionJournal.enrolled(c))
             throw new IllegalStateException("Managed provisioning not ready");

@@ -9,7 +9,11 @@ import java.util.Set;
 final class Prefs {
     private static final String NAME = "launcher_prefs";
     static final String KEY_ALLOWED = "allowed_packages";
-    private static final String KEY_ADMIN_UNTIL = "admin_until";
+    static final String KEY_ADMIN_UNTIL = "admin_until";
+    // An authenticated maintenance session is process-local and monotonic:
+    // changing Android date/time or restarting the app cannot extend it.
+    private static volatile long adminUntilElapsed;
+    private static final long ADMIN_SESSION_MS=5*60_000L;
     private static final String KEY_SHOW_BATTERY = "show_battery";
     private static final String KEY_LOW_BATTERY_ALERT = "low_battery_alert";
     private static final String KEY_TIME_FIX_UNTIL = "time_fix_until";
@@ -51,21 +55,23 @@ final class Prefs {
     }
 
     static void beginAdminSession(Context c) {
-        c.getSharedPreferences(NAME, Context.MODE_PRIVATE).edit()
-                .putLong(KEY_ADMIN_UNTIL, System.currentTimeMillis() + 5L * 60L * 1000L).apply();
+        adminUntilElapsed=SystemClock.elapsedRealtime()+ADMIN_SESSION_MS;
+        preferences(c).edit().putLong(KEY_ADMIN_UNTIL,adminUntilElapsed).apply();
     }
 
-    static boolean isAdminSession(Context c) {
-        long until = c.getSharedPreferences(NAME, Context.MODE_PRIVATE).getLong(KEY_ADMIN_UNTIL, 0L);
-        return System.currentTimeMillis() < until;
+    static long adminRemainingMs(){
+        long left=adminUntilElapsed-SystemClock.elapsedRealtime();
+        return left>0&&left<=ADMIN_SESSION_MS?left:0;
     }
+    static boolean isAdminSession(Context c) { return adminRemainingMs()>0; }
 
     static void clearAdminSession(Context c) {
-        c.getSharedPreferences(NAME, Context.MODE_PRIVATE).edit().remove(KEY_ADMIN_UNTIL).apply();
+        adminUntilElapsed=0;
+        preferences(c).edit().remove(KEY_ADMIN_UNTIL).apply();
     }
 
     static boolean isShowBattery(Context c) {
-        return c.getSharedPreferences(NAME, Context.MODE_PRIVATE).getBoolean(KEY_SHOW_BATTERY, true);
+        return true;
     }
 
     static void setShowBattery(Context c, boolean enabled) {
@@ -74,7 +80,7 @@ final class Prefs {
     }
 
     static boolean isLowBatteryAlertEnabled(Context c) {
-        return c.getSharedPreferences(NAME, Context.MODE_PRIVATE).getBoolean(KEY_LOW_BATTERY_ALERT, true);
+        return true;
     }
 
     static void setLowBatteryAlertEnabled(Context c, boolean enabled) {
