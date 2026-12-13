@@ -12,6 +12,7 @@ import org.json.JSONObject;
 final class TimedLock {
     private TimedLock(){}
     private static final long MAX=60*60_000L;
+    private static final long CHECKPOINT_MS=30_000L;
     private static SharedPreferences prefs(Context c){return c.getSharedPreferences("managed_timed_lock",Context.MODE_PRIVATE);}
     private static int boot(Context c){return Settings.Global.getInt(c.getContentResolver(),Settings.Global.BOOT_COUNT,-1);}
     static long revision(Context c){return prefs(c).getLong("revision",0);}
@@ -22,10 +23,19 @@ final class TimedLock {
         int b=boot(c);
         if(p.getInt("boot",-2)!=b||now<start){
             // Clock changes cannot clear a lease. After reboot re-anchor once.
-            if(!p.edit().putLong("start",now).putInt("boot",b).commit())return duration;
-            start=now;
+            // Restore only the last durable remaining duration, never the original lease.
+            // Count time since boot even when Launcher starts late. No wall-clock dependency.
+            duration=Math.min(duration,p.getLong("checkpoint_remaining",duration));
+            start=0;
+            if(!p.edit().putLong("duration",duration).putLong("start",start).putInt("boot",b)
+                .putLong("checkpoint_remaining",duration).putLong("checkpoint_at",0).commit())return Math.max(0,duration-now);
         }
-        return Math.max(0,duration-(now-start));
+        long left=Math.max(0,duration-(now-start));
+        if(left==0||now-p.getLong("checkpoint_at",start)>=CHECKPOINT_MS){
+            if(p.getLong("checkpoint_remaining",duration)!=left)
+                p.edit().putLong("checkpoint_remaining",left).putLong("checkpoint_at",now).commit();
+        }
+        return left;
     }
     static boolean active(Context c){return remaining(c)>0;}
     static void accept(Context c,JSONObject value)throws Exception{
@@ -39,7 +49,8 @@ final class TimedLock {
         if(rev==old)duration=Math.min(duration,remaining(c));
         SharedPreferences p=prefs(c);
         if(rev==old&&duration==remaining(c))return;
-        if(!p.edit().putLong("revision",rev).putLong("duration",duration).putLong("start",SystemClock.elapsedRealtime()).putInt("boot",boot(c)).commit())throw new IllegalStateException("Lock persist failed");
+        if(!p.edit().putLong("revision",rev).putLong("duration",duration).putLong("start",SystemClock.elapsedRealtime()).putInt("boot",boot(c))
+            .putLong("checkpoint_remaining",duration).putLong("checkpoint_at",SystemClock.elapsedRealtime()).commit())throw new IllegalStateException("Lock persist failed");
         changedToLocked=!before&&duration>0;
         }
         if(changedToLocked){
@@ -48,6 +59,19 @@ final class TimedLock {
                 try{c.startActivity(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));}catch(RuntimeException ignored){}
             }
         }
+    }
+    /** One-time admin proof clears this lease only. A newer revision remains effective. */
+    static boolean unlockWithOtp(Context c,long expectedRevision,String code,boolean recovery)throws Exception{
+        synchronized(TimedLock.class){
+            if(revision(c)!=expectedRevision||!active(c)||OfflineSessionJournal.maintenanceLocked(c))return false;
+            if(!AdminOtp.verify(c,code,recovery))return false;
+            if(!prefs(c).edit().putLong("duration",0).putLong("checkpoint_remaining",0)
+                .putLong("checkpoint_at",SystemClock.elapsedRealtime()).commit())
+                throw new IllegalStateException("Unlock persist failed");
+        }
+        try{EnterprisePolicy.sync(c);}catch(RuntimeException e){android.util.Log.e("TimedLock","Unlock policy reconciliation failed",e);}
+        reconcile(c);
+        return true;
     }
     private static boolean lastActive;
     static boolean reconcile(Context c){
