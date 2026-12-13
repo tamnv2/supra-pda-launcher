@@ -102,7 +102,7 @@ impl Dashboard{
             if let Some(output)=u.output{self.recovery=output;}
             for k in u.saved{self.drafts.remove(&k);}
             if self.drafts.is_empty(){self.draft_rev=None;}else if u.saved_rev==Some(self.revision){self.draft_rev=Some(self.revision);}
-            if !self.online{self.selected.clear();self.app_selected.clear();self.drafts.clear();self.draft_rev=None;self.challenge.clear();self.recovery.clear();self.history.clear();self.last_sync=None;self.latency=None;}
+            if !self.online{self.global_scope=false;self.confirm=None;self.selected.clear();self.app_selected.clear();self.drafts.clear();self.draft_rev=None;self.challenge.clear();self.recovery.clear();self.history.clear();self.last_sync=None;self.latency=None;}
             self.rebuild_apps();
         }
     }
@@ -332,6 +332,19 @@ impl Dashboard{
             }
             if self.draft_rev.is_some_and(|r|r!=self.revision){ui.label(T::new("Chính sách đã thay đổi trên service. Hoàn tác và chọn lại để tránh ghi đè.").color(AMBER));}
             if self.global_scope{ui.label(T::new("ĐANG CHỈNH CHÍNH SÁCH CHUNG • Ngoại lệ từng PDA vẫn ưu tiên.").color(AMBER));}
+            if !self.drafts.is_empty(){
+                let chosen:BTreeSet<_>=self.selected_rows().into_iter().map(|r|string(r,"device_key").to_owned()).collect();
+                let outside=self.drafts.keys().filter(|k|!k.0.is_empty()&&!chosen.contains(&k.0)).count();
+                if outside>0{ui.label(T::new(format!("{outside} thay đổi thuộc lựa chọn PDA trước đó. Xem chi tiết trước khi lưu.")).color(AMBER));}
+                egui::CollapsingHeader::new("Xem phạm vi thay đổi").show(ui,|ui|{
+                    egui::ScrollArea::vertical().id_salt("draft-preview").max_height(115.0).show(ui,|ui|{
+                        for (key,allow) in &self.drafts{
+                            let serial=if key.0.is_empty(){"TOÀN BỘ PDA"}else{self.rows.iter().find(|r|string(r,"device_key")==key.0).map(|r|string(r,"serial")).unwrap_or("Thiết bị không còn trong danh sách")};
+                            ui.label(format!("{}  |  {}  →  {}",serial,key.1,if *allow{"Bật"}else{"Tắt"}));
+                        }
+                    });
+                });
+            }
         });
     }
     fn main_panels(&mut self,ui:&mut egui::Ui){
@@ -357,7 +370,7 @@ impl Dashboard{
     fn settings_page(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
         card(PANEL).show(ui,|ui|{
             title(ui,"CÀI ĐẶT / BẢO TRÌ");
-            ui.checkbox(&mut self.global_scope,"Chỉnh sửa chính sách APP chung trên toàn bộ PDA");
+            ui.add_enabled(self.drafts.is_empty()&&!self.busy,egui::Checkbox::new(&mut self.global_scope,"Chỉnh sửa chính sách APP chung trên toàn bộ PDA"));
             muted(ui,"Mặc định chỉ áp dụng cho PDA đã chọn. Chính sách riêng từng PDA luôn ưu tiên. Thay đổi vẫn phải bấm Lưu ở bảng APP.");
             if button(ui,"Quay lại danh sách PDA",true,false){self.page=Page::Pda;}
             ui.separator();title(ui,"Khôi phục quản trị khi PDA sai giờ");
@@ -450,4 +463,25 @@ pub fn self_test()->Result<(),String>{
         if result.shapes.len()<80{return Err("Dashboard widget tree did not render".into());}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod dashboard_tests{
+    use super::*;
+    #[test]fn no_service_command_before_save_and_exact_selected_scope(){
+        let mut d=Dashboard::fixture();d.review=false;d.drafts.clear();d.draft_rev=None;
+        let (tx,rx)=mpsc::channel();d.tx=Some(tx);
+        let a=d.apps.iter().find(|a|a.key.0=="vn.supra.print").unwrap().clone();
+        d.stage_app(&a,true);assert_eq!(d.drafts.len(),3);
+        assert!(matches!(rx.try_recv(),Err(mpsc::TryRecvError::Empty)));
+        d.save();let Cmd::Save(edits,rev)=rx.try_recv().unwrap()else{panic!("expected only Save");};
+        assert_eq!(rev,7);assert_eq!(edits.len(),3);assert!(edits.iter().all(|e|e.allow&&a.devices.contains_key(&e.key.0)));
+        d.save();assert!(matches!(rx.try_recv(),Err(mpsc::TryRecvError::Empty)));
+    }
+    #[test]fn stale_revision_blocks_save_and_selection_change_does_not_retarget(){
+        let mut d=Dashboard::fixture();d.review=false;let (tx,rx)=mpsc::channel();d.tx=Some(tx);
+        let before=d.drafts.clone();d.selected.clear();d.selected.insert(identity(&d.rows[0]));d.rebuild_apps();
+        assert_eq!(d.drafts,before);
+        d.revision=8;d.save();assert!(matches!(rx.try_recv(),Err(mpsc::TryRecvError::Empty)));
+    }
 }
