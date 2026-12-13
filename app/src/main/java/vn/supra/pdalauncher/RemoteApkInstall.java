@@ -78,6 +78,8 @@ final class RemoteApkInstall {
         PackageInfo p=c.getPackageManager().getPackageArchiveInfo(f.getAbsolutePath(),flags());
         if(p==null||!j.getString("package_name").equals(p.packageName)||version(p)!=j.getLong("version_code")||!ManagedApps.cert(p).equals(j.getString("cert_hash")))
             throw new Invalid("APK_IDENTITY_MISMATCH");
+        if(p.applicationInfo!=null&&(p.applicationInfo.flags&ApplicationInfo.FLAG_TEST_ONLY)!=0)
+            throw new Invalid("APK_TEST_ONLY_DENIED");
     }
     private static void finish(Context c,JSONObject j,String status,String error,PackageInfo p)throws Exception{
         j.put("phase",status).put("error_code",error);
@@ -153,10 +155,10 @@ final class RemoteApkInstall {
         }else if(phase.equals("installing")||phase.equals("awaiting_confirmation")){
             if(!installedMatches(c,j,false)){
                 if(phase.equals("awaiting_confirmation")&&!wire.equals("awaiting_confirmation"))report(t,j,"awaiting_confirmation");
-                PackageInstaller.SessionInfo s=c.getPackageManager().getPackageInstaller().getSessionInfo(j.optInt("session",-1));
-                if(s==null||server.optLong("server_now_ms")>=j.optLong("install_deadline",Long.MAX_VALUE))
-                    finish(c,j,"failed","INSTALL_RESULT_MISSING",null);
-                else return;
+                // PackageInstaller may remove its session before the callback or the
+                // updated PackageManager snapshot becomes visible. Only the bounded
+                // deadline or an explicit failure receipt can close it as failed.
+                return;
             }
         }else if(wire.equals("installing")||wire.equals("awaiting_confirmation")){
             // Lost local journal after reinstall: verify actual install, never blindly recommit.

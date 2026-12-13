@@ -67,6 +67,7 @@ public class OtaUpgradeInstrumentedTest {
         android.content.pm.PackageInfo p=c.getPackageManager().getPackageArchiveInfo(source.getAbsolutePath(),
             android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES|android.content.pm.PackageManager.GET_SIGNATURES);
         assertNotNull(p);assertEquals(pkg,p.packageName);
+        assertEquals("Fixture must be an ordinary installable APK, not testOnly",0,p.applicationInfo.flags&android.content.pm.ApplicationInfo.FLAG_TEST_ONLY);
         String cert=ManagedApps.cert(p),id="bbaaaaaa-1234-4321-abcd-123456789012";
         byte[] bytes;
         try(java.io.InputStream in=new java.io.FileInputStream(source);java.io.ByteArrayOutputStream out=new java.io.ByteArrayOutputStream()){
@@ -78,6 +79,7 @@ public class OtaUpgradeInstrumentedTest {
             .put("expires_at",System.currentTimeMillis()+120000).put("status","pending");
         JSONObject wire=new JSONObject().put("device_key",DEVICE).put("server_now_ms",System.currentTimeMillis()).put("apk_jobs",new JSONArray().put(m));
         java.util.List<String> receipts=new java.util.ArrayList<>();
+        java.util.List<String> errors=new java.util.ArrayList<>();
         java.util.concurrent.atomic.AtomicInteger chunks=new java.util.concurrent.atomic.AtomicInteger();
         RemoteApkInstall.Transport relay=(op,body)->{
             assertEquals(id,body.getString("job_id"));
@@ -86,7 +88,7 @@ public class OtaUpgradeInstrumentedTest {
                 return new JSONObject().put("chunk_index",ix).put("data",android.util.Base64.encodeToString(
                     Arrays.copyOfRange(bytes,ix*98304,Math.min(bytes.length,(ix+1)*98304)),android.util.Base64.NO_WRAP));
             }
-            assertEquals("apk-result",op);String status=body.getString("status");receipts.add(status);m.put("status",status);
+            assertEquals("apk-result",op);String status=body.getString("status");receipts.add(status);errors.add(body.optString("error_code"));m.put("status",status);
             if(status.equals("installed")){assertEquals(cert,body.getString("installed_cert"));assertEquals(p.getLongVersionCode(),body.getLong("installed_version"));}
             return new JSONObject().put("status",status);
         };
@@ -100,7 +102,7 @@ public class OtaUpgradeInstrumentedTest {
                 wire.put("server_now_ms",System.currentTimeMillis());
                 RemoteApkInstall.run(c,wire,relay);
                 assertFalse("Device Owner unexpectedly requested confirmation",receipts.contains("awaiting_confirmation"));
-                assertFalse("Android install failed",receipts.contains("failed"));
+                assertFalse("Android install failed: "+errors,receipts.contains("failed"));
             }
             assertEquals(Arrays.asList("downloading","installing","installed"),receipts);
             android.content.pm.PackageInfo actual=c.getPackageManager().getPackageInfo(pkg,
