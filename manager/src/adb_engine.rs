@@ -154,8 +154,12 @@ impl Engine {
         Self::output_with_input(exe,args,None)
     }
     fn output_with_input(exe:&Path,args:&[OsString],input:Option<&[u8]>)->Result<(bool,String),String>{
+        Self::output_with_env(exe,args,input,None)
+    }
+    fn output_with_env(exe:&Path,args:&[OsString],input:Option<&[u8]>,env:Option<(&str,&OsStr)>)->Result<(bool,String),String>{
         let mut cmd=Command::new(exe);
         cmd.args(args);
+        if let Some((k,v))=env{cmd.env(k,v);}
         #[cfg(windows)] {use std::os::windows::process::CommandExt;cmd.creation_flags(0x08000000);}
         let is_install=args.iter().any(|a|a==OsStr::new("install"));
         let timeout=if is_install{Duration::from_secs(300)}else{Duration::from_secs(45)};
@@ -236,7 +240,39 @@ impl Engine {
         if !valid_serial(serial)||!self.devices()?.iter().any(|d|d.serial==serial&&d.state=="device"){return Err("Selected ADB device is not authorized and online".into())}
         Ok(())
     }
-    pub fn inspect_apk(&self,path:&Path)->Result<ApkInfo,String>{Self::inspect_apk_with(&self.aapt,path)}
+    pub fn inspect_apk(&self,path:&Path)->Result<ApkInfo,String>{
+        if self.aapt.as_os_str().is_empty(){Self::inspect_r7_manifest(path)}
+        else{Self::inspect_apk_with(&self.aapt,path)}
+    }
+    #[cfg(not(windows))]
+    fn inspect_r7_manifest(_path:&Path)->Result<ApkInfo,String>{Err("R7 manifest reader requires Windows PowerShell; supply AAPT on other platforms".into())}
+    #[cfg(windows)]
+    fn inspect_r7_manifest(path:&Path)->Result<ApkInfo,String>{
+        if !path.is_absolute()||!path.is_file()||!path.extension().and_then(OsStr::to_str).is_some_and(|s|s.eq_ignore_ascii_case("apk")){return Err("Select an existing absolute APK path".into())}
+        let root=std::env::var_os("SystemRoot").ok_or("Windows SystemRoot unavailable")?;
+        let ps=PathBuf::from(root).join("System32").join("WindowsPowerShell").join("v1.0").join("powershell.exe");
+        if !ps.is_absolute()||!ps.is_file(){return Err("Windows PowerShell unavailable".into())}
+        // Fixed command; the selected path is supplied as data, never interpolated.
+        let bytes:Vec<u8>=R7_MANIFEST_SCRIPT.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let mut encoded=String::new();
+        const B64:&[u8;64]=b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        for chunk in bytes.chunks(3){
+            let a=chunk[0] as usize;let b=chunk.get(1).copied().unwrap_or(0) as usize;let c=chunk.get(2).copied().unwrap_or(0) as usize;
+            encoded.push(B64[a>>2] as char);encoded.push(B64[((a&3)<<4)|(b>>4)] as char);
+            encoded.push(if chunk.len()>1{B64[((b&15)<<2)|(c>>6)] as char}else{'='});
+            encoded.push(if chunk.len()>2{B64[c&63] as char}else{'='});
+        }
+        let args=["-NoLogo".into(),"-NoProfile".into(),"-NonInteractive".into(),"-EncodedCommand".into(),OsString::from(encoded)];
+        let (ok,out)=Self::output_with_env(&ps,&args,None,Some(("SUPRA_R7_APK_PATH",path.as_os_str())))?;
+        if !ok{return Err("R7 could not read APK manifest; malformed/split APK or unsupported metadata".into())}
+        let mut rows=out.lines().filter_map(|l|l.trim().strip_prefix("SUPRA_R7_MANIFEST="));
+        let raw=rows.next().ok_or("Missing R7 manifest result")?;
+        if rows.next().is_some(){return Err("Ambiguous manifest result".into())}
+        let value:serde_json::Value=serde_json::from_str(raw).map_err(|_|"Invalid R7 manifest result")?;
+        let package=value.get("Package").and_then(|v|v.as_str()).filter(|p|valid_package(p)).ok_or("Invalid APK package")?;
+        let version=value.get("Code").and_then(|v|v.as_u64()).filter(|v|*v>0).ok_or("Invalid APK versionCode")?;
+        Ok(ApkInfo{package:package.to_owned(),version})
+    }
     pub fn inspect_apk_with(aapt:&Path,path:&Path)->Result<ApkInfo,String>{
         if !aapt.is_absolute()||!aapt.is_file(){return Err("Invalid aapt path".into())}
         if !path.is_absolute()||!path.is_file()||!path.extension().and_then(OsStr::to_str).is_some_and(|s|s.eq_ignore_ascii_case("apk")){return Err("Select an existing absolute APK path".into())}
@@ -266,11 +302,18 @@ impl Engine {
         Ok(hardware)
     }
     pub fn setup_launcher(&self,serial:&str,path:&Path,keyboard:Option<&str>,optimize:bool,battery:bool,restore:&Path,business_packages:&std::collections::BTreeSet<String>)->Result<Vec<String>,String>{
+        self.configure_launcher(serial,Some(path),keyboard,optimize,battery,restore,business_packages)
+    }
+    pub fn configure_existing_launcher(&self,serial:&str,keyboard:Option<&str>,optimize:bool,restore:&Path,business_packages:&std::collections::BTreeSet<String>)->Result<Vec<String>,String>{
+        self.configure_launcher(serial,None,keyboard,optimize,false,restore,business_packages)
+    }
+    fn configure_launcher(&self,serial:&str,path:Option<&Path>,keyboard:Option<&str>,optimize:bool,battery:bool,restore:&Path,business_packages:&std::collections::BTreeSet<String>)->Result<Vec<String>,String>{
         const PKG:&str="vn.supra.pdalauncher";
         const ADMIN:&str="vn.supra.pdalauncher/.LauncherAdminReceiver";
         const HOME:&str="vn.supra.pdalauncher/.MainActivity";
         const GUARD:&str="vn.supra.pdalauncher/.GuardService";
-        if self.inspect_apk(path)?.package!=PKG{return Err("Setup requires Launcher APK".into())}
+        if let Some(path)=path{if self.inspect_apk(path)?.package!=PKG{return Err("Setup requires Launcher APK".into())}}
+        else if self.installed(serial,PKG)?.is_none(){return Err("Launcher is not installed; install it before configuration".into())}
         if let Some(ime)=keyboard{if !valid_component(ime){return Err("Invalid keyboard component".into())}}
         let hardware=self.hardware_serial(serial)?;
         if optimize&&(!restore.is_absolute()||restore.is_dir()){return Err("Choose an absolute restore log path before setup".into())}
@@ -278,10 +321,12 @@ impl Engine {
         let sdk=self.shell(serial,&["getprop","ro.build.version.sdk"])?;
         if sdk.parse::<u32>().unwrap_or(0)<29{return Err("Setup requires Android 10+".into())}
         let mut lines=vec![format!("Serial {hardware} • {model} • API {sdk}")];
-        match self.install(serial,path)?{
-            InstallResult::Installed{version}=>lines.push(format!("Launcher installed {version}")),
-            InstallResult::Skipped{installed}=>lines.push(format!("Launcher retained {installed}")),
-            InstallResult::Blocked{reason}|InstallResult::Failed{reason}=>return Err(reason)
+        if let Some(path)=path{
+            match self.install(serial,path)?{
+                InstallResult::Installed{version}=>lines.push(format!("Launcher installed {version}")),
+                InstallResult::Skipped{installed}=>lines.push(format!("Launcher retained {installed}")),
+                InstallResult::Blocked{reason}|InstallResult::Failed{reason}=>return Err(reason)
+            }
         }
         let owners=self.shell(serial,&["dumpsys","device_policy"])?;
         let users=self.shell(serial,&["pm","list","users"]).unwrap_or_default();
@@ -426,7 +471,9 @@ impl Engine {
         lines.push("APK verification: preserved; actual PDA warnings require inspection.".into());
         Ok(lines)
     }
-    fn installed(&self,serial:&str,package:&str)->Result<Option<u64>,String>{
+    pub fn installed(&self,serial:&str,package:&str)->Result<Option<u64>,String>{
+        self.require_device(serial)?;
+        if !valid_package(package){return Err("Invalid package name".into())}
         let (ok,text)=self.adb(&["-s",serial,"shell","pm","list","packages","--show-versioncode","--user","0",package])?;
         if !ok||text.lines().any(|l|l.trim_start().starts_with("Error:")||l.contains("Unknown option")){return Err(text)}
         parse_installed(&text,package)
@@ -434,25 +481,110 @@ impl Engine {
     // Standard ADB install only. No downgrade, uninstall, verification bypass,
     // security-setting changes or generic success when the device refuses.
     pub fn install(&self,serial:&str,path:&Path)->Result<InstallResult,String>{
+        self.install_report(serial,path).map(|r|r.0)
+    }
+    // R7: APK success and warnings are distinct; never infer Play Protect was disabled.
+    pub fn install_report(&self,serial:&str,path:&Path)->Result<(InstallResult,Option<&'static str>),String>{
         self.require_device(serial)?;
         let info=self.inspect_apk(path)?;
         if let Some(installed)=self.installed(serial,&info.package)?{
-            if installed>=info.version{return Ok(InstallResult::Skipped{installed})}
+            if installed>=info.version{return Ok((InstallResult::Skipped{installed},None))}
         }
         self.require_device(serial)?;
         let (ok,text)=Self::output(&self.adb,&["-s".into(),serial.into(),"install".into(),"-r".into(),"--user".into(),"0".into(),path.as_os_str().to_owned()])?;
+        let lower=text.to_ascii_lowercase();
         if !ok||!text.lines().any(|l|l.trim()=="Success"){
-            if ["VERIFICATION","BLOCKED","USER_RESTRICTED","INSTALL_FAILED_ABORTED"].iter().any(|x|text.contains(x)){
-                return Ok(InstallResult::Blocked{reason:text})
+            if ["verification","blocked","user_restricted","install_failed_aborted","play protect"].iter().any(|x|lower.contains(x)){
+                return Ok((InstallResult::Blocked{reason:text},None))
             }
-            return Ok(InstallResult::Failed{reason:text})
+            return Ok((InstallResult::Failed{reason:text},None))
         }
+        let notice=if ["play protect","install_failed_verification","verification_failure","verification_timeout","harmful app","unsafe app"].iter().any(|v|lower.contains(v)){Some("VERIFICATION_NOTICE")}
+            else if lower.lines().any(|l|l.trim_start().starts_with("warning:")){Some("ADB_WARNING")}else{None};
         match self.installed(serial,&info.package)?{
-            Some(version) if version==info.version=>Ok(InstallResult::Installed{version}),
-            _=>Ok(InstallResult::Failed{reason:"Install returned Success but installed version was not confirmed".into()})
+            Some(version) if version==info.version=>Ok((InstallResult::Installed{version},notice)),
+            _=>Ok((InstallResult::Failed{reason:"Install returned Success but installed version was not confirmed".into()},notice))
         }
     }
 }
+
+// Read-Manifest derived from the supplied Unified R7 PDA_SETUP.ps1.
+// Input ZIP SHA256: 7ca42835247497ef66cfb0cab587dc092b26fcee8c14eeaeb5e3dd0d99ec7ed4.
+// Read-only AXML parsing: no ADB commands, verifier changes, or enrollment.
+#[cfg(windows)]
+const R7_MANIFEST_SCRIPT:&str=r#"
+$ErrorActionPreference='Stop'
+function U16([byte[]]$b,[int]$p){[BitConverter]::ToUInt16($b,$p)}
+function U32([byte[]]$b,[int]$p){[BitConverter]::ToUInt32($b,$p)}
+function Length8([byte[]]$b,[int]$p){
+    $v=[int]$b[$p];if($v -band 128){return @((($v -band 127)*256+[int]$b[$p+1]),($p+2))};return @($v,($p+1))
+}
+function Read-Manifest([string]$path){
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $z=[IO.Compression.ZipFile]::OpenRead($path)
+    try{
+        $e=$z.GetEntry('AndroidManifest.xml')
+        if(!$e -or $e.Length -gt 16777216){throw 'Manifest missing or too large'}
+        $st=$e.Open();$ms=[IO.MemoryStream]::new()
+        try{$st.CopyTo($ms);[byte[]]$b=$ms.ToArray()}finally{$st.Dispose();$ms.Dispose()}
+    }finally{$z.Dispose()}
+    if($b.Length -lt 8 -or (U16 $b 0) -ne 3 -or (U32 $b 4) -ne $b.Length){throw 'Invalid AXML'}
+    $p=[int](U16 $b 2);$pool=@();$found=$false
+    if($p -lt 8){throw 'Invalid AXML header'}
+    while($p+8 -le $b.Length){
+        $type=U16 $b $p;$h=[int](U16 $b ($p+2));$n=[long](U32 $b ($p+4))
+        if($h -lt 8 -or $n -lt $h -or $p+$n -gt $b.Length){throw 'Invalid AXML chunk'}
+        if($type -eq 1){
+            if($h -lt 28){throw 'Invalid AXML pool'}
+            $count=[long](U32 $b ($p+8));$flags=U32 $b ($p+16);$start=[long](U32 $b ($p+20))
+            if($count -gt 200000 -or $h+4*$count -gt $n -or $start -ge $n){throw 'AXML pool bounds'}
+            $pool=New-Object 'System.String[]' ([int]$count)
+            for($i=0;$i -lt $count;$i++){
+                $q=[long]$p+$start+(U32 $b ($p+$h+4*$i))
+                if($q -lt $p+$start -or $q+2 -gt $p+$n){throw 'AXML offset bounds'}
+                if($flags -band 256){
+                    $a=Length8 $b ([int]$q);$a=Length8 $b ([int]$a[1]);$len=[int]$a[0];$q=[int]$a[1]
+                    if($q+$len -gt $p+$n){throw 'AXML UTF8 bounds'}
+                    $pool[$i]=[Text.Encoding]::UTF8.GetString($b,[int]$q,$len)
+                }else{
+                    $len=[long](U16 $b ([int]$q));$q+=2
+                    if($len -band 32768){$len=(($len -band 32767)*65536)+(U16 $b ([int]$q));$q+=2}
+                    if($q+2*$len -gt $p+$n){throw 'AXML UTF16 bounds'}
+                    $pool[$i]=[Text.Encoding]::Unicode.GetString($b,[int]$q,[int](2*$len))
+                }
+            }
+        }
+        if($type -eq 258){
+            if($n -lt 36 -or !$pool.Count){throw 'AXML element'}
+            $name=U32 $b ($p+20)
+            if($name -ge $pool.Count -or $pool[$name] -ne 'manifest'){throw 'Missing manifest root'}
+            $a=$p+16+(U16 $b ($p+24));$size=U16 $b ($p+26);$ct=U16 $b ($p+28)
+            if($size -lt 20 -or $a -lt $p+36 -or $a+$size*$ct -gt $p+$n){throw 'AXML attributes'}
+            $m=@{}
+            for($i=0;$i -lt $ct;$i++){
+                $q=$a+$i*$size;$ni=U32 $b ($q+4);if($ni -ge $pool.Count){throw 'AXML name'}
+                $key=$pool[$ni];if($key -notin @('package','versionCode','versionCodeMajor','versionName','split')){continue}
+                if($m.ContainsKey($key)){throw 'Duplicate manifest attribute'}
+                $raw=U32 $b ($q+8);$kind=$b[$q+15];$val=U32 $b ($q+16)
+                if($key -in @('versionCode','versionCodeMajor') -and $kind -in @(16,17)){$m[$key]=[long]$val}
+                elseif($raw -ne [uint32]::MaxValue -and $raw -lt $pool.Count){$m[$key]=$pool[$raw]}
+                elseif($kind -eq 3 -and $val -lt $pool.Count){$m[$key]=$pool[$val]}
+                else{$m[$key]=[long]$val}
+            }
+            $found=$true;break
+        }
+        $p=[int]($p+$n)
+    }
+    if(!$found -or $m.package -notmatch '^[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+$' -or !$m.ContainsKey('versionCode') -or $m.split){throw 'Invalid or split APK'}
+    $code=[long]$m.versionCode
+    if($m.ContainsKey('versionCodeMajor')){$code=([long]$m.versionCodeMajor -shl 32) -bor ($code -band 4294967295L)}
+    if($code -lt 1){throw 'Invalid versionCode'}
+    [pscustomobject]@{Package=$m.package;Code=$code}
+}
+$m=Read-Manifest $env:SUPRA_R7_APK_PATH
+[Console]::WriteLine(('SUPRA_R7_MANIFEST='+($m | ConvertTo-Json -Compress)))
+"#;
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -496,6 +628,17 @@ mod tests{
         assert_eq!(package_enabled_state("  User 0: installed=true enabled=3").unwrap(),3);
         assert!(package_enabled_state("User 10: enabled=1").is_err());
         assert_eq!(OPTIONAL_GOOGLE.len(),17);
+    }
+    #[cfg(windows)]
+    #[test]fn r7_reads_binary_manifest_without_aapt(){
+        // Minimal synthetic ZIP/AXML metadata fixture; not an installable APK.
+        let hex="504b0304140000000800aeba8d5dfa464ab48f000000e400000013000000416e64726f69644d616e69666573742e786d6c4d8d410ec22010453f4553123624eace03b86a5c7901d7de41a2d4a0111a681b171ed77be8a093d44f7e667803f325145e0004d678529d8325802d2669f28abc21efc84add6df0adcb3deabab3a79bbd38183386260f5db24deb1ffd901cb41e5dca3e867d3c7f1f4cb783bdc6547657c2e0f88bc49b55f8928ee4fcc2cabc2ad980ac9849aec4cc82fbd91f2b7f3e504b01021403140000000800aeba8d5dfa464ab48f000000e4000000130000000000000000000000800100000000416e64726f69644d616e69666573742e786d6c504b0506000000000100010041000000c00000000000";
+        let bytes:Vec<u8>=(0..hex.len()).step_by(2).map(|i|u8::from_str_radix(&hex[i..i+2],16).unwrap()).collect();
+        let file=std::env::temp_dir().join(format!("supra-r7-{}.apk",uuid::Uuid::new_v4()));
+        std::fs::write(&file,bytes).unwrap();
+        let result=Engine::inspect_r7_manifest(&file);
+        let _=std::fs::remove_file(file);
+        assert_eq!(result.unwrap(),ApkInfo{package:"vn.supra.fixture".into(),version:4294967315});
     }
     #[test]fn metadata_requires_exact_package(){
         assert_eq!(parse_badging("package: name='vn.supra.test' versionCode='19' versionName='1.9'").unwrap(),ApkInfo{package:"vn.supra.test".into(),version:19});
