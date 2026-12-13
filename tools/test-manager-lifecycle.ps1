@@ -16,6 +16,7 @@ $dir=Join-Path ([System.IO.Path]::GetTempPath()) ("pda-lifecycle-"+[Guid]::NewGu
 New-Item -ItemType Directory -Path $dir | Out-Null
 $marker=Join-Path $dir 'action.txt'
 $ready=[System.IO.Path]::ChangeExtension($marker,'ready')
+$paint=[System.IO.Path]::ChangeExtension($marker,'paint')
 $argsReview=@('--lifecycle-review', ('"'+$marker+'"'))
 $primary=$null
 $other=$null
@@ -40,6 +41,14 @@ function Window-Hidden {
     $h=Window-Handle
     return ($h -ne [IntPtr]::Zero -and -not [ManagerWindowTest]::IsWindowVisible($h))
 }
+function Frame-Count {
+    try { return [long](Get-Content -Raw -Path $paint -ErrorAction Stop) } catch { return 0 }
+}
+function Send-TrayAction([string]$Action) {
+    $temp=$marker+'.tmp'
+    Set-Content -Path $temp -Value $Action -Encoding ascii
+    Move-Item -LiteralPath $temp -Destination $marker -Force
+}
 function Duplicate-Launch {
     $script:other=Start-Process -FilePath $exePath -ArgumentList $argsReview -PassThru
     if(-not $script:other.WaitForExit(10000)){throw 'Duplicate process did not exit'}
@@ -55,21 +64,24 @@ try {
     $primary=Start-Process -FilePath $exePath -ArgumentList ($argsReview+@('--background')) -PassThru
     Wait-Condition 'background startup' { (Test-Path $ready) -and (Window-Hidden) } 30
     Duplicate-Launch
-    Wait-Condition 'double launch restores same PID' { Window-Shown }
+    Wait-Condition 'double launch restores same PID and renders' { (Window-Shown) -and (Frame-Count) -gt 0 }
     Hide-Primary
-    Set-Content -Path $marker -Value 'show' -Encoding ascii
-    Wait-Condition 'tray show dispatch restores same PID' { Window-Shown }
+    $before=Frame-Count
+    Send-TrayAction 'show'
+    Wait-Condition 'tray show dispatch restores same PID and renders' { (Window-Shown) -and (Frame-Count) -gt $before }
     Hide-Primary
+    $before=Frame-Count
     Duplicate-Launch
-    Wait-Condition 'second restoration' { Window-Shown }
+    Wait-Condition 'second restoration renders' { (Window-Shown) -and (Frame-Count) -gt $before }
     Hide-Primary
-    Set-Content -Path $marker -Value 'exit' -Encoding ascii
+    Send-TrayAction 'exit'
     if(-not $primary.WaitForExit(15000)){throw 'Tray Exit did not terminate the process'}
     if($primary.ExitCode -ne 0){throw "Exit code $($primary.ExitCode)"}
     Write-Host 'PASS tray Exit terminates hidden original'
+    Remove-Item -LiteralPath $paint,$ready -ErrorAction SilentlyContinue
     $primary=Start-Process -FilePath $exePath -ArgumentList $argsReview -PassThru
-    Wait-Condition 'fresh process starts after Exit' { Window-Shown } 30
-    Set-Content -Path $marker -Value 'exit' -Encoding ascii
+    Wait-Condition 'fresh process starts after Exit' { (Window-Shown) -and (Test-Path $ready) -and (Frame-Count) -gt 0 } 30
+    Send-TrayAction 'exit'
     if(-not $primary.WaitForExit(15000) -or $primary.ExitCode -ne 0){throw 'Fresh process failed to exit'}
     Write-Host 'MANAGER_LIFECYCLE_PASS'
 } finally {
