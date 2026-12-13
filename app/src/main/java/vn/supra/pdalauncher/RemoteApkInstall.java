@@ -100,7 +100,8 @@ final class RemoteApkInstall {
             finally{RUNNING.set(false);}
         });
     }
-    private static void run(Context c,JSONObject server,Transport t)throws Exception{
+    // Synchronous worker entry, also exercised with a synthetic authenticated transport in instrumentation.
+    static void run(Context c,JSONObject server,Transport t)throws Exception{
         String key=server.getString("device_key");
         if(!key.equals(OfflineSessionJournal.current(c).deviceKey))return;
         JSONObject j=read(c);
@@ -127,6 +128,9 @@ final class RemoteApkInstall {
             if(terminal(j.optString("phase"))){
                 report(t,j,j.getString("phase"));clear(c,j);return;
             }
+            // Never abandon a committed session merely because a newer job is advertised.
+            if((local.equals("installing")||local.equals("awaiting_confirmation"))&&
+                (m==null||!j.optString("job_id").equals(m.optString("job_id"))))return;
             if(m==null){
                 if(server.optLong("server_now_ms")>=j.optLong("expires_at",Long.MAX_VALUE))clear(c,j);
                 return;

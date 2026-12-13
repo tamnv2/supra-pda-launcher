@@ -88,5 +88,33 @@ public class ManagedJournalInstrumentedTest {
         OfflineSessionJournal.cancelPreparedMaintenance(c,maintenanceId);
         assertFalse(OfflineSessionJournal.maintenanceLocked(c));
         assertFalse("LAB must not authorize live maintenance",OwnerMaintenance.eligible(c));
+        // Exercise actual Android package inspection, the idle fence, and durable receipt retry
+        // against the same wire manifest used by Manager and the relay (no production calls).
+        android.content.pm.PackageInfo installed=c.getPackageManager().getPackageInfo("vn.supra.pkgstatefixture",
+            android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES|android.content.pm.PackageManager.GET_SIGNATURES);
+        java.io.File apk=new java.io.File(installed.applicationInfo.sourceDir);
+        String id="12345678-1234-4321-abcd-123456789012";
+        String cert=ManagedApps.cert(installed);
+        JSONObject manifest=new JSONObject().put("job_id",id).put("package_name",installed.packageName)
+            .put("version_code",installed.getLongVersionCode()).put("byte_size",apk.length()).put("sha256",RemoteApkInstall.fileHash(apk))
+            .put("cert_hash",cert).put("chunk_bytes",98304).put("chunk_count",(apk.length()+98303)/98304)
+            .put("remaining_ms",60000).put("expires_at",System.currentTimeMillis()+60000).put("status","pending");
+        JSONObject wire=remote(device,"",2,false).put("server_now_ms",System.currentTimeMillis()).put("apk_jobs",new JSONArray().put(manifest));
+        java.util.concurrent.atomic.AtomicInteger receipts=new java.util.concurrent.atomic.AtomicInteger();
+        RemoteApkInstall.Transport transport=(op,body)->{
+            assertEquals("apk-result",op);assertEquals(id,body.getString("job_id"));assertEquals("skipped",body.getString("status"));
+            assertEquals(cert,body.getString("installed_cert"));assertEquals(installed.getLongVersionCode(),body.getLong("installed_version"));
+            if(receipts.incrementAndGet()==1)throw new java.io.IOException("synthetic lost response");
+            return new JSONObject().put("status","skipped");
+        };
+        TimedLock.accept(c,new JSONObject().put("revision",7).put("remaining_ms",60000));
+        RemoteApkInstall.run(c,wire,transport);
+        assertEquals("locked PDA must not acknowledge install",0,receipts.get());
+        TimedLock.accept(c,new JSONObject().put("revision",8).put("remaining_ms",0));
+        try{RemoteApkInstall.run(c,wire,transport);fail("lost receipt must be retried");}catch(java.io.IOException expected){}
+        assertEquals(1,receipts.get());
+        RemoteApkInstall.run(c,wire,transport);assertEquals(2,receipts.get());
+        wire.put("apk_jobs",new JSONArray());
+        RemoteApkInstall.run(c,wire,transport);assertEquals("receipt not repeated after ack",2,receipts.get());
     }
 }
