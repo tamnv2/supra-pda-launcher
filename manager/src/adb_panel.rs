@@ -87,15 +87,19 @@ impl Panel{
                     Ok(e) if setup=>{
                         let run=(||->Result<String,String>{
                             if e.inspect_apk(&p.input.apk)?.package!="vn.supra.pdalauncher"{return Err("Chọn APK Launcher cho Setup".into())}
+                            let mut business_packages=BTreeSet::new();
+                            if optimize&&(!restore.is_absolute()||restore.is_dir()){return Err("Chọn đường dẫn tuyệt đối cho nhật ký phục hồi".into())}
                             for apk in &business{
-                                if e.inspect_apk(apk)?.package=="vn.supra.pdalauncher"{return Err("Launcher phải cài cuối".into())}
+                                let package=e.inspect_apk(apk)?.package;
+                                if package=="vn.supra.pdalauncher"{return Err("Launcher phải cài cuối".into())}
+                                if !business_packages.insert(package){return Err("APK nghiệp vụ trùng package".into())}
                             }
                             for apk in &business{
                                 if cancel.load(Ordering::Relaxed){return Err("Đã dừng".into())}
                                 match e.install(&serial,apk)?{InstallResult::Installed{..}|InstallResult::Skipped{..}=>{},InstallResult::Blocked{reason}|InstallResult::Failed{reason}=>return Err(reason)}
                             }
                             if cancel.load(Ordering::Relaxed){return Err("Đã dừng".into())}
-                            Ok(e.setup_launcher(&serial,&p.input.apk,if keyboard.is_empty(){None}else{Some(keyboard.as_str())},optimize,battery,&restore)?.join("\n"))
+                            Ok(e.setup_launcher(&serial,&p.input.apk,if keyboard.is_empty(){None}else{Some(keyboard.as_str())},optimize,battery,&restore,&business_packages)?.join("\n"))
                         })();run.unwrap_or_else(|e|format!("Setup chưa hoàn tất: {e}"))
                     }
                     Ok(e)=>match e.install(&serial,&p.input.apk){

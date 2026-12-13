@@ -77,6 +77,16 @@ pub fn parse_signer(s:&str)->Result<String,String>{
     if hashes.len()!=1{return Err("Exactly one verified APK signer required".into())}
     Ok(hashes.remove(0))
 }
+const OPTIONAL_GOOGLE:[&str;5]=["com.google.android.youtube","com.google.android.music","com.google.android.videos","com.google.android.play.games","com.google.android.apps.youtube.music"];
+fn package_list(raw:&str)->std::collections::BTreeSet<&str>{
+    raw.lines().filter_map(|l|l.trim().strip_prefix("package:")).filter(|p|valid_package(p)).collect()
+}
+fn optional_reason(pkg:&str,all:&std::collections::BTreeSet<&str>,disabled:&std::collections::BTreeSet<&str>,protected:&std::collections::BTreeSet<String>)->&'static str{
+    if protected.contains(pkg){"PROTECTED"}
+    else if !all.contains(pkg){"NOT_INSTALLED"}
+    else if disabled.contains(pkg){"ALREADY_DISABLED"}
+    else{"CANDIDATE"}
+}
 pub struct Engine { adb:PathBuf, aapt:PathBuf }
 impl Engine {
     pub fn new(adb:PathBuf,aapt:PathBuf)->Result<Self,String>{
@@ -178,15 +188,23 @@ impl Engine {
         if !ok||out.lines().any(|l|l.trim_start().starts_with("Error:")||l.contains("SecurityException")||l.contains("Exception occurred")){return Err(out)}
         Ok(out.trim().to_owned())
     }
-    pub fn setup_launcher(&self,serial:&str,path:&Path,keyboard:Option<&str>,optimize:bool,battery:bool,restore:&Path)->Result<Vec<String>,String>{
+    fn hardware_serial(&self,serial:&str)->Result<String,String>{
+        let mut hardware=self.shell(serial,&["getprop","ro.serialno"])?;
+        if hardware.is_empty()||hardware.eq_ignore_ascii_case("unknown"){
+            hardware=self.shell(serial,&["getprop","ro.boot.serialno"])?;
+        }
+        if hardware.is_empty()||hardware.eq_ignore_ascii_case("unknown")||!valid_serial(&hardware){return Err("Hardware serial unconfirmed".into())}
+        Ok(hardware)
+    }
+    pub fn setup_launcher(&self,serial:&str,path:&Path,keyboard:Option<&str>,optimize:bool,battery:bool,restore:&Path,business_packages:&std::collections::BTreeSet<String>)->Result<Vec<String>,String>{
         const PKG:&str="vn.supra.pdalauncher";
         const ADMIN:&str="vn.supra.pdalauncher/.LauncherAdminReceiver";
         const HOME:&str="vn.supra.pdalauncher/.MainActivity";
         const GUARD:&str="vn.supra.pdalauncher/.GuardService";
         if self.inspect_apk(path)?.package!=PKG{return Err("Setup requires Launcher APK".into())}
         if let Some(ime)=keyboard{if !valid_component(ime){return Err("Invalid keyboard component".into())}}
-        let hardware=self.shell(serial,&["getprop","ro.serialno"])?;
-        if hardware.is_empty()||hardware=="unknown"||!valid_serial(&hardware){return Err("Hardware serial unconfirmed".into())}
+        let hardware=self.hardware_serial(serial)?;
+        if optimize&&(!restore.is_absolute()||restore.is_dir()){return Err("Choose an absolute restore log path before setup".into())}
         let model=self.shell(serial,&["getprop","ro.product.model"])?;
         let sdk=self.shell(serial,&["getprop","ro.build.version.sdk"])?;
         if sdk.parse::<u32>().unwrap_or(0)<29{return Err("Setup requires Android 10+".into())}
@@ -199,7 +217,9 @@ impl Engine {
         let owners=self.shell(serial,&["dumpsys","device_policy"])?;
         if !has_launcher_owner(&owners){
             let command=self.shell(serial,&["dpm","set-device-owner","--user","0",ADMIN]);
-            if command.as_ref().err().is_some_and(|e|e.contains("Unknown option")||e.contains("unknown option")||e.contains("usage:")){let _=self.shell(serial,&["dpm","set-device-owner",ADMIN]);}
+            if command.as_ref().err().is_some_and(|e|{let s=e.to_ascii_lowercase();s.contains("unknown option")||s.contains("invalid option")||s.contains("unknown command")||s.contains("usage:")}){
+                if let Err(e)=self.shell(serial,&["dpm","set-device-owner",ADMIN]){lines.push(format!("Owner compatibility result: {e}"));}
+            }else if let Err(e)=command{lines.push(format!("Owner request result: {e}"));}
         }
         let owner=has_launcher_owner(&self.shell(serial,&["dumpsys","device_policy"])?);
         lines.push(if owner{"Device Owner PASS".into()}else{"Device Owner NOT_CONFIRMED • Standard fallback; no reset/account removal".into()});
@@ -218,6 +238,9 @@ impl Engine {
             let ok=self.shell(serial,&["settings","put","global",k,"1"]).is_ok()&&self.shell(serial,&["settings","get","global",k]).is_ok_and(|v|v=="1");
             lines.push(format!("{k} {}",if ok{"PASS"}else{"NOT_CONFIRMED"}));
         }
+        let epoch=self.shell(serial,&["date","+%s"]).ok().and_then(|s|s.parse::<u64>().ok());
+        let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|d|d.as_secs());
+        lines.push(if epoch.zip(now).is_some_and(|(a,b)|a.abs_diff(b)<=60){"Device clock within PC 60s PASS".into()}else{"Device clock NOT_CONFIRMED".into()});
         if let Some(ime)=keyboard{
             let list=self.shell(serial,&["ime","list","-s"])?;
             if !list.lines().any(|l|l.trim()==ime){lines.push("Keyboard NOT_INSTALLED".into());}
@@ -231,16 +254,37 @@ impl Engine {
             lines.push(format!("Battery exemption {}",if ok{"PASS"}else{"NOT_CONFIRMED"}));
         }
         if optimize{
-            let all=self.shell(serial,&["pm","list","packages","--user","0"])?;
-            let disabled=self.shell(serial,&["pm","list","packages","-d","--user","0"])?;
-            let mut log=std::fs::OpenOptions::new().create(true).append(true).open(restore).map_err(|e|e.to_string())?;
-            for pkg in ["com.google.android.youtube","com.google.android.music","com.google.android.videos","com.google.android.play.games","com.google.android.apps.youtube.music"]{
-                let item=format!("package:{pkg}");
-                if !all.lines().any(|l|l.trim()==item)||disabled.lines().any(|l|l.trim()==item){continue}
-                writeln!(log,"{hardware}\t{pkg}").map_err(|e|e.to_string())?;log.sync_all().map_err(|e|e.to_string())?;
-                let ok=self.shell(serial,&["pm","disable-user","--user","0",pkg]).is_ok()&&self.shell(serial,&["pm","list","packages","-d","--user","0"]).is_ok_and(|v|v.lines().any(|l|l.trim()==item));
-                lines.push(format!("{pkg} {}",if ok{"PASS"}else{"NOT_CONFIRMED"}));
+            let all_raw=self.shell(serial,&["pm","list","packages","--user","0"])?;
+            let disabled_raw=self.shell(serial,&["pm","list","packages","-d","--user","0"])?;
+            let all=package_list(&all_raw);let disabled=package_list(&disabled_raw);
+            if all.is_empty(){return Err("OPTIMIZER_NOT_CONFIRMED: empty package inventory; no packages changed".into())}
+            let mut protected=business_packages.clone();
+            protected.insert(PKG.into());
+            let home=self.shell(serial,&["cmd","package","resolve-activity","--brief","-a","android.intent.action.MAIN","-c","android.intent.category.HOME"])?;
+            let imes=self.shell(serial,&["ime","list","-s"])?;
+            let admins=self.shell(serial,&["dumpsys","device_policy"])?;
+            let services=self.shell(serial,&["settings","get","secure","enabled_accessibility_services"])?;
+            for pkg in OPTIONAL_GOOGLE{
+                let marker=format!("{pkg}/");
+                if [&home,&imes,&admins,&services].iter().any(|s|s.contains(&marker)){protected.insert(pkg.into());}
             }
+            let mut log=std::fs::OpenOptions::new().create(true).append(true).open(restore).map_err(|e|e.to_string())?;
+            let mut candidates=0;let mut verified=0;
+            for pkg in OPTIONAL_GOOGLE{
+                let reason=optional_reason(pkg,&all,&disabled,&protected);
+                if reason!="CANDIDATE"{lines.push(format!("OPTIMIZER_SKIP {pkg} {reason}"));continue}
+                candidates+=1;
+                // Check physical identity again before mutation and keep a durable restore record.
+                if self.hardware_serial(serial)?!=hardware{return Err("Hardware serial changed; stop setup".into())}
+                writeln!(log,"{hardware}\t{pkg}").map_err(|e|e.to_string())?;log.sync_all().map_err(|e|e.to_string())?;
+                let result=self.shell(serial,&["pm","disable-user","--user","0",pkg]);
+                let ok=result.is_ok()&&self.shell(serial,&["pm","list","packages","-d","--user","0"]).is_ok_and(|v|package_list(&v).contains(pkg));
+                if ok{verified+=1;}
+                lines.push(format!("OPTIMIZER {} {pkg}",if ok{"PASS"}else{"NOT_CONFIRMED"}));
+                if let Err(e)=result{lines.push(format!("Disable result: {e}"));}
+            }
+            lines.push(format!("OPTIMIZER_SUMMARY installed={} candidates={candidates} verified={verified} not_confirmed={}",all.len(),candidates-verified));
+            if candidates==0{lines.push("OPTIMIZER_NO_CANDIDATES; see per-package reasons".into());}
         }
         let _=self.shell(serial,&["cmd","package","set-home-activity","--user","0",HOME]);
         let home=self.shell(serial,&["cmd","package","resolve-activity","--brief","-a","android.intent.action.MAIN","-c","android.intent.category.HOME"])?;
@@ -249,12 +293,12 @@ impl Engine {
         Ok(lines)
     }
     pub fn restore_optional(&self,serial:&str,restore:&Path)->Result<Vec<String>,String>{
-        let hardware=self.shell(serial,&["getprop","ro.serialno"])?;
+        let hardware=self.hardware_serial(serial)?;
         let data=std::fs::read_to_string(restore).map_err(|e|e.to_string())?;
         let mut results=Vec::new();let mut seen=std::collections::BTreeSet::new();
         for line in data.lines(){
             let Some((s,p))=line.split_once('\t')else{continue};
-            if s!=hardware||!matches!(p,"com.google.android.youtube"|"com.google.android.music"|"com.google.android.videos"|"com.google.android.play.games"|"com.google.android.apps.youtube.music")||!seen.insert(p){continue}
+            if s!=hardware||!OPTIONAL_GOOGLE.contains(&p)||!seen.insert(p){continue}
             let ok=self.shell(serial,&["pm","enable","--user","0",p]).is_ok()&&self.shell(serial,&["pm","list","packages","-e","--user","0"]).is_ok_and(|v|v.lines().any(|l|l.trim()==format!("package:{p}")));
             results.push(format!("{p} {}",if ok{"RESTORED"}else{"NOT_CONFIRMED"}));
         }
@@ -303,6 +347,15 @@ mod tests{
         assert!(has_launcher_owner("Device Owner:\n admin=ComponentInfo{vn.supra.pdalauncher/.LauncherAdminReceiver}"));
         assert!(!has_launcher_owner("Profile Owner:\n admin=ComponentInfo{vn.supra.pdalauncher/.LauncherAdminReceiver}"));
         assert!(valid_component("com.example.ime/.Keyboard"));assert!(!valid_component("com.example.ime/.Keyboard;id"));
+    }
+    #[test]fn optimizer_protects_selected_business_and_reports_absent_and_disabled(){
+        let all=package_list("package:com.google.android.youtube\npackage:com.google.android.music\npackage:com.google.android.videos\npackage:com.google.android.play.games.extra\n");
+        let disabled=package_list("package:com.google.android.music\n");
+        let protected=["com.google.android.youtube".to_owned()].into_iter().collect();
+        assert_eq!(optional_reason(OPTIONAL_GOOGLE[0],&all,&disabled,&protected),"PROTECTED");
+        assert_eq!(optional_reason(OPTIONAL_GOOGLE[1],&all,&disabled,&protected),"ALREADY_DISABLED");
+        assert_eq!(optional_reason(OPTIONAL_GOOGLE[2],&all,&disabled,&protected),"CANDIDATE");
+        assert_eq!(optional_reason(OPTIONAL_GOOGLE[3],&all,&disabled,&protected),"NOT_INSTALLED");
     }
     #[test]fn metadata_requires_exact_package(){
         assert_eq!(parse_badging("package: name='vn.supra.test' versionCode='19' versionName='1.9'").unwrap(),ApkInfo{package:"vn.supra.test".into(),version:19});
