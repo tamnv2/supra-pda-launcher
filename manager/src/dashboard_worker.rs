@@ -30,7 +30,7 @@ enum Cmd{
 }
 struct Update{
     status:String, rows:Option<Vec<Value>>,
-    output:Option<String>,online:bool,policy_rev:i64,history:Option<Vec<Value>>,saved:Vec<RuleKey>,latency:Option<u128>,command_done:bool,
+    output:Option<String>,online:bool,policy_rev:i64,history:Option<Vec<Value>>,saved:Vec<RuleKey>,saved_rev:Option<i64>,latency:Option<u128>,command_done:bool,
 }
 type RuleKey=(String,String,String);
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -132,7 +132,7 @@ impl Worker{
                 let total=edits.len();let mut expected=rev;let mut failure=None;
                 for e in edits{
                     match self.relay()?.set_policy(&e.key.0,&e.key.1,&e.key.2,e.allow,expected){
-                        Ok(r)=>{let next=r.get("policy_rev").and_then(Value::as_i64).filter(|n|*n>=expected).ok_or("Revision phản hồi không hợp lệ")?;expected=next;self.policy_rev=next;out.saved.push(e.key);}
+                        Ok(r)=>{let next=r.get("policy_rev").and_then(Value::as_i64).filter(|n|*n>=expected).ok_or("Revision phản hồi không hợp lệ")?;expected=next;self.policy_rev=next;out.saved.push(e.key);out.saved_rev=Some(next);}
                         Err(e)=>{failure=Some(err(e));break;}
                     }
                 }
@@ -149,9 +149,9 @@ impl Worker{
 }
 fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,ctx:egui::Context,fleet:FleetState){
     let mut worker=match Worker::open(path,fleet.clone()){
-        Ok(w)=>w,Err(e)=>{let _=tx.send(Update{status:e,rows:None,output:None,online:false,policy_rev:0,history:None,saved:Vec::new(),latency:None,command_done:true});ctx.request_repaint();return;}
+        Ok(w)=>w,Err(e)=>{let _=tx.send(Update{status:e,rows:None,output:None,online:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true});ctx.request_repaint();return;}
     };
-    let _=tx.send(Update{status:"Chưa đăng nhập".into(),rows:Some(Vec::new()),output:None,online:false,policy_rev:0,history:None,saved:Vec::new(),latency:None,command_done:true});ctx.request_repaint();
+    let _=tx.send(Update{status:"Chưa đăng nhập".into(),rows:Some(Vec::new()),output:None,online:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true});ctx.request_repaint();
     let mut last_sync=Instant::now();let mut last_key=Instant::now();
     loop{
         let (cmd,manual)=match rx.recv_timeout(Duration::from_secs(30)){
@@ -163,7 +163,7 @@ fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,ctx:egui::
                 (if last_key.elapsed()>=Duration::from_secs(120){last_key=Instant::now();Cmd::Sync}else{Cmd::RefreshState},false)}
             }
         };
-        let mut u=Update{status:String::new(),rows:None,output:None,online:false,policy_rev:0,history:None,saved:Vec::new(),latency:None,command_done:true};
+        let mut u=Update{status:String::new(),rows:None,output:None,online:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true};
         u.command_done=manual;
         let started=Instant::now();let net=matches!(&cmd,Cmd::Sync|Cmd::RefreshState|Cmd::Login(..));
         u.status=match worker.action(cmd,&mut u){Ok(s)=>{if net{u.latency=Some(started.elapsed().as_millis());}s},Err(e)=>e};
