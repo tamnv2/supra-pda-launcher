@@ -31,7 +31,7 @@ final class EnterprisePolicy {
         } catch(RuntimeException e) { return false; }
     }
     private static void requireAdmin(Context c) {
-        if(!isOwner(c) || !Prefs.isAdminSession(c)) throw new IllegalStateException("Cần Device Owner và phiên quản trị hợp lệ");
+        if(!isOwner(c) || !Prefs.isAdminSession(c) || OfflineSessionJournal.maintenanceLocked(c)) throw new IllegalStateException("Cần Device Owner và phiên quản trị hợp lệ");
     }
     static String status(Context c) {
         return !isOwner(c) ? "Standard / Accessibility" : (enabled(c) ? "Device Owner / Android API" : "Device Owner / chờ bật chính sách") + (prefs(c).getBoolean(ERROR,false) ? " • Lỗi chính sách, kiểm tra hoàn tác" : "");
@@ -74,7 +74,7 @@ final class EnterprisePolicy {
     /** Only called after an authenticated setup ticket was redeemed and
      * the local journal was committed; never an exported admin command. */
     static synchronized void ensureOwnerDefaults(Context c){
-        if(!isOwner(c))return;
+        if(!isOwner(c)||OfflineSessionJournal.maintenanceLocked(c))return;
         DevicePolicyManager policy=dpm(c);
         if(!isDefaultHome(c)||!prefs(c).getBoolean("owner_defaults",false)){
             IntentFilter filter=new IntentFilter(Intent.ACTION_MAIN);
@@ -97,7 +97,7 @@ final class EnterprisePolicy {
         if(OfflineSessionJournal.enrolled(c)&&!enabled(c))activateManagedProvisioned(c);
     }
     static void activateManagedProvisioned(Context c){
-        if(!isOwner(c)||!isDefaultHome(c)||!OfflineSessionJournal.enrolled(c))
+        if(!isOwner(c)||!isDefaultHome(c)||!OfflineSessionJournal.enrolled(c)||OfflineSessionJournal.maintenanceLocked(c))
             throw new IllegalStateException("Managed provisioning not ready");
         IntentFilter filter=new IntentFilter(Intent.ACTION_MAIN);filter.addCategory(Intent.CATEGORY_HOME);filter.addCategory(Intent.CATEGORY_DEFAULT);
         dpm(c).addPersistentPreferredActivity(admin(c),filter,new ComponentName(c,MainActivity.class));
@@ -129,6 +129,7 @@ final class EnterprisePolicy {
     }
     static synchronized void sync(Context c) {
         if(!enabled(c))return;
+        if(OfflineSessionJournal.maintenanceLocked(c))return;
         try { reconcile(c); }
         catch(RuntimeException e) {
             prefs(c).edit().putBoolean(ENABLED,false).putBoolean(ERROR,true).commit();
@@ -180,6 +181,42 @@ final class EnterprisePolicy {
     }
     static void deactivate(Context c) { requireAdmin(c);deactivateInternal(c); }
     static void relinquish(Context c) {
-        requireAdmin(c);deactivateInternal(c);clearHome(c);dpm(c).clearDeviceOwnerApp(c.getPackageName());
+        requireAdmin(c);
+        if(OfflineSessionJournal.enrolled(c))throw new IllegalStateException("PDA quản lý: thu hồi từ Manager sau xác minh phiên");
+        deactivateInternal(c);clearHome(c);dpm(c).clearDeviceOwnerApp(c.getPackageName());
     }
+    /** Only the non-exported authenticated relay invokes this path after a
+     * one-shot server claim and durable local session lock. */
+    static synchronized void releaseVerifiedMaintenance(Context c,String requestId,long deadline)throws Exception{
+        {
+            org.json.JSONObject m=OfflineSessionJournal.maintenance(c);
+            if(android.os.SystemClock.elapsedRealtime()>=deadline||m==null||!requestId.equals(m.getString("requestId"))||!"EXECUTING".equals(m.getString("phase"))||
+                !dpm(c).isDeviceOwnerApp(c.getPackageName())||!hasSystemHome(c))
+                throw new IllegalStateException("Maintenance prerequisites not met");
+        }
+        deactivateInternal(c);
+        if(!journal(c).isEmpty())throw new IllegalStateException("Suspension journal not empty");
+        dpm(c).clearPackagePersistentPreferredActivities(admin(c),c.getPackageName());
+        if(Build.VERSION.SDK_INT==29)dpm(c).setAutoTimeRequired(admin(c),false);
+        if(android.os.SystemClock.elapsedRealtime()>=deadline)throw new IllegalStateException("Maintenance lease expired");
+        android.net.ConnectivityManager network=(android.net.ConnectivityManager)c.getSystemService(Context.CONNECTIVITY_SERVICE);
+        if(network==null||network.getActiveNetwork()==null)throw new IllegalStateException("Maintenance network unavailable");
+        // Commit before clearDeviceOwnerApp, which can terminate the process.
+        OfflineSessionJournal.maintenancePhase(c,requestId,"EXECUTING",true);
+        dpm(c).clearDeviceOwnerApp(c.getPackageName());
+        if(dpm(c).isDeviceOwnerApp(c.getPackageName()))throw new IllegalStateException("Owner remains");
+        if(dpm(c).isAdminActive(admin(c)))dpm(c).removeActiveAdmin(admin(c));
+    }
+    static boolean hasSystemHome(Context c){
+        for(ResolveInfo r:c.getPackageManager().queryIntentActivities(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME),0)){
+            if(r.activityInfo!=null&&r.activityInfo.exported&&r.activityInfo.applicationInfo!=null&&
+                !c.getPackageName().equals(r.activityInfo.packageName)&&
+                (r.activityInfo.applicationInfo.flags&(ApplicationInfo.FLAG_SYSTEM|ApplicationInfo.FLAG_UPDATED_SYSTEM_APP))!=0&&
+                AndroidAppState.activityEnabled(c,r.activityInfo))return true;
+        }
+        return false;
+    }
+    static boolean ownerPresentVerified(Context c){return dpm(c).isDeviceOwnerApp(c.getPackageName());}
+    static boolean adminPresentVerified(Context c){return dpm(c).isAdminActive(admin(c));}
+
 }

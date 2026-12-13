@@ -51,8 +51,10 @@ final class ManagedRelay {
         JSONObject local=OfflineSessionJournal.syncState(c);
         long now=SystemClock.elapsedRealtime();
         boolean refresh=now-directoryUpdated<0||now-directoryUpdated>=DIRECTORY_PERIOD;
-        JSONObject value=call(c,"sync",new JSONObject().put("policy_rev",local.optLong("policy_rev",-1))
-            .put("employee_directory",refresh).put("fleet_version",AdminOtp.version(c)));
+        JSONObject request=new JSONObject().put("policy_rev",local.optLong("policy_rev",-1))
+            .put("employee_directory",refresh).put("fleet_version",AdminOtp.version(c));
+        if(OwnerMaintenance.eligible(c))request.put("maintenance_v1",true).put("owner_present",EnterprisePolicy.ownerPresentVerified(c));
+        JSONObject value=call(c,"sync",request);
         if(!local.getString("device").equals(value.getString("device_key")))throw new IllegalStateException("Wrong PDA");
         AdminOtp.observe(c,value);
         if(refresh&&value.optJSONArray("employee_codes")!=null){
@@ -176,8 +178,9 @@ final class ManagedRelay {
         }finally{java.util.Arrays.fill(key,(byte)0);}
     }
     static synchronized void sync(Context c)throws Exception{
-        if(!OfflineSessionJournal.enrolled(c))return;
+        if(!OfflineSessionJournal.enrolled(c)||OwnerMaintenance.receiptConfirmed(c))return;
         JSONObject server=remote(c);
+        if(OwnerMaintenance.process(c,server,(op,body)->call(c,op,body)))return;
         JSONArray apps=ManagedApps.snapshot(c);
         OfflineSessionJournal.applyPolicy(c,server,apps);
         for(int count=0;count<100;count++){
@@ -275,7 +278,7 @@ final class ManagedRelay {
      * Return true when the accepted loan is provisional/offline.
      */
     static synchronized boolean borrow(Context c,String code)throws Exception{
-        if(!ManagedAccess.enforcementReady(c))throw new IllegalStateException("Managed Home/guard not active");
+        if(OfflineSessionJournal.maintenanceLocked(c)||!ManagedAccess.enforcementReady(c))throw new IllegalStateException("Managed Home/guard not active");
         if(!code.matches("[A-Za-z0-9_-]{1,64}"))throw new IllegalArgumentException("Invalid employee");
         android.net.ConnectivityManager cm=(android.net.ConnectivityManager)c.getSystemService(Context.CONNECTIVITY_SERVICE);
         if(cm!=null&&cm.getActiveNetwork()==null){

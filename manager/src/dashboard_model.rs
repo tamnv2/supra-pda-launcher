@@ -1,0 +1,82 @@
+//! Shared dashboard selection model. No network calls and no presentation-layer state
+//! can become a permission change until an explicit revision-bound Save.
+use serde_json::Value;
+use std::collections::{BTreeMap,BTreeSet};
+
+pub type RuleKey=(String,String,String);
+pub type AppKey=(String,String);
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct Edit{pub key:RuleKey,pub allow:bool}
+pub fn text<'a>(v:&'a Value,k:&str)->&'a str{v.get(k).and_then(Value::as_str).unwrap_or("")}
+pub fn pending(v:&Value)->bool{v.get("pending").and_then(Value::as_bool)==Some(true)}
+pub fn identity(v:&Value)->String{format!("{}:{}",text(v,"device_key"),text(v,"credential_hash"))}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct AppRow{pub key:AppKey,pub label:String,pub devices:BTreeMap<String,Option<bool>>,pub total:usize}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum AppState{On,Off,Mixed,Unknown,Missing}
+impl AppRow{
+    pub fn state(&self,drafts:&BTreeMap<RuleKey,bool>)->AppState{
+        if self.devices.len()!=self.total{return AppState::Missing;}
+        let mut on=0;let mut off=0;
+        for (d,old) in &self.devices{
+            match drafts.get(&(d.clone(),self.key.0.clone(),self.key.1.clone())).copied().or(*old){
+                Some(true)=>on+=1,Some(false)=>off+=1,None=>return AppState::Unknown,
+            }
+        }
+        if on==self.total{AppState::On}else if off==self.total{AppState::Off}else{AppState::Mixed}
+    }
+    pub fn editable(&self)->bool{self.total>0&&self.devices.len()==self.total&&self.devices.values().all(Option::is_some)}
+}
+pub fn apps_for(rows:&[Value],selected:&BTreeSet<String>,common_only:bool)->Vec<AppRow>{
+    let devices:Vec<_>=rows.iter().filter(|r|!pending(r)&&selected.contains(&identity(r))).collect();
+    let total=devices.len();let mut groups:BTreeMap<AppKey,AppRow>=BTreeMap::new();
+    for r in devices{
+        let d=text(r,"device_key");
+        if d.is_empty(){continue;}
+        if let Some(apps)=r.get("apps").and_then(Value::as_array){
+            for a in apps{
+                let p=text(a,"package_name");let c=text(a,"cert_hash");
+                if p.is_empty()||c.len()!=64||!c.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){continue;}
+                let key=(p.to_owned(),c.to_owned());
+                groups.entry(key.clone()).or_insert_with(||AppRow{key,label:text(a,"label").to_owned(),devices:BTreeMap::new(),total})
+                    .devices.insert(d.to_owned(),a.get("effective_allowed").and_then(Value::as_bool));
+            }
+        }
+    }
+    let mut result:Vec<_>=groups.into_values().filter(|a|!common_only||a.devices.len()==total).collect();
+    result.sort_by(|a,b|a.label.to_lowercase().cmp(&b.label.to_lowercase()).then(a.key.cmp(&b.key)));result
+}
+pub fn stage(row:&AppRow,allow:bool,drafts:&mut BTreeMap<RuleKey,bool>){
+    if !row.editable(){return;}
+    for (d,old) in &row.devices{
+        let k=(d.clone(),row.key.0.clone(),row.key.1.clone());
+        if *old==Some(allow){drafts.remove(&k);}else{drafts.insert(k,allow);}
+    }
+}
+#[cfg(test)]
+mod tests{
+    use super::*;use serde_json::json;
+    fn app(p:&str,c:char,on:bool)->Value{json!({"package_name":p,"cert_hash":c.to_string().repeat(64),"label":p,"effective_allowed":on})}
+    fn row(d:&str,apps:Vec<Value>)->Value{json!({"device_key":d,"apps":apps})}
+    #[test]fn common_and_missing_and_signer_mismatch(){
+        let rows=vec![row("A",vec![app("shared",'a',true),app("only",'a',true),app("signed",'a',true)]),row("B",vec![app("shared",'a',false),app("signed",'b',true)])];
+        let selected=rows.iter().map(identity).collect();
+        let common=apps_for(&rows,&selected,true);assert_eq!(common.len(),1);assert_eq!(common[0].state(&BTreeMap::new()),AppState::Mixed);
+        let all=apps_for(&rows,&selected,false);assert_eq!(all.len(),4);assert_eq!(all.iter().filter(|r|r.state(&BTreeMap::new())==AppState::Missing).count(),3);
+        let mut draft=BTreeMap::new();stage(&common[0],true,&mut draft);assert_eq!(draft.len(),1);assert_eq!(common[0].state(&draft),AppState::On);
+        stage(&common[0],false,&mut draft);assert_eq!(draft.len(),1);assert_eq!(common[0].state(&draft),AppState::Off);
+        for r in all.iter().filter(|r|!r.editable()){stage(r,true,&mut draft);}
+        assert_eq!(draft.len(),1);
+    }
+    #[test]fn draft_reverts_and_never_targets_unselected(){
+        let rows=vec![row("A",vec![app("same",'a',false)]),row("B",vec![app("same",'a',false)])];
+        let selected=BTreeSet::from([identity(&rows[0])]);let apps=apps_for(&rows,&selected,true);
+        let mut draft=BTreeMap::new();stage(&apps[0],true,&mut draft);assert_eq!(draft.len(),1);assert!(draft.keys().all(|k|k.0=="A"));
+        stage(&apps[0],false,&mut draft);assert!(draft.is_empty());
+    }
+    #[test]fn unknown_policy_is_read_only(){
+        let mut a=app("shared",'a',true);a["effective_allowed"]=Value::Null;
+        let rows=vec![row("A",vec![a])];let selected=rows.iter().map(identity).collect();let apps=apps_for(&rows,&selected,true);
+        assert_eq!(apps[0].state(&BTreeMap::new()),AppState::Unknown);let mut draft=BTreeMap::new();stage(&apps[0],true,&mut draft);assert!(draft.is_empty());
+    }
+}

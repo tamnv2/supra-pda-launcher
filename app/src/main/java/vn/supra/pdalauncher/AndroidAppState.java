@@ -1,0 +1,43 @@
+package vn.supra.pdalauncher;
+import android.content.*;
+import android.content.pm.*;
+import android.os.Build;
+
+/** Android enabled state is independent of business approval or suspension. */
+final class AndroidAppState {
+    private AndroidAppState(){}
+    static boolean enabledSetting(int setting,boolean manifestEnabled){
+        return setting==PackageManager.COMPONENT_ENABLED_STATE_ENABLED ||
+            (setting==PackageManager.COMPONENT_ENABLED_STATE_DEFAULT && manifestEnabled);
+    }
+    static boolean activityEnabled(Context c,ActivityInfo info){
+        if(info==null||info.applicationInfo==null)return false;
+        try{
+            PackageManager pm=c.getPackageManager();
+            ApplicationInfo app=pm.getApplicationInfo(info.packageName,PackageManager.MATCH_DISABLED_COMPONENTS);
+            if(!enabledSetting(pm.getApplicationEnabledSetting(info.packageName),app.enabled))return false;
+            ComponentName component=new ComponentName(info.packageName,info.name);
+            ActivityInfo fresh=pm.getActivityInfo(component,PackageManager.MATCH_DISABLED_COMPONENTS);
+            return enabledSetting(pm.getComponentEnabledSetting(component),fresh.enabled);
+        }catch(PackageManager.NameNotFoundException|RuntimeException e){return false;}
+    }
+    static boolean hasEnabledLauncher(Context c,String pkg){
+        try{
+            Intent intent=new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setPackage(pkg);
+            for(ResolveInfo r:c.getPackageManager().queryIntentActivities(intent,PackageManager.MATCH_DISABLED_COMPONENTS))
+                if(activityEnabled(c,r.activityInfo))return true;
+        }catch(RuntimeException ignored){}
+        return false;
+    }
+    static boolean launchable(Context c,String pkg){
+        if(!hasEnabledLauncher(c,pkg))return false;
+        try{return Build.VERSION.SDK_INT<24||!c.getPackageManager().isPackageSuspended(pkg);}
+        catch(PackageManager.NameNotFoundException|RuntimeException e){return false;}
+    }
+    static IntentFilter changes(){
+        IntentFilter filter=new IntentFilter();
+        filter.addAction(Intent.ACTION_PACKAGE_ADDED);filter.addAction(Intent.ACTION_PACKAGE_CHANGED);
+        filter.addAction(Intent.ACTION_PACKAGE_REMOVED);filter.addAction(Intent.ACTION_PACKAGE_REPLACED);
+        filter.addDataScheme("package");return filter;
+    }
+}

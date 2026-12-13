@@ -42,7 +42,7 @@ final class ManagedApps {
         List<ResolveInfo> apps=pm.queryIntentActivities(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER),0);
         TreeMap<String,JSONObject> result=new TreeMap<>();
         for(ResolveInfo app:apps){
-            if(app.activityInfo==null)continue;
+            if(app.activityInfo==null||!AndroidAppState.activityEnabled(c,app.activityInfo))continue;
             String pkg=app.activityInfo.packageName;
             if(pkg.equals(c.getPackageName())||result.containsKey(pkg))continue;
             try{
@@ -75,6 +75,7 @@ final class ManagedApps {
         return out;
     }
     static boolean stillMatches(Context c,String pkg,Set<String> approved){
+        if(!AndroidAppState.hasEnabledLauncher(c,pkg))return false;
         try{
             PackageInfo info=c.getPackageManager().getPackageInfo(pkg,Build.VERSION.SDK_INT>=28?
                 PackageManager.GET_SIGNING_CERTIFICATES:PackageManager.GET_SIGNATURES);

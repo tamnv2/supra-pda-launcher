@@ -47,7 +47,7 @@ final class ManagedNetworkPolicy {
     }
     static void maintain(Context context,boolean freshSample) {
         Context c=context.getApplicationContext();
-        if(!OfflineSessionJournal.enrolled(c)||!EnterprisePolicy.enabled(c))return;
+        if(!OfflineSessionJournal.enrolled(c)||!EnterprisePolicy.enabled(c)||OfflineSessionJournal.maintenanceLocked(c))return;
         long now=SystemClock.elapsedRealtime();
         if(!freshSample && now-last>=0 && now-last<PERIOD)return;
         if(!BUSY.compareAndSet(false,true))return;
@@ -60,7 +60,7 @@ final class ManagedNetworkPolicy {
         return Settings.Global.getInt(c.getContentResolver(),key,0)==1;
     }
     private static void apply(Context c) {
-        if(!EnterprisePolicy.enabled(c)||!OfflineSessionJournal.enrolled(c))return;
+        if(!EnterprisePolicy.enabled(c)||!OfflineSessionJournal.enrolled(c)||OfflineSessionJournal.maintenanceLocked(c))return;
         try {
             WifiManager wifi=(WifiManager)c.getSystemService(Context.WIFI_SERVICE);
             if(wifi!=null&&!wifi.isWifiEnabled()&&!wifi.setWifiEnabled(true))

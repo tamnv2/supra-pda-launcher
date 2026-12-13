@@ -1,6 +1,6 @@
 [package]
 name = "supra-pda-manager-core"
-version = "1.0.2"
+version = "1.0.3"
 edition = "2021"
 publish = false
 
@@ -17,7 +17,13 @@ name = "SUPRA-PDA-Manager"
 path = "src/main.rs"
 
 [target.'cfg(windows)'.dependencies]
-native-windows-gui = { version = "1.0.13", default-features = false, features = ["notice", "list-view"] }
+native-windows-gui = { version = "1.0.13", default-features = false }
+eframe = { version = "=0.31.1", default-features = false, features = ["default_fonts", "wgpu"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+# Explicit native Windows backend, including Microsoft WARP on GPU-less hosts.
+wgpu = { version = "24", features = ["dx12", "wgsl"] }
+log = "0.4"
+env_logger = "0.11"
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
 rand = "0.8"
 uuid = { version = "1", features = ["v4"] }

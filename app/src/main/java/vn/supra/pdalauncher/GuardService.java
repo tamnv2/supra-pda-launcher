@@ -32,6 +32,7 @@ public class GuardService extends AccessibilityService {
 
     @Override protected void onServiceConnected() {
         super.onServiceConnected();
+        if(releaseRequested()){disableSelf();return;}
         connected=true;
         reloadAllowedPackages();
         reloadInputMethodPackages();
@@ -44,7 +45,7 @@ public class GuardService extends AccessibilityService {
             }
         };
         Prefs.preferences(this).registerOnSharedPreferenceChangeListener(preferenceListener);
-        managedListener=(prefs,key)->enforceManagedRevocation();
+        managedListener=(prefs,key)->{if(releaseRequested())disableSelf();else enforceManagedRevocation();};
         OfflineSessionJournal.prefs(this).registerOnSharedPreferenceChangeListener(managedListener);
         scheduleMaintenanceExpiry();
     }
@@ -65,7 +66,13 @@ public class GuardService extends AccessibilityService {
         super.onDestroy();
     }
 
+    private boolean releaseRequested(){
+        if(!OfflineSessionJournal.maintenanceLocked(this))return false;
+        try{org.json.JSONObject m=OfflineSessionJournal.maintenance(this);return m!=null&&m.optBoolean("policy_released")&&!EnterprisePolicy.ownerPresentVerified(this);}
+        catch(Exception e){return false;}
+    }
     @Override public void onAccessibilityEvent(AccessibilityEvent event) {
+        if(releaseRequested()){disableSelf();return;}
         if (event == null || event.getPackageName() == null) return;
         String pkg = event.getPackageName().toString();
         String className = event.getClassName() == null ? "" : event.getClassName().toString();

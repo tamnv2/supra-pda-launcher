@@ -130,7 +130,7 @@ public class MainActivity extends Activity {
     }
 
     @Override protected void onNewIntent(Intent intent){
-        super.onNewIntent(intent);acceptSetupIntent(intent);trySetupEnrollment();
+        super.onNewIntent(intent);acceptSetupIntent(intent);trySetupEnrollment();syncManaged(false);
     }
     private void acceptSetupIntent(Intent intent){
         if(intent==null)return;
@@ -162,8 +162,20 @@ public class MainActivity extends Activity {
         });
     }
 
+    private boolean packageReceiverRegistered;
+    private final android.content.BroadcastReceiver packageReceiver=new android.content.BroadcastReceiver(){
+        @Override public void onReceive(Context c,Intent event){
+            lastAllowedKey="";loadAllowedApps();syncManaged(false);
+        }
+    };
+
     @Override protected void onResume() {
         super.onResume();
+        if(!packageReceiverRegistered){
+            if(android.os.Build.VERSION.SDK_INT>=33)registerReceiver(packageReceiver,AndroidAppState.changes(),Context.RECEIVER_NOT_EXPORTED);
+            else registerReceiver(packageReceiver,AndroidAppState.changes());
+            packageReceiverRegistered=true;
+        }
         Prefs.clearAdminSession(this);
         if(EnterprisePolicy.isOwner(this))MANAGED_IO.execute(()->{
             try{EnterprisePolicy.ensureOwnerDefaults(getApplicationContext());DeviceRegistryClient.syncIfNeeded(getApplicationContext());}
@@ -212,6 +224,7 @@ public class MainActivity extends Activity {
 
     @Override protected void onPause() {
         super.onPause();
+        if(packageReceiverRegistered){unregisterReceiver(packageReceiver);packageReceiverRegistered=false;}
         handler.removeCallbacks(clockTick);
         if (timeReceiverRegistered) {
             try { unregisterReceiver(timeReceiver); } catch (Exception ignored) { }
@@ -504,6 +517,17 @@ public class MainActivity extends Activity {
     }
     private void refreshManagedSession() {
         if(managedSessionButton==null)return;
+        if(OfflineSessionJournal.maintenanceLocked(this)){
+            managedEmployeeRow.setVisibility(View.VISIBLE);
+            managedEmployeeInput.setVisibility(View.GONE);
+            managedSessionButton.setEnabled(false);
+            try{
+                org.json.JSONObject maintenance=OfflineSessionJournal.maintenance(this);
+                String phase=maintenance==null?"":maintenance.optString("phase");
+                managedSessionButton.setText("REVOKE_PASS".equals(phase)?"Đã thu hồi quyền Launcher":"REVOKE_PARTIAL".equals(phase)?"Thu hồi chưa hoàn tất • Liên hệ OWNER":"Đang bảo trì • Chờ xác nhận");
+            }catch(Exception e){managedSessionButton.setText("Đang khóa bảo trì");}
+            return;
+        }
         if(!OfflineSessionJournal.enrolled(this)){
             managedEmployeeRow.setVisibility(View.VISIBLE);
             managedEmployeeInput.setVisibility(View.VISIBLE);managedEmployeeInput.setEnabled(false);
@@ -723,7 +747,7 @@ public class MainActivity extends Activity {
         tile.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 // Re-read current policy at launch; an old tile cannot grant access.
-                if (!ManagedAccess.mayLaunch(MainActivity.this,pkg)) {
+                if (!AndroidAppState.launchable(MainActivity.this,pkg) || !ManagedAccess.mayLaunch(MainActivity.this,pkg)) {
                     Toast.makeText(MainActivity.this, "Ứng dụng đang khóa hoặc chưa được phê duyệt.", Toast.LENGTH_SHORT).show();
                     return;
                 }
@@ -753,7 +777,8 @@ public class MainActivity extends Activity {
         Intent i = new Intent(Intent.ACTION_MAIN);
         i.addCategory(Intent.CATEGORY_LAUNCHER);
         List<ResolveInfo> result = new ArrayList<ResolveInfo>(
-                getPackageManager().queryIntentActivities(i, PackageManager.MATCH_ALL));
+                getPackageManager().queryIntentActivities(i, 0));
+        result.removeIf(r -> !AndroidAppState.activityEnabled(this,r.activityInfo));
         Collections.sort(result, new Comparator<ResolveInfo>() {
             @Override public int compare(ResolveInfo a, ResolveInfo b) {
                 return String.valueOf(a.loadLabel(getPackageManager()))
