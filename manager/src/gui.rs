@@ -59,7 +59,7 @@ fn td(ui:&egui::Ui,rect:egui::Rect,text:&str,color:C,strong:bool){
     }else{p.text(rect.left_center()+egui::vec2(7.0,0.0),egui::Align2::LEFT_CENTER,text,font,color);}
 }
 fn table_line(ui:&mut egui::Ui,cols:&[(f32,&str,C)],selected:bool,head:bool,checked:Option<bool>)->egui::Response{
-    let w=ui.available_width().max(1.0);let (rect,res)=ui.allocate_exact_size(egui::vec2(w,36.0),if head{Sense::hover()}else{Sense::click()});
+    let w=ui.available_width().max(1.0);let (rect,res)=ui.allocate_exact_size(egui::vec2(w,36.0),Sense::click());
     let fill=if head{HEADER}else if selected{SELECT}else if res.hovered(){HEADER}else{PANEL};
     ui.painter().rect_filled(rect,if head{4.0}else{0.0},fill);
     ui.painter().line_segment([rect.left_bottom(),rect.right_bottom()],Stroke::new(0.7_f32,BORDER));
@@ -78,12 +78,14 @@ fn table_line(ui:&mut egui::Ui,cols:&[(f32,&str,C)],selected:bool,head:bool,chec
     }
     res
 }
+fn checkbox_hit(r:&egui::Response)->bool{r.interact_pointer_pos().is_some_and(|p|p.x<r.rect.left()+36.0)}
+fn header_partial(ui:&egui::Ui,r:&egui::Response,partial:bool){if partial{let c=egui::pos2(r.rect.left()+18.0,r.rect.center().y);ui.painter().line_segment([c-egui::vec2(5.0,0.0),c+egui::vec2(5.0,0.0)],Stroke::new(2.0,ACCENT));}}
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum Page{Overview,Pda,Sessions,History,Settings}
 struct Dashboard{
     tx:Option<mpsc::Sender<Cmd>>,rx:Option<mpsc::Receiver<Update>>,fleet:FleetState,
     rows:Vec<Value>,history:Vec<Value>,history_offset:u32,selected:BTreeSet<String>,app_selected:BTreeSet<model::AppKey>,
-    apps:Vec<AppRow>,drafts:BTreeMap<RuleKey,bool>,draft_rev:Option<i64>,revision:i64,
+    focused_device:Option<String>,focused_app:Option<model::AppKey>,apps:Vec<AppRow>,drafts:BTreeMap<RuleKey,bool>,draft_rev:Option<i64>,revision:i64,
     online:bool,busy:bool,common_only:bool,active_only:bool,filter_status:u8,page:Page,
     user:String,proof:String,search:String,status:String,latency:Option<u128>,last_sync:Option<Instant>,
     challenge:String,recovery:String,confirm:Option<(String,String)>,global_scope:bool,review:bool,maintenance_proof:String,maintenance_results:BTreeMap<String,Value>,
@@ -93,7 +95,7 @@ struct Dashboard{
     #[cfg(test)] approval_bounds:Option<(egui::Rect,egui::Rect)>,
 }
 impl Dashboard{
-    fn empty()->Self{Self{tx:None,rx:None,fleet:Arc::new(Mutex::new(None)),rows:Vec::new(),history:Vec::new(),history_offset:0,selected:BTreeSet::new(),app_selected:BTreeSet::new(),apps:Vec::new(),drafts:BTreeMap::new(),draft_rev:None,revision:-1,online:false,busy:false,common_only:true,active_only:false,filter_status:0,page:Page::Pda,user:String::new(),proof:String::new(),search:String::new(),status:"Chưa đăng nhập".into(),latency:None,last_sync:None,challenge:String::new(),recovery:String::new(),confirm:None,global_scope:false,review:false,maintenance_proof:String::new(),maintenance_results:BTreeMap::new(),lock_targets:Vec::new(),lock_minutes:15,tray:None,hidden:false,exiting:false,startup:false,capture:None,capture_requested:false,capture_start:Instant::now(),#[cfg(test)] approval_bounds:None}}
+    fn empty()->Self{Self{tx:None,rx:None,fleet:Arc::new(Mutex::new(None)),rows:Vec::new(),history:Vec::new(),history_offset:0,selected:BTreeSet::new(),app_selected:BTreeSet::new(),focused_device:None,focused_app:None,apps:Vec::new(),drafts:BTreeMap::new(),draft_rev:None,revision:-1,online:false,busy:false,common_only:true,active_only:false,filter_status:0,page:Page::Pda,user:String::new(),proof:String::new(),search:String::new(),status:"Chưa đăng nhập".into(),latency:None,last_sync:None,challenge:String::new(),recovery:String::new(),confirm:None,global_scope:false,review:false,maintenance_proof:String::new(),maintenance_results:BTreeMap::new(),lock_targets:Vec::new(),lock_minutes:15,tray:None,hidden:false,exiting:false,startup:false,capture:None,capture_requested:false,capture_start:Instant::now(),#[cfg(test)] approval_bounds:None}}
     fn production(ctx:&egui::Context,path:PathBuf)->Self{
         let mut d=Self::empty();let (tx,rx)=mpsc::channel();let (out,updates)=mpsc::channel();let fleet=d.fleet.clone();let ctx=ctx.clone();
         let wake=tx.clone();thread::spawn(move||worker(path,rx,out,ctx,fleet,wake));d.tx=Some(tx);d.rx=Some(updates);d
@@ -125,19 +127,21 @@ impl Dashboard{
         for u in updates{
             if u.command_done{self.busy=false;}if let Some(name)=u.operator{self.user=name;}self.online=u.online;self.status=u.status;self.revision=u.policy_rev;
             if let Some(n)=u.latency{self.latency=Some(n);self.last_sync=Some(Instant::now());}
-            if let Some(rows)=u.rows{self.rows=rows;let identities:BTreeSet<_>=self.rows.iter().map(identity).collect();self.selected.retain(|id|identities.contains(id));}
+            if let Some(rows)=u.rows{self.rows=rows;let identities:BTreeSet<_>=self.rows.iter().map(identity).collect();self.selected.retain(|id|identities.contains(id));if self.focused_device.as_ref().is_some_and(|id|!identities.contains(id)){self.focused_device=None;}}
             if let Some(history)=u.history{self.history=history;}
             if let Some(output)=u.output{self.recovery=output;}
             if let Some((key,value))=u.maintenance{self.maintenance_results.insert(key,value);}
             for k in u.saved{self.drafts.remove(&k);}
             if self.drafts.is_empty(){self.draft_rev=None;}else if u.saved_rev==Some(self.revision){self.draft_rev=Some(self.revision);}
-            if !self.online{self.maintenance_proof.zeroize();self.maintenance_results.clear();self.global_scope=false;self.confirm=None;self.selected.clear();self.app_selected.clear();self.drafts.clear();self.draft_rev=None;self.challenge.clear();self.recovery.clear();self.history.clear();self.last_sync=None;self.latency=None;}
+            if !self.online{self.maintenance_proof.zeroize();self.maintenance_results.clear();self.global_scope=false;self.confirm=None;self.selected.clear();self.app_selected.clear();self.focused_device=None;self.focused_app=None;self.drafts.clear();self.draft_rev=None;self.challenge.clear();self.recovery.clear();self.history.clear();self.last_sync=None;self.latency=None;}
             self.rebuild_apps();
         }
     }
-    fn rebuild_apps(&mut self){self.apps=apps_for(&self.rows,&self.selected,self.common_only);self.app_selected.retain(|k|self.apps.iter().any(|a|&a.key==k));}
+    fn view_ids(&self)->BTreeSet<String>{if let Some(id)=&self.focused_device{[id.clone()].into_iter().collect()}else{self.selected.clone()}}
+    fn view_rows(&self)->Vec<&Value>{let ids=self.view_ids();self.rows.iter().filter(|r|ids.contains(&identity(r))).collect()}
+    fn rebuild_apps(&mut self){self.apps=apps_for(&self.rows,&self.view_ids(),self.common_only);self.app_selected.retain(|k|self.apps.iter().any(|a|&a.key==k));if self.focused_app.as_ref().is_some_and(|k|!self.apps.iter().any(|a|&a.key==k)){self.focused_app=None;}}
     fn selected_rows(&self)->Vec<&Value>{self.rows.iter().filter(|r|self.selected.contains(&identity(r))).collect()}
-    fn one(&self)->Option<Value>{let mut it=self.rows.iter().filter(|r|self.selected.contains(&identity(r)));let row=it.next()?;if it.next().is_none(){Some(row.clone())}else{None}}
+    fn one(&self)->Option<Value>{let ids=self.view_ids();let mut it=self.rows.iter().filter(|r|ids.contains(&identity(r)));let row=it.next()?;if it.next().is_none(){Some(row.clone())}else{None}}
     fn selected_enrolled(&self)->usize{self.selected_rows().iter().filter(|r|!pending(r)).count()}
     fn can_stage(&self)->bool{self.online&&!self.busy&&self.revision>=0&&self.draft_rev.map_or(true,|r|r==self.revision)}
     fn stage_app(&mut self,a:&AppRow,allow:bool){
@@ -275,7 +279,7 @@ impl Dashboard{
                     for (i,label) in labels.iter().enumerate(){ui.selectable_value(&mut self.filter_status,i as u8,*label);}
                 });
                 egui::Frame::default().fill(SELECT).corner_radius(5).inner_margin(7).show(ui,|ui|{ui.label(T::new(format!("Đã chọn: {} PDA",self.selected.len())).color(ACCENT).strong());});
-                if button(ui,"Bỏ chọn",!self.selected.is_empty(),false){self.selected.clear();self.app_selected.clear();self.rebuild_apps();}
+                if button(ui,"Bỏ chọn",!self.selected.is_empty(),false){self.selected.clear();self.focused_device=None;self.app_selected.clear();self.focused_app=None;self.rebuild_apps();}
             });
         });
     }
@@ -288,11 +292,11 @@ impl Dashboard{
     }
     fn devices_panel(&mut self,ui:&mut egui::Ui,h:f32){
         card(PANEL).show(ui,|ui|{
-            title(ui,"DANH SÁCH PDA");
+            title(ui,"DANH SÁCH PDA");self.filter(ui);
             ui.horizontal_wrapped(|ui|{
                 let visible=self.visible();let all=!visible.is_empty()&&visible.iter().all(|i|self.selected.contains(&identity(&self.rows[*i])));
                 if button(ui,if all{"Bỏ chọn danh sách"}else{"Chọn tất cả đang hiện"},!visible.is_empty()&&!self.busy,false){
-                    for i in visible{let id=identity(&self.rows[i]);if all{self.selected.remove(&id);}else{self.selected.insert(id);}}self.rebuild_apps();
+                    for i in visible{let id=identity(&self.rows[i]);if all{self.selected.remove(&id);}else{self.selected.insert(id);}}self.focused_device=None;self.rebuild_apps();
                 }
                 muted(ui,format!("{} thiết bị",self.selected.len()));
                 let targets:Vec<String>=self.selected_rows().iter().filter(|r|!pending(r)).map(|r|string(r,"device_key").to_owned()).collect();
@@ -328,16 +332,19 @@ impl Dashboard{
             let _=(actions,action_clip);
             ui.add_space(8.0);
             let cols=[(0.25,"Serial / ID",MUTED),(0.15,"MNV",MUTED),(0.25,"Nhân viên",MUTED),(0.11,"NCC",MUTED),(0.24,"Trạng thái",MUTED)];
-            ui.spacing_mut().item_spacing.y=0.0;table_line(ui,&cols,false,true,Some(false));
-            let visible=self.visible();
+            ui.spacing_mut().item_spacing.y=0.0;
+            let visible=self.visible();let count=visible.iter().filter(|i|self.selected.contains(&identity(&self.rows[**i]))).count();let all=!visible.is_empty()&&count==visible.len();
+            let header=table_line(ui,&cols,false,true,Some(all));header_partial(ui,&header,count>0&&!all);
+            if header.clicked()&&checkbox_hit(&header)&&!self.busy{for i in &visible{let id=identity(&self.rows[*i]);if all{self.selected.remove(&id);}else{self.selected.insert(id);}}self.focused_device=None;self.rebuild_apps();}
             egui::ScrollArea::vertical().id_salt("devices-scroll").max_height(h.min((ui.available_height()-16.0).max(72.0))).auto_shrink([false,false]).show_rows(ui,36.0,visible.len(),|ui,range|{
                 for ix in range{
                     let r=&self.rows[visible[ix]];let id=identity(r);let checked=self.selected.contains(&id);
                     let (status,c)=if pending(r){(if number(r,"recovery")==1{"Chờ khôi phục"}else{"Chờ duyệt"},AMBER)}else if number(r,"lock_received_revision")<number(r,"lock_revision"){("Chờ PDA nhận",AMBER)}else if number(r,"lock_applied_revision")<number(r,"lock_revision"){("Chờ áp dụng",AMBER)}else if number(r,"lock_until_ms")>now(){("Đã khóa APP",AMBER)}else if !string(r,"conflict_session").is_empty(){("Xung đột",RED)}else if number(r,"return_pending")!=0{("Chờ trả",AMBER)}else if string(r,"session").is_empty(){("Chưa mượn",MUTED)}else{("Đang dùng",GREEN)};
                     let cols=[(0.25,string(r,"serial"),WHITE),(0.15,string(r,"employee"),WHITE),(0.25,string(r,"full_name"),WHITE),(0.11,string(r,"contractor"),MUTED),(0.24,status,c)];
                     let detail=format!("{}\n{} • {} • {}\n{}",string(r,"serial"),string(r,"employee"),string(r,"full_name"),string(r,"contractor"),status);
-                    if table_line(ui,&cols,checked,false,Some(checked)).on_hover_text(detail).clicked()&&!self.busy{
-                        if checked{self.selected.remove(&id);}else{self.selected.insert(id);}self.recovery.clear();self.challenge.clear();self.maintenance_proof.zeroize();self.confirm=None;self.rebuild_apps();
+                    let response=table_line(ui,&cols,self.focused_device.as_ref()==Some(&id),false,Some(checked)).on_hover_text(detail);
+                    if response.clicked()&&!self.busy{
+                        if checkbox_hit(&response){if checked{self.selected.remove(&id);}else{self.selected.insert(id);}self.focused_device=None;}else{self.focused_device=Some(id);}self.recovery.clear();self.challenge.clear();self.maintenance_proof.zeroize();self.confirm=None;self.rebuild_apps();
                     }
                 }
             });
@@ -347,15 +354,18 @@ impl Dashboard{
     fn apps_panel(&mut self,ui:&mut egui::Ui,h:f32){
         card(PANEL).show(ui,|ui|{
             ui.horizontal_wrapped(|ui|{title(ui,"ỨNG DỤNG TRÊN PDA");if ui.checkbox(&mut self.common_only,"Chỉ hiển thị ứng dụng chung").changed(){self.rebuild_apps();}});
-            let count=self.selected_enrolled();
-            let applied=self.selected_rows().iter().filter(|r|!pending(r)&&self.revision>=0&&r.get("policy_applied_rev").and_then(Value::as_i64).unwrap_or(-1)>=self.revision).count();
+            let count=self.view_rows().iter().filter(|r|!pending(r)).count();
+            if let Some(id)=&self.focused_device{if let Some(r)=self.rows.iter().find(|r|identity(r)==*id){muted(ui,format!("Đang xem: {}",string(r,"serial")));}}
+            let applied=self.view_rows().iter().filter(|r|!pending(r)&&self.revision>=0&&r.get("policy_applied_rev").and_then(Value::as_i64).unwrap_or(-1)>=self.revision).count();
             if count>0{ui.label(T::new(format!("PDA xác nhận chính sách: {applied}/{count}")).size(13.0).color(if applied==count{GREEN}else{AMBER}));}
             egui::Frame::default().fill(C::from_rgb(57,46,29)).corner_radius(4).inner_margin(7).show(ui,|ui|{
                 ui.label(T::new(if count==0{"Chọn PDA đã đăng ký để xem ứng dụng".into()}else{format!("{} PDA • Nhấp đúp để bật / tắt • {} ứng dụng",count,self.apps.len())}).color(AMBER).size(13.0));
             });
             ui.add_space(6.0);ui.spacing_mut().item_spacing.y=0.0;
             let cols=[(0.28,"Tên ứng dụng",MUTED),(0.30,"Package",MUTED),(0.25,"Trạng thái",MUTED),(0.17,"Đồng nhất",MUTED)];
-            table_line(ui,&cols,false,true,Some(false));
+            let count=self.apps.iter().filter(|a|self.app_selected.contains(&a.key)).count();let all=!self.apps.is_empty()&&count==self.apps.len();
+            let header=table_line(ui,&cols,false,true,Some(all));header_partial(ui,&header,count>0&&!all);
+            if header.clicked()&&checkbox_hit(&header)&&!self.busy{if all{self.app_selected.clear();}else{self.app_selected=self.apps.iter().map(|a|a.key.clone()).collect();}}
             let len=self.apps.len();
             egui::ScrollArea::vertical().id_salt("apps-scroll").max_height((h-36.0).max(100.0)).auto_shrink([false,false]).show_rows(ui,36.0,len,|ui,range|{
                 for i in range{
@@ -364,12 +374,12 @@ impl Dashboard{
                     let actual=a.state(&BTreeMap::new());
                     let (same,sc)=if a.devices.len()!=a.total{(format!("{}/{} PDA",a.devices.len(),a.total),AMBER)}else if actual==AppState::Mixed{("Khác quyền".into(),AMBER)}else if actual==AppState::Unknown{("Chưa rõ".into(),MUTED)}else{("Đồng nhất".into(),GREEN)};
                     let cols=[(0.28,a.label.as_str(),WHITE),(0.30,a.key.0.as_str(),MUTED),(0.25,s.as_str(),c),(0.17,same.as_str(),sc)];
-                    let response=table_line(ui,&cols,selected,false,Some(selected)).on_hover_text(format!("{}\n{}\nChữ ký: {}\n{}\n{}",a.label,a.key.0,a.key.1,s,if a.editable(){"Nhấp đúp để đổi trạng thái (chưa lưu)"}else{"Không đủ APP hoặc chưa có quyền xác nhận; chỉ xem"}));
-                    if response.double_clicked()&&a.editable()&&self.can_stage(){
+                    let response=table_line(ui,&cols,self.focused_app.as_ref()==Some(&a.key),false,Some(selected)).on_hover_text(format!("{}\n{}\nChữ ký: {}\n{}\n{}",a.label,a.key.0,a.key.1,s,if a.editable(){"Nhấp đúp để đổi trạng thái (chưa lưu)"}else{"Không đủ APP hoặc chưa có quyền xác nhận; chỉ xem"}));
+                    if response.double_clicked()&&!checkbox_hit(&response)&&a.editable()&&self.can_stage(){
                         let allow=a.state(&self.drafts)!=AppState::On;
-                        self.stage_app(&a,allow);self.app_selected.insert(a.key.clone());
+                        self.stage_app(&a,allow);self.focused_app=Some(a.key.clone());
                     }else if response.clicked()&&!self.busy{
-                        if selected{self.app_selected.remove(&a.key);}else{self.app_selected.insert(a.key.clone());}
+                        if checkbox_hit(&response){if selected{self.app_selected.remove(&a.key);}else{self.app_selected.insert(a.key.clone());}}else{self.focused_app=Some(a.key.clone());}
                     }
                 }
             });
@@ -391,7 +401,7 @@ impl Dashboard{
             if self.draft_rev.is_some_and(|r|r!=self.revision){ui.label(T::new("Chính sách đã thay đổi trên service. Hoàn tác và chọn lại để tránh ghi đè.").color(AMBER));}
             if self.global_scope{ui.label(T::new("ĐANG CHỈNH CHÍNH SÁCH CHUNG • Ngoại lệ từng PDA vẫn ưu tiên.").color(AMBER));}
             if !self.drafts.is_empty(){
-                let chosen:BTreeSet<_>=self.selected_rows().into_iter().map(|r|string(r,"device_key").to_owned()).collect();
+                let chosen:BTreeSet<_>=self.view_rows().into_iter().map(|r|string(r,"device_key").to_owned()).collect();
                 let outside=self.drafts.keys().filter(|k|!k.0.is_empty()&&!chosen.contains(&k.0)).count();
                 if outside>0{ui.label(T::new(format!("{outside} thay đổi thuộc lựa chọn PDA trước đó. Xem chi tiết trước khi lưu.")).color(AMBER));}
                 egui::CollapsingHeader::new("Xem phạm vi thay đổi").show(ui,|ui|{
@@ -406,12 +416,11 @@ impl Dashboard{
         });
     }
     fn main_panels(&mut self,ui:&mut egui::Ui){
-        self.filter(ui);ui.add_space(8.0);
         let width=ui.available_width();
         // A zero-height child leaves ScrollArea with only its minimum viewport.
         // Reserve the remaining dashboard height before constructing the tables.
         let panel_h=ui.available_height().min(ui.ctx().screen_rect().height()).max(240.0);
-        let height=(panel_h-145.0).max(100.0);let left=(width*0.43-5.0).max(360.0);
+        let height=(panel_h-145.0).max(100.0);let left=(width*0.60-5.0).max(360.0);
         if width<950.0{
             self.devices_panel(ui,220.0);ui.add_space(8.0);self.apps_panel(ui,250.0);
         }else{
