@@ -114,9 +114,10 @@ impl Panel{
         let Some(p)=self.preview.clone()else{return};let ids=targets(&p,&self.selected);
         if self.busy()||ids.is_empty(){return}
         let path=PathBuf::from(self.restore.trim());let (tx,rx)=mpsc::channel();self.rx=Some(rx);
+        let cancel=Arc::new(AtomicBool::new(false));self.cancel=Some(cancel.clone());
         self.rows.clear();thread::spawn(move||{
             let e=Engine::new(p.input.adb,p.input.aapt);
-            for id in ids{let result=match &e{Ok(e)=>e.restore_optional(&id,&path).map(|x|x.join("\n")).unwrap_or_else(|e|e),Err(e)=>e.clone()};let _=tx.send(Event::Row(id,result));ctx.request_repaint();}
+            for id in ids{if cancel.load(Ordering::Relaxed){break;}let result=match &e{Ok(e)=>e.restore_optional(&id,&path).map(|x|x.join("\n")).unwrap_or_else(|e|e),Err(e)=>e.clone()};let _=tx.send(Event::Row(id,result));ctx.request_repaint();}
             let _=tx.send(Event::Done);ctx.request_repaint();
         });
     }
@@ -157,7 +158,7 @@ impl Panel{
                 if ui.add_enabled(ready&&valid_debug_address(self.connect_addr.trim())&&(self.pair_addr.trim().is_empty()||self.pair_addr.trim()!=self.connect_addr.trim()),egui::Button::new("Kết nối")).clicked(){self.wireless(ctx.clone(),false);}
             });
             if ui.add_enabled(ready&&!self.adb.trim().is_empty()&&!self.aapt.trim().is_empty()&&!self.apk.trim().is_empty(),egui::Button::new("Kiểm tra APK / PDA")).clicked(){self.scan(ctx.clone());}
-            if let Some(p)=&self.preview{
+            if let Some(p)=self.preview.clone(){
                 ui.label(format!("{} • versionCode {}",p.info.package,p.info.version));
                 ui.add_enabled_ui(ready&&!self.confirm,|ui|{
                     if ui.button("Chọn tất cả ADB online").clicked(){self.selected=p.devices.iter().filter(|d|d.state=="device").map(|d|d.serial.clone()).collect();}
@@ -167,7 +168,7 @@ impl Panel{
                         if ui.add_enabled(d.state=="device",egui::Checkbox::new(&mut checked,format!("{}  |  {}",d.serial,d.state))).changed(){if checked{self.selected.insert(d.serial.clone());}else{self.selected.remove(&d.serial);}}
                     }
                 });
-                let n=targets(p,&self.selected).len();
+                let n=targets(&p,&self.selected).len();
                 if self.setup&&ui.add_enabled(ready&&n>0&&!self.restore.trim().is_empty(),egui::Button::new("Khôi phục Google apps đã tắt")).clicked(){self.restore_selected(ctx.clone());}
                 if self.confirm{
                     ui.label(format!("Xác nhận cài {} lên {} PDA đã chọn?",p.info.package,n));

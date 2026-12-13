@@ -280,7 +280,7 @@ impl Dashboard{
                     if self.online&&button(ui,"Đăng xuất",!self.busy&&!self.adb_panel.busy()&&self.drafts.is_empty(),false){self.send(Cmd::Logout);}
                     if icon_button(ui,"sync","Đồng bộ dữ liệu",self.online&&!self.busy){self.send(Cmd::RefreshState);}
                     if button(ui,"Đẩy APK",self.online&&!self.review&&!self.busy&&self.user.eq_ignore_ascii_case("tamnv2"),false){self.apk_panel.open=true;}
-                    if button(ui,"Setup / Cài APK",!self.review&&!self.adb_panel.busy(),false){self.adb_panel.open=true;}
+                    if button(ui,"Setup / Cài APK",self.online&&!self.review&&!self.adb_panel.busy(),false){self.adb_panel.open=true;}
                     if self.review{ui.label(T::new("KIỂM THỬ").color(AMBER));}
                 });
             });
@@ -560,7 +560,7 @@ impl Dashboard{
                 self.main_panels(ui);
             }
         });
-        self.adb_panel.show(ctx,!self.review);
+        self.adb_panel.show(ctx,self.online&&!self.review);
         let targets:Vec<String>=self.rows.iter().filter(|r|!pending(r)&&self.selected.contains(&identity(r))).map(|r|string(r,"device_key").to_owned()).collect();
         if let Some(cmd)=self.apk_panel.show(ctx,self.online&&!self.review&&!self.busy&&self.user.eq_ignore_ascii_case("tamnv2"),&targets){self.send(cmd);}
         if let Some(id)=self.row_action.clone(){

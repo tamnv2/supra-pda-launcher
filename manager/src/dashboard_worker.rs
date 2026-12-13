@@ -132,6 +132,7 @@ impl Worker{
     fn action(&mut self,cmd:Cmd,out:&mut Update)->Result<String,String>{
         match cmd{
             Cmd::Resume=>{
+                if let Some(c)=self.apk_session.take(){c.logout();}
                 let Some(saved)=crate::vault::remembered_session(&self.store)? else{return Ok("Chưa đăng nhập".into());};
                 let name=string(&saved,"username").to_owned();
                 self.relay=None;
