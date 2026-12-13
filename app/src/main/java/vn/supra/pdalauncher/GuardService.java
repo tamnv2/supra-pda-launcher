@@ -83,6 +83,10 @@ public class GuardService extends AccessibilityService {
         }
 
         if (isAlwaysAllowedSystem(pkg)) return;
+        // Before management enrollment, allow only the network panel and
+        // Android's own credential confirmation, not arbitrary settings.
+        if(!OfflineSessionJournal.enrolled(this)&&"com.android.settings".equals(pkg)
+                &&(className.contains("PanelActivity")||className.contains("ConfirmDeviceCredential")||className.contains("ConfirmLock")))return;
 
         // Explicit, authenticated maintenance only. No foreground-origin
         // inference is used to grant an employee access to an unapproved app.

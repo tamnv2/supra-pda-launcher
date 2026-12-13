@@ -67,6 +67,12 @@ final class DeviceRegistryClient {
             try {
                 Snapshot snapshot = Snapshot.capture(app);
                 if (snapshot == null) return;
+                // Once enrolled, do not replace the identity bound to the
+                // device credential merely because permission availability changed.
+                if(OfflineSessionJournal.enrolled(app)&&!snapshot.deviceKey.equals(Prefs.getRegistryDeviceKey(app))){
+                    LauncherDiagnostics.recordOperationalEvent(app,"registry_identity","enrolled_identity_preserved");
+                    return;
+                }
 
                 boolean registered = Prefs.isRegistryRegistered(app);
                 boolean sameDevice = snapshot.deviceKey.equals(Prefs.getRegistryDeviceKey(app));
@@ -173,7 +179,10 @@ final class DeviceRegistryClient {
                 return;
             }
 
-            // Durable Object registration is not enough. Only mark success after
+            Prefs.markRegistryCoreAccepted(context,snapshot.deviceKey);
+            // Durable Object registration is enough for Relay discovery, but
+            // the existing Sheet audit success still requires its own receipt.
+            // Only mark success after
             // Google Sheet persistence is acknowledged by the service.
             if (!response.optBoolean("sheet_synced", false)) {
                 LauncherDiagnostics.recordOperationalEvent(

@@ -71,6 +71,10 @@ public class MainActivity extends Activity {
     private String setupTicket;
     private long setupUntil;
     private boolean setupRunning;
+    private boolean discoveryRunning;
+    private long lastDiscovery=-60_000L;
+    private String discoveryStatus="Đang đồng bộ danh tính";
+    private static final int LOCAL_MAINTENANCE=4202;
     private final Runnable setupRetry=()->trySetupEnrollment();
     private static final java.util.concurrent.ExecutorService MANAGED_IO =
             java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
@@ -84,6 +88,7 @@ public class MainActivity extends Activity {
             syncEnterprisePolicy();
             ManagedNetworkPolicy.maintain(MainActivity.this,false);
             syncManaged(false);
+            discoverIfNeeded(false);
             LauncherDiagnostics.tick(MainActivity.this);
             // Reuse the visible clock tick, but the existing 60-minute cache
             // prevents any extra network polling or background wakeups.
@@ -175,6 +180,7 @@ public class MainActivity extends Activity {
         updateGuardPauseUi();
         DeviceRegistryClient.retryPending(this);
         trySetupEnrollment();
+        discoverIfNeeded(false);
         LauncherDiagnostics.onLauncherForeground(this);
         UpdateManager.checkOnLaunch(this);
         applyImmersive();
@@ -475,12 +481,33 @@ public class MainActivity extends Activity {
         setContentView(root);
     }
 
+    private void discoverIfNeeded(boolean manual){
+        if(OfflineSessionJournal.enrolled(this)||discoveryRunning||setupRunning||setupTicket!=null)return;
+        long now=android.os.SystemClock.elapsedRealtime();
+        if(!manual&&now-lastDiscovery<30_000L)return;
+        lastDiscovery=now;discoveryRunning=true;
+        DeviceRegistryClient.syncIfNeeded(this);
+        MANAGED_IO.execute(()->{
+            String status="Chờ kết nối / đăng ký";
+            try{
+                if(ManagedRelay.discover(getApplicationContext()))status="Đã kết nối";
+                else{String fp=ManagedRelay.discoveryFingerprint(this);status=fp.isEmpty()?"Đang đồng bộ danh tính":"Chờ duyệt trên EXE • "+fp;}
+            }catch(ManagedRelay.Rejected e){status="Chưa kết nối Relay (HTTP "+e.status+")";}
+            catch(Exception e){status="Chờ mạng / đồng bộ";}
+            final String message=status;
+            runOnUiThread(()->{
+                discoveryRunning=false;discoveryStatus=message;
+                if(isFinishing()||isDestroyed())return;
+                refreshManagedSession();loadAllowedApps();ManagedSync.schedule(this);
+            });
+        });
+    }
     private void refreshManagedSession() {
         if(managedSessionButton==null)return;
         if(!OfflineSessionJournal.enrolled(this)){
             managedEmployeeRow.setVisibility(View.VISIBLE);
             managedEmployeeInput.setVisibility(View.VISIBLE);managedEmployeeInput.setEnabled(false);
-            managedSessionButton.setEnabled(false);managedSessionButton.setText("Chưa kết nối quản lý PDA");
+            managedSessionButton.setEnabled(!discoveryRunning);managedSessionButton.setText(discoveryRunning?"Đang kết nối…":discoveryStatus);
             return;
         }
         managedEmployeeRow.setVisibility(View.VISIBLE);
@@ -509,7 +536,8 @@ public class MainActivity extends Activity {
         }));
     }
     private void submitManagedEmployee(){
-        if(managedBusy||!OfflineSessionJournal.enrolled(this))return;
+        if(!OfflineSessionJournal.enrolled(this)){discoverIfNeeded(true);refreshManagedSession();return;}
+        if(managedBusy)return;
         try{
             org.json.JSONObject local=OfflineSessionJournal.syncState(this);
             if(OfflineSessionJournal.current(this).active()||local.has("return_ack")||local.optBoolean("conflict")){
@@ -742,17 +770,32 @@ public class MainActivity extends Activity {
                 startActivity(new Intent(this,AdminActivity.class));
             });return;
         }
-        final EditText input=new EditText(this);input.setSingleLine(true);
-        input.setInputType(InputType.TYPE_CLASS_NUMBER|InputType.TYPE_NUMBER_VARIATION_PASSWORD);
-        input.setHint("Mã quản trị đã cấp");
-        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Cài đặt quản trị")
-            .setMessage("PDA chưa đồng bộ khóa OTP. Dùng mã quản trị hiện có để bảo trì, hoặc hoàn tất thiết lập Manager.")
-            .setView(input).setNegativeButton("Hủy",null).setPositiveButton("Mở",null).create();
-        dialog.setOnShowListener(d->dialog.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener(v->
-            verifyAdminCredential(input,dialog,dialog.getButton(DialogInterface.BUTTON_POSITIVE),"admin_login",()->{
+        showInitialSetup();
+    }
+
+    private void showInitialSetup(){
+        final String fp=ManagedRelay.discoveryFingerprint(this);
+        new AlertDialog.Builder(this).setTitle("Thiết lập PDA")
+            .setMessage("PDA tự gửi danh tính khi có mạng. Duyệt thiết bị một lần trên Manager.\n"+(fp.isEmpty()?discoveryStatus:"Mã đối chiếu: "+fp)+"\nChưa có OTP? Dùng khóa màn hình Android nếu đã được thiết lập.")
+            .setNeutralButton("Wi-Fi",(d,w)->{
+                try{startActivity(new Intent(Settings.Panel.ACTION_WIFI));}
+                catch(Exception e){Toast.makeText(this,"Mở Wi-Fi từ thanh trạng thái Android.",Toast.LENGTH_LONG).show();}
+            })
+            .setNegativeButton("Đồng bộ",(d,w)->{discoverIfNeeded(true);refreshManagedSession();})
+            .setPositiveButton("Cài đặt",(d,w)->{
+                android.app.KeyguardManager km=(android.app.KeyguardManager)getSystemService(Context.KEYGUARD_SERVICE);
+                Intent auth=km==null?null:km.createConfirmDeviceCredentialIntent("Xác thực quản trị","Dùng khóa màn hình đã thiết lập");
+                if(auth!=null)startActivityForResult(auth,LOCAL_MAINTENANCE);
+                else Toast.makeText(this,"Chưa có khóa màn hình. Kết nối mạng và duyệt trên Manager.",Toast.LENGTH_LONG).show();
+            }).show();
+    }
+    @Override protected void onActivityResult(int requestCode,int resultCode,Intent data){
+        super.onActivityResult(requestCode,resultCode,data);
+        if(requestCode==LOCAL_MAINTENANCE&&resultCode==RESULT_OK&&!OfflineSessionJournal.enrolled(this)){
+            handler.post(()->{if(!OfflineSessionJournal.enrolled(this)&&!isFinishing()){
                 Prefs.beginAdminSession(this);startActivity(new Intent(this,AdminActivity.class));
-            })));
-        dialog.show();
+            }});
+        }
     }
 
     private void handleGuardPauseClick() {
@@ -773,45 +816,7 @@ public class MainActivity extends Activity {
                 Prefs.beginGuardPause(this);syncEnterprisePolicy();updateGuardPauseUi();
             });return;
         }
-        final EditText input = new EditText(this);
-        input.setHint("Mã quản trị đã cấp");
-        input.setSingleLine(true);
-        input.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
-        input.setPadding(dp(16), dp(6), dp(16), dp(6));
-
-        final AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle("Tạm hoãn chống lách 5 phút")
-                .setMessage("Nhập mã quản trị đã cấp. Trong 5 phút, Launcher sẽ không tự kéo về màn hình chính khi mở Cài đặt hoặc trình cài ứng dụng.")
-                .setView(input)
-                .setNegativeButton("Hủy", null)
-                .setPositiveButton("Tạm hoãn", null)
-                .create();
-
-        dialog.setOnShowListener(new DialogInterface.OnShowListener() {
-            @Override public void onShow(DialogInterface d) {
-                final Button pauseButton = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
-                pauseButton.setOnClickListener(new View.OnClickListener() {
-                    @Override public void onClick(View v) {
-                        verifyAdminCredential(
-                                input,
-                                dialog,
-                                pauseButton,
-                                "guard_pause",
-                                new Runnable() {
-                                    @Override public void run() {
-                                        Prefs.beginGuardPause(MainActivity.this);
-                                        syncEnterprisePolicy();
-                                        updateGuardPauseUi();
-                                        Toast.makeText(MainActivity.this,
-                                                "Đã tạm hoãn chống lách trong 5 phút.",
-                                                Toast.LENGTH_LONG).show();
-                                    }
-                                });
-                    }
-                });
-            }
-        });
-        dialog.show();
+        showInitialSetup();
     }
 
     private void showFleetAdminOtp(String title,Runnable onSuccess){
@@ -841,54 +846,6 @@ public class MainActivity extends Activity {
                 }catch(Exception e){input.setError("Không xác thực được OTP");}
             });
         });dialog.show();
-    }
-
-    private void verifyAdminCredential(
-            final EditText input,
-            final AlertDialog dialog,
-            final Button actionButton,
-            final String eventName,
-            final Runnable onSuccess) {
-        final String value = input.getText().toString().trim();
-
-        if (!value.matches("\\d{4}")) {
-            LauncherDiagnostics.recordSecurityEvent(this, eventName, false);
-            input.setError("Nhập mã quản trị 4 chữ số đã cấp.");
-            return;
-        }
-
-        actionButton.setEnabled(false);
-        LauncherPasswordClient.verify(this, value, new LauncherPasswordClient.Callback() {
-            @Override public void onResult(LauncherPasswordClient.Result result) {
-                actionButton.setEnabled(true);
-                if (result.requestOk && result.valid) {
-                    LauncherDiagnostics.recordSecurityEvent(MainActivity.this, eventName, true);
-                    dialog.dismiss();
-                    onSuccess.run();
-                    return;
-                }
-
-                LauncherDiagnostics.recordSecurityEvent(MainActivity.this, eventName, false);
-                if ("too_many_attempts".equalsIgnoreCase(result.error) || result.retryAfterSeconds > 0) {
-                    input.setError("Sai quá nhiều lần. Thử lại sau "
-                            + formatCooldown(result.retryAfterSeconds) + ".");
-                } else if ("device_not_registered".equalsIgnoreCase(result.error)
-                        || "PDA_NOT_REGISTERED".equalsIgnoreCase(result.error)) {
-                    input.setError("PDA chưa đồng bộ danh tính. Kết nối mạng rồi thử lại hoặc hoàn tất thiết lập Manager.");
-                } else if (!result.requestOk) {
-                    input.setError("Không xác thực được mã ngày. Kiểm tra mạng hoặc hoàn tất thiết lập Manager.");
-                } else {
-                    input.setError("Mã quản trị hôm nay không đúng.");
-                }
-            }
-        });
-    }
-
-    private String formatCooldown(int seconds) {
-        int value = Math.max(0, seconds);
-        if (value < 60) return value + " giây";
-        int minutes = (value + 59) / 60;
-        return minutes + " phút";
     }
 
     private final java.util.concurrent.atomic.AtomicBoolean policyQueued=new java.util.concurrent.atomic.AtomicBoolean();
