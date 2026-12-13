@@ -1,8 +1,7 @@
 ﻿param([string]$Apk,[string]$AdbPath,[switch]$SkipEnrollment,[switch]$Silent,[string]$Device,[string]$Connect,[switch]$SkipDebloat,[string]$AaptPath,[switch]$Optimize,[switch]$SelfTest)
 $ErrorActionPreference='Stop'
-[Console]::InputEncoding=[Text.UTF8Encoding]::new($false)
-[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
-$OutputEncoding=[Console]::OutputEncoding
+try{[Console]::InputEncoding=[Text.UTF8Encoding]::new($false);[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)}catch{}
+$OutputEncoding=[Text.UTF8Encoding]::new($false)
 $pkg='vn.supra.pdalauncher'
 $component="$pkg/.MainActivity"
 $admin="$pkg/.LauncherAdminReceiver"
@@ -170,7 +169,7 @@ function Package-State([string]$id){
 function Save-Backup($b,[string]$path){
     $tmp="$path.tmp"
     $b | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $tmp -Encoding UTF8
-    if(Test-Path -LiteralPath $path){[IO.File]::Replace($tmp,$path,$null)}
+    if(Test-Path -LiteralPath $path){[IO.File]::Replace($tmp,$path,"$path.previous")}
     else{[IO.File]::Move($tmp,$path)}
 }
 function Optimize-Device([string]$serial,[string]$profile){
@@ -276,7 +275,7 @@ try {
         $pair=Read-Host 'IP:cổng ghép nối (màn hình mã ghép nối)'
         if($pair -notmatch '^[a-zA-Z0-9.:\[\]-]+:\d{1,5}$'){throw 'Invalid pairing address'}
         # ADB reads the pairing code interactively; never capture it in the log.
-        & $script:adb pair $pair
+        & $script:adb pair $pair | Out-Host
         if($LASTEXITCODE -ne 0){throw 'ADB_PAIR_FAILED'}
         Write-Setup 'ADB_PAIR PASS'
     }
@@ -424,8 +423,7 @@ try {
     Write-Host "Log: $log"
     return 1
 }finally{
-    if(!$Silent -and $script:device -match ':\d+
-){
+    if(!$Silent -and $script:device -match ':\d+$'){
         try{[void](Invoke-Adb -Arguments @('disconnect',$script:device) -Label 'ADB_DISCONNECT')}catch{}
     }
 }
