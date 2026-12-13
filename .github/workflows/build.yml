@@ -120,7 +120,7 @@ jobs:
 
   managed-emulator:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -146,7 +146,7 @@ jobs:
           target: default
           arch: x86_64
           disable-animations: true
-          script: gradle :package-state-fixture:assembleDebug --no-daemon && adb install -t -r package-state-fixture/build/outputs/apk/debug/package-state-fixture-debug.apk && gradle :app:connectedDebugAndroidTest --no-daemon --stacktrace
+          script: bash tools/test-ota-upgrade.sh
       - uses: actions/upload-artifact@v4
         if: always()
         with:
