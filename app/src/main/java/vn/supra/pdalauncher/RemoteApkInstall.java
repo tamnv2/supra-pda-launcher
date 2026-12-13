@@ -22,7 +22,7 @@ final class RemoteApkInstall {
     private static final ExecutorService IO=Executors.newSingleThreadExecutor(r->{Thread t=new Thread(r,"pda-apk-transfer");t.setDaemon(true);return t;});
     private static Intent confirmation;
     private static String confirmationJob="",confirmationPackage="",confirmationClass="";
-    private static long confirmationUntil=0;
+    private static long confirmationUntil=0,confirmationOfferUntil=0;
     private RemoteApkInstall(){}
     interface Transport{JSONObject call(String operation,JSONObject body)throws Exception;}
     static final class Invalid extends Exception{Invalid(String code){super(code);}}
@@ -47,7 +47,7 @@ final class RemoteApkInstall {
     private static synchronized void clear(Context c,JSONObject j){
         if(j!=null&&j.optInt("session",-1)>=0)try{c.getPackageManager().getPackageInstaller().abandonSession(j.optInt("session"));}catch(Exception ignored){}
         prefs(c).edit().remove("job").commit();file(c).delete();
-        confirmation=null;confirmationJob="";confirmationPackage="";confirmationClass="";confirmationUntil=0;
+        confirmation=null;confirmationJob="";confirmationPackage="";confirmationClass="";confirmationUntil=0;confirmationOfferUntil=0;
     }
     private static boolean idle(Context c){
         try{return OfflineSessionJournal.enrolled(c)&&!OfflineSessionJournal.maintenanceLocked(c)&&!TimedLock.active(c)&&
@@ -112,9 +112,25 @@ final class RemoteApkInstall {
             boolean same=m!=null&&j.optString("job_id").equals(m.optString("job_id"));
             clear(c,j);j=null;if(same)return;
         }
-        if(j!=null&&m==null){
-            if(server.optLong("server_now_ms")>=j.optLong("expires_at",Long.MAX_VALUE))clear(c,j);
-            return;
+        if(j!=null){
+            // A committed installer can complete while the PDA is locked, offline or its job expires.
+            // Verify and acknowledge that result before considering a new job or discarding the journal.
+            String local=j.optString("phase");
+            if(local.equals("verify")){
+                if(!installedMatches(c,j,false))finish(c,j,"failed","INSTALL_NOT_VERIFIED",null);
+            }else if(local.equals("installing")||local.equals("awaiting_confirmation")){
+                if(!installedMatches(c,j,false)&&server.optLong("server_now_ms")>=j.optLong("install_deadline",Long.MAX_VALUE)){
+                    try{c.getPackageManager().getPackageInstaller().abandonSession(j.optInt("session",-1));}catch(Exception ignored){}
+                    if(!installedMatches(c,j,false))finish(c,j,"failed","INSTALL_RESULT_MISSING",null);
+                }
+            }
+            if(terminal(j.optString("phase"))){
+                report(t,j,j.getString("phase"));clear(c,j);return;
+            }
+            if(m==null){
+                if(server.optLong("server_now_ms")>=j.optLong("expires_at",Long.MAX_VALUE))clear(c,j);
+                return;
+            }
         }
         if(m==null||!idle(c))return;
         validateManifest(m,c.getPackageName());
@@ -172,13 +188,13 @@ final class RemoteApkInstall {
                 }
                 verifyArchive(c,f,j);
                 if(!idle(c)||SystemClock.elapsedRealtime()>=deadline)return;
-                install(c,j,f,t,server.getLong("server_now_ms")+Math.min(m.getLong("remaining_ms"),300000L));
+                install(c,j,f,t,server.getLong("server_now_ms")+Math.min(m.getLong("remaining_ms"),300000L),Math.min(deadline,SystemClock.elapsedRealtime()+300000L));
                 return;
             }catch(Invalid e){finish(c,j,"failed",e.getMessage(),null);}
         }
         if(terminal(j.optString("phase"))){report(t,j,j.getString("phase"));clear(c,j);}
     }
-    private static void install(Context c,JSONObject j,File f,Transport t,long installDeadline)throws Exception{
+    private static void install(Context c,JSONObject j,File f,Transport t,long installDeadline,long elapsedDeadline)throws Exception{
         PackageInstaller pi=c.getPackageManager().getPackageInstaller();
         PackageInstaller.SessionParams params=new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
         params.setAppPackageName(j.getString("package_name"));params.setSize(f.length());
@@ -189,11 +205,11 @@ final class RemoteApkInstall {
             try(InputStream in=new FileInputStream(f);OutputStream out=session.openWrite("base.apk",0,f.length())){
                 byte[] buf=new byte[32768];int n;while((n=in.read(buf))!=-1)out.write(buf,0,n);session.fsync(out);
             }
-            if(!idle(c)){pi.abandonSession(sid);return;}
+            if(!idle(c)||SystemClock.elapsedRealtime()>=elapsedDeadline){pi.abandonSession(sid);return;}
             // Server authorization precedes the actual commit; journal before mutation.
             report(t,j,"installing");
-            j.put("phase","installing").put("session",sid).put("install_deadline",installDeadline);save(c,j);
-            if(!idle(c)){pi.abandonSession(sid);finish(c,j,"failed","PDA_NOT_IDLE",null);return;}
+            j.put("phase","installing").put("session",sid).put("install_deadline",installDeadline).put("install_elapsed_deadline",elapsedDeadline);save(c,j);
+            if(!idle(c)||SystemClock.elapsedRealtime()>=elapsedDeadline){pi.abandonSession(sid);finish(c,j,"failed","PDA_NOT_IDLE_OR_EXPIRED",null);return;}
             Intent callback=new Intent(c,RemoteApkResultReceiver.class).setAction("vn.supra.pdalauncher.APK_RESULT")
                 .setData(Uri.parse("supra-apk-result:"+j.getString("job_id")));
             int pf=PendingIntent.FLAG_UPDATE_CURRENT;
@@ -222,6 +238,7 @@ final class RemoteApkInstall {
                         (resolved.activityInfo.applicationInfo.flags&(ApplicationInfo.FLAG_SYSTEM|ApplicationInfo.FLAG_UPDATED_SYSTEM_APP))==0){
                         finish(c,j,"failed","CONFIRMATION_UNTRUSTED",null);
                     }else{
+                        confirmationOfferUntil=j.optLong("install_elapsed_deadline",0);
                         confirmation=next;confirmationJob=j.getString("job_id");confirmationPackage=resolved.activityInfo.packageName;
                         confirmationClass=resolved.activityInfo.name;j.put("phase","awaiting_confirmation");save(c,j);
                     }
@@ -235,11 +252,17 @@ final class RemoteApkInstall {
         if(confirmation==null||c.isFinishing()||c.isDestroyed()||!idle(c))return;
         try{
             JSONObject j=read(c);if(j==null||!confirmationJob.equals(j.optString("job_id"))||!"awaiting_confirmation".equals(j.optString("phase")))return;
-            Intent next=confirmation;confirmation=null;confirmationUntil=SystemClock.elapsedRealtime()+180000L;
+            long now=SystemClock.elapsedRealtime();
+            if(!withinDeadline(now,confirmationOfferUntil)){
+                try{c.getPackageManager().getPackageInstaller().abandonSession(j.optInt("session",-1));}catch(Exception ignored){}
+                confirmation=null;confirmationUntil=0;finish(c,j,"failed","CONFIRMATION_EXPIRED",null);ManagedSync.invalidate(c);return;
+            }
+            Intent next=confirmation;confirmation=null;confirmationUntil=Math.min(confirmationOfferUntil,now+180000L);
             try{c.startActivity(next);}catch(RuntimeException e){finish(c,j,"failed","CONFIRMATION_UNAVAILABLE",null);ManagedSync.invalidate(c);}
         }catch(Exception ignored){}
     }
+    static boolean withinDeadline(long now,long deadline){return now>=0&&deadline>now;}
     static synchronized boolean confirmationAllowed(Context c,String pkg,String cls){
-        return confirmationUntil>SystemClock.elapsedRealtime()&&idle(c)&&pkg.equals(confirmationPackage)&&cls.equals(confirmationClass);
+        return withinDeadline(SystemClock.elapsedRealtime(),confirmationUntil)&&idle(c)&&pkg.equals(confirmationPackage)&&cls.equals(confirmationClass);
     }
 }

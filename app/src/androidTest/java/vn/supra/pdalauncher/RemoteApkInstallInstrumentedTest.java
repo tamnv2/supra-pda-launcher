@@ -11,6 +11,12 @@ import org.junit.runner.RunWith;
 import static org.junit.Assert.*;
 @RunWith(AndroidJUnit4.class)
 public class RemoteApkInstallInstrumentedTest {
+    @Test public void confirmationDeadlineIsExclusiveAndFailsClosed(){
+        assertTrue(RemoteApkInstall.withinDeadline(100,101));
+        assertFalse(RemoteApkInstall.withinDeadline(100,100));
+        assertFalse(RemoteApkInstall.withinDeadline(100,99));
+        assertFalse(RemoteApkInstall.withinDeadline(100,0));
+    }
     @Test public void signedFixtureMustMatchExactManifestAndHash() throws Exception {
         Context c=InstrumentationRegistry.getInstrumentation().getTargetContext();
         PackageInfo p=c.getPackageManager().getPackageInfo("vn.supra.pkgstatefixture",PackageManager.GET_SIGNING_CERTIFICATES|PackageManager.GET_SIGNATURES);
