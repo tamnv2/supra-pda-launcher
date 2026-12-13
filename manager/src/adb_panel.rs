@@ -1,31 +1,116 @@
-//! Local, explicitly selected ADB transports only. Relay/OTA is a separate capability.
+//! Independent, on-demand local setup. The supplied Unified R7 is the
+//! business reference; no Inventory ticket or remote APK transport here.
 use eframe::egui;
-use supra_pda_manager_core::adb_engine::{Engine,Device,ApkInfo,InstallResult,valid_debug_address,valid_pair_code};
+use supra_pda_manager_core::adb_engine::{Engine,Device,ApkInfo,InstallResult,valid_debug_address,valid_pair_code,connect_address,discover_adb};
 use zeroize::{Zeroize,Zeroizing};
-use std::{collections::BTreeSet,path::PathBuf,sync::{mpsc,Arc,atomic::{AtomicBool,Ordering}},thread};
+use std::{collections::{BTreeMap,BTreeSet},path::{Path,PathBuf},sync::{mpsc,Arc,atomic::{AtomicBool,Ordering}},thread,io::{Read,Write}};
 use sha2::{Sha256,Digest};
-use std::io::Read;
 
+const LAUNCHER:&str="vn.supra.pdalauncher";
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+enum Operation{
+    #[default] Setup,Install,Configure,Apps,Battery,RestoreApps,RestoreBattery,Maintenance,Audit,Adb,Test,Verification
+}
+impl Operation{
+    fn label(self)->&'static str{match self{
+        Self::Setup=>"01  Setup đầy đủ",Self::Install=>"02  Cài / cập nhật APK",Self::Configure=>"03  Cấu hình Launcher",
+        Self::Apps=>"04  Tắt app thừa",Self::Battery=>"05  Tối ưu pin",Self::RestoreApps=>"06  Khôi phục ứng dụng",
+        Self::RestoreBattery=>"06  Khôi phục pin",Self::Maintenance=>"07  Bảo trì Launcher",Self::Audit=>"08  Kiểm tra / xuất APK",
+        Self::Adb=>"09  Kiểm tra ADB",Self::Test=>"10  Self-test bộ setup",Self::Verification=>"11  Kiểm tra xác minh APK"
+    }}
+    fn needs_plan(self)->bool{matches!(self,Self::Setup|Self::Install|Self::Apps|Self::Test)}
+    fn needs_backup(self)->bool{matches!(self,Self::Setup|Self::Configure|Self::Apps|Self::Battery|Self::RestoreApps|Self::RestoreBattery)}
+    fn needs_device(self)->bool{!matches!(self,Self::Adb|Self::Test|Self::Maintenance)}
+    fn mutates(self)->bool{matches!(self,Self::Setup|Self::Install|Self::Configure|Self::Apps|Self::Battery|Self::RestoreApps|Self::RestoreBattery)}
+}
 #[derive(Clone)]
-struct Input{adb:PathBuf,aapt:PathBuf,apk:PathBuf}
+struct PlannedApk{path:PathBuf,info:ApkInfo,digest:[u8;32]}
 #[derive(Clone)]
-struct Preview{input:Input,info:ApkInfo,digest:[u8;32],devices:Vec<Device>}
+struct Input{adb:PathBuf,aapt:PathBuf,apk_root:PathBuf,operation:Operation}
+#[derive(Clone)]
+struct Preview{input:Input,plan:Vec<PlannedApk>,devices:Vec<Device>}
 enum Event{Scanned(Result<Preview,String>),Connection(Result<String,String>),Row(String,String),Done}
-fn digest(path:&std::path::Path)->Result<[u8;32],String>{
+fn digest(path:&Path)->Result<[u8;32],String>{
     let mut f=std::fs::File::open(path).map_err(|e|e.to_string())?;
     let mut h=Sha256::new();let mut b=[0u8;65536];
     loop{let n=f.read(&mut b).map_err(|e|e.to_string())?;if n==0{break}h.update(&b[..n]);}
     Ok(h.finalize().into())
 }
+fn choose_versions(items:Vec<PlannedApk>)->Result<Vec<PlannedApk>,String>{
+    let mut hashes=BTreeMap::<(String,u64),[u8;32]>::new();
+    let mut packages=BTreeMap::<String,PlannedApk>::new();
+    for item in items{
+        let key=(item.info.package.clone(),item.info.version);
+        if hashes.insert(key,item.digest).is_some_and(|old|old!=item.digest){return Err(format!("Trùng versionCode nhưng khác nội dung: {}",item.info.package))}
+        if packages.get(&item.info.package).is_some_and(|old|old.info.version>=item.info.version){continue}
+        packages.insert(item.info.package.clone(),item);
+    }
+    let mut plan:Vec<_>=packages.into_values().collect();
+    plan.sort_by(|a,b|(a.info.package==LAUNCHER,a.info.package.as_str()).cmp(&(b.info.package==LAUNCHER,b.info.package.as_str())));
+    Ok(plan)
+}
+fn build_plan(engine:&Engine,root:&Path,allow_empty:bool)->Result<Vec<PlannedApk>,String>{
+    if !root.is_absolute(){return Err("Chọn đường dẫn tuyệt đối đến setup-apk hoặc APK độc lập".into())}
+    let mut paths=Vec::new();
+    if root.is_dir(){
+        for entry in std::fs::read_dir(root).map_err(|e|e.to_string())?{
+            let entry=entry.map_err(|e|e.to_string())?;
+            if entry.file_type().map_err(|e|e.to_string())?.is_file()&&entry.path().extension().and_then(|s|s.to_str()).is_some_and(|s|s.eq_ignore_ascii_case("apk")){paths.push(entry.path());}
+        }
+    }else if root.is_file(){paths.push(root.to_owned());}
+    else{return Err("Không tìm thấy thư mục / APK đã chọn".into())}
+    paths.sort();
+    if paths.is_empty()&&!allow_empty{return Err("Thư mục setup-apk chưa có APK".into())}
+    let mut items=Vec::new();
+    for path in paths{
+        let hash=digest(&path)?;
+        let info=engine.inspect_apk(&path)?;
+        if digest(&path)?!=hash{return Err("APK đã thay đổi khi đọc manifest".into())}
+        items.push(PlannedApk{path,info,digest:hash});
+    }
+    choose_versions(items)
+}
 fn targets(p:&Preview,selected:&BTreeSet<String>)->Vec<String>{
     p.devices.iter().filter(|d|d.state=="device"&&selected.contains(&d.serial)).map(|d|d.serial.clone()).collect()
+}
+fn ensure_backup(path:&Path)->Result<(),String>{
+    if !path.is_absolute()||path.is_dir(){return Err("Chọn đường dẫn file sao lưu tuyệt đối".into())}
+    let parent=path.parent().ok_or("Thiếu thư mục nhật ký")?;
+    std::fs::create_dir_all(parent).map_err(|e|e.to_string())
+}
+fn default_backup()->PathBuf{
+    let root=std::env::var_os("LOCALAPPDATA").map(PathBuf::from).or_else(||std::env::current_exe().ok().and_then(|p|p.parent().map(Path::to_path_buf))).unwrap_or_default();
+    root.join("SUPRA").join("PDA Manager").join("setup-logs").join("optimizer.tsv")
+}
+fn installation(engine:&Engine,serial:&str,p:&Preview,cancel:&AtomicBool)->Result<Vec<String>,String>{
+    let full=p.input.operation==Operation::Setup;
+    if full&&!p.plan.iter().any(|x|x.info.package==LAUNCHER)&&engine.installed(serial,LAUNCHER)?.is_none(){return Err("Thiếu Launcher trong setup-apk và trên PDA; chọn mục 02 nếu chỉ cài APK nghiệp vụ".into())}
+    for apk in &p.plan{if digest(&apk.path)?!=apk.digest{return Err(format!("APK thay đổi sau kiểm tra: {}",apk.info.package))}}
+    let mut lines=Vec::new();let mut failed=false;
+    for apk in &p.plan{
+        if cancel.load(Ordering::Relaxed){lines.push("Đã dừng; các APK còn lại chưa xử lý".into());return Ok(lines)}
+        if full&&failed&&apk.info.package==LAUNCHER{lines.push("SKIP Launcher: APK nghiệp vụ lỗi".into());break}
+        if digest(&apk.path)?!=apk.digest{lines.push(format!("FAIL {}: APK đã thay đổi",apk.info.package));failed=true;continue}
+        match engine.install_report(serial,&apk.path){
+            Ok((InstallResult::Skipped{installed},_))=>lines.push(format!("SKIP {}: đã có versionCode {installed}",apk.info.package)),
+            Ok((InstallResult::Installed{version},notice))=>{
+                lines.push(format!("PASS {}: versionCode {version}{}",apk.info.package,notice.map_or(String::new(),|n|format!(" | {n}"))));
+                if notice.is_some(){lines.push("ADB có cảnh báo; kiểm tra trực tiếp trên PDA, không suy ra Play Protect đã tắt.".into());}
+            }
+            Ok((InstallResult::Blocked{reason}|InstallResult::Failed{reason},_))|Err(reason)=>{
+                lines.push(format!("FAIL {}: {reason}",apk.info.package));failed=true;
+            }
+        }
+    }
+    if full&&failed{lines.push("CONFIGURATION_SKIPPED • APK chưa hoàn tất".into());}
+    Ok(lines)
 }
 #[derive(Default)]
 pub(super) struct Panel{
     pub open:bool,
     adb:String,aapt:String,apk:String,pair_addr:String,pair_code:String,connect_addr:String,preview:Option<Preview>,selected:BTreeSet<String>,
-    setup:bool,keyboard:String,optimize:bool,battery:bool,restore:String,business:String,
-    rx:Option<mpsc::Receiver<Event>>,cancel:Option<Arc<AtomicBool>>,rows:Vec<(String,String)>,status:String,confirm:bool,
+    operation:Operation,keyboard:String,restore:String,
+    rx:Option<mpsc::Receiver<Event>>,cancel:Option<Arc<AtomicBool>>,rows:Vec<(String,String)>,status:String,confirm:bool,initialized:bool,
 }
 impl Drop for Panel{fn drop(&mut self){self.stop();self.pair_code.zeroize();}}
 impl Panel{
@@ -37,205 +122,269 @@ impl Panel{
         if let Some(rx)=&self.rx{loop{match rx.try_recv(){Ok(e)=>messages.push(e),Err(mpsc::TryRecvError::Empty)=>break,Err(mpsc::TryRecvError::Disconnected)=>{disconnected=true;break}}}}
         let mut finished=false;
         for event in messages{match event{
-            Event::Scanned(Ok(p))=>{self.preview=Some(p);self.status="Đã kiểm tra APK và danh sách ADB".into();finished=true;}
+            Event::Scanned(Ok(p))=>{self.preview=Some(p);self.status="Đã kiểm tra; chọn đúng PDA trước khi thực thi".into();finished=true;}
             Event::Scanned(Err(e))=>{self.status=e;finished=true;}
             Event::Connection(result)=>{self.status=result.unwrap_or_else(|e|e);finished=true;}
             Event::Row(serial,state)=>self.rows.push((serial,state)),
-            Event::Done=>{self.status="Đã kết thúc lượt cài; xem kết quả từng PDA".into();finished=true;}
+            Event::Done=>{self.status="Đã kết thúc lượt thao tác; xem kết quả từng PDA".into();finished=true;}
         }}
         if disconnected&&!finished{self.status="Luồng ADB kết thúc bất thường; kết quả chưa xác nhận".into();}
         if finished||disconnected{self.rx=None;self.cancel=None;self.confirm=false;}
     }
+    fn adb_path(&self)->PathBuf{if self.adb.trim().is_empty(){discover_adb().unwrap_or_default()}else{PathBuf::from(self.adb.trim())}}
     fn wireless(&mut self,ctx:egui::Context,pair:bool){
         if self.busy(){return}
-        let address=if pair{self.pair_addr.trim()}else{self.connect_addr.trim()}.to_owned();
+        let address=if pair{self.pair_addr.trim().to_owned()}else{let Some(v)=connect_address(&self.pair_addr,&self.connect_addr)else{self.status="Cổng CONNECT phải khác PAIRING".into();return};v};
         let code=Zeroizing::new(std::mem::take(&mut self.pair_code));
-        let adb=PathBuf::from(self.adb.trim());
+        let adb=self.adb_path();
         self.invalidate();self.status="Đang xử lý kết nối ADB…".into();
         let (tx,rx)=mpsc::channel();self.rx=Some(rx);
         thread::spawn(move||{
-            let result=if pair{Engine::pair(&adb,&address,&code).map(|_|"Đã ghép nối. Nhập IP:cổng CONNECT trên màn hình Wireless debugging chính.".into())}
-                else{Engine::connect(&adb,&address).map(|_|"Đã xác nhận ADB online. Quét lại danh sách PDA trước khi cài.".into())};
+            let result=if pair{Engine::pair(&adb,&address,&code).map(|_|"Đã ghép nối. Nhập cổng CONNECT trên màn hình Wireless debugging chính.".into())}
+                else{Engine::connect(&adb,&address).map(|_|"Đã xác nhận ADB online. Kiểm tra và chọn đúng thiết bị.".into())};
             let _=tx.send(Event::Connection(result));ctx.request_repaint();
         });
     }
     fn scan(&mut self,ctx:egui::Context){
+        if self.busy()||self.operation==Operation::Maintenance{return}
         self.invalidate();self.rows.clear();self.status="Đang kiểm tra...".into();
-        let input=Input{adb:self.adb.trim().into(),aapt:self.aapt.trim().into(),apk:self.apk.trim().into()};
+        let input=Input{adb:self.adb_path(),aapt:self.aapt.trim().into(),apk_root:self.apk.trim().into(),operation:self.operation};
         let (tx,rx)=mpsc::channel();self.rx=Some(rx);
         thread::spawn(move||{
-            let result=(||{let e=Engine::new(input.adb.clone(),input.aapt.clone())?;let hash=digest(&input.apk)?;let info=e.inspect_apk(&input.apk)?;let devices=e.devices()?;if digest(&input.apk)?!=hash{return Err("APK đã thay đổi".into())}Ok(Preview{input,info,digest:hash,devices})})();
+            if input.operation==Operation::Adb{
+                let result=Engine::new(input.adb,input.aapt).and_then(|e|e.adb_diagnostics());
+                let _=tx.send(Event::Row("ADB".into(),result.map(|v|v.join("\n")).unwrap_or_else(|e|format!("CHƯA XÁC NHẬN: {e}"))));
+                let _=tx.send(Event::Done);ctx.request_repaint();return
+            }
+            let result=(||{
+                let e=Engine::new(input.adb.clone(),input.aapt.clone())?;
+                let plan=if input.operation.needs_plan(){
+                    build_plan(&e,&input.apk_root,matches!(input.operation,Operation::Apps|Operation::Test))?
+                }else{Vec::new()};
+                let devices=if input.operation.needs_device(){e.devices()?}else{Vec::new()};
+                Ok(Preview{input,plan,devices})
+            })();
+            if input_is_test(&result){
+                if let Ok(p)=&result{
+                    let summary=if p.plan.is_empty(){"Thư mục APK trống: hợp lệ; kiểm tra APK thật SKIP".into()}else{p.plan.iter().map(|a|format!("{} | {}",a.info.package,a.info.version)).collect::<Vec<_>>().join("\n")};
+                    let _=tx.send(Event::Row("SELF-TEST (không tác động PDA)".into(),summary));
+                }
+            }
             let _=tx.send(Event::Scanned(result));ctx.request_repaint();
         });
     }
     fn start(&mut self,ctx:egui::Context){
         let Some(p)=self.preview.clone()else{return};
+        if p.input.operation!=self.operation{return}
         let ids=targets(&p,&self.selected);
-        if ids.is_empty()||self.busy(){return}
-        self.rows.clear();self.confirm=false;self.status="Đang cài APK...".into();
-        let setup=self.setup;let keyboard=self.keyboard.trim().to_owned();let optimize=self.optimize;let battery=self.battery;
-        let restore=PathBuf::from(self.restore.trim());let business:Vec<PathBuf>=self.business.lines().map(str::trim).filter(|s|!s.is_empty()).map(PathBuf::from).collect();
+        if ids.is_empty()||self.busy()||!self.operation.needs_device(){return}
+        let keyboard=self.keyboard.trim().to_owned();let restore=PathBuf::from(self.restore.trim());
+        self.rows.clear();self.confirm=false;self.status="Đang thực thi trên các PDA đã chọn...".into();
         let (tx,rx)=mpsc::channel();self.rx=Some(rx);
         let cancel=Arc::new(AtomicBool::new(false));self.cancel=Some(cancel.clone());
         thread::spawn(move||{
             let engine=Engine::new(p.input.adb.clone(),p.input.aapt.clone());
+            let protected:BTreeSet<_>=p.plan.iter().map(|a|a.info.package.clone()).collect();
             for serial in ids{
-                let result=if cancel.load(Ordering::Relaxed){"Đã dừng – chưa cài".into()}
-                else if digest(&p.input.apk).ok()!=Some(p.digest){"Không cài – APK đã thay đổi hoặc không đọc được".into()}
-                else{match &engine{
-                    Err(e)=>format!("Lỗi ADB: {e}"),
-                    Ok(e) if setup=>{
-                        let run=(||->Result<String,String>{
-                            if e.inspect_apk(&p.input.apk)?.package!="vn.supra.pdalauncher"{return Err("Chọn APK Launcher cho Setup".into())}
-                            let mut business_packages=BTreeSet::new();
-                            if optimize&&(!restore.is_absolute()||restore.is_dir()){return Err("Chọn đường dẫn tuyệt đối cho nhật ký phục hồi".into())}
-                            for apk in &business{
-                                let package=e.inspect_apk(apk)?.package;
-                                if package=="vn.supra.pdalauncher"{return Err("Launcher phải cài cuối".into())}
-                                if !business_packages.insert(package){return Err("APK nghiệp vụ trùng package".into())}
-                            }
-                            for apk in &business{
-                                if cancel.load(Ordering::Relaxed){return Err("Đã dừng".into())}
-                                match e.install(&serial,apk)?{InstallResult::Installed{..}|InstallResult::Skipped{..}=>{},InstallResult::Blocked{reason}|InstallResult::Failed{reason}=>return Err(reason)}
-                            }
-                            if cancel.load(Ordering::Relaxed){return Err("Đã dừng".into())}
-                            Ok(e.setup_launcher(&serial,&p.input.apk,if keyboard.is_empty(){None}else{Some(keyboard.as_str())},optimize,battery,&restore,&business_packages)?.join("\n"))
-                        })();run.unwrap_or_else(|e|format!("Setup chưa hoàn tất: {e}"))
+                let run=(||->Result<Vec<String>,String>{
+                    if cancel.load(Ordering::Relaxed){return Err("Đã dừng trước khi thực thi".into())}
+                    let e=engine.as_ref().map_err(|e|e.clone())?;
+                    if p.input.operation.needs_backup(){ensure_backup(&restore)?;}
+                    let ime=if keyboard.is_empty(){None}else{Some(keyboard.as_str())};
+                    match p.input.operation{
+                        Operation::Install=>installation(e,&serial,&p,&cancel),
+                        Operation::Setup=>{
+                            let mut lines=installation(e,&serial,&p,&cancel)?;
+                            if cancel.load(Ordering::Relaxed)||lines.iter().any(|l|l.starts_with("FAIL ")||l.starts_with("CONFIGURATION_SKIPPED")||l.starts_with("Đã dừng")){return Ok(lines)}
+                            lines.extend(e.configure_existing_launcher(&serial,ime,true,&restore,&protected)?);Ok(lines)
+                        }
+                        Operation::Configure=>e.configure_existing_launcher(&serial,ime,false,&restore,&protected),
+                        Operation::Apps=>{
+                            for a in &p.plan{if digest(&a.path)?!=a.digest{return Err("APK bảo vệ đã thay đổi; không tối ưu".into())}}
+                            e.optimize_optional(&serial,&restore,&protected)
+                        }
+                        Operation::Battery=>e.optimize_battery(&serial,&restore),
+                        Operation::RestoreApps=>e.restore_optional(&serial,&restore),
+                        Operation::RestoreBattery=>e.restore_battery(&serial,&restore),
+                        Operation::Audit=>e.audit(&serial),
+                        Operation::Verification=>e.verification_status(&serial),
+                        _=>Err("Không có thao tác thiết bị cho mục này".into())
                     }
-                    Ok(e)=>match e.install(&serial,&p.input.apk){
-                        Ok(InstallResult::Installed{version})=>format!("Đã cài, xác nhận versionCode {version}"),
-                        Ok(InstallResult::Skipped{installed})=>format!("Bỏ qua – đang có versionCode {installed}"),
-                        Ok(InstallResult::Blocked{reason})=>format!("Android chặn – kiểm tra trên PDA: {reason}"),
-                        Ok(InstallResult::Failed{reason})|Err(reason)=>format!("Chưa thành công: {reason}"),
-                    }
-                }};
-                let _=tx.send(Event::Row(serial,result));ctx.request_repaint();
+                })();
+                let state=run.map(|x|x.join("\n")).unwrap_or_else(|e|format!("CHƯA HOÀN TẤT: {e}"));
+                let _=tx.send(Event::Row(serial,state));ctx.request_repaint();
             }
             let _=tx.send(Event::Done);ctx.request_repaint();
         });
     }
-    fn restore_selected(&mut self,ctx:egui::Context){
-        let Some(p)=self.preview.clone()else{return};let ids=targets(&p,&self.selected);
-        if self.busy()||ids.is_empty(){return}
-        let path=PathBuf::from(self.restore.trim());let (tx,rx)=mpsc::channel();self.rx=Some(rx);
-        let cancel=Arc::new(AtomicBool::new(false));self.cancel=Some(cancel.clone());
-        self.rows.clear();thread::spawn(move||{
-            let e=Engine::new(p.input.adb,p.input.aapt);
-            for id in ids{if cancel.load(Ordering::Relaxed){break;}let result=match &e{Ok(e)=>e.restore_optional(&id,&path).map(|x|x.join("\n")).unwrap_or_else(|e|e),Err(e)=>e.clone()};let _=tx.send(Event::Row(id,result));ctx.request_repaint();}
-            let _=tx.send(Event::Done);ctx.request_repaint();
-        });
+    fn save_report(&mut self){
+        let backup=PathBuf::from(self.restore.trim());
+        let result=(||->Result<PathBuf,String>{
+            ensure_backup(&backup)?;
+            let root=backup.parent().ok_or("Thiếu thư mục log")?;
+            let name=format!("PDA-{}{}",uuid::Uuid::new_v4(),if self.operation==Operation::Audit{".packages.txt"}else{".log"});
+            let path=root.join(name);
+            let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(|e|e.to_string())?;
+            writeln!(file,"SUPRA PDA Setup 1291 | Unified R7 | {}",self.operation.label()).map_err(|e|e.to_string())?;
+            for (serial,state) in &self.rows{writeln!(file,"\n{serial}\n{state}").map_err(|e|e.to_string())?;}
+            file.sync_all().map_err(|e|e.to_string())?;Ok(path)
+        })();
+        self.status=result.map(|p|format!("Đã lưu: {} • Kiểm tra nội dung trước khi chia sẻ",p.display())).unwrap_or_else(|e|format!("Chưa lưu log: {e}"));
     }
     pub fn show(&mut self,ctx:&egui::Context,allowed:bool){
         self.poll();
         if !allowed{self.stop();self.confirm=false;self.selected.clear();self.preview=None;self.pair_code.zeroize();}
         if !self.open{return}
+        if !self.initialized{
+            self.initialized=true;
+            self.adb=discover_adb().map(|p|p.to_string_lossy().into_owned()).unwrap_or_default();
+            self.apk=std::env::current_exe().ok().and_then(|p|p.parent().map(|r|r.join("setup-apk"))).map(|p|p.to_string_lossy().into_owned()).unwrap_or_default();
+            self.restore=default_backup().to_string_lossy().into_owned();
+        }
         let mut open=self.open;
-        egui::Window::new("SUPRA PDA Setup 1291").open(&mut open).default_width(850.0).min_width(640.0).default_height(650.0).vscroll(true).show(ctx,|ui|{
+        egui::Window::new("SUPRA PDA Setup 1291 • Unified R7").open(&mut open).default_width(900.0).min_width(680.0).default_height(680.0).vscroll(true).show(ctx,|ui|{
             let ready=allowed&&!self.busy();
             ui.spacing_mut().item_spacing=egui::vec2(8.0,8.0);
             ui.heading("SETUP PDA");
-            ui.label("ADB trực tiếp • Chỉ thực thi trên thiết bị được chọn");
+            ui.label("Unified R7 • ADB trực tiếp • Chỉ thiết bị được phép quản lý");
             ui.separator();
+            ui.group(|ui|{
+                ui.strong("01   CHỌN NGHIỆP VỤ");
+                let before=self.operation;
+                ui.add_enabled_ui(ready,|ui|{
+                    ui.columns(3,|cols|{
+                        for (column,(heading,ops)) in [
+                            ("Cài đặt & cấu hình",vec![Operation::Setup,Operation::Install,Operation::Configure]),
+                            ("Tối ưu & khôi phục",vec![Operation::Apps,Operation::Battery,Operation::RestoreApps,Operation::RestoreBattery]),
+                            ("Bảo trì & kiểm tra",vec![Operation::Maintenance,Operation::Audit,Operation::Adb,Operation::Test,Operation::Verification])
+                        ].into_iter().enumerate(){
+                            cols[column].strong(heading);
+                            for op in ops{
+                                let selected=self.operation==op;
+                                if cols[column].add_sized([cols[column].available_width(),28.0],egui::Button::new(op.label()).selected(selected)).clicked(){self.operation=op;}
+                            }
+                        }
+                    });
+                });
+                if before!=self.operation{self.invalidate();self.rows.clear();self.status="".into();}
+            });
+            if self.operation==Operation::Maintenance{
+                ui.group(|ui|{
+                    ui.strong("BẢO TRÌ ĐƯỢC XÁC THỰC");
+                    ui.label("Quay về danh sách Manager, chọn Bảo trì trên đúng PDA đã trả và xác thực theo luồng hiện hành.");
+                    ui.label("Không gỡ Launcher hoặc thu hồi Owner bằng ADB khi chưa có xác nhận backend/Android. Giữ fallback CMD được duyệt; chưa xác nhận CLI tự động tương thích R7.");
+                });
+                return
+            }
             ui.columns(2,|cols|{
                 cols[0].group(|ui|{
-                    ui.strong("01   CÔNG CỤ & APK");
+                    ui.strong("02   CÔNG CỤ & FILE");
                     let mut changed=false;
                     ui.add_enabled_ui(ready,|ui|{
-                        for (label,value,hint) in [("ADB",&mut self.adb,"Đường dẫn adb.exe"),("AAPT",&mut self.aapt,"Đường dẫn aapt.exe"),("APK",&mut self.apk,"Đường dẫn APK")]{
-                            ui.label(label);
-                            changed|=ui.add(egui::TextEdit::singleline(value).hint_text(hint).desired_width(f32::INFINITY)).changed();
+                        ui.label("ADB");
+                        ui.horizontal(|ui|{
+                            let w=(ui.available_width()-92.0).max(70.0);
+                            changed|=ui.add_sized([w,30.0],egui::TextEdit::singleline(&mut self.adb).hint_text("adb.exe")).changed();
+                            if ui.button("Tự tìm").clicked(){self.adb=discover_adb().map(|p|p.to_string_lossy().into_owned()).unwrap_or_default();changed=true;}
+                        });
+                        ui.hyperlink_to("Platform-Tools chính thức","https://developer.android.com/tools/releases/platform-tools");
+                        if self.operation.needs_plan(){
+                            ui.label("Thư mục setup-apk / APK độc lập");
+                            changed|=ui.add(egui::TextEdit::singleline(&mut self.apk).desired_width(f32::INFINITY)).changed();
+                            ui.label("Tự chọn versionCode cao nhất mỗi package; Launcher cài cuối.");
+                        }
+                        ui.collapsing("AAPT (không bắt buộc)",|ui|{
+                            changed|=ui.add(egui::TextEdit::singleline(&mut self.aapt).hint_text("Trống = đọc AXML theo R7").desired_width(f32::INFINITY)).changed();
+                        });
+                        if self.operation.needs_backup()||self.operation==Operation::Audit{
+                            ui.label("File sao lưu / thư mục nhật ký");
+                            changed|=ui.add(egui::TextEdit::singleline(&mut self.restore).desired_width(f32::INFINITY)).changed();
+                        }
+                        if matches!(self.operation,Operation::Setup|Operation::Configure){
+                            ui.label("IME component tùy chọn");
+                            changed|=ui.add(egui::TextEdit::singleline(&mut self.keyboard).desired_width(f32::INFINITY)).changed();
                         }
                     });
                     if changed{self.invalidate();}
                 });
                 cols[1].group(|ui|{
-                    ui.strong("02   KẾT NỐI THIẾT BỊ");
-                    ui.label("USB: cắm thiết bị đã cho phép USB debugging rồi kiểm tra danh sách.");
+                    ui.strong("03   KẾT NỐI THIẾT BỊ");
+                    ui.label("USB / emulator: dùng thiết bị ADB online đã cấp phép.");
                     ui.separator();
-                    ui.label("Wi-Fi • Ghép nối");
+                    ui.label("Wi-Fi • Ghép nối (PAIRING)");
                     ui.add_enabled_ui(ready,|ui|{
                         ui.horizontal(|ui|{
-                            let w=(ui.available_width()-100.0).max(90.0);
-                            ui.add_sized([w,30.0],egui::TextEdit::singleline(&mut self.pair_addr).hint_text("IP:cổng PAIRING"));
+                            let w=(ui.available_width()-100.0).max(80.0);
+                            ui.add_sized([w,30.0],egui::TextEdit::singleline(&mut self.pair_addr).hint_text("IP:cổng PAIR"));
                             ui.add_sized([80.0,30.0],egui::TextEdit::singleline(&mut self.pair_code).password(true).hint_text("Mã 6 số"));
                         });
                     });
                     if ui.add_enabled(ready&&valid_debug_address(self.pair_addr.trim())&&valid_pair_code(&self.pair_code),egui::Button::new("Ghép nối")).clicked(){self.wireless(ctx.clone(),true);}
-                    ui.label("Wi-Fi • Kết nối (cổng khác với PAIRING)");
-                    ui.add_enabled_ui(ready,|ui|{ui.add(egui::TextEdit::singleline(&mut self.connect_addr).hint_text("IP:cổng CONNECT").desired_width(f32::INFINITY));});
-                    if ui.add_enabled(ready&&valid_debug_address(self.connect_addr.trim())&&(self.pair_addr.trim().is_empty()||self.pair_addr.trim()!=self.connect_addr.trim()),egui::Button::new("Kết nối")).clicked(){self.wireless(ctx.clone(),false);}
+                    ui.label("Wi-Fi • CONNECT (cổng mới)");
+                    ui.add_enabled_ui(ready,|ui|{ui.add(egui::TextEdit::singleline(&mut self.connect_addr).hint_text("IP:cổng hoặc chỉ số cổng").desired_width(f32::INFINITY));});
+                    if ui.add_enabled(ready&&connect_address(&self.pair_addr,&self.connect_addr).is_some(),egui::Button::new("Kết nối")).clicked(){self.wireless(ctx.clone(),false);}
+                    ui.label("Không tự chuyển sang PDA khác nếu endpoint thất bại.");
                 });
-            });
-            ui.group(|ui|{
-                ui.strong("03   CẤU HÌNH NGHIỆP VỤ");
-                let mut changed=false;
-                ui.add_enabled_ui(ready,|ui|{
-                    ui.horizontal_wrapped(|ui|{
-                        changed|=ui.selectable_value(&mut self.setup,false,"Cài APK").changed();
-                        changed|=ui.selectable_value(&mut self.setup,true,"Setup PDA toàn diện").changed();
-                    });
-                    if self.setup{
-                        ui.columns(2,|cols|{
-                            cols[0].label("APK nghiệp vụ • Một đường dẫn tuyệt đối mỗi dòng");
-                            changed|=cols[0].add(egui::TextEdit::multiline(&mut self.business).desired_rows(4).desired_width(f32::INFINITY)).changed();
-                            cols[0].label("Launcher được cài cuối cùng.");
-                            cols[1].label("IME component (tùy chọn)");
-                            changed|=cols[1].add(egui::TextEdit::singleline(&mut self.keyboard).desired_width(f32::INFINITY)).changed();
-                            changed|=cols[1].checkbox(&mut self.battery,"Miễn tối ưu pin cho Launcher").changed();
-                            changed|=cols[1].checkbox(&mut self.optimize,"Tắt ứng dụng Google dư thừa theo allowlist").changed();
-                            cols[1].label("Nhật ký phục hồi • Đường dẫn");
-                            changed|=cols[1].add(egui::TextEdit::singleline(&mut self.restore).desired_width(f32::INFINITY)).changed();
-                        });
-                    }
-                });
-                if changed{self.confirm=false;}
             });
             ui.group(|ui|{
                 ui.horizontal_wrapped(|ui|{
                     ui.strong("04   KIỂM TRA & THỰC THI");
-                    if ui.add_enabled(ready&&!self.adb.trim().is_empty()&&!self.aapt.trim().is_empty()&&!self.apk.trim().is_empty(),egui::Button::new("Kiểm tra APK / PDA")).clicked(){self.scan(ctx.clone());}
+                    if ui.add_enabled(ready&&!self.adb_path().as_os_str().is_empty(),egui::Button::new(if self.operation==Operation::Test{"Self-test"}else if self.operation==Operation::Adb{"Kiểm tra ADB"}else{"Kiểm tra / quét thiết bị"})).clicked(){self.scan(ctx.clone());}
                 });
                 if let Some(p)=self.preview.clone(){
-                    ui.label(format!("{} • versionCode {}",p.info.package,p.info.version));
-                    ui.add_enabled_ui(ready&&!self.confirm,|ui|{
-                        ui.horizontal_wrapped(|ui|{
-                            if ui.button("Chọn tất cả ADB online").clicked(){self.selected=p.devices.iter().filter(|d|d.state=="device").map(|d|d.serial.clone()).collect();}
-                            if ui.button("Bỏ chọn").clicked(){self.selected.clear();}
-                            ui.label(format!("Đã chọn: {}",targets(&p,&self.selected).len()));
-                        });
-                        egui::ScrollArea::vertical().id_salt("adb-targets").max_height(128.0).show(ui,|ui|{
-                            egui::Grid::new("adb-devices-grid").num_columns(2).spacing([18.0,6.0]).striped(true).show(ui,|ui|{
-                                ui.strong("Thiết bị ADB");ui.strong("Trạng thái");ui.end_row();
-                                for d in &p.devices{
-                                    let mut checked=self.selected.contains(&d.serial);
-                                    if ui.add_enabled(d.state=="device",egui::Checkbox::new(&mut checked,&d.serial)).changed(){if checked{self.selected.insert(d.serial.clone());}else{self.selected.remove(&d.serial);}}
-                                    ui.label(&d.state);ui.end_row();
-                                }
+                    if p.input.operation.needs_plan(){
+                        ui.label(format!("{} package được chọn • {}",p.plan.len(),if p.plan.is_empty(){"Không có APK"}else{"Không hạ cấp / cài lại cùng version"}));
+                        egui::ScrollArea::vertical().id_salt("adb-plan").max_height(100.0).show(ui,|ui|{
+                            egui::Grid::new("adb-apk-plan").num_columns(3).striped(true).show(ui,|ui|{
+                                ui.strong("Package");ui.strong("versionCode");ui.strong("APK");ui.end_row();
+                                for a in &p.plan{ui.label(&a.info.package);ui.label(a.info.version.to_string());ui.label(a.path.file_name().unwrap_or_default().to_string_lossy());ui.end_row();}
                             });
                         });
-                    });
-                    let n=targets(&p,&self.selected).len();
-                    ui.horizontal_wrapped(|ui|{
-                        if self.setup&&ui.add_enabled(ready&&n>0&&!self.restore.trim().is_empty(),egui::Button::new("Khôi phục Google apps đã tắt")).clicked(){self.restore_selected(ctx.clone());}
-                        if self.confirm{
-                            ui.label(format!("Xác nhận {} trên {} PDA đã chọn?",p.info.package,n));
-                            if ui.add_enabled(ready&&n>0&&(!self.setup||!self.optimize||!self.restore.trim().is_empty()),egui::Button::new("Xác nhận cài / Setup")).clicked(){self.start(ctx.clone());}
-                            if ui.button("Hủy").clicked(){self.confirm=false;}
-                        }else if ui.add_enabled(ready&&n>0,egui::Button::new(format!("{} ({n} PDA)",if self.setup{"Setup PDA"}else{"Cài APK"}))).clicked(){self.confirm=true;}
-                    });
-                }else{ui.label("Chưa có danh sách thiết bị đã kiểm tra.");}
+                    }
+                    if p.input.operation.needs_device(){
+                        ui.add_enabled_ui(ready&&!self.confirm,|ui|{
+                            ui.horizontal_wrapped(|ui|{
+                                if ui.button("Chọn tất cả online").clicked(){self.selected=p.devices.iter().filter(|d|d.state=="device").map(|d|d.serial.clone()).collect();}
+                                if ui.button("Bỏ chọn").clicked(){self.selected.clear();}
+                                ui.label(format!("Đã chọn: {}",targets(&p,&self.selected).len()));
+                            });
+                            egui::ScrollArea::vertical().id_salt("adb-targets").max_height(112.0).show(ui,|ui|{
+                                egui::Grid::new("adb-devices-grid").num_columns(2).spacing([18.0,6.0]).striped(true).show(ui,|ui|{
+                                    ui.strong("Thiết bị ADB");ui.strong("Trạng thái");ui.end_row();
+                                    for d in &p.devices{
+                                        let mut checked=self.selected.contains(&d.serial);
+                                        if ui.add_enabled(d.state=="device",egui::Checkbox::new(&mut checked,&d.serial)).changed(){if checked{self.selected.insert(d.serial.clone());}else{self.selected.remove(&d.serial);}}
+                                        ui.label(&d.state);ui.end_row();
+                                    }
+                                });
+                            });
+                        });
+                        let n=targets(&p,&self.selected).len();
+                        ui.horizontal_wrapped(|ui|{
+                            if self.confirm{
+                                ui.label(format!("Xác nhận {} trên {n} PDA?",self.operation.label()));
+                                if ui.add_enabled(ready&&n>0,egui::Button::new("Xác nhận thực thi")).clicked(){self.start(ctx.clone());}
+                                if ui.button("Hủy").clicked(){self.confirm=false;}
+                            }else if ui.add_enabled(ready&&n>0,egui::Button::new(format!("{} ({n} PDA)",if self.operation.mutates(){"Thực thi"}else{"Kiểm tra"}))).clicked(){
+                                if self.operation.mutates(){self.confirm=true;}else{self.start(ctx.clone());}
+                            }
+                        });
+                    }
+                }else if !matches!(self.operation,Operation::Adb|Operation::Test){ui.label("Chưa quét danh sách thiết bị.");}
+                if self.operation==Operation::Setup{ui.label("Cài APK → cấu hình Launcher → tắt app thừa nếu đã xác minh. Pin là mục riêng.");}
+                if self.operation==Operation::Verification{ui.label("Chỉ đọc trạng thái; không thay đổi xác minh APK hoặc Play Protect.");}
             });
             ui.group(|ui|{
                 ui.horizontal_wrapped(|ui|{
                     ui.strong("05   TIẾN TRÌNH & KẾT QUẢ");
                     if self.busy(){ui.spinner();if ui.button("Dừng sau thao tác hiện tại").clicked(){self.stop();}}
-                    if !self.rows.is_empty()&&ui.button("Sao chép kết quả").clicked(){
-                        let report=self.rows.iter().map(|(serial,state)|format!("{serial}: {state}")).collect::<Vec<_>>().join("\n");
-                        ctx.copy_text(report);
+                    if !self.rows.is_empty(){
+                        if ui.button("Sao chép").clicked(){ctx.copy_text(self.rows.iter().map(|(s,v)|format!("{s}: {v}")).collect::<Vec<_>>().join("\n"));}
+                        if ui.add_enabled(!self.busy(),egui::Button::new("Lưu nhật ký")).clicked(){self.save_report();}
                     }
                 });
                 ui.label(if self.status.is_empty(){"Đang chờ thao tác".to_owned()}else{self.status.clone()});
-                egui::ScrollArea::vertical().id_salt("adb-results").max_height(160.0).show(ui,|ui|{
+                egui::ScrollArea::vertical().id_salt("adb-results").max_height(180.0).show(ui,|ui|{
                     for (serial,state) in &self.rows{ui.strong(serial);ui.label(state);ui.separator();}
                 });
             });
@@ -244,11 +393,19 @@ impl Panel{
         if !open{self.stop();self.confirm=false;self.pair_code.zeroize();}
     }
 }
+fn input_is_test(result:&Result<Preview,String>)->bool{result.as_ref().is_ok_and(|p|p.input.operation==Operation::Test)}
 #[cfg(test)]
 mod tests{
     use super::*;
+    fn apk(package:&str,version:u64,hash:u8)->PlannedApk{PlannedApk{path:format!("{package}-{version}.apk").into(),info:ApkInfo{package:package.into(),version},digest:[hash;32]}}
     #[test]fn only_explicitly_selected_online_transports(){
-        let p=Preview{input:Input{adb:"a".into(),aapt:"b".into(),apk:"c".into()},info:ApkInfo{package:"vn.test".into(),version:1},digest:[0;32],devices:vec![Device{serial:"A".into(),state:"device".into()},Device{serial:"B".into(),state:"unauthorized".into()},Device{serial:"C".into(),state:"device".into()}]};
+        let p=Preview{input:Input{adb:"a".into(),aapt:"b".into(),apk_root:"c".into(),operation:Operation::Setup},plan:vec![],devices:vec![Device{serial:"A".into(),state:"device".into()},Device{serial:"B".into(),state:"unauthorized".into()},Device{serial:"C".into(),state:"device".into()}]};
         assert_eq!(targets(&p,&["A".into(),"B".into(),"missing".into()].into_iter().collect()),vec!["A".to_owned()]);
+    }
+    #[test]fn r7_plan_highest_version_launcher_last_and_conflicting_hash(){
+        let plan=choose_versions(vec![apk(LAUNCHER,2,1),apk("zzz.business",3,2),apk("aaa.business",4,3),apk("zzz.business",7,4)]).unwrap();
+        assert_eq!(plan.iter().map(|a|(a.info.package.as_str(),a.info.version)).collect::<Vec<_>>(),vec![("aaa.business",4),("zzz.business",7),(LAUNCHER,2)]);
+        assert!(choose_versions(vec![apk("aaa.business",2,1),apk("aaa.business",2,2)]).is_err());
+        assert!(choose_versions(vec![apk("aaa.business",2,1),apk("aaa.business",2,1)]).is_ok());
     }
 }
