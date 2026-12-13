@@ -130,59 +130,115 @@ impl Panel{
         if !allowed{self.stop();self.confirm=false;self.selected.clear();self.preview=None;self.pair_code.zeroize();}
         if !self.open{return}
         let mut open=self.open;
-        egui::Window::new("Cài APK qua ADB").open(&mut open).default_width(680.0).vscroll(true).show(ctx,|ui|{
-            ui.label("Chỉ PDA kết nối ADB trực tiếp với máy tính này. Không tự gửi đến danh sách PDA trên server.");
+        egui::Window::new("SUPRA PDA Setup 1291").open(&mut open).default_width(850.0).min_width(640.0).default_height(650.0).vscroll(true).show(ctx,|ui|{
             let ready=allowed&&!self.busy();
-            let mut changed=false;
-            ui.add_enabled_ui(ready,|ui|{
-                for (label,value) in [("adb.exe",&mut self.adb),("aapt.exe",&mut self.aapt),("APK",&mut self.apk)]{
-                    ui.label(label);changed|=ui.add(egui::TextEdit::singleline(value).desired_width(f32::INFINITY)).changed();
-                }
-            });
-            ui.add_enabled_ui(ready,|ui|{
-                ui.checkbox(&mut self.setup,"Setup PDA toàn diện (Launcher cài cuối)");
-                if self.setup{
-                    ui.label("APK nghiệp vụ, mỗi dòng một đường dẫn tuyệt đối");ui.text_edit_multiline(&mut self.business);
-                    ui.label("IME component tùy chọn");ui.text_edit_singleline(&mut self.keyboard);
-                    ui.checkbox(&mut self.battery,"Miễn tối ưu pin cho Launcher");
-                    ui.checkbox(&mut self.optimize,"Tắt ứng dụng Google dư thừa theo allowlist");
-                    ui.label("File nhật ký phục hồi (đường dẫn)");ui.text_edit_singleline(&mut self.restore);
-                }
-            });
-            if changed{self.invalidate();}
-            ui.collapsing("Kết nối ADB Wi-Fi",|ui|{
-                ui.label("Bước 1: mở Pair device with pairing code trên PDA; nhập địa chỉ và mã 6 số.");
-                ui.add_enabled_ui(ready,|ui|{
-                    ui.add(egui::TextEdit::singleline(&mut self.pair_addr).hint_text("IP:cổng PAIRING"));
-                    ui.add(egui::TextEdit::singleline(&mut self.pair_code).password(true).hint_text("Mã 6 số"));
+            ui.spacing_mut().item_spacing=egui::vec2(8.0,8.0);
+            ui.heading("SETUP PDA");
+            ui.label("ADB trực tiếp • Chỉ thực thi trên thiết bị được chọn");
+            ui.separator();
+            ui.columns(2,|cols|{
+                cols[0].group(|ui|{
+                    ui.strong("01   CÔNG CỤ & APK");
+                    let mut changed=false;
+                    ui.add_enabled_ui(ready,|ui|{
+                        for (label,value,hint) in [("ADB",&mut self.adb,"Đường dẫn adb.exe"),("AAPT",&mut self.aapt,"Đường dẫn aapt.exe"),("APK",&mut self.apk,"Đường dẫn APK")]{
+                            ui.label(label);
+                            changed|=ui.add(egui::TextEdit::singleline(value).hint_text(hint).desired_width(f32::INFINITY)).changed();
+                        }
+                    });
+                    if changed{self.invalidate();}
                 });
-                if ui.add_enabled(ready&&valid_debug_address(self.pair_addr.trim())&&valid_pair_code(&self.pair_code),egui::Button::new("Ghép nối")).clicked(){self.wireless(ctx.clone(),true);}
-                ui.label("Bước 2: nhập địa chỉ CONNECT từ màn hình Wireless debugging chính (không dùng lại cổng pairing).");
-                ui.add_enabled_ui(ready,|ui|{ui.add(egui::TextEdit::singleline(&mut self.connect_addr).hint_text("IP:cổng CONNECT"));});
-                if ui.add_enabled(ready&&valid_debug_address(self.connect_addr.trim())&&(self.pair_addr.trim().is_empty()||self.pair_addr.trim()!=self.connect_addr.trim()),egui::Button::new("Kết nối")).clicked(){self.wireless(ctx.clone(),false);}
+                cols[1].group(|ui|{
+                    ui.strong("02   KẾT NỐI THIẾT BỊ");
+                    ui.label("USB: cắm thiết bị đã cho phép USB debugging rồi kiểm tra danh sách.");
+                    ui.separator();
+                    ui.label("Wi-Fi • Ghép nối");
+                    ui.add_enabled_ui(ready,|ui|{
+                        ui.horizontal(|ui|{
+                            let w=(ui.available_width()-100.0).max(90.0);
+                            ui.add_sized([w,30.0],egui::TextEdit::singleline(&mut self.pair_addr).hint_text("IP:cổng PAIRING"));
+                            ui.add_sized([80.0,30.0],egui::TextEdit::singleline(&mut self.pair_code).password(true).hint_text("Mã 6 số"));
+                        });
+                    });
+                    if ui.add_enabled(ready&&valid_debug_address(self.pair_addr.trim())&&valid_pair_code(&self.pair_code),egui::Button::new("Ghép nối")).clicked(){self.wireless(ctx.clone(),true);}
+                    ui.label("Wi-Fi • Kết nối (cổng khác với PAIRING)");
+                    ui.add_enabled_ui(ready,|ui|{ui.add(egui::TextEdit::singleline(&mut self.connect_addr).hint_text("IP:cổng CONNECT").desired_width(f32::INFINITY));});
+                    if ui.add_enabled(ready&&valid_debug_address(self.connect_addr.trim())&&(self.pair_addr.trim().is_empty()||self.pair_addr.trim()!=self.connect_addr.trim()),egui::Button::new("Kết nối")).clicked(){self.wireless(ctx.clone(),false);}
+                });
             });
-            if ui.add_enabled(ready&&!self.adb.trim().is_empty()&&!self.aapt.trim().is_empty()&&!self.apk.trim().is_empty(),egui::Button::new("Kiểm tra APK / PDA")).clicked(){self.scan(ctx.clone());}
-            if let Some(p)=self.preview.clone(){
-                ui.label(format!("{} • versionCode {}",p.info.package,p.info.version));
-                ui.add_enabled_ui(ready&&!self.confirm,|ui|{
-                    if ui.button("Chọn tất cả ADB online").clicked(){self.selected=p.devices.iter().filter(|d|d.state=="device").map(|d|d.serial.clone()).collect();}
-                    if ui.button("Bỏ chọn").clicked(){self.selected.clear();}
-                    for d in &p.devices{
-                        let mut checked=self.selected.contains(&d.serial);
-                        if ui.add_enabled(d.state=="device",egui::Checkbox::new(&mut checked,format!("{}  |  {}",d.serial,d.state))).changed(){if checked{self.selected.insert(d.serial.clone());}else{self.selected.remove(&d.serial);}}
+            ui.group(|ui|{
+                ui.strong("03   CẤU HÌNH NGHIỆP VỤ");
+                let mut changed=false;
+                ui.add_enabled_ui(ready,|ui|{
+                    ui.horizontal_wrapped(|ui|{
+                        changed|=ui.selectable_value(&mut self.setup,false,"Cài APK").changed();
+                        changed|=ui.selectable_value(&mut self.setup,true,"Setup PDA toàn diện").changed();
+                    });
+                    if self.setup{
+                        ui.columns(2,|cols|{
+                            cols[0].label("APK nghiệp vụ • Một đường dẫn tuyệt đối mỗi dòng");
+                            changed|=cols[0].add(egui::TextEdit::multiline(&mut self.business).desired_rows(4).desired_width(f32::INFINITY)).changed();
+                            cols[0].label("Launcher được cài cuối cùng.");
+                            cols[1].label("IME component (tùy chọn)");
+                            changed|=cols[1].add(egui::TextEdit::singleline(&mut self.keyboard).desired_width(f32::INFINITY)).changed();
+                            changed|=cols[1].checkbox(&mut self.battery,"Miễn tối ưu pin cho Launcher").changed();
+                            changed|=cols[1].checkbox(&mut self.optimize,"Tắt ứng dụng Google dư thừa theo allowlist").changed();
+                            cols[1].label("Nhật ký phục hồi • Đường dẫn");
+                            changed|=cols[1].add(egui::TextEdit::singleline(&mut self.restore).desired_width(f32::INFINITY)).changed();
+                        });
                     }
                 });
-                let n=targets(&p,&self.selected).len();
-                if self.setup&&ui.add_enabled(ready&&n>0&&!self.restore.trim().is_empty(),egui::Button::new("Khôi phục Google apps đã tắt")).clicked(){self.restore_selected(ctx.clone());}
-                if self.confirm{
-                    ui.label(format!("Xác nhận cài {} lên {} PDA đã chọn?",p.info.package,n));
-                    if ui.add_enabled(ready&&n>0&&(!self.setup||!self.optimize||!self.restore.trim().is_empty()),egui::Button::new("Xác nhận cài / Setup")).clicked(){self.start(ctx.clone());}
-                    if ui.button("Hủy").clicked(){self.confirm=false;}
-                }else if ui.add_enabled(ready&&n>0,egui::Button::new(format!("Cài APK ({n} PDA)"))).clicked(){self.confirm=true;}
-            }
-            if self.busy()&&ui.button("Dừng sau thao tác hiện tại").clicked(){self.stop();}
-            ui.separator();ui.label(&self.status);
-            for (serial,state) in &self.rows{ui.label(format!("{serial}: {state}"));}
+                if changed{self.confirm=false;}
+            });
+            ui.group(|ui|{
+                ui.horizontal_wrapped(|ui|{
+                    ui.strong("04   KIỂM TRA & THỰC THI");
+                    if ui.add_enabled(ready&&!self.adb.trim().is_empty()&&!self.aapt.trim().is_empty()&&!self.apk.trim().is_empty(),egui::Button::new("Kiểm tra APK / PDA")).clicked(){self.scan(ctx.clone());}
+                });
+                if let Some(p)=self.preview.clone(){
+                    ui.label(format!("{} • versionCode {}",p.info.package,p.info.version));
+                    ui.add_enabled_ui(ready&&!self.confirm,|ui|{
+                        ui.horizontal_wrapped(|ui|{
+                            if ui.button("Chọn tất cả ADB online").clicked(){self.selected=p.devices.iter().filter(|d|d.state=="device").map(|d|d.serial.clone()).collect();}
+                            if ui.button("Bỏ chọn").clicked(){self.selected.clear();}
+                            ui.label(format!("Đã chọn: {}",targets(&p,&self.selected).len()));
+                        });
+                        egui::ScrollArea::vertical().id_salt("adb-targets").max_height(128.0).show(ui,|ui|{
+                            egui::Grid::new("adb-devices-grid").num_columns(2).spacing([18.0,6.0]).striped(true).show(ui,|ui|{
+                                ui.strong("Thiết bị ADB");ui.strong("Trạng thái");ui.end_row();
+                                for d in &p.devices{
+                                    let mut checked=self.selected.contains(&d.serial);
+                                    if ui.add_enabled(d.state=="device",egui::Checkbox::new(&mut checked,&d.serial)).changed(){if checked{self.selected.insert(d.serial.clone());}else{self.selected.remove(&d.serial);}}
+                                    ui.label(&d.state);ui.end_row();
+                                }
+                            });
+                        });
+                    });
+                    let n=targets(&p,&self.selected).len();
+                    ui.horizontal_wrapped(|ui|{
+                        if self.setup&&ui.add_enabled(ready&&n>0&&!self.restore.trim().is_empty(),egui::Button::new("Khôi phục Google apps đã tắt")).clicked(){self.restore_selected(ctx.clone());}
+                        if self.confirm{
+                            ui.label(format!("Xác nhận {} trên {} PDA đã chọn?",p.info.package,n));
+                            if ui.add_enabled(ready&&n>0&&(!self.setup||!self.optimize||!self.restore.trim().is_empty()),egui::Button::new("Xác nhận cài / Setup")).clicked(){self.start(ctx.clone());}
+                            if ui.button("Hủy").clicked(){self.confirm=false;}
+                        }else if ui.add_enabled(ready&&n>0,egui::Button::new(format!("{} ({n} PDA)",if self.setup{"Setup PDA"}else{"Cài APK"}))).clicked(){self.confirm=true;}
+                    });
+                }else{ui.label("Chưa có danh sách thiết bị đã kiểm tra.");}
+            });
+            ui.group(|ui|{
+                ui.horizontal_wrapped(|ui|{
+                    ui.strong("05   TIẾN TRÌNH & KẾT QUẢ");
+                    if self.busy(){ui.spinner();if ui.button("Dừng sau thao tác hiện tại").clicked(){self.stop();}}
+                    if !self.rows.is_empty()&&ui.button("Sao chép kết quả").clicked(){
+                        let report=self.rows.iter().map(|(serial,state)|format!("{serial}: {state}")).collect::<Vec<_>>().join("\n");
+                        ctx.copy_text(report);
+                    }
+                });
+                ui.label(if self.status.is_empty(){"Đang chờ thao tác".to_owned()}else{self.status.clone()});
+                egui::ScrollArea::vertical().id_salt("adb-results").max_height(160.0).show(ui,|ui|{
+                    for (serial,state) in &self.rows{ui.strong(serial);ui.label(state);ui.separator();}
+                });
+            });
         });
         self.open=open;
         if !open{self.stop();self.confirm=false;self.pair_code.zeroize();}
