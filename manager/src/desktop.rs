@@ -1,6 +1,7 @@
 //! Per-user Windows integration. No service, elevation or scheduled task.
 use tray_icon::{TrayIcon,TrayIconBuilder,Icon,TrayIconEvent,MouseButton,menu::{Menu,MenuItem,MenuEvent}};
-use windows_sys::Win32::{Foundation::{HANDLE,CloseHandle,GetLastError,ERROR_ALREADY_EXISTS},System::Threading::{CreateMutexW,CreateEventW,OpenEventW,SetEvent,WaitForSingleObject},UI::WindowsAndMessaging::{FindWindowW,ShowWindow,SetForegroundWindow,SW_RESTORE}};
+use std::{sync::mpsc,thread};
+use windows_sys::Win32::{Foundation::{HANDLE,HWND,CloseHandle,GetLastError,ERROR_ALREADY_EXISTS},System::Threading::{CreateMutexW,CreateEventW,OpenEventW,SetEvent,WaitForMultipleObjects},UI::WindowsAndMessaging::{FindWindowW,ShowWindowAsync,SetForegroundWindow,IsIconic,IsWindow,SW_RESTORE,SW_SHOW}};
 const TITLE:&str="SUPRA PDA Manager | Pick Pack 1291";
 const NAME:&str="SUPRA PDA Manager";
 fn wide(s:&str)->Vec<u16>{s.encode_utf16().chain(std::iter::once(0)).collect()}
@@ -12,11 +13,23 @@ impl SingleInstance{
         if mutex.is_null(){return Err("Không tạo được khóa phiên Windows".into());}
         if GetLastError()==ERROR_ALREADY_EXISTS{
             CloseHandle(mutex);
-            let event=OpenEventW(0x0002,0,wide(SHOW_EVENT).as_ptr());
-            if !event.is_null(){SetEvent(event);CloseHandle(event);return Ok(None);}
+            // The first instance may still be initializing its named event.
+            for _ in 0..40{
+                let event=OpenEventW(0x0002,0,wide(SHOW_EVENT).as_ptr());
+                if !event.is_null(){
+                    let sent=SetEvent(event)!=0;CloseHandle(event);
+                    if sent{
+                        // Also restore the native HWND, independent of an egui paint.
+                        let hwnd=FindWindowW(std::ptr::null(),wide(TITLE).as_ptr());
+                        reveal(hwnd as usize);
+                        return Ok(None);
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
             let hwnd=FindWindowW(std::ptr::null(),wide(TITLE).as_ptr());
-            if !hwnd.is_null(){ShowWindow(hwnd,SW_RESTORE);SetForegroundWindow(hwnd);}
-            return Ok(None);
+            if reveal(hwnd as usize){return Ok(None);}
+            return Err("Manager đang chạy nhưng chưa nhận được yêu cầu mở cửa sổ. Thử lại; không khởi tạo phiên trùng.".into());
         }
         let event=CreateEventW(std::ptr::null(),0,0,wide(SHOW_EVENT).as_ptr());
         if event.is_null(){CloseHandle(mutex);return Err("Không tạo được sự kiện mở Manager".into());}
@@ -46,10 +59,55 @@ pub fn set_startup(on:bool)->Result<(),String>{
         if key.get_value::<String,_>(NAME).is_ok(){key.delete_value(NAME).map_err(|_|"Không tắt được Startup".to_string())?;}cfg.set_value("Startup",&0u32).map_err(|_|"Không lưu được tùy chọn".into())
     }
 }
-pub enum Action{Show,Sync,Exit}
-pub struct Tray{_icon:TrayIcon,show:MenuItem,sync:MenuItem,exit:MenuItem}
+/// Native visibility is independent of WGPU/egui paint scheduling.
+/// Keep the HWND as an integer when crossing threads; never own/destroy it.
+pub fn reveal(window:usize)->bool{unsafe{
+    let hwnd=window as HWND;
+    if hwnd.is_null()||IsWindow(hwnd)==0{return false;}
+    ShowWindowAsync(hwnd,if IsIconic(hwnd)!=0{SW_RESTORE}else{SW_SHOW});
+    SetForegroundWindow(hwnd);
+    true
+}}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Action{Show,Exit}
+#[derive(Clone)]
+struct Wake{window:usize,ctx:eframe::egui::Context,tx:mpsc::Sender<Action>}
+impl Wake{
+    fn dispatch(&self,action:Action){
+        // Queue first so a restored window cannot render before its intent exists.
+        if self.tx.send(action).is_ok(){
+            reveal(self.window);
+            self.ctx.request_repaint();
+        }
+    }
+}
+struct ShowListener{stop:HANDLE,join:Option<thread::JoinHandle<()>>}
+impl ShowListener{
+    fn start(wake:Wake)->Result<Self,String>{unsafe{
+        let event=OpenEventW(0x00100000,0,wide(SHOW_EVENT).as_ptr());
+        if event.is_null(){return Err("Không mở được sự kiện khôi phục cửa sổ".into());}
+        let stop=CreateEventW(std::ptr::null(),1,0,std::ptr::null());
+        if stop.is_null(){CloseHandle(event);return Err("Không tạo được sự kiện dừng".into());}
+        let (event_value,stop_value)=(event as usize,stop as usize);
+        let join=match thread::Builder::new().name("pda-window-wake".into()).spawn(move||{
+            let handles=[stop_value as HANDLE,event_value as HANDLE];
+            loop{
+                match WaitForMultipleObjects(2,handles.as_ptr(),0,u32::MAX){
+                    1=>wake.dispatch(Action::Show),
+                    _=>break,
+                }
+            }
+            CloseHandle(handles[1]);
+        }){
+            Ok(j)=>j,Err(_)=>{CloseHandle(event);CloseHandle(stop);return Err("Không tạo được luồng mở cửa sổ".into());}
+        };
+        Ok(Self{stop,join:Some(join)})
+    }}
+}
+impl Drop for ShowListener{fn drop(&mut self){unsafe{SetEvent(self.stop);}if let Some(j)=self.join.take(){let _=j.join();}unsafe{CloseHandle(self.stop);}}}
+pub struct Tray{_icon:TrayIcon,_listener:ShowListener,rx:mpsc::Receiver<Action>,wake:Wake}
 impl Tray{
-    pub fn new()->Result<Self,String>{
+    pub fn new(ctx:&eframe::egui::Context,window:usize,on_sync:impl Fn()+Send+Sync+'static)->Result<Self,String>{
         let menu=Menu::new();
         let show=MenuItem::new("Mở phần mềm",true,None);
         let sync=MenuItem::new("Đồng bộ dữ liệu",true,None);
@@ -58,13 +116,24 @@ impl Tray{
         let rgba=crate::brand_icon::rgba(32);
         let icon=Icon::from_rgba(rgba,32,32).map_err(|_|"Icon tray không hợp lệ")?;
         let tray=TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip(NAME).with_icon(icon).build().map_err(|_|"Không tạo được tray")?;
-        Ok(Self{_icon:tray,show,sync,exit})
+        let (tx,rx)=mpsc::channel();
+        let wake=Wake{window,ctx:ctx.clone(),tx};
+        let listener=ShowListener::start(wake.clone())?;
+        let (show_id,sync_id,exit_id)=(show.id().clone(),sync.id().clone(),exit.id().clone());
+        let menu_wake=wake.clone();
+        MenuEvent::set_event_handler(Some(move|e:MenuEvent|{
+            if e.id==show_id{menu_wake.dispatch(Action::Show);}
+            else if e.id==exit_id{menu_wake.dispatch(Action::Exit);}
+            else if e.id==sync_id{on_sync();}
+        }));
+        let click_wake=wake.clone();
+        TrayIconEvent::set_event_handler(Some(move|e:TrayIconEvent|{
+            if matches!(e,TrayIconEvent::DoubleClick{button:MouseButton::Left,..}|TrayIconEvent::Click{button:MouseButton::Left,button_state:tray_icon::MouseButtonState::Up,..}){click_wake.dispatch(Action::Show);}
+        }));
+        Ok(Self{_icon:tray,_listener:listener,rx,wake})
     }
-    pub fn actions(&self)->Vec<Action>{
-        let mut out=Vec::new();
-        unsafe{let event=OpenEventW(0x00100000,0,wide(SHOW_EVENT).as_ptr());if !event.is_null(){if WaitForSingleObject(event,0)==0{out.push(Action::Show);}CloseHandle(event);}}
-        while let Ok(e)=MenuEvent::receiver().try_recv(){if &e.id==self.show.id(){out.push(Action::Show);}else if &e.id==self.sync.id(){out.push(Action::Sync);}else if &e.id==self.exit.id(){out.push(Action::Exit);}}
-        while let Ok(e)=TrayIconEvent::receiver().try_recv(){if matches!(e,TrayIconEvent::DoubleClick{button:MouseButton::Left,..}){out.push(Action::Show);}}
-        out
-    }
+    pub fn actions(&self)->Vec<Action>{self.rx.try_iter().collect()}
+    pub fn window(&self)->usize{self.wake.window}
+    // The lifecycle test exercises the same dispatch path without real user data.
+    pub fn test_dispatch(&self,action:Action){self.wake.dispatch(action);}
 }
