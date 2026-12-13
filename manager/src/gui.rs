@@ -226,6 +226,9 @@ impl Dashboard{
             card(PANEL).show(&mut cols[0],|ui|{
                 ui.set_min_size(egui::vec2((w-26.0).max(10.0),110.0));
                 ui.horizontal_wrapped(|ui|{title(ui,"ĐĂNG NHẬP QUẢN TRỊ");ui.label(T::new(if self.online{"Đã xác thực"}else{"Chưa xác thực"}).color(if self.online{GREEN}else{MUTED}));});
+                if self.online {
+                    ui.horizontal(|ui|{ui.label(T::new(&self.user).size(19.0).strong().color(WHITE));muted(ui,"Phiên quản trị trên máy này");});
+                } else {
                 ui.horizontal_wrapped(|ui|{
                     ui.add_enabled_ui(!self.online&&!self.busy,|ui|{
                         ui.add_sized([140.0,32.0],egui::TextEdit::singleline(&mut self.user).hint_text("Tài khoản"));
@@ -233,9 +236,10 @@ impl Dashboard{
                     });
                     if button(ui,"Gửi OTP Email",!self.online&&!self.busy&&!self.user.trim().is_empty(),false){self.send(Cmd::RequestCode(self.user.trim().into()));}
                 });
+                }
                 ui.horizontal_wrapped(|ui|{
-                    if button(ui,"Đăng nhập",!self.online&&!self.busy&&!self.user.trim().is_empty()&&!self.proof.is_empty(),true){self.login();}
-                    if button(ui,"Đăng xuất",self.online&&!self.busy&&self.drafts.is_empty(),false){self.send(Cmd::Logout);}
+                    if !self.online&&button(ui,"Đăng nhập",!self.busy&&!self.user.trim().is_empty()&&!self.proof.is_empty(),true){self.login();}
+                    if self.online&&button(ui,"Đăng xuất",!self.busy&&self.drafts.is_empty(),false){self.send(Cmd::Logout);}
                     if icon_button(ui,"sync","Đồng bộ dữ liệu",self.online&&!self.busy){self.send(Cmd::RefreshState);}
                     if self.review{ui.label(T::new("KIỂM THỬ").color(AMBER));}
                 });
@@ -247,8 +251,8 @@ impl Dashboard{
                 let display=if self.review{Some("847192    |    23s".to_owned())}else{self.fleet.lock().ok().and_then(|f|f.as_ref().and_then(FleetClock::display))};
                 let (digits,left)=display.as_deref().and_then(|d|d.split_once('|')).map(|(a,b)|(a.trim(),b.trim())).unwrap_or(("------","—"));
                 ui.horizontal_wrapped(|ui|{
-                    ui.label(T::new(digits).monospace().size(25.0).strong().color(WHITE));
-                    ui.label(T::new(left).size(14.0).color(GREEN));muted(ui,"Tự đổi mỗi 30 giây");
+                    ui.label(T::new(digits).monospace().size(36.0).strong().color(WHITE));
+                    ui.label(T::new(left).size(14.0).color(GREEN));
                 });
                 ui.horizontal_wrapped(|ui|{
                     if button(ui,"Tạo OTP",self.online&&!self.busy,true){if display.is_none(){self.send(Cmd::Sync);}else{ctx.request_repaint();}}
