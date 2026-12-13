@@ -238,10 +238,28 @@ final class ManagedRelay {
             if(!p.edit().putString("app_hash",hash).commit())throw new IllegalStateException("Snapshot cursor failed");
         }
         reportPolicyReceipt(c,server);
+        reportLockReceipt(c,server);
     }
     /** Report durable receipt separately from verified local enforcement.
      * A maintenance pause or unresolved local policy never becomes an applied
      * receipt. Report once per revision; retry on lost responses. */
+    private static void reportLockReceipt(Context c,JSONObject server)throws Exception{
+        JSONObject lease=server.optJSONObject("timed_lock");if(lease==null)return;
+        long revision=TimedLock.revision(c);
+        if(lease.optLong("revision",-1)!=revision)return;
+        // Application means platform policy is reconciled, not an unverified promise
+        // that every OEM allows a foreground activity launch.
+        if(EnterprisePolicy.isOwner(c))EnterprisePolicy.sync(c);
+        boolean applied=ManagedAccess.enforcementReady(c)&&!Prefs.isAdminSession(c);
+        if(lease.optLong("received_revision",-1)>=revision&&(!applied||lease.optLong("applied_revision",-1)>=revision))return;
+        JSONObject request=new JSONObject().put("policy_rev",OfflineSessionJournal.syncState(c).optLong("policy_rev",-1))
+            .put("fleet_version",AdminOtp.version(c)).put("timed_lock_v1",true).put("lock_received_revision",revision);
+        if(applied)request.put("lock_applied_revision",revision);
+        JSONObject result=call(c,"sync",request);JSONObject ack=result.optJSONObject("timed_lock");
+        if(ack==null||ack.optLong("received_revision",-1)<revision||(applied&&ack.optLong("applied_revision",-1)<revision))
+            throw new IllegalStateException("Lock receipt mismatch");
+        TimedLock.accept(c,ack);AdminOtp.observe(c,result);
+    }
     private static void reportPolicyReceipt(Context c,JSONObject server)throws Exception{
         JSONObject local=OfflineSessionJournal.syncState(c);
         long rev=local.optLong("policy_rev",-1);

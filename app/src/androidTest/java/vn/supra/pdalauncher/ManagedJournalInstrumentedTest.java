@@ -33,6 +33,15 @@ public class ManagedJournalInstrumentedTest {
         String otp=OfflineUnlockCode.response(key,device,request.challenge,"NV001");
         OfflineSessionState borrowed=OfflineSessionJournal.verify(c,otp);
         assertTrue(borrowed.active());assertTrue(ManagedAccess.sessionAllows(c));
+        TimedLock.accept(c,new JSONObject().put("revision",1).put("remaining_ms",60000));
+        assertTrue(TimedLock.active(c));assertFalse(ManagedAccess.sessionAllows(c));assertTrue(OfflineSessionJournal.active(c));
+        TimedLock.accept(c,new JSONObject().put("revision",0).put("remaining_ms",0));
+        assertTrue("stale unlock rejected",TimedLock.active(c));
+        TimedLock.accept(c,new JSONObject().put("revision",2).put("remaining_ms",0));
+        assertFalse(TimedLock.active(c));assertTrue(ManagedAccess.sessionAllows(c));assertEquals(borrowed.session,OfflineSessionJournal.current(c).session);
+        TimedLock.accept(c,new JSONObject().put("revision",3).put("remaining_ms",40));
+        android.os.SystemClock.sleep(80);
+        assertFalse("lease expires without a network request",TimedLock.active(c));assertTrue(ManagedAccess.sessionAllows(c));
         String maintenanceId="11111111-1111-4111-8111-111111111111";
         try{OfflineSessionJournal.prepareMaintenance(c,maintenanceId);fail("active loan allowed maintenance");}catch(IllegalStateException expected){}
         assertFalse(OfflineSessionJournal.maintenanceLocked(c));
