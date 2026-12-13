@@ -108,6 +108,7 @@ impl Drop for ShowListener{fn drop(&mut self){unsafe{SetEvent(self.stop);}if let
 pub struct Tray{_icon:TrayIcon,_listener:ShowListener,rx:mpsc::Receiver<Action>,wake:Wake}
 impl Tray{
     pub fn new(ctx:&eframe::egui::Context,window:usize,on_sync:impl Fn()+Send+Sync+'static)->Result<Self,String>{
+        if window==0||unsafe{IsWindow(window as HWND)}==0{return Err("Không lấy được cửa sổ Windows; không bật chế độ chạy nền".into());}
         let menu=Menu::new();
         let show=MenuItem::new("Mở phần mềm",true,None);
         let sync=MenuItem::new("Đồng bộ dữ liệu",true,None);
@@ -134,6 +135,24 @@ impl Tray{
     }
     pub fn actions(&self)->Vec<Action>{self.rx.try_iter().collect()}
     pub fn window(&self)->usize{self.wake.window}
-    // The lifecycle test exercises the same dispatch path without real user data.
-    pub fn test_dispatch(&self,action:Action){self.wake.dispatch(action);}
+    // Test fixture only: external CI commands invoke the exact same tray dispatch.
+    // Never enabled in production; does not touch account data or startup registry.
+    pub fn start_review(&self,marker:std::path::PathBuf){
+        let wake=self.wake.clone();
+        thread::spawn(move||{
+            let deadline=std::time::Instant::now()+std::time::Duration::from_secs(90);
+            let _=std::fs::write(marker.with_extension("ready"),"ready");
+            while std::time::Instant::now()<deadline{
+                if let Ok(command)=std::fs::read_to_string(&marker){
+                    let _=std::fs::remove_file(&marker);
+                    match command.trim(){
+                        "show"=>wake.dispatch(Action::Show),
+                        "exit"=>{wake.dispatch(Action::Exit);return;}
+                        _=>{}
+                    }
+                }
+                thread::sleep(std::time::Duration::from_millis(100));
+            }
+        });
+    }
 }
