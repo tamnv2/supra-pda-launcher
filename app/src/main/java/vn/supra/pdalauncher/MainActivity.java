@@ -69,6 +69,12 @@ public class MainActivity extends Activity {
     private TextView managedEmployeeCode, managedEmployeeContractor, managedEmployeeName;
     private EditText managedEmployeeInput;
     private LinearLayout managedEmployeeRow;
+    private LinearLayout timedLockPanel;
+    private TextView timedLockCountdown,timedLockHint;
+    private EditText timedLockOtp;
+    private Button timedLockRecovery;
+    private long displayedLockRevision=-1;
+    private boolean timedLockRecoveryMode;
     private boolean managedBusy;
     private String setupTicket;
     private long setupUntil;
@@ -381,6 +387,26 @@ public class MainActivity extends Activity {
         managedEmployeeName=addEmployeeCell("Họ và tên",compact);
         managedEmployeeRow.addView(managedEmployeeInfo,new LinearLayout.LayoutParams(0,LinearLayout.LayoutParams.WRAP_CONTENT,1f));
         root.addView(managedEmployeeRow);
+        timedLockPanel=new LinearLayout(this);timedLockPanel.setOrientation(LinearLayout.VERTICAL);
+        timedLockPanel.setPadding(dp(10),dp(8),dp(10),dp(8));
+        timedLockPanel.setBackground(roundRect(0xFFFFF7E6,13f,true));timedLockPanel.setVisibility(View.GONE);
+        timedLockCountdown=new TextView(this);timedLockCountdown.setGravity(Gravity.CENTER);
+        timedLockCountdown.setTextSize(19f);timedLockCountdown.setTypeface(Typeface.DEFAULT,Typeface.BOLD);
+        timedLockCountdown.setTextColor(0xFF8A4B08);timedLockPanel.addView(timedLockCountdown);
+        timedLockHint=new TextView(this);timedLockHint.setGravity(Gravity.CENTER);timedLockHint.setTextSize(12f);
+        timedLockHint.setText("Tự động mở khóa khi hết thời gian");timedLockPanel.addView(timedLockHint);
+        timedLockOtp=new EditText(this);timedLockOtp.setSingleLine(true);timedLockOtp.setGravity(Gravity.CENTER);
+        timedLockOtp.setInputType(InputType.TYPE_CLASS_NUMBER|InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+        timedLockOtp.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(6)});
+        timedLockOtp.setHint("OTP mở khóa 6 số");
+        timedLockPanel.addView(timedLockOtp,new LinearLayout.LayoutParams(-1,dp(48)));
+        LinearLayout lockActions=new LinearLayout(this);lockActions.setOrientation(LinearLayout.HORIZONTAL);
+        Button open=new Button(this);open.setAllCaps(false);open.setText("Mở khóa");open.setOnClickListener(v->submitTimedLockOtp());
+        lockActions.addView(open,new LinearLayout.LayoutParams(0,dp(48),1f));
+        timedLockRecovery=new Button(this);timedLockRecovery.setAllCaps(false);timedLockRecovery.setText("Khôi phục OTP");
+        timedLockRecovery.setOnClickListener(v->toggleTimedLockRecovery());
+        lockActions.addView(timedLockRecovery,new LinearLayout.LayoutParams(0,dp(48),1f));
+        timedLockPanel.addView(lockActions);root.addView(timedLockPanel);
 
         timeWarningCard = new LinearLayout(this);
         timeWarningCard.setOrientation(LinearLayout.VERTICAL);
@@ -560,7 +586,15 @@ public class MainActivity extends Activity {
     private void refreshManagedSession() {
         if(managedSessionButton==null)return;
         managedSessionButton.setVisibility(View.VISIBLE);managedEmployeeInfo.setVisibility(View.GONE);
-        if(TimedLock.active(this)){managedEmployeeRow.setVisibility(View.VISIBLE);managedEmployeeInput.setVisibility(View.GONE);managedSessionButton.setEnabled(false);managedSessionButton.setText("Đang khóa APP • "+((TimedLock.remaining(this)+59999)/60000)+" phút");return;}
+        if(TimedLock.active(this)&&!OfflineSessionJournal.maintenanceLocked(this)){
+            managedEmployeeRow.setVisibility(View.GONE);managedEmployeeInput.setVisibility(View.GONE);
+            long rev=TimedLock.revision(this);
+            if(displayedLockRevision!=rev){displayedLockRevision=rev;resetTimedLockInput();}
+            long seconds=(TimedLock.remaining(this)+999)/1000;
+            timedLockCountdown.setText(String.format(Locale.ROOT,"Đang khóa PDA • %02d:%02d",seconds/60,seconds%60));
+            timedLockPanel.setVisibility(View.VISIBLE);return;
+        }
+        if(timedLockPanel.getVisibility()!=View.GONE){timedLockPanel.setVisibility(View.GONE);displayedLockRevision=-1;resetTimedLockInput();}
         if(OfflineSessionJournal.maintenanceLocked(this)){
             managedEmployeeRow.setVisibility(View.VISIBLE);
             managedEmployeeInput.setVisibility(View.GONE);
@@ -602,6 +636,29 @@ public class MainActivity extends Activity {
             managedEmployeeInput.setVisibility(View.GONE);
             managedSessionButton.setText("Lỗi trạng thái quản lý");managedSessionButton.setEnabled(false);
         }
+    }
+    private void resetTimedLockInput(){
+        timedLockRecoveryMode=false;timedLockOtp.setText("");timedLockOtp.setError(null);
+        timedLockOtp.setHint("OTP mở khóa 6 số");timedLockRecovery.setText("Khôi phục OTP");
+        timedLockHint.setText("Tự động mở khóa khi hết thời gian");
+    }
+    private void toggleTimedLockRecovery(){
+        if(timedLockRecoveryMode){resetTimedLockInput();return;}
+        try{
+            if(!AdminOtp.available(this))throw new IllegalStateException("OTP unavailable");
+            String challenge=AdminOtp.challenge(this);timedLockRecoveryMode=true;timedLockOtp.setText("");
+            timedLockOtp.setHint("Mã khôi phục 6 số");timedLockRecovery.setText("Nhập OTP");
+            timedLockHint.setText("Mã yêu cầu: "+challenge+" • Gửi quản trị viên");
+        }catch(Exception e){timedLockOtp.setError("Không tạo được mã khôi phục");}
+    }
+    private void submitTimedLockOtp(){
+        try{
+            if(!TimedLock.active(this)){refreshManagedSession();loadAllowedApps();return;}
+            boolean ok=TimedLock.unlockWithOtp(this,displayedLockRevision,timedLockOtp.getText().toString().trim(),timedLockRecoveryMode);
+            LauncherDiagnostics.recordSecurityEvent(this,"timed_lock_otp",ok);
+            if(ok){refreshManagedSession();loadAllowedApps();ManagedSync.invalidate(this);}
+            else timedLockOtp.setError("Mã sai, hết hạn hoặc trạng thái khóa đã thay đổi");
+        }catch(Exception e){timedLockOtp.setError("Không xác thực được OTP");}
     }
     private void syncManaged(boolean manual) {
         ManagedSync.run(this,manual,ok -> runOnUiThread(() -> {
