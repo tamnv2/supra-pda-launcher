@@ -189,6 +189,7 @@ impl Dashboard{
         ui.horizontal_wrapped(|ui|{
             ui.label(T::new("SUPRA PDA Manager").size(23.0).strong().color(WHITE));
             ui.label(T::new("Pick Pack 1291").size(15.0).color(MUTED));
+            ui.with_layout(Layout::right_to_left(Align::Center),|ui|{if button(ui,"Cài đặt",true,false){self.page=Page::Settings;}if button(ui,"Nhật ký",self.online&&!self.busy,false){self.page=Page::History;self.history_offset=0;self.send(Cmd::History(0));}muted(ui,format!("v{}",env!("CARGO_PKG_VERSION")));});
         });
         ui.add_space(8.0);
         let entries=[("","Tổng PDA",if self.online{total.to_string()}else{"—".into()},ACCENT),("","Chờ duyệt",if self.online{pending_count.to_string()}else{"—".into()},AMBER),("","Đang mượn",if self.online{active.to_string()}else{"—".into()},GREEN),("","APP chờ lưu",self.drafts.len().to_string(),C::from_rgb(85,181,240)),("","Đồng bộ",self.latency.map_or("—".into(),|n|format!("{n} ms")),C::from_rgb(104,157,248))];
@@ -287,7 +288,8 @@ impl Dashboard{
                     let rev=|k|r.get(k).and_then(Value::as_i64).unwrap_or(-1);
                     let state=if self.revision>=0&&rev("policy_applied_rev")>=self.revision{"Đã áp dụng"}else if self.revision>=0&&rev("policy_received_rev")>=self.revision{"Đã nhận"}else if self.revision>=0&&rev("policy_sent_rev")>=self.revision{"Đã gửi"}else{"Chờ đồng bộ"};
                     muted(ui,format!("Chính sách APP: {state}"));
-                    if button(ui,"Bảo trì / Khôi phục OTP",self.online&&!self.busy,false){self.page=Page::Settings;}
+                    if button(ui,"Bảo trì",self.online&&!self.busy,false){self.page=Page::Settings;}
+                    ui.horizontal_wrapped(|ui|{ui.add_sized([120.0,32.0],egui::TextEdit::singleline(&mut self.challenge).hint_text("Mã yêu cầu 4 số"));if button(ui,"Khôi phục OTP",self.online&&!self.busy&&matches!(self.challenge.trim().len(),4|16),true){self.send(Cmd::Otp(string(&r,"device_key").into(),self.challenge.trim().into()));}ui.label(T::new(&self.recovery).monospace().size(18.0));if button(ui,"Sao chép",self.online&&!self.recovery.is_empty(),false){ui.ctx().copy_text(self.recovery.clone());}});
                 }
             }else{muted(ui,format!("Đã chọn {} PDA đăng ký; {} chờ duyệt",self.selected_enrolled(),self.selected.len().saturating_sub(self.selected_enrolled())));}
             }).response;
@@ -408,16 +410,7 @@ impl Dashboard{
             ui.add_enabled(self.drafts.is_empty()&&!self.busy,egui::Checkbox::new(&mut self.global_scope,"Chỉnh sửa chính sách APP chung trên toàn bộ PDA"));
             muted(ui,"Mặc định chỉ áp dụng cho PDA đã chọn. Chính sách riêng từng PDA luôn ưu tiên. Thay đổi vẫn phải bấm Lưu ở bảng APP.");
             if button(ui,"Quay lại danh sách PDA",true,false){self.page=Page::Pda;}
-            ui.separator();title(ui,"Khôi phục quản trị khi PDA sai giờ");
             if let Some(r)=self.one().filter(|r|!pending(r)){
-                ui.label(format!("PDA: {}",string(&r,"serial")));
-                ui.horizontal_wrapped(|ui|{
-                    ui.add_sized([230.0,32.0],egui::TextEdit::singleline(&mut self.challenge).hint_text("Mã yêu cầu 16 số"));
-                    if button(ui,"Sinh mã khôi phục",self.online&&!self.busy&&self.challenge.len()==16,true){self.send(Cmd::Otp(string(&r,"device_key").into(),self.challenge.trim().into()));}
-                    ui.label(T::new(&self.recovery).monospace().size(23.0));
-                    if button(ui,"Sao chép",!self.recovery.is_empty()&&self.online,false){ctx.copy_text(self.recovery.clone());}
-                });
-                ui.separator();
                 title(ui,"THU HỒI QUYỀN LAUNCHER");
                 let device=string(&r,"device_key").to_owned();
                 let serial=string(&r,"serial").to_owned();
@@ -464,18 +457,23 @@ impl Dashboard{
     }
     fn render(&mut self,ctx:&egui::Context){
         #[cfg(test)] {self.approval_bounds=None;}
-        self.sidebar(ctx);self.footer(ctx);
+        self.footer(ctx);
         egui::CentralPanel::default().frame(egui::Frame::default().fill(BG).inner_margin(14)).show(ctx,|ui|{
-            if ui.available_width()<1060.0{
+            if ui.available_width()<1060.0||ui.available_height()<680.0{
                 egui::ScrollArea::vertical().id_salt("compact-dashboard").auto_shrink([false,false]).show(ui,|ui|{
                     self.top(ui,ctx);ui.add_space(9.0);
-                    match self.page{Page::History=>self.history_page(ui),Page::Settings=>self.settings_page(ui,ctx),_=>self.main_panels(ui)}
+                    self.main_panels(ui);
                 });
             }else{
                 self.top(ui,ctx);ui.add_space(9.0);
-                match self.page{Page::History=>self.history_page(ui),Page::Settings=>self.settings_page(ui,ctx),_=>self.main_panels(ui)}
+                self.main_panels(ui);
             }
         });
+        if self.page==Page::Settings||self.page==Page::History{
+            let page=self.page;let mut open=true;
+            egui::Window::new(if page==Page::Settings{"Cài đặt / bảo trì"}else{"Nhật ký"}).open(&mut open).default_width(680.0).vscroll(true).show(ctx,|ui|{if page==Page::Settings{self.settings_page(ui,ctx);}else{self.history_page(ui);}});
+            if !open{self.page=Page::Pda;}
+        }
     }
 }
 impl Drop for Dashboard{fn drop(&mut self){if let Some(tx)=&self.tx{let _=tx.send(Cmd::Exit);}self.proof.zeroize();self.recovery.zeroize();self.maintenance_proof.zeroize();}}

@@ -48,6 +48,7 @@ final class OfflineSessionJournal {
                 j.getLong("blocked"),j.getLong("elapsed"));
     }
     private static void save(Context c,JSONObject j,OfflineSessionState s) throws Exception {
+        if(!s.active()||!s.session.equals(j.optString("employee_meta_session",""))){j.remove("employee_full_name");j.remove("employee_contractor");j.remove("employee_meta_session");}
         j.put("device",s.deviceKey).put("employee",s.employee).put("challenge",s.challenge)
             .put("session",s.session).put("failures",s.failures)
             .put("blocked",s.blockedUntil).put("elapsed",s.lastElapsed);
@@ -316,7 +317,11 @@ final class OfflineSessionJournal {
         }
         if(!session.isEmpty()&&!employee.matches("[A-Za-z0-9_-]{1,64}"))
             throw new IllegalStateException("Invalid server employee");
-        if(!discardedWait&&!j.optBoolean("conflict")&&revision==j.optLong("loan_rev",0)&&session.equals(before.session)&&(session.isEmpty()||employee.equals(before.employee)))return;
+        String name=session.isEmpty()?"":remote.optString("full_name",session.equals(before.session)?j.optString("employee_full_name",""):"");
+        String ncc=session.isEmpty()?"":remote.optString("contractor",session.equals(before.session)?j.optString("employee_contractor",""):"");
+        boolean sameMeta=name.equals(j.optString("employee_full_name",""))&&ncc.equals(j.optString("employee_contractor",""));
+        if(sameMeta&&!discardedWait&&!j.optBoolean("conflict")&&revision==j.optLong("loan_rev",0)&&session.equals(before.session)&&(session.isEmpty()||employee.equals(before.employee)))return;
+        j.put("employee_full_name",name).put("employee_contractor",ncc).put("employee_meta_session",session);
         j.put("loan_rev",revision).put("conflict",false);
         OfflineSessionState next=session.isEmpty()?before:new OfflineSessionState(before.deviceKey,employee,"",session,0,0,SystemClock.elapsedRealtime());
         save(c,j,next);

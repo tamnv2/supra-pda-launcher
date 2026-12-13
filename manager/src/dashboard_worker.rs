@@ -93,7 +93,7 @@ impl Worker{
                 for a in apps{
                     let p=string(a,"package_name");let c=string(a,"cert_hash");
                     let local=map.get(&(device.as_str(),p,c));let global=map.get(&("",p,c));
-                    a["effective_allowed"]=if rev<0{Value::Null}else{Value::Bool(local.or(global).copied().unwrap_or(false))};
+                    a["effective_allowed"]=if rev<0{Value::Null}else{Value::Bool(local.or(global).copied().unwrap_or_else(||supra_pda_manager_core::default_business_app(p,c)))};
                 }
             }
         }

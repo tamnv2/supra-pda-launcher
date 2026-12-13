@@ -42,18 +42,34 @@ pub fn fleet_totp(key:&[u8;32],step:u64)->String {
 }
 pub fn admin_recovery(key:&[u8;32],device:&str,challenge:&str)->Result<String,&'static str>{
     if device.len()!=64||!device.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))
-        ||challenge.len()!=16||!challenge.bytes().all(|b|b.is_ascii_digit()){return Err("invalid challenge");}
+        ||!matches!(challenge.len(),4|16)||!challenge.bytes().all(|b|b.is_ascii_digit()){return Err("invalid challenge");}
     let mut mac=Hmac::<Sha256>::new_from_slice(key).map_err(|_|"invalid key")?;
-    mac.update(format!("SUPRA-PDA-ADMIN-RECOVERY-V1\n{device}\n{challenge}").as_bytes());
+    let short=challenge.len()==4;
+    let domain=if short{"SUPRA-PDA-ADMIN-RECOVERY-V2"}else{"SUPRA-PDA-ADMIN-RECOVERY-V1"};
+    mac.update(format!("{domain}\n{device}\n{challenge}").as_bytes());
     let h=mac.finalize().into_bytes();let mut n=0u64;
-    for b in &h[..8]{n=(n*256+u64::from(*b))%100_000_000;}
-    Ok(format!("{n:08}"))
+    let modulus=if short{1_000_000}else{100_000_000};
+    for b in &h[..8]{n=(n*256+u64::from(*b))%modulus;}
+    Ok(if short{format!("{n:06}")}else{format!("{n:08}")})
+}
+pub fn default_business_app(pkg:&str,cert:&str)->bool{
+    matches!((pkg,cert),("com.supra.fulfillment.prod","91dc66cfe45d1bd8713a29601ccd72c37a089a009505783c42ea8f90ed8dd03c")|("com.ov.sft_rural.prod","0c0fba12123f6f1b4974336050c6820902cd7dd61fc358ae825b16a4c023a509"))
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     fn rfc6238_sha256_vector(){assert_eq!(fleet_totp(b"12345678901234567890123456789012",1),"119246");}
+    #[test]
+    fn short_admin_recovery_and_defaults(){
+        let key=[7;32];let device="a".repeat(64);
+        let code=admin_recovery(&key,&device,"0123").unwrap();
+        assert_eq!(code.len(),6);assert_ne!(code,admin_recovery(&key,&"b".repeat(64),"0123").unwrap());
+        assert_eq!(admin_recovery(&key,&device,"0123456789012345").unwrap().len(),8);
+        assert!(admin_recovery(&key,&device,"12345").is_err());
+        assert!(default_business_app("com.supra.fulfillment.prod","91dc66cfe45d1bd8713a29601ccd72c37a089a009505783c42ea8f90ed8dd03c"));
+        assert!(!default_business_app("com.supra.fulfillment.prod",&"0".repeat(64)));
+    }
     #[test]
     fn java_compatible_vector() {
         let key = core::array::from_fn(|i| i as u8);
