@@ -90,8 +90,11 @@ jobs:
       - name: Test Rust manager and Windows vault
         run: cargo test --manifest-path manager/Cargo.toml
       - name: Build native Manager candidate
+        id: manager_build
+        if: ${{ !cancelled() }}
         run: cargo build --release --manifest-path manager/Cargo.toml --bin SUPRA-PDA-Manager
       - name: Test real Windows Manager background lifecycle
+        if: ${{ !cancelled() && steps.manager_build.outcome == 'success' }}
         shell: pwsh
         run: |
           $env:WGPU_BACKEND = 'dx12'
