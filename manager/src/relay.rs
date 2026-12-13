@@ -104,6 +104,16 @@ impl RelayClient{
         if ack<0||ack>cursor.max(floor){return Err(RelayError::HistoryBootstrap);}
         store.save_setting("relay_registered",b"1").map_err(|_|RelayError::LocalStorage)
     }
+    pub fn pending_devices(&self)->Result<Vec<Value>,RelayError>{
+        let v=self.call("pending-devices",json!({}))?;
+        let rows=v.get("pending").and_then(Value::as_array).filter(|a|a.len()<=500).ok_or(RelayError::Malformed)?;
+        let hex=|v:&str|v.len()==64&&v.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b));
+        if rows.iter().any(|r|!hex(r.get("device_key").and_then(Value::as_str).unwrap_or(""))||!hex(r.get("credential_hash").and_then(Value::as_str).unwrap_or(""))){return Err(RelayError::Malformed);}
+        Ok(rows.clone())
+    }
+    pub fn approve_device(&self,key:&str,credential:&str)->Result<Value,RelayError>{
+        self.call("approve-device",json!({"device_key":key,"credential_hash":credential}))
+    }
     pub fn employee(&self,code:&str)->Result<Option<Employee>,RelayError>{
         let value=match self.call("employee",json!({"employee_code":code})){
             Err(RelayError::Http(404))=>return Ok(None),other=>other?,
