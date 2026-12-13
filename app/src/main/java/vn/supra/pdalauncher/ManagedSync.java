@@ -12,7 +12,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 /** One bounded network worker; no work on legacy unenrolled devices. */
 final class ManagedSync {
     static final int JOB_ID=12910400;
-    private static final AtomicBoolean RUNNING=new AtomicBoolean();
+    private static final AtomicBoolean RUNNING=new AtomicBoolean(),DIRTY=new AtomicBoolean();
     private static final ExecutorService IO=Executors.newSingleThreadExecutor(r->{
         Thread t=new Thread(r,"pda-manager-sync");t.setDaemon(true);return t;
     });
@@ -31,13 +31,15 @@ final class ManagedSync {
             .setPersisted(true).setBackoffCriteria(30_000L,JobInfo.BACKOFF_POLICY_EXPONENTIAL).build();
         scheduler.schedule(job);
     }
+    static void invalidate(Context c){DIRTY.set(true);run(c,true,null);}
     static boolean run(Context context,boolean manual,Done done){
         Context c=context.getApplicationContext();
         if(!OfflineSessionJournal.enrolled(c)||OwnerMaintenance.receiptConfirmed(c))return false;
         long now=SystemClock.elapsedRealtime();
-        if(!manual&&now-lastAttempt>=0&&now-lastAttempt<retryInterval)return false;
+        long interval=ManagedEvents.connected()?Math.max(retryInterval,60_000L):retryInterval;
+        if(!manual&&now-lastAttempt>=0&&now-lastAttempt<interval)return false;
         if(!RUNNING.compareAndSet(false,true))return false;
-        lastAttempt=now;
+        DIRTY.set(false);lastAttempt=now;
         IO.execute(()->{
             boolean ok=false;
             try{ManagedRelay.sync(c);ok=true;retryInterval=ACTIVE_INTERVAL_MS;}
@@ -47,6 +49,7 @@ final class ManagedSync {
                 TimedLock.reconcile(c);
                 RUNNING.set(false);
                 if(done!=null)done.completed(ok);
+                if(ok&&DIRTY.get())run(c,true,null);
             }
         });
         return true;

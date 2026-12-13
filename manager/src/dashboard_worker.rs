@@ -31,7 +31,7 @@ fn data_path()->Result<PathBuf,String>{
 fn string<'a>(v:&'a Value,key:&str)->&'a str{v.get(key).and_then(Value::as_str).unwrap_or("")}
 fn number(v:&Value,key:&str)->i64{v.get(key).and_then(Value::as_i64).unwrap_or(0)}
 enum Cmd{
-    Login(String,Zeroizing<String>),RequestCode(String),Logout,Sync,RefreshState,
+    Login(String,Zeroizing<String>),RequestCode(String),Logout,Sync,RefreshState,RealtimeWake,
     Otp(String,String),TimedLock(Vec<String>,u32),Save(Vec<Edit>,i64),History(u32),
     Approve(String,String),ResolveConflict(String,String,i64),MaintenanceRequest(String,String,String,Zeroizing<String>),MaintenanceStatus(String),Exit,
 }
@@ -143,7 +143,7 @@ impl Worker{
             Cmd::RequestCode(name)=>{RelayClient::request_code(&name).map_err(|e|format!("Gửi OTP: {}",err(e)))?;Ok("Đã yêu cầu gửi OTP Email".into())}
             Cmd::Logout=>{if let Some((_,relay))=self.maintenance_session.take(){relay.logout();}*self.fleet.lock().map_err(|_|"Lỗi OTP")?=None;self.pending.clear();if let Some(relay)=self.relay.take(){relay.logout();}out.rows=Some(Vec::new());Ok("Đã đăng xuất".into())}
             Cmd::Sync=>{self.sync()?;out.rows=Some(self.devices()?);let relay=self.relay()?;let fleet=relay.fleet_key().map_err(err)?;let next=FleetClock::from_reply(&fleet,relay.session_deadline())?;*self.fleet.lock().map_err(|_|"Lỗi OTP")?=Some(next);Ok("Đã đồng bộ".into())}
-            Cmd::RefreshState=>{self.sync()?;out.rows=Some(self.devices()?);Ok("Đã làm mới trạng thái PDA".into())}
+            Cmd::RefreshState|Cmd::RealtimeWake=>{self.sync()?;out.rows=Some(self.devices()?);Ok("Đã làm mới trạng thái PDA".into())}
             Cmd::Approve(device,credential)=>{
                 self.relay()?.approve_device(&device,&credential).map_err(err)?;
                 self.sync()?;out.rows=Some(self.devices()?);Ok("Đã duyệt thiết bị; PDA tự đồng bộ OTP".into())
@@ -210,15 +210,70 @@ impl Worker{
         }
     }
 }
-fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,ctx:egui::Context,fleet:FleetState){
+// Socket hints contain no business state. Only the existing authenticated pull
+// can advance the SQLite cursor. At most one outstanding wake per watcher.
+struct EventWatch{
+    stop:Arc<std::sync::atomic::AtomicBool>,
+    connected:Arc<std::sync::atomic::AtomicBool>,
+    queued:Arc<std::sync::atomic::AtomicBool>,
+}
+impl EventWatch{
+    fn start(token:String,wake:mpsc::Sender<Cmd>)->Self{
+        use std::sync::atomic::{AtomicBool,Ordering};
+        use futures_util::{SinkExt,StreamExt};
+        use tokio_tungstenite::tungstenite::{client::IntoClientRequest,Message,http::HeaderValue};
+        let stop=Arc::new(AtomicBool::new(false));let connected=Arc::new(AtomicBool::new(false));let queued=Arc::new(AtomicBool::new(false));
+        let (end,live,pending)=(stop.clone(),connected.clone(),queued.clone());
+        thread::spawn(move||{
+            let token=Zeroizing::new(token);
+            let Ok(rt)=tokio::runtime::Builder::new_current_thread().enable_all().build()else{return;};
+            rt.block_on(async move{
+                let signal=||{if !end.load(Ordering::Acquire)&&!pending.swap(true,Ordering::AcqRel){let _=wake.send(Cmd::RealtimeWake);}};
+                let mut retry=2u64;
+                while !end.load(Ordering::Acquire){
+                    let Ok(mut request)="wss://inventory.supra.cc.cd/api/pda-manager/events".into_client_request()else{break;};
+                    let Ok(mut auth)=HeaderValue::from_str(&format!("Bearer {}",token.as_str()))else{break;};auth.set_sensitive(true);
+                    request.headers_mut().insert("authorization",auth);
+                    if let Ok(Ok((mut ws,_)))=tokio::time::timeout(Duration::from_secs(8),tokio_tungstenite::connect_async(request)).await{
+                        if end.load(Ordering::Acquire){break;}
+                        live.store(true,Ordering::Release);signal();retry=2;
+                        let began=Instant::now();let mut ping=tokio::time::interval(Duration::from_secs(25));
+                        ping.tick().await;
+                        loop{
+                            if end.load(Ordering::Acquire)||began.elapsed()>Duration::from_secs(480){break;}
+                            tokio::select!{
+                                msg=ws.next()=>match msg{
+                                    Some(Ok(Message::Text(t)))=>{if serde_json::from_str::<Value>(t.as_str()).ok().and_then(|v|v.get("type").and_then(Value::as_str).map(str::to_owned)).as_deref()==Some("changed"){signal();}},
+                                    Some(Ok(Message::Close(_)))|Some(Err(_))|None=>break,
+                                    _=>{}
+                                },
+                                _=ping.tick()=>{if !matches!(tokio::time::timeout(Duration::from_secs(4),ws.send(Message::Ping(Vec::new().into()))).await,Ok(Ok(()))){break;}},
+                                _=tokio::time::sleep(Duration::from_secs(1))=>{}
+                            }
+                        }
+                        let _=tokio::time::timeout(Duration::from_secs(1),ws.close(None)).await;
+                    }
+                    if live.swap(false,Ordering::AcqRel){signal();}
+                    for _ in 0..retry{if end.load(Ordering::Acquire){break;}tokio::time::sleep(Duration::from_secs(1)).await;}
+                    retry=(retry*2).min(60);
+                }
+            });
+        });
+        Self{stop,connected,queued}
+    }
+}
+impl Drop for EventWatch{fn drop(&mut self){self.stop.store(true,std::sync::atomic::Ordering::Release);}}
+fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,ctx:egui::Context,fleet:FleetState,wake:mpsc::Sender<Cmd>){
     let mut worker=match Worker::open(path,fleet.clone()){
         Ok(w)=>w,Err(e)=>{let _=tx.send(Update{status:e,rows:None,output:None,online:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None});ctx.request_repaint();return;}
     };
     let _=tx.send(Update{status:"Chưa đăng nhập".into(),rows:Some(Vec::new()),output:None,online:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None});ctx.request_repaint();
-    let mut last_sync=Instant::now();let mut last_key=Instant::now();let mut delay=Duration::from_secs(3);
+    let mut last_sync=Instant::now();let mut last_key=Instant::now();let mut delay=Duration::from_secs(3);let mut events:Option<EventWatch>=None;
+    use std::sync::atomic::Ordering;
     loop{
         let (cmd,manual)=match rx.recv_timeout(delay){
             Ok(Cmd::Exit)|Err(mpsc::RecvTimeoutError::Disconnected)=>break,
+            Ok(Cmd::RealtimeWake)=>{if let Some(e)=&events{e.queued.store(false,Ordering::Release);}if !worker.relay.as_ref().is_some_and(|r|r.session_valid()){continue;}(Cmd::RealtimeWake,false)},
             Ok(c)=>(c,true),
             Err(mpsc::RecvTimeoutError::Timeout)=>{
                 if !worker.relay.as_ref().is_some_and(|r|r.session_valid()){if worker.relay.is_some(){(Cmd::Logout,false)}else{continue;}}else if last_sync.elapsed()<delay{continue;}else{
@@ -228,11 +283,13 @@ fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,ctx:egui::
         };
         let mut u=Update{status:String::new(),rows:None,output:None,online:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None};
         u.command_done=manual;
-        let started=Instant::now();let net=matches!(&cmd,Cmd::Sync|Cmd::RefreshState|Cmd::Login(..));
+        let started=Instant::now();let login=matches!(&cmd,Cmd::Login(..));let logout=matches!(&cmd,Cmd::Logout);if login||logout{events.take();}
+        let net=matches!(&cmd,Cmd::Sync|Cmd::RefreshState|Cmd::RealtimeWake|Cmd::Login(..));
         u.status=match worker.action(cmd,&mut u){
-            Ok(s)=>{if net{u.latency=Some(started.elapsed().as_millis());delay=Duration::from_secs(3);last_sync=Instant::now();}s},
+            Ok(s)=>{if net{u.latency=Some(started.elapsed().as_millis());delay=Duration::from_secs(if events.as_ref().is_some_and(|e|e.connected.load(Ordering::Acquire)){60}else{3});last_sync=Instant::now();}s},
             Err(e)=>{if net{delay=(delay*2).min(Duration::from_secs(60));last_sync=Instant::now();}e}
         };
+        if login{if let Some(token)=worker.relay.as_ref().and_then(|r|r.realtime_token()){events=Some(EventWatch::start(token,wake.clone()));}}
         u.online=worker.relay.as_ref().is_some_and(|r|r.session_valid());u.policy_rev=worker.policy_rev;
         if u.online&&!worker.discovery_available{u.status.push_str(" | Relay chưa hỗ trợ tự đăng ký.");}
         if !u.online{u.rows=Some(Vec::new());if let Ok(mut f)=fleet.lock(){*f=None;}}

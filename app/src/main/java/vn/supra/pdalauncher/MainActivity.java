@@ -77,7 +77,7 @@ public class MainActivity extends Activity {
     private long discoveryInterval=5000L;
     private final Runnable managedUiRefresh=()->{if(!isFinishing()&&!isDestroyed()){refreshManagedSession();loadAllowedApps();}};
     private final android.content.SharedPreferences.OnSharedPreferenceChangeListener journalUiListener=(prefs,key)->{handler.removeCallbacks(managedUiRefresh);handler.post(managedUiRefresh);};
-    private final Runnable managedTick=new Runnable(){public void run(){syncManaged(false);discoverIfNeeded(false);if(TimedLock.reconcile(MainActivity.this)){refreshManagedSession();loadAllowedApps();}if(TimedLock.active(MainActivity.this))refreshManagedSession();handler.postDelayed(this,5000L);}};
+    private final Runnable managedTick=new Runnable(){public void run(){ManagedEvents.tick(MainActivity.this,()->handler.post(()->discoverIfNeeded(true)));syncManaged(false);discoverIfNeeded(false);if(TimedLock.reconcile(MainActivity.this)){refreshManagedSession();loadAllowedApps();}if(TimedLock.active(MainActivity.this))refreshManagedSession();handler.postDelayed(this,5000L);}};
     private String discoveryStatus="Đang đồng bộ danh tính";
     private static final int LOCAL_MAINTENANCE=4202;
     private final Runnable setupRetry=()->trySetupEnrollment();
@@ -231,7 +231,7 @@ public class MainActivity extends Activity {
         super.onPause();
         OfflineSessionJournal.prefs(this).unregisterOnSharedPreferenceChangeListener(journalUiListener);handler.removeCallbacks(managedUiRefresh);
         if(packageReceiverRegistered){unregisterReceiver(packageReceiver);packageReceiverRegistered=false;}
-        handler.removeCallbacks(clockTick);handler.removeCallbacks(managedTick);
+        handler.removeCallbacks(clockTick);handler.removeCallbacks(managedTick);ManagedEvents.clearDiscovery();
         if (timeReceiverRegistered) {
             try { unregisterReceiver(timeReceiver); } catch (Exception ignored) { }
             timeReceiverRegistered = false;
@@ -508,7 +508,7 @@ public class MainActivity extends Activity {
     private void discoverIfNeeded(boolean manual){
         if(OfflineSessionJournal.enrolled(this)||discoveryRunning||setupRunning||setupTicket!=null)return;
         long now=android.os.SystemClock.elapsedRealtime();
-        if(!manual&&now-lastDiscovery<discoveryInterval)return;
+        if(!manual&&now-lastDiscovery<(ManagedEvents.connected()?Math.max(30_000L,discoveryInterval):discoveryInterval))return;
         lastDiscovery=now;discoveryRunning=true;
         DeviceRegistryClient.syncIfNeeded(this);
         MANAGED_IO.execute(()->{

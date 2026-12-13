@@ -94,6 +94,7 @@ impl RelayClient{
             .header("Content-Type","application/json").body(body).send().map_err(|_|RelayError::Transport)?)?;
         Ok(Self{http,session:RefCell::new(Session::from_reply(&reply)?),client_id})
     }
+    pub fn realtime_token(&self)->Option<String>{if self.session_valid(){Some(self.session.borrow().bearer.clone())}else{None}}
     pub fn session_valid(&self)->bool{Instant::now()<self.session.borrow().expires}
     pub fn session_deadline(&self)->Instant{self.session.borrow().expires}
     pub fn request_code(username:&str)->Result<(),RelayError>{

@@ -20,7 +20,8 @@ public class GuardService extends AccessibilityService {
         if(!connected||releaseRequested())return;
         android.os.PowerManager pm=(android.os.PowerManager)getSystemService(Context.POWER_SERVICE);
         if(pm!=null&&pm.isInteractive()&&OfflineSessionJournal.enrolled(GuardService.this)&&EnterprisePolicy.isDefaultHome(GuardService.this))
-            ManagedSync.run(GuardService.this,false,null);
+            {ManagedEvents.tick(GuardService.this,null);ManagedSync.run(GuardService.this,false,null);}
+        TimedLock.reconcile(GuardService.this);
         maintenanceHandler.postDelayed(this,5000L);
     }};
     private final Runnable maintenanceExpiry=()->{
