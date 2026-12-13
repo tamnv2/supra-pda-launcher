@@ -26,6 +26,16 @@ fn dpapi(data:&[u8],protect:bool)->Result<Vec<u8>,String>{
         Ok(out)
     }
 }
+pub fn remember_session(store:&Store,username:&str,session:&serde_json::Value)->Result<(),String>{
+    let plain=Zeroizing::new(serde_json::to_vec(&serde_json::json!({"username":username,"session":session})).map_err(|_|"Lỗi lưu phiên")?);
+    store.save_setting("remembered_session_v1",&dpapi(&plain,true)?).map_err(|_|"Lỗi lưu phiên".into())
+}
+pub fn remembered_session(store:&Store)->Result<Option<serde_json::Value>,String>{
+    let Some(raw)=store.setting("remembered_session_v1").map_err(|_|"Lỗi SQLite")? else{return Ok(None);};
+    if raw.is_empty(){return Ok(None);}
+    let plain=Zeroizing::new(dpapi(&raw,false)?);serde_json::from_slice(&plain).map(Some).map_err(|_|"Phiên đã lưu không hợp lệ".into())
+}
+pub fn forget_session(store:&Store)->Result<(),String>{store.save_setting("remembered_session_v1",b"").map_err(|_|"Không xóa được phiên".into())}
 pub fn random32()->[u8;32]{let mut a=[0;32];OsRng.fill_bytes(&mut a);a}
 pub fn hex(bytes:&[u8])->String{bytes.iter().map(|b|format!("{b:02x}")).collect()}
 pub fn unhex32(s:&str)->Result<[u8;32],String>{

@@ -31,12 +31,12 @@ fn data_path()->Result<PathBuf,String>{
 fn string<'a>(v:&'a Value,key:&str)->&'a str{v.get(key).and_then(Value::as_str).unwrap_or("")}
 fn number(v:&Value,key:&str)->i64{v.get(key).and_then(Value::as_i64).unwrap_or(0)}
 enum Cmd{
-    Login(String,Zeroizing<String>),RequestCode(String),Logout,Sync,RefreshState,RealtimeWake,
+    Login(String,Zeroizing<String>),Resume,RequestCode(String),Logout,Sync,RefreshState,RealtimeWake,
     Otp(String,String),TimedLock(Vec<String>,u32),Save(Vec<Edit>,i64),History(u32),
-    Approve(String,String),ResolveConflict(String,String,i64),MaintenanceRequest(String,String,String,Zeroizing<String>),MaintenanceStatus(String),Exit,
+    Approve(String,String,bool),ResolveConflict(String,String,i64),MaintenanceRequest(String,String,String,Zeroizing<String>),MaintenanceStatus(String),Exit,
 }
 struct Update{
-    status:String, rows:Option<Vec<Value>>,
+    operator:Option<String>,status:String, rows:Option<Vec<Value>>,
     output:Option<String>,online:bool,policy_rev:i64,history:Option<Vec<Value>>,saved:Vec<RuleKey>,saved_rev:Option<i64>,latency:Option<u128>,command_done:bool,maintenance:Option<(String,Value)>,
 }
 type RuleKey=(String,String,String);
@@ -118,7 +118,17 @@ impl Worker{
     }
     fn action(&mut self,cmd:Cmd,out:&mut Update)->Result<String,String>{
         match cmd{
+            Cmd::Resume=>{
+                let Some(saved)=crate::vault::remembered_session(&self.store)? else{return Ok("Chưa đăng nhập".into());};
+                let name=string(&saved,"username").to_owned();
+                let client=match RelayClient::resume_session(&saved["session"],self.client_id_for(&name)?){Ok(c)=>c,Err(_)=>{crate::vault::forget_session(&self.store)?;return Err("Phiên đã hết hạn; cần đăng nhập lại".into());}};
+                // Never enable administrative actions on the basis of disk data alone.
+                let fleet=match client.fleet_key(){Ok(v)=>v,Err(RelayError::Auth)=>{crate::vault::forget_session(&self.store)?;return Err("Phiên đã bị thu hồi".into());},Err(e)=>return Err(err(e))};
+                *self.fleet.lock().map_err(|_|"Lỗi OTP")?=Some(FleetClock::from_reply(&fleet,client.session_deadline())?);
+                self.relay=Some(client);self.sync()?;out.rows=Some(self.devices()?);out.operator=Some(name);Ok("Đã khôi phục phiên đăng nhập".into())
+            }
             Cmd::Login(name,proof)=>{
+                crate::vault::forget_session(&self.store)?;
                 self.relay=None;self.pending.clear();*self.fleet.lock().map_err(|_|"Lỗi OTP")?=None;
                 let mut client=RelayClient::login_privileged(&name,&proof,self.client_id_for(&name)?).map_err(|e|format!("Xác thực: {}",err(e)))?;
                 let registration=match client.register(&self.store){
@@ -135,17 +145,19 @@ impl Worker{
                 if let Err(e)=registration{client.logout();return Err(format!("Đăng ký Manager: {}",err(e)));}
                 let fleet=match client.fleet_key(){Ok(v)=>v,Err(e)=>{client.logout();return Err(format!("Khóa OTP PDA: {}",err(e)));}};
                 *self.fleet.lock().map_err(|_|"Lỗi OTP")?=Some(FleetClock::from_reply(&fleet,client.session_deadline())?);
+                crate::vault::remember_session(&self.store,&name,&client.saved_session())?;
+                out.operator=Some(name);
                 self.relay=Some(client);
                 self.sync()?;
                 out.rows=Some(self.devices()?);
                 Ok("Đã đăng nhập và đồng bộ".into())
             }
             Cmd::RequestCode(name)=>{RelayClient::request_code(&name).map_err(|e|format!("Gửi OTP: {}",err(e)))?;Ok("Đã yêu cầu gửi OTP Email".into())}
-            Cmd::Logout=>{if let Some((_,relay))=self.maintenance_session.take(){relay.logout();}*self.fleet.lock().map_err(|_|"Lỗi OTP")?=None;self.pending.clear();if let Some(relay)=self.relay.take(){relay.logout();}out.rows=Some(Vec::new());Ok("Đã đăng xuất".into())}
+            Cmd::Logout=>{crate::vault::forget_session(&self.store)?;if let Some((_,relay))=self.maintenance_session.take(){relay.logout();}*self.fleet.lock().map_err(|_|"Lỗi OTP")?=None;self.pending.clear();if let Some(relay)=self.relay.take(){relay.logout();}out.rows=Some(Vec::new());Ok("Đã đăng xuất".into())}
             Cmd::Sync=>{self.sync()?;out.rows=Some(self.devices()?);let relay=self.relay()?;let fleet=relay.fleet_key().map_err(err)?;let next=FleetClock::from_reply(&fleet,relay.session_deadline())?;*self.fleet.lock().map_err(|_|"Lỗi OTP")?=Some(next);Ok("Đã đồng bộ".into())}
             Cmd::RefreshState|Cmd::RealtimeWake=>{self.sync()?;out.rows=Some(self.devices()?);Ok("Đã làm mới trạng thái PDA".into())}
-            Cmd::Approve(device,credential)=>{
-                self.relay()?.approve_device(&device,&credential).map_err(err)?;
+            Cmd::Approve(device,credential,recover)=>{
+                self.relay()?.approve_device(&device,&credential,recover).map_err(err)?;
                 self.sync()?;out.rows=Some(self.devices()?);Ok("Đã duyệt thiết bị; PDA tự đồng bộ OTP".into())
             }
             Cmd::Otp(device,challenge)=>{
@@ -265,26 +277,27 @@ impl EventWatch{
 impl Drop for EventWatch{fn drop(&mut self){self.stop.store(true,std::sync::atomic::Ordering::Release);}}
 fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,ctx:egui::Context,fleet:FleetState,wake:mpsc::Sender<Cmd>){
     let mut worker=match Worker::open(path,fleet.clone()){
-        Ok(w)=>w,Err(e)=>{let _=tx.send(Update{status:e,rows:None,output:None,online:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None});ctx.request_repaint();return;}
+        Ok(w)=>w,Err(e)=>{let _=tx.send(Update{operator:None,status:e,rows:None,output:None,online:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None});ctx.request_repaint();return;}
     };
-    let _=tx.send(Update{status:"Chưa đăng nhập".into(),rows:Some(Vec::new()),output:None,online:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None});ctx.request_repaint();
+    let _=tx.send(Update{operator:None,status:"Chưa đăng nhập".into(),rows:Some(Vec::new()),output:None,online:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None});ctx.request_repaint();
     let mut last_sync=Instant::now();let mut last_key=Instant::now();let mut delay=Duration::from_secs(3);let mut events:Option<EventWatch>=None;
     use std::sync::atomic::Ordering;
+    let _=wake.send(Cmd::Resume);
     loop{
         let (cmd,manual)=match rx.recv_timeout(delay){
             Ok(Cmd::Exit)|Err(mpsc::RecvTimeoutError::Disconnected)=>break,
             Ok(Cmd::RealtimeWake)=>{if let Some(e)=&events{e.queued.store(false,Ordering::Release);}if !worker.relay.as_ref().is_some_and(|r|r.session_valid()){continue;}(Cmd::RealtimeWake,false)},
             Ok(c)=>(c,true),
             Err(mpsc::RecvTimeoutError::Timeout)=>{
-                if !worker.relay.as_ref().is_some_and(|r|r.session_valid()){if worker.relay.is_some(){(Cmd::Logout,false)}else{continue;}}else if last_sync.elapsed()<delay{continue;}else{
+                if !worker.relay.as_ref().is_some_and(|r|r.session_valid()){if worker.relay.is_some(){(Cmd::Logout,false)}else if worker.store.setting("remembered_session_v1").ok().flatten().is_some_and(|v|!v.is_empty()){(Cmd::Resume,false)}else{continue;}}else if last_sync.elapsed()<delay{continue;}else{
                 last_sync=Instant::now();
                 (if last_key.elapsed()>=Duration::from_secs(120){last_key=Instant::now();Cmd::Sync}else{Cmd::RefreshState},false)}
             }
         };
-        let mut u=Update{status:String::new(),rows:None,output:None,online:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None};
+        let mut u=Update{operator:None,status:String::new(),rows:None,output:None,online:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None};
         u.command_done=manual;
-        let started=Instant::now();let login=matches!(&cmd,Cmd::Login(..));let logout=matches!(&cmd,Cmd::Logout);if login||logout{events.take();}
-        let net=matches!(&cmd,Cmd::Sync|Cmd::RefreshState|Cmd::RealtimeWake|Cmd::Login(..));
+        let started=Instant::now();let login=matches!(&cmd,Cmd::Login(..)|Cmd::Resume);let logout=matches!(&cmd,Cmd::Logout);if login||logout{events.take();}
+        let net=matches!(&cmd,Cmd::Sync|Cmd::RefreshState|Cmd::RealtimeWake|Cmd::Login(..)|Cmd::Resume);
         u.status=match worker.action(cmd,&mut u){
             Ok(s)=>{if net{u.latency=Some(started.elapsed().as_millis());delay=Duration::from_secs(if events.as_ref().is_some_and(|e|e.connected.load(Ordering::Acquire)){60}else{3});last_sync=Instant::now();}s},
             Err(e)=>{if net{delay=(delay*2).min(Duration::from_secs(60));last_sync=Instant::now();}e}

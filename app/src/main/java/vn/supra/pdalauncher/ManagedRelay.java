@@ -135,9 +135,8 @@ final class ManagedRelay {
         completeEnrollment(c,device,token);
     }
     private static void completeEnrollment(Context c,String device,String token)throws Exception{
-        JSONObject result=call(c,device,token,"sync",new JSONObject().put("policy_rev",-1).put("employee_directory",true).put("fleet_version",0));
-        if(!device.equals(result.getString("device_key"))||!result.getString("session").isEmpty()
-            ||result.getLong("loan_rev")!=0||result.optJSONArray("policy")==null)
+        JSONObject result=call(c,device,token,"sync",new JSONObject().put("policy_rev",-1).put("employee_directory",true).put("fleet_version",0).put("timed_lock_v1",true));
+        if(!device.equals(result.getString("device_key"))||result.getLong("loan_rev")<0||result.optJSONArray("policy")==null)
             throw new IllegalStateException("Enrollment state mismatch");
         if(result.optLong("fleet_version",0)<=0||result.optJSONArray("employee_codes")==null)
             throw new IllegalStateException("Managed directory or OTP key unavailable");
@@ -146,6 +145,8 @@ final class ManagedRelay {
         directoryUpdated=SystemClock.elapsedRealtime();
         byte[] localKey=new byte[32];new java.security.SecureRandom().nextBytes(localKey);
         OfflineSessionJournal.provisionVerified(c,device,localKey,result,ManagedApps.snapshot(c));
+        OfflineSessionJournal.applyServerSession(c,result);
+        TimedLock.accept(c,result.optJSONObject("timed_lock"));
         // Enrollment/OTP must not depend on the guard already being active.
         // Employee admission still requires enforcementReady.
         if(EnterprisePolicy.isOwner(c)&&EnterprisePolicy.isDefaultHome(c))EnterprisePolicy.activateManagedProvisioned(c);

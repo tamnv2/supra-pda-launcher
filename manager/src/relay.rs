@@ -1,5 +1,5 @@
 //! Authenticated transport for the existing Inventory PDA Manager relay.
-//! Calls belong on a worker thread; never persist or log bearer tokens.
+//! Calls belong on a worker thread; bearer persistence only through the Windows DPAPI vault.
 use crate::{directory::Employee,store::{Apply,LoanEvent,Store}};
 use reqwest::blocking::Client;
 use serde::{Deserialize,Serialize};
@@ -42,14 +42,14 @@ fn decode(r:reqwest::blocking::Response)->Result<Value,RelayError>{
     if bytes.len() as u64>MAX_BODY{return Err(RelayError::Malformed);}
     serde_json::from_slice(&bytes).map_err(|_|RelayError::Malformed)
 }
-struct Session{bearer:String,expires:Instant}
+struct Session{bearer:String,expires:Instant,expires_at:u64}
 impl Session{
     fn from_reply(reply:&Value)->Result<Self,RelayError>{
         let bearer=reply.get("token").and_then(Value::as_str).filter(|v|v.len()==64&&v.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))).ok_or(RelayError::Malformed)?.to_owned();
         let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_|RelayError::Malformed)?.as_millis() as u64;
         let expires=reply.get("expires_at").and_then(Value::as_u64).ok_or(RelayError::Malformed)?;
         let remaining=expires.checked_sub(now).filter(|v|*v>0&&*v<=13*60*60_000).ok_or(RelayError::Malformed)?;
-        Ok(Self{bearer,expires:Instant::now()+Duration::from_millis(remaining)})
+        Ok(Self{bearer,expires:Instant::now()+Duration::from_millis(remaining),expires_at:expires})
     }
 }
 pub struct RelayClient{http:Client,session:RefCell<Session>,client_id:String}
@@ -94,6 +94,10 @@ impl RelayClient{
             .header("Content-Type","application/json").body(body).send().map_err(|_|RelayError::Transport)?)?;
         Ok(Self{http,session:RefCell::new(Session::from_reply(&reply)?),client_id})
     }
+    pub fn saved_session(&self)->Value{let s=self.session.borrow();json!({"token":s.bearer,"expires_at":s.expires_at})}
+    pub fn resume_session(reply:&Value,client_id:String)->Result<Self,RelayError>{
+        Ok(Self{http:client()?,session:RefCell::new(Session::from_reply(reply)?),client_id})
+    }
     pub fn realtime_token(&self)->Option<String>{if self.session_valid(){Some(self.session.borrow().bearer.clone())}else{None}}
     pub fn session_valid(&self)->bool{Instant::now()<self.session.borrow().expires}
     pub fn session_deadline(&self)->Instant{self.session.borrow().expires}
@@ -131,8 +135,8 @@ impl RelayClient{
         if rows.iter().any(|r|!hex(r.get("device_key").and_then(Value::as_str).unwrap_or(""))||!hex(r.get("credential_hash").and_then(Value::as_str).unwrap_or(""))){return Err(RelayError::Malformed);}
         Ok(rows.clone())
     }
-    pub fn approve_device(&self,key:&str,credential:&str)->Result<Value,RelayError>{
-        self.call("approve-device",json!({"device_key":key,"credential_hash":credential}))
+    pub fn approve_device(&self,key:&str,credential:&str,recover:bool)->Result<Value,RelayError>{
+        self.call("approve-device",json!({"device_key":key,"credential_hash":credential,"recover":recover}))
     }
     pub fn employee(&self,code:&str)->Result<Option<Employee>,RelayError>{
         let value=match self.call("employee",json!({"employee_code":code})){

@@ -122,7 +122,7 @@ impl Dashboard{
     fn updates(&mut self){
         let mut updates=Vec::new();if let Some(rx)=&self.rx{while let Ok(u)=rx.try_recv(){updates.push(u);}}
         for u in updates{
-            if u.command_done{self.busy=false;}self.online=u.online;self.status=u.status;self.revision=u.policy_rev;
+            if u.command_done{self.busy=false;}if let Some(name)=u.operator{self.user=name;}self.online=u.online;self.status=u.status;self.revision=u.policy_rev;
             if let Some(n)=u.latency{self.latency=Some(n);self.last_sync=Some(Instant::now());}
             if let Some(rows)=u.rows{self.rows=rows;let identities:BTreeSet<_>=self.rows.iter().map(identity).collect();self.selected.retain(|id|identities.contains(id));}
             if let Some(history)=u.history{self.history=history;}
@@ -300,12 +300,14 @@ impl Dashboard{
             if let Some(r)=self.one(){
                 muted(ui,format!("{}  •  {}",string(&r,"serial"),string(&r,"model")));
                 if pending(&r){
+                    let recover=number(&r,"recovery")==1;
+                    if recover{ui.label(T::new("Khôi phục PDA cũ • đối chiếu mã trên thiết bị trước khi thay khóa kết nối").color(AMBER));}
                     let code=string(&r,"credential_hash").chars().take(12).collect::<String>().to_uppercase();
                     ui.label(T::new(format!("Đối chiếu mã PDA: {code}")).color(AMBER));
                     let id=identity(&r);
                     if self.confirm.as_ref()==Some(&("approve".into(),id.clone())){
-                        ui.horizontal(|ui|{if button(ui,"Xác nhận duyệt",self.online&&!self.busy,true){self.confirm=None;self.send(Cmd::Approve(string(&r,"device_key").into(),string(&r,"credential_hash").into()));}if button(ui,"Hủy",true,false){self.confirm=None;}});
-                    }else if button(ui,"Duyệt PDA",self.online&&!self.busy,true){self.confirm=Some(("approve".into(),id));}
+                        ui.horizontal(|ui|{if button(ui,"Xác nhận duyệt",self.online&&!self.busy,true){self.confirm=None;self.send(Cmd::Approve(string(&r,"device_key").into(),string(&r,"credential_hash").into(),recover));}if button(ui,"Hủy",true,false){self.confirm=None;}});
+                    }else if button(ui,if recover{"Khôi phục PDA"}else{"Duyệt PDA"},self.online&&!self.busy,true){self.confirm=Some(("approve".into(),id));}
                 }else{
                     let rev=|k|r.get(k).and_then(Value::as_i64).unwrap_or(-1);
                     let state=if self.revision>=0&&rev("policy_applied_rev")>=self.revision{"Đã áp dụng"}else if self.revision>=0&&rev("policy_received_rev")>=self.revision{"Đã nhận"}else if self.revision>=0&&rev("policy_sent_rev")>=self.revision{"Đã gửi"}else{"Chờ đồng bộ"};
@@ -326,7 +328,7 @@ impl Dashboard{
             egui::ScrollArea::vertical().id_salt("devices-scroll").max_height(h.min((ui.available_height()-16.0).max(72.0))).auto_shrink([false,false]).show_rows(ui,36.0,visible.len(),|ui,range|{
                 for ix in range{
                     let r=&self.rows[visible[ix]];let id=identity(r);let checked=self.selected.contains(&id);
-                    let (status,c)=if pending(r){("Chờ duyệt",AMBER)}else if number(r,"lock_received_revision")<number(r,"lock_revision"){("Chờ PDA nhận",AMBER)}else if number(r,"lock_applied_revision")<number(r,"lock_revision"){("Chờ áp dụng",AMBER)}else if number(r,"lock_until_ms")>now(){("Đã khóa APP",AMBER)}else if !string(r,"conflict_session").is_empty(){("Xung đột",RED)}else if number(r,"return_pending")!=0{("Chờ trả",AMBER)}else if string(r,"session").is_empty(){("Chưa mượn",MUTED)}else{("Đang dùng",GREEN)};
+                    let (status,c)=if pending(r){(if number(r,"recovery")==1{"Chờ khôi phục"}else{"Chờ duyệt"},AMBER)}else if number(r,"lock_received_revision")<number(r,"lock_revision"){("Chờ PDA nhận",AMBER)}else if number(r,"lock_applied_revision")<number(r,"lock_revision"){("Chờ áp dụng",AMBER)}else if number(r,"lock_until_ms")>now(){("Đã khóa APP",AMBER)}else if !string(r,"conflict_session").is_empty(){("Xung đột",RED)}else if number(r,"return_pending")!=0{("Chờ trả",AMBER)}else if string(r,"session").is_empty(){("Chưa mượn",MUTED)}else{("Đang dùng",GREEN)};
                     let cols=[(0.25,string(r,"serial"),WHITE),(0.15,string(r,"employee"),WHITE),(0.25,string(r,"full_name"),WHITE),(0.11,string(r,"contractor"),MUTED),(0.24,status,c)];
                     let detail=format!("{}\n{} • {} • {}\n{}",string(r,"serial"),string(r,"employee"),string(r,"full_name"),string(r,"contractor"),status);
                     if table_line(ui,&cols,checked,false,Some(checked)).on_hover_text(detail).clicked()&&!self.busy{
