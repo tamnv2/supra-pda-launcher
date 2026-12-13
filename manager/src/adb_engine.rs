@@ -140,6 +140,16 @@ pub fn connect_address(pair:&str,entered:&str)->Option<String>{
     }else{entered.to_owned()};
     if !valid_debug_address(&addr)||addr.parse::<std::net::SocketAddr>().ok()==pair.trim().parse::<std::net::SocketAddr>().ok(){None}else{Some(addr)}
 }
+// Match the R7 warehouse model families without treating arbitrary model
+// strings as warehouse devices. The generic profile keeps extra personal apps.
+fn warehouse_model(model:&str)->bool{
+    let m=model.trim().to_ascii_uppercase();
+    ["MT90","NLS-MT90","NLS MT90","NLSMT90","DT50"].into_iter().any(|prefix|
+        m==prefix||m.strip_prefix(prefix).is_some_and(|tail|tail.starts_with('-')||tail.starts_with(' ')))
+}
+fn verified_setup(home:bool,guard:bool,guard_enabled:bool,permission:bool,time:bool,zone:bool,keyboard:bool)->bool{
+    home&&guard&&guard_enabled&&permission&&time&&zone&&keyboard
+}
 fn owner_preflight(policy:&str,users:&str)->&'static str{
     if has_launcher_owner(policy){return "OWNER"}
     if !policy.lines().any(|l|l.trim().starts_with("Current Device Policy Manager state")){return "UNKNOWN_POLICY"}
@@ -389,22 +399,28 @@ impl Engine {
         self.shell(serial,&["settings","--user","0","put","secure","enabled_accessibility_services",&combined])?;
         self.shell(serial,&["settings","--user","0","put","secure","accessibility_enabled","1"])?;
         let verified=self.shell(serial,&["settings","--user","0","get","secure","enabled_accessibility_services"])?;
-        lines.push(if verified.split(':').any(|v|v==GUARD){"Guard PASS".into()}else{"Guard NOT_CONFIRMED".into()});
+        let guard_ok=verified.split(':').any(|v|v==GUARD);
+        let guard_enabled=self.shell(serial,&["settings","--user","0","get","secure","accessibility_enabled"]).is_ok_and(|v|v=="1");
+        lines.push(if guard_ok&&guard_enabled{"Guard PASS".into()}else{"Guard NOT_CONFIRMED".into()});
         let permission=self.shell(serial,&["pm","grant","--user","0",PKG,"android.permission.READ_PHONE_STATE"]);
-        lines.push(if permission.is_ok(){"READ_PHONE_STATE request accepted".into()}else{"READ_PHONE_STATE NOT_CONFIRMED".into()});
+        let permission_ok=permission.is_ok();
+        lines.push(if permission_ok{"READ_PHONE_STATE request accepted".into()}else{"READ_PHONE_STATE NOT_CONFIRMED".into()});
+        let mut time_ok=false;let mut zone_ok=false;
         for k in ["auto_time","auto_time_zone"]{
             let ok=self.shell(serial,&["settings","put","global",k,"1"]).is_ok()&&self.shell(serial,&["settings","get","global",k]).is_ok_and(|v|v=="1");
+            if k=="auto_time"{time_ok=ok;}else{zone_ok=ok;}
             lines.push(format!("{k} {}",if ok{"PASS"}else{"NOT_CONFIRMED"}));
         }
         let epoch=self.shell(serial,&["date","+%s"]).ok().and_then(|s|s.parse::<u64>().ok());
         let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|d|d.as_secs());
         lines.push(if epoch.zip(now).is_some_and(|(a,b)|a.abs_diff(b)<=60){"Device clock within PC 60s PASS".into()}else{"Device clock NOT_CONFIRMED".into()});
+        let mut keyboard_ok=keyboard.is_none();
         if let Some(ime)=keyboard{
-            let list=self.shell(serial,&["ime","list","-s"])?;
+            let list=self.shell(serial,&["ime","list","-a","-s"])?;
             if !list.lines().any(|l|l.trim()==ime){lines.push("Keyboard NOT_INSTALLED".into());}
             else{
-                let ok=self.shell(serial,&["ime","enable",ime]).is_ok()&&self.shell(serial,&["ime","set",ime]).is_ok()&&self.shell(serial,&["settings","get","secure","default_input_method"]).is_ok_and(|v|v==ime);
-                lines.push(format!("Keyboard {}",if ok{"PASS"}else{"NOT_CONFIRMED"}));
+                keyboard_ok=self.shell(serial,&["ime","enable",ime]).is_ok()&&self.shell(serial,&["ime","set",ime]).is_ok()&&self.shell(serial,&["settings","--user","0","get","secure","default_input_method"]).is_ok_and(|v|v==ime);
+                lines.push(format!("Keyboard {}",if keyboard_ok{"PASS"}else{"NOT_CONFIRMED"}));
             }
         }
         if battery{
@@ -416,8 +432,10 @@ impl Engine {
         let home_ok=home.lines().any(|l|l.trim()==HOME||l.trim()=="vn.supra.pdalauncher/vn.supra.pdalauncher.MainActivity");
         lines.push(if home_ok{"HOME PASS".into()}else{"HOME NOT_CONFIRMED • select default Home".into()});
         if home_ok{self.shell(serial,&["am","start","--user","0","-n",HOME])?;}
+        let configuration_ok=verified_setup(home_ok,guard_ok,guard_enabled,permission_ok,time_ok,zone_ok,keyboard_ok);
+        lines.push(if configuration_ok{"LAUNCHER_CONFIGURATION_PASS • check enrollment separately".into()}else{"LAUNCHER_CONFIGURATION_NOT_CONFIRMED".into()});
         if optimize{
-            if home_ok&&verified.split(':').any(|v|v==GUARD)&&!lines.iter().any(|l|l.contains("auto_time")&&l.contains("NOT_CONFIRMED")){
+            if configuration_ok{
                 lines.extend(self.optimize_optional(serial,restore,business_packages)?);
             }else{lines.push("OPTIMIZER_SKIPPED • Launcher configuration not verified".into());}
         }
@@ -450,7 +468,7 @@ impl Engine {
         }
         let fingerprint_raw=self.shell(serial,&["getprop","ro.build.fingerprint"])?;
         let fingerprint=backup_fingerprint(&fingerprint_raw)?;
-        let warehouse=model.eq_ignore_ascii_case("NLS-MT90")||model.eq_ignore_ascii_case("MT90")||model.eq_ignore_ascii_case("DT50")||serial.starts_with("emulator-");
+        let warehouse=warehouse_model(&model)||serial.strip_prefix("emulator-").is_some_and(|v|!v.is_empty()&&v.bytes().all(|b|b.is_ascii_digit()));
         let prior=if restore.exists(){std::fs::read_to_string(restore).map_err(|e|e.to_string())?}else{String::new()};
         let mut log=std::fs::OpenOptions::new().create(true).append(true).open(restore).map_err(|e|e.to_string())?;
         let mut candidates=0;let mut verified=0;
@@ -770,6 +788,12 @@ mod tests{
         let result=Engine::inspect_r7_manifest(&file);
         let _=std::fs::remove_file(file);
         assert_eq!(result.unwrap(),ApkInfo{package:"vn.supra.fixture".into(),version:4294967315});
+    }
+    #[test]fn r7_configuration_must_be_verified_before_optimizer(){
+        assert!(warehouse_model("NLS-MT90"));assert!(warehouse_model("NLS MT90"));assert!(warehouse_model("DT50-X"));
+        assert!(!warehouse_model("DT500"));assert!(!warehouse_model("generic"));
+        assert!(verified_setup(true,true,true,true,true,true,true));
+        for i in 0..7{let mut v=[true;7];v[i]=false;assert!(!verified_setup(v[0],v[1],v[2],v[3],v[4],v[5],v[6]));}
     }
     #[test]fn metadata_requires_exact_package(){
         assert_eq!(parse_badging("package: name='vn.supra.test' versionCode='19' versionName='1.9'").unwrap(),ApkInfo{package:"vn.supra.test".into(),version:19});
