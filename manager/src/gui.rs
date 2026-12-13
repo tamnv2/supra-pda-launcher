@@ -21,7 +21,7 @@ const AMBER:C=C::from_rgb(255,204,100);
 const RED:C=C::from_rgb(255,124,143);
 
 fn card(fill:C)->egui::Frame{egui::Frame::default().fill(fill).stroke(Stroke::new(1.0_f32,BORDER)).corner_radius(8).inner_margin(12)}
-fn title(ui:&mut egui::Ui,s:&str){ui.label(T::new(s).size(17.0).strong().color(WHITE));}
+fn title(ui:&mut egui::Ui,s:&str){ui.label(T::new(s).size(15.0).strong().color(WHITE));}
 fn muted(ui:&mut egui::Ui,s:impl Into<String>){ui.label(T::new(s.into()).size(13.0).color(MUTED));}
 fn button(ui:&mut egui::Ui,s:&str,enabled:bool,primary:bool)->bool{
     let b=egui::Button::new(T::new(s).color(if enabled{WHITE}else{MUTED})).min_size(egui::vec2(0.0,32.0))
@@ -151,7 +151,7 @@ impl Dashboard{
                 ui.vertical(|ui|{ui.label(T::new("SUPRA").size(19.0).strong().color(WHITE));ui.label(T::new("PDA Manager").size(13.0).color(MUTED));});
             });
             ui.add_space(25.0);
-            for (page,label) in [(Page::Overview,"⌂  Tổng quan"),(Page::Pda,"▣  PDA"),(Page::Sessions,"♙  Phiên nhân viên"),(Page::History,"▤  Nhật ký"),(Page::Settings,"⚙  Cài đặt")]{
+            for (page,label) in [(Page::Overview,"Tổng quan"),(Page::Pda,"PDA"),(Page::Sessions,"Phiên nhân viên"),(Page::History,"Nhật ký"),(Page::Settings,"Cài đặt")]{
                 let b=egui::Button::new(T::new(label).size(15.0).color(WHITE)).fill(if self.page==page{PURPLE}else{SIDE}).stroke(Stroke::NONE).corner_radius(6);
                 if ui.add_sized([ui.available_width(),43.0],b).clicked(){
                     self.page=page;
@@ -183,71 +183,65 @@ impl Dashboard{
         });
     }
     fn top(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
-        // Title and KPI group shares the top band with the two OTP cards,
-        // following the approved dashboard rather than a stacked legacy toolbar.
-        let total=self.rows.iter().filter(|r|!pending(r)).count();let active=self.rows.iter().filter(|r|!string(r,"session").is_empty()).count();
+        let total=self.rows.iter().filter(|r|!pending(r)).count();
+        let active=self.rows.iter().filter(|r|!string(r,"session").is_empty()).count();
         let pending_count=self.rows.iter().filter(|r|pending(r)).count();
-        let w=ui.available_width();let wide=w>=1060.0;
-        let metrics=if wide{w*0.46}else{w};
-        let otp_w=if wide{((w-metrics-16.0)/2.0).max(180.0)}else{((w-12.0)/2.0).max(160.0)};
         ui.horizontal_wrapped(|ui|{
-            ui.allocate_ui_with_layout(egui::vec2(metrics,174.0),Layout::top_down(Align::Min),|ui|{
-                ui.horizontal_wrapped(|ui|{ui.label(T::new("SUPRA PDA Manager").size(if wide{26.0}else{20.0}).strong().color(WHITE));ui.label(T::new("| Pick Pack 1291").size(if wide{22.0}else{17.0}).strong().color(ACCENT));});
-                ui.add_space(12.0);
-                let entries=[("▣","Tổng PDA",if self.online{total.to_string()}else{"—".into()},ACCENT),("◷","Chờ duyệt",if self.online{pending_count.to_string()}else{"—".into()},GREEN),("♙","Đang mượn",if self.online{active.to_string()}else{"—".into()},AMBER),("⇩","APP chờ lưu",self.drafts.len().to_string(),C::from_rgb(85,181,240)),("◴","Đồng bộ",self.latency.map_or("—".into(),|n|format!("{n} ms")),C::from_rgb(104,157,248))];
-                let cw=((metrics-32.0)/5.0).max(42.0);
-                ui.horizontal(|ui|{ui.spacing_mut().item_spacing.x=6.0;for (icon,l,v,c) in entries{Self::metric(ui,icon,l,&v,c,cw);}});
-            });
-            ui.allocate_ui_with_layout(egui::vec2(otp_w,174.0),Layout::top_down(Align::Min),|ui|{
-                card(PANEL).show(ui,|ui|{
-                    ui.set_min_size(egui::vec2((otp_w-26.0).max(100.0),148.0));
-                    ui.label(T::new("✉  OTP Email đăng nhập").size(16.0).strong().color(ACCENT));
-                    ui.label(T::new(if self.online{"● Đã xác thực"}else{"○ Chờ xác thực"}).color(if self.online{GREEN}else{MUTED}));
-                    muted(ui,"Gửi về email quản trị đã đăng ký");
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui|{
-                        if button(ui,"Gửi OTP",!self.online&&!self.busy&&!self.user.trim().is_empty(),true){self.send(Cmd::RequestCode(self.user.trim().into()));}
-                        if button(ui,"Xác thực OTP",!self.online&&!self.busy&&!self.proof.is_empty(),false){self.login();}
-                    });
-                });
-            });
-            ui.allocate_ui_with_layout(egui::vec2(otp_w,174.0),Layout::top_down(Align::Min),|ui|{
-                let display=if self.review{Some("847192    |    23s".to_owned())}else{self.fleet.lock().ok().and_then(|f|f.as_ref().and_then(FleetClock::display))};
-                card(C::from_rgb(32,30,57)).stroke(Stroke::new(1.0_f32,ACCENT)).show(ui,|ui|{
-                    ui.set_min_size(egui::vec2((otp_w-26.0).max(100.0),148.0));
-                    ui.label(T::new("▣  OTP mở khóa PDA").size(16.0).strong().color(ACCENT));
-                    let (digits,left)=display.as_deref().and_then(|d|d.split_once('|')).map(|(a,b)|(a.trim(),b.trim())).unwrap_or(("------","—"));
-                    ui.horizontal_wrapped(|ui|{
-                        for digit in digits.chars(){egui::Frame::default().fill(HEADER).corner_radius(4).inner_margin(5).show(ui,|ui|{ui.label(T::new(digit.to_string()).monospace().size(22.0).strong().color(WHITE));});}
-                        ui.label(T::new(left).size(16.0).color(GREEN));
-                    });
-                    muted(ui,"PDA đã đăng ký • tự đổi mỗi 30 giây");
-                    ui.horizontal_wrapped(|ui|{
-                        if button(ui,"Tạo OTP",self.online&&!self.busy,true){
-                            if display.is_some(){self.status="OTP hiện tại đã tạo theo khung 30 giây.".into();ctx.request_repaint();}else{self.send(Cmd::Sync);}
-                        }
-                        if button(ui,"Sao chép",display.is_some()&&self.online&&!self.review,false){ctx.copy_text(digits.to_owned());}
-                        if button(ui,"Làm mới",self.online&&!self.busy,true){self.send(Cmd::Sync);}
-                    });
-                });
-            });
+            ui.label(T::new("SUPRA PDA Manager").size(23.0).strong().color(WHITE));
+            ui.label(T::new("Pick Pack 1291").size(15.0).color(MUTED));
         });
-        card(PANEL).show(ui,|ui|{
-            ui.horizontal_wrapped(|ui|{
-                ui.label("Operator");
-                ui.add_enabled_ui(!self.online&&!self.busy,|ui|{ui.add_sized([158.0,30.0],egui::TextEdit::singleline(&mut self.user).hint_text("Tài khoản"));});
-                ui.label("Mã xác thực quản trị");
-                ui.add_enabled_ui(!self.online&&!self.busy,|ui|{ui.add_sized([160.0,30.0],egui::TextEdit::singleline(&mut self.proof).password(true).hint_text("OTP Email"));});
-                if button(ui,"Đăng nhập",!self.online&&!self.busy&&!self.user.is_empty()&&!self.proof.is_empty(),true){self.login();}
-                if button(ui,"Đăng xuất",self.online&&!self.busy&&self.drafts.is_empty(),false){self.send(Cmd::Logout);}
-                if button(ui,"↻  Làm mới",self.online&&!self.busy,false){self.send(Cmd::RefreshState);}
-                if self.review{ui.label(T::new("BẢN KIỂM THỬ").color(AMBER));}
+        ui.add_space(8.0);
+        let entries=[("","Tổng PDA",if self.online{total.to_string()}else{"—".into()},ACCENT),("","Chờ duyệt",if self.online{pending_count.to_string()}else{"—".into()},AMBER),("","Đang mượn",if self.online{active.to_string()}else{"—".into()},GREEN),("","APP chờ lưu",self.drafts.len().to_string(),C::from_rgb(85,181,240)),("","Đồng bộ",self.latency.map_or("—".into(),|n|format!("{n} ms")),C::from_rgb(104,157,248))];
+        ui.columns(5,|cols|{for (i,(_,label,value,color)) in entries.iter().enumerate(){
+            let col=&mut cols[i];let width=col.available_width();
+            egui::Frame::default().fill(PANEL).stroke(Stroke::new(1.0,BORDER)).corner_radius(6).inner_margin(10).show(col,|ui|{
+                ui.set_min_size(egui::vec2((width-22.0).max(10.0),48.0));
+                ui.label(T::new(*label).size(13.0).color(MUTED));
+                ui.label(T::new(value).size(22.0).strong().color(*color));
+            });
+        }});
+        ui.add_space(8.0);
+        ui.columns(2,|cols|{
+            let w=cols[0].available_width();
+            card(PANEL).show(&mut cols[0],|ui|{
+                ui.set_min_size(egui::vec2((w-26.0).max(10.0),110.0));
+                ui.horizontal_wrapped(|ui|{title(ui,"ĐĂNG NHẬP QUẢN TRỊ");ui.label(T::new(if self.online{"Đã xác thực"}else{"Chưa xác thực"}).color(if self.online{GREEN}else{MUTED}));});
+                ui.horizontal_wrapped(|ui|{
+                    ui.add_enabled_ui(!self.online&&!self.busy,|ui|{
+                        ui.add_sized([140.0,32.0],egui::TextEdit::singleline(&mut self.user).hint_text("Tài khoản"));
+                        ui.add_sized([140.0,32.0],egui::TextEdit::singleline(&mut self.proof).password(true).hint_text("Mã xác thực"));
+                    });
+                    if button(ui,"Gửi OTP Email",!self.online&&!self.busy&&!self.user.trim().is_empty(),false){self.send(Cmd::RequestCode(self.user.trim().into()));}
+                });
+                ui.horizontal_wrapped(|ui|{
+                    if button(ui,"Đăng nhập",!self.online&&!self.busy&&!self.user.trim().is_empty()&&!self.proof.is_empty(),true){self.login();}
+                    if button(ui,"Đăng xuất",self.online&&!self.busy&&self.drafts.is_empty(),false){self.send(Cmd::Logout);}
+                    if button(ui,"Làm mới",self.online&&!self.busy,false){self.send(Cmd::RefreshState);}
+                    if self.review{ui.label(T::new("KIỂM THỬ").color(AMBER));}
+                });
+            });
+            let w=cols[1].available_width();
+            card(PANEL).show(&mut cols[1],|ui|{
+                ui.set_min_size(egui::vec2((w-26.0).max(10.0),110.0));
+                title(ui,"OTP MỞ KHÓA PDA");
+                let display=if self.review{Some("847192    |    23s".to_owned())}else{self.fleet.lock().ok().and_then(|f|f.as_ref().and_then(FleetClock::display))};
+                let (digits,left)=display.as_deref().and_then(|d|d.split_once('|')).map(|(a,b)|(a.trim(),b.trim())).unwrap_or(("------","—"));
+                ui.horizontal_wrapped(|ui|{
+                    ui.label(T::new(digits).monospace().size(25.0).strong().color(WHITE));
+                    ui.label(T::new(left).size(14.0).color(GREEN));muted(ui,"Tự đổi mỗi 30 giây");
+                });
+                ui.horizontal_wrapped(|ui|{
+                    if button(ui,"Tạo OTP",self.online&&!self.busy,true){if display.is_none(){self.send(Cmd::Sync);}else{ctx.request_repaint();}}
+                    if button(ui,"Sao chép",display.is_some()&&self.online&&!self.review,false){ctx.copy_text(digits.to_owned());}
+                    if button(ui,"Làm mới",self.online&&!self.busy,false){self.send(Cmd::Sync);}
+                });
             });
         });
     }
     fn login(&mut self){if self.online||self.busy{return;}let proof=Zeroizing::new(std::mem::take(&mut self.proof));self.send(Cmd::Login(self.user.trim().into(),proof));}
     fn filter(&mut self,ui:&mut egui::Ui){
         card(PANEL).show(ui,|ui|{
+            ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui|{
                 ui.add_sized([ui.available_width().min(360.0),32.0],egui::TextEdit::singleline(&mut self.search).hint_text("Tìm theo Serial, MNV, tên nhân viên…"));
                 if button(ui,"Có MNV",true,self.active_only){self.active_only=true;}
@@ -270,7 +264,7 @@ impl Dashboard{
     }
     fn devices_panel(&mut self,ui:&mut egui::Ui,h:f32){
         card(PANEL).show(ui,|ui|{
-            title(ui,"▣  DANH SÁCH PDA");
+            title(ui,"DANH SÁCH PDA");
             ui.horizontal_wrapped(|ui|{
                 let visible=self.visible();let all=!visible.is_empty()&&visible.iter().all(|i|self.selected.contains(&identity(&self.rows[*i])));
                 if button(ui,if all{"Bỏ chọn danh sách"}else{"Chọn tất cả đang hiện"},!visible.is_empty()&&!self.busy,false){
@@ -321,7 +315,7 @@ impl Dashboard{
     }
     fn apps_panel(&mut self,ui:&mut egui::Ui,h:f32){
         card(PANEL).show(ui,|ui|{
-            ui.horizontal_wrapped(|ui|{title(ui,"▦  ỨNG DỤNG TRÊN PDA");if ui.checkbox(&mut self.common_only,"Chỉ hiển thị ứng dụng chung").changed(){self.rebuild_apps();}});
+            ui.horizontal_wrapped(|ui|{title(ui,"ỨNG DỤNG TRÊN PDA");if ui.checkbox(&mut self.common_only,"Chỉ hiển thị ứng dụng chung").changed(){self.rebuild_apps();}});
             let count=self.selected_enrolled();
             egui::Frame::default().fill(C::from_rgb(57,46,29)).corner_radius(4).inner_margin(7).show(ui,|ui|{
                 ui.label(T::new(if count==0{"Chọn PDA đã đăng ký để xem ứng dụng".into()}else{format!("{} PDA • Nhấp đúp để bật / tắt • {} ứng dụng",count,self.apps.len())}).color(AMBER).size(13.0));
@@ -516,7 +510,7 @@ fn configure(ctx:&egui::Context){
     style.visuals.override_text_color=Some(WHITE);
     style.visuals.widgets.inactive.bg_fill=PANEL;style.visuals.widgets.inactive.bg_stroke=Stroke::new(1.0_f32,BORDER);
     style.visuals.widgets.hovered.bg_fill=HEADER;style.visuals.selection.bg_fill=PURPLE;
-    style.spacing.item_spacing=Vec2::new(7.0,6.0);style.spacing.button_padding=Vec2::new(10.0,5.0);
+    style.spacing.item_spacing=Vec2::new(8.0,8.0);style.spacing.interact_size=Vec2::new(40.0,32.0);style.spacing.button_padding=Vec2::new(10.0,5.0);
     for (key,size) in [(egui::TextStyle::Body,14.0),(egui::TextStyle::Button,14.0),(egui::TextStyle::Heading,23.0)]{style.text_styles.insert(key,egui::FontId::proportional(size));}
     ctx.set_style(style);
     let windir=std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(||PathBuf::from("C:\\Windows"));

@@ -16,7 +16,9 @@ final class ManagedSync {
     private static final ExecutorService IO=Executors.newSingleThreadExecutor(r->{
         Thread t=new Thread(r,"pda-manager-sync");t.setDaemon(true);return t;
     });
+    private static final long ACTIVE_INTERVAL_MS=5000L;
     private static volatile long lastAttempt=-120000;
+    private static volatile long retryInterval=ACTIVE_INTERVAL_MS;
     private ManagedSync(){}
     interface Done {void completed(boolean success);}
     static void schedule(Context context){
@@ -33,13 +35,13 @@ final class ManagedSync {
         Context c=context.getApplicationContext();
         if(!OfflineSessionJournal.enrolled(c)||OwnerMaintenance.receiptConfirmed(c))return false;
         long now=SystemClock.elapsedRealtime();
-        if(!manual&&now-lastAttempt>=0&&now-lastAttempt<120_000L)return false;
+        if(!manual&&now-lastAttempt>=0&&now-lastAttempt<retryInterval)return false;
         if(!RUNNING.compareAndSet(false,true))return false;
         lastAttempt=now;
         IO.execute(()->{
             boolean ok=false;
-            try{ManagedRelay.sync(c);ok=true;}
-            catch(Exception e){LauncherDiagnostics.recordOperationalEvent(c,"managed_sync","retry_required");}
+            try{ManagedRelay.sync(c);ok=true;retryInterval=ACTIVE_INTERVAL_MS;}
+            catch(Exception e){retryInterval=Math.min(60_000L,Math.max(ACTIVE_INTERVAL_MS,retryInterval*2));LauncherDiagnostics.recordOperationalEvent(c,"managed_sync","retry_required");}
             finally{
                 try{EnterprisePolicy.sync(c);}catch(RuntimeException ignored){}
                 RUNNING.set(false);

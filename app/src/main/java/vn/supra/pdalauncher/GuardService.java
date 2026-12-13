@@ -16,6 +16,13 @@ public class GuardService extends AccessibilityService {
     private SharedPreferences.OnSharedPreferenceChangeListener managedListener;
     private String lastMeaningfulPackage;
     private final android.os.Handler maintenanceHandler=new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable activeSync=new Runnable(){public void run(){
+        if(!connected||releaseRequested())return;
+        android.os.PowerManager pm=(android.os.PowerManager)getSystemService(Context.POWER_SERVICE);
+        if(pm!=null&&pm.isInteractive()&&OfflineSessionJournal.enrolled(GuardService.this)&&EnterprisePolicy.isDefaultHome(GuardService.this))
+            ManagedSync.run(GuardService.this,false,null);
+        maintenanceHandler.postDelayed(this,5000L);
+    }};
     private final Runnable maintenanceExpiry=()->{
         if(Prefs.isAdminSession(this)){scheduleMaintenanceExpiry();return;}
         enforceManagedRevocation();
@@ -48,13 +55,14 @@ public class GuardService extends AccessibilityService {
         managedListener=(prefs,key)->{if(releaseRequested())disableSelf();else enforceManagedRevocation();};
         OfflineSessionJournal.prefs(this).registerOnSharedPreferenceChangeListener(managedListener);
         scheduleMaintenanceExpiry();
+        maintenanceHandler.removeCallbacks(activeSync);maintenanceHandler.post(activeSync);
     }
 
     static boolean isConnected(){return connected;}
 
     @Override public void onDestroy() {
         connected=false;
-        maintenanceHandler.removeCallbacks(maintenanceExpiry);
+        maintenanceHandler.removeCallbacks(maintenanceExpiry);maintenanceHandler.removeCallbacks(activeSync);
         if(managedListener!=null){OfflineSessionJournal.prefs(this).unregisterOnSharedPreferenceChangeListener(managedListener);managedListener=null;}
         if (preferenceListener != null) {
             try {

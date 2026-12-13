@@ -10,6 +10,13 @@ fn now()->i64{SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().a
 fn err(e:RelayError)->String{match e{
     RelayError::Auth=>"Cần xác thực lại tài khoản quản trị".into(),
     RelayError::HistoryBootstrap=>"Thiếu lịch sử đồng bộ; cần phục hồi dữ liệu quản lý".into(),
+    RelayError::AuthDetail(code,retry)=>match code{
+        "INVALID_CREDENTIALS"=>"Mã xác thực không hợp lệ, đã dùng hoặc tài khoản chưa đủ quyền".into(),
+        "PRIVILEGED_CODE_EMAIL_FAILED"=>"Service không gửi được email OTP".into(),
+        "PRIVILEGED_AUTH_RATE_LIMITED"|"PRIVILEGED_CODE_COOLDOWN"=>format!("Giới hạn xác thực / gửi mã; thử lại sau {retry} giây"),
+        "MANAGER_ID_CONFLICT"=>"Manager ID đã thuộc tài khoản khác".into(),
+        _=>format!("Xác thực chưa thành công ({code})"),
+    },
     RelayError::Http(n)=>format!("Service từ chối (HTTP {n})"),
     RelayError::Transport=>"Không kết nối được service".into(),
     RelayError::Malformed=>"Phản hồi service không hợp lệ".into(),
@@ -48,7 +55,7 @@ impl FleetClock{
     }
 }
 type FleetState=Arc<Mutex<Option<FleetClock>>>;
-struct Worker{store:Store,client_id:String,relay:Option<RelayClient>,policy_rev:i64,fleet:FleetState,pending:Vec<Value>,discovery_available:bool,maintenance_session:Option<(String,RelayClient)>}
+struct Worker{store:Store,legacy_client_id:String,relay:Option<RelayClient>,policy_rev:i64,fleet:FleetState,pending:Vec<Value>,discovery_available:bool,maintenance_session:Option<(String,RelayClient)>}
 impl Worker{
     fn open(path:PathBuf,fleet:FleetState)->Result<Self,String>{
         let store=Store::open(path).map_err(|_|"Không mở được dữ liệu local")?;
@@ -56,7 +63,18 @@ impl Worker{
             Some(x)=>String::from_utf8(x).map_err(|_|"Manager ID lỗi")?,
             None=>{let id=uuid::Uuid::new_v4().to_string();store.save_setting("manager_id",id.as_bytes()).map_err(|_|"Lỗi SQLite")?;id}
         };
-        Ok(Self{store,client_id:id,relay:None,policy_rev:0,fleet,pending:Vec::new(),discovery_available:false,maintenance_session:None})
+        Ok(Self{store,legacy_client_id:id,relay:None,policy_rev:0,fleet,pending:Vec::new(),discovery_available:false,maintenance_session:None})
+    }
+    fn client_id_for(&self,username:&str)->Result<String,String>{
+        let login=username.trim().to_ascii_lowercase();
+        if !matches!(login.as_str(),"tamnv2"|"admin"|"vps"){return Err("Tài khoản không được cấp quyền Manager".into());}
+        let key=format!("manager_id_v2:{login}");
+        if let Some(raw)=self.store.setting(&key).map_err(|_|"Lỗi SQLite")?{
+            return String::from_utf8(raw).map_err(|_|"Manager ID lỗi".into());
+        }
+        let id=if login=="tamnv2"{self.legacy_client_id.clone()}else{uuid::Uuid::new_v4().to_string()};
+        self.store.save_setting(&key,id.as_bytes()).map_err(|_|"Lỗi SQLite")?;
+        Ok(id)
     }
     fn relay(&self)->Result<&RelayClient,String>{self.relay.as_ref().ok_or("Cần đăng nhập quản trị online".into())}
     fn devices(&self)->Result<Vec<Value>,String>{
@@ -102,9 +120,9 @@ impl Worker{
         match cmd{
             Cmd::Login(name,proof)=>{
                 self.relay=None;self.pending.clear();*self.fleet.lock().map_err(|_|"Lỗi OTP")?=None;
-                let client=RelayClient::login_privileged(&name,&proof,self.client_id.clone()).map_err(err)?;
-                client.register(&self.store).map_err(err)?;
-                let fleet=client.fleet_key().map_err(err)?;
+                let client=RelayClient::login_privileged(&name,&proof,self.client_id_for(&name)?).map_err(|e|format!("Xác thực: {}",err(e)))?;
+                if let Err(e)=client.register(&self.store){client.logout();return Err(format!("Đăng ký Manager: {}",err(e)));}
+                let fleet=match client.fleet_key(){Ok(v)=>v,Err(e)=>{client.logout();return Err(format!("Khóa OTP PDA: {}",err(e)));}};
                 *self.fleet.lock().map_err(|_|"Lỗi OTP")?=Some(FleetClock::from_reply(&fleet,client.session_deadline())?);
                 self.relay=Some(client);
                 self.sync()?;
@@ -146,7 +164,7 @@ impl Worker{
             Cmd::MaintenanceRequest(device,serial,model,proof)=>{
                 self.relay()?;
                 if self.maintenance_session.is_some(){return Err("Còn yêu cầu bảo trì đang theo dõi. Kiểm tra kết quả trước khi tạo yêu cầu mới.".into());}
-                let client=RelayClient::login_privileged("tamnv2",&proof,self.client_id.clone()).map_err(err)?;
+                let client=RelayClient::login_privileged("tamnv2",&proof,self.client_id_for("tamnv2")?).map_err(err)?;
                 if let Err(e)=client.register(&self.store){client.logout();return Err(err(e));}
                 let response=match client.request_owner_maintenance(&device,&serial,&model){
                     Ok(v)=>v,
@@ -179,13 +197,13 @@ fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,ctx:egui::
         Ok(w)=>w,Err(e)=>{let _=tx.send(Update{status:e,rows:None,output:None,online:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None});ctx.request_repaint();return;}
     };
     let _=tx.send(Update{status:"Chưa đăng nhập".into(),rows:Some(Vec::new()),output:None,online:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None});ctx.request_repaint();
-    let mut last_sync=Instant::now();let mut last_key=Instant::now();
+    let mut last_sync=Instant::now();let mut last_key=Instant::now();let mut delay=Duration::from_secs(3);
     loop{
-        let (cmd,manual)=match rx.recv_timeout(Duration::from_secs(30)){
+        let (cmd,manual)=match rx.recv_timeout(delay){
             Ok(Cmd::Exit)|Err(mpsc::RecvTimeoutError::Disconnected)=>break,
             Ok(c)=>(c,true),
             Err(mpsc::RecvTimeoutError::Timeout)=>{
-                if !worker.relay.as_ref().is_some_and(|r|r.session_valid()){if worker.relay.is_some(){(Cmd::Logout,false)}else{continue;}}else if last_sync.elapsed()<Duration::from_secs(30){continue;}else{
+                if !worker.relay.as_ref().is_some_and(|r|r.session_valid()){if worker.relay.is_some(){(Cmd::Logout,false)}else{continue;}}else if last_sync.elapsed()<delay{continue;}else{
                 last_sync=Instant::now();
                 (if last_key.elapsed()>=Duration::from_secs(120){last_key=Instant::now();Cmd::Sync}else{Cmd::RefreshState},false)}
             }
@@ -193,11 +211,25 @@ fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,ctx:egui::
         let mut u=Update{status:String::new(),rows:None,output:None,online:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None};
         u.command_done=manual;
         let started=Instant::now();let net=matches!(&cmd,Cmd::Sync|Cmd::RefreshState|Cmd::Login(..));
-        u.status=match worker.action(cmd,&mut u){Ok(s)=>{if net{u.latency=Some(started.elapsed().as_millis());}s},Err(e)=>e};
+        u.status=match worker.action(cmd,&mut u){
+            Ok(s)=>{if net{u.latency=Some(started.elapsed().as_millis());delay=Duration::from_secs(3);last_sync=Instant::now();}s},
+            Err(e)=>{if net{delay=(delay*2).min(Duration::from_secs(60));last_sync=Instant::now();}e}
+        };
         u.online=worker.relay.as_ref().is_some_and(|r|r.session_valid());u.policy_rev=worker.policy_rev;
         if u.online&&!worker.discovery_available{u.status.push_str(" | Relay chưa hỗ trợ tự đăng ký.");}
         if !u.online{u.rows=Some(Vec::new());if let Ok(mut f)=fleet.lock(){*f=None;}}
         if tx.send(u).is_err(){break;}ctx.request_repaint();
     }
     if let Ok(mut f)=fleet.lock(){*f=None;}
+}
+
+#[cfg(test)]
+mod account_id_tests{
+    use super::*;
+    #[test]fn separate_stable_operator_ids(){
+        let store=Store::open(":memory:").unwrap();
+        let worker=Worker{store,legacy_client_id:uuid::Uuid::new_v4().to_string(),relay:None,policy_rev:0,fleet:Arc::new(Mutex::new(None)),pending:Vec::new(),discovery_available:false,maintenance_session:None};
+        let owner=worker.client_id_for("tamnv2").unwrap();let admin=worker.client_id_for("admin").unwrap();
+        assert_eq!(owner,worker.legacy_client_id);assert_ne!(owner,admin);assert_eq!(admin,worker.client_id_for(" ADMIN ").unwrap());assert_ne!(admin,worker.client_id_for("vps").unwrap());assert!(worker.client_id_for("other").is_err());
+    }
 }

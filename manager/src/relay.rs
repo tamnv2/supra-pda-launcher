@@ -9,7 +9,7 @@ use std::{cell::RefCell,io::Read,time::{Duration,Instant}};
 const BASE:&str="https://inventory.supra.cc.cd";
 const MAX_BODY:u64=16*1024*1024;
 #[derive(Debug,PartialEq,Eq)]
-pub enum RelayError {Auth,Transport,Http(u16),Malformed,LocalStorage,HistoryBootstrap}
+pub enum RelayError {Auth,AuthDetail(&'static str,u64),Transport,Http(u16),Malformed,LocalStorage,HistoryBootstrap}
 fn client()->Result<Client,RelayError>{
     Client::builder().https_only(true).redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5)).timeout(Duration::from_secs(15))
@@ -17,8 +17,26 @@ fn client()->Result<Client,RelayError>{
 }
 fn decode(r:reqwest::blocking::Response)->Result<Value,RelayError>{
     let status=r.status().as_u16();
-    if status==401||status==403{return Err(RelayError::Auth);}
-    if !(200..300).contains(&status){return Err(RelayError::Http(status));}
+    if !(200..300).contains(&status){
+        let mut bytes=Vec::new();let _=r.take(8192).read_to_end(&mut bytes);
+        if let Ok(v)=serde_json::from_slice::<Value>(&bytes){
+            let retry=v.get("retry_after_seconds").and_then(Value::as_u64).unwrap_or(0).min(86400);
+            if let Some(code)=v.get("error").and_then(Value::as_str){
+                let known=match code{
+                    "INVALID_CREDENTIALS"=>Some("INVALID_CREDENTIALS"),
+                    "PRIVILEGED_CODE_EMAIL_FAILED"=>Some("PRIVILEGED_CODE_EMAIL_FAILED"),
+                    "PRIVILEGED_AUTH_RATE_LIMITED"=>Some("PRIVILEGED_AUTH_RATE_LIMITED"),
+                    "PRIVILEGED_CODE_COOLDOWN"=>Some("PRIVILEGED_CODE_COOLDOWN"),
+                    "MANAGER_ID_CONFLICT"=>Some("MANAGER_ID_CONFLICT"),
+                    "PRIVILEGED_AUTH_UNAVAILABLE"=>Some("PRIVILEGED_AUTH_UNAVAILABLE"),
+                    _=>None,
+                };
+                if let Some(code)=known{return Err(RelayError::AuthDetail(code,retry));}
+            }
+        }
+        if status==401||status==403{return Err(RelayError::Auth);}
+        return Err(RelayError::Http(status));
+    }
     let mut bytes=Vec::new();
     r.take(MAX_BODY+1).read_to_end(&mut bytes).map_err(|_|RelayError::Transport)?;
     if bytes.len() as u64>MAX_BODY{return Err(RelayError::Malformed);}

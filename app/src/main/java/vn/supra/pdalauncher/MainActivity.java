@@ -73,6 +73,8 @@ public class MainActivity extends Activity {
     private boolean setupRunning;
     private boolean discoveryRunning;
     private long lastDiscovery=-60_000L;
+    private long discoveryInterval=5000L;
+    private final Runnable managedTick=new Runnable(){public void run(){syncManaged(false);discoverIfNeeded(false);handler.postDelayed(this,5000L);}};
     private String discoveryStatus="Đang đồng bộ danh tính";
     private static final int LOCAL_MAINTENANCE=4202;
     private final Runnable setupRetry=()->trySetupEnrollment();
@@ -87,8 +89,6 @@ public class MainActivity extends Activity {
             updateGuardPauseUi();
             syncEnterprisePolicy();
             ManagedNetworkPolicy.maintain(MainActivity.this,false);
-            syncManaged(false);
-            discoverIfNeeded(false);
             LauncherDiagnostics.tick(MainActivity.this);
             // Reuse the visible clock tick, but the existing 60-minute cache
             // prevents any extra network polling or background wakeups.
@@ -199,6 +199,7 @@ public class MainActivity extends Activity {
 
         handler.removeCallbacks(clockTick);
         handler.post(clockTick);
+        handler.removeCallbacks(managedTick);handler.post(managedTick);
 
         if (!timeReceiverRegistered) {
             IntentFilter timeFilter = new IntentFilter();
@@ -225,7 +226,7 @@ public class MainActivity extends Activity {
     @Override protected void onPause() {
         super.onPause();
         if(packageReceiverRegistered){unregisterReceiver(packageReceiver);packageReceiverRegistered=false;}
-        handler.removeCallbacks(clockTick);
+        handler.removeCallbacks(clockTick);handler.removeCallbacks(managedTick);
         if (timeReceiverRegistered) {
             try { unregisterReceiver(timeReceiver); } catch (Exception ignored) { }
             timeReceiverRegistered = false;
@@ -497,7 +498,7 @@ public class MainActivity extends Activity {
     private void discoverIfNeeded(boolean manual){
         if(OfflineSessionJournal.enrolled(this)||discoveryRunning||setupRunning||setupTicket!=null)return;
         long now=android.os.SystemClock.elapsedRealtime();
-        if(!manual&&now-lastDiscovery<30_000L)return;
+        if(!manual&&now-lastDiscovery<discoveryInterval)return;
         lastDiscovery=now;discoveryRunning=true;
         DeviceRegistryClient.syncIfNeeded(this);
         MANAGED_IO.execute(()->{
@@ -510,6 +511,7 @@ public class MainActivity extends Activity {
             final String message=status;
             runOnUiThread(()->{
                 discoveryRunning=false;discoveryStatus=message;
+                discoveryInterval=message.startsWith("Chưa kết nối")||message.startsWith("Chờ mạng")?Math.min(60_000L,discoveryInterval*2):5000L;
                 if(isFinishing()||isDestroyed())return;
                 refreshManagedSession();loadAllowedApps();ManagedSync.schedule(this);
             });
