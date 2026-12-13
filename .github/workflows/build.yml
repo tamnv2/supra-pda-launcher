@@ -91,6 +91,11 @@ jobs:
         run: cargo test --manifest-path manager/Cargo.toml
       - name: Build native Manager candidate
         run: cargo build --release --manifest-path manager/Cargo.toml --bin SUPRA-PDA-Manager
+      - name: Test real Windows Manager background lifecycle
+        shell: pwsh
+        run: |
+          $env:WGPU_BACKEND = 'dx12'
+          ./tools/test-manager-lifecycle.ps1 -Exe manager/target/release/SUPRA-PDA-Manager.exe
       - name: Test Windows Manager executable
         shell: pwsh
         run: |
