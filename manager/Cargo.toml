@@ -29,6 +29,7 @@ rand = "0.8"
 uuid = { version = "1", features = ["v4"] }
 zeroize = "1"
 tray-icon = "0.19"
+raw-window-handle = "0.6"
 winreg = "0.52"
 tokio = { version = "1", features = ["rt", "time", "net", "macros"] }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
