@@ -16,3 +16,5 @@ dependencyResolutionManagement {
 
 rootProject.name = 'SupraPdaLauncher'
 include ':app'
+
+include ':package-state-fixture'

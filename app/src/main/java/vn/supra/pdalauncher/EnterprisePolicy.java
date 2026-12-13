@@ -128,7 +128,8 @@ final class EnterprisePolicy {
         requireAdmin(c);dpm(c).clearPackagePersistentPreferredActivities(admin(c),c.getPackageName());
     }
     static synchronized void sync(Context c) {
-        if(!enabled(c)||OfflineSessionJournal.maintenanceLocked(c))return;
+        if(!enabled(c))return;
+        if(OfflineSessionJournal.maintenanceLocked(c))return;
         try { reconcile(c); }
         catch(RuntimeException e) {
             prefs(c).edit().putBoolean(ENABLED,false).putBoolean(ERROR,true).commit();

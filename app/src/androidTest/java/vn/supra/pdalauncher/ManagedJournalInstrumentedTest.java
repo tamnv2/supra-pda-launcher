@@ -33,6 +33,9 @@ public class ManagedJournalInstrumentedTest {
         String otp=OfflineUnlockCode.response(key,device,request.challenge,"NV001");
         OfflineSessionState borrowed=OfflineSessionJournal.verify(c,otp);
         assertTrue(borrowed.active());assertTrue(ManagedAccess.sessionAllows(c));
+        String maintenanceId="11111111-1111-4111-8111-111111111111";
+        try{OfflineSessionJournal.prepareMaintenance(c,maintenanceId);fail("active loan allowed maintenance");}catch(IllegalStateException expected){}
+        assertFalse(OfflineSessionJournal.maintenanceLocked(c));
         assertEquals(0L,OfflineSessionJournal.pending(c).getJSONObject(0).getLong("expected_revision"));
         try{OfflineSessionJournal.acknowledgeVerified(c,borrowed.session,2);fail("wrong revision");}catch(IllegalStateException expected){}
         OfflineSessionJournal.acknowledgeVerified(c,borrowed.session,1);
@@ -50,5 +53,13 @@ public class ManagedJournalInstrumentedTest {
         OfflineSessionJournal.applyServerSession(c,remote(device,"",2,false));
         assertFalse(OfflineSessionJournal.syncState(c).optBoolean("conflict"));
         assertFalse(OfflineSessionJournal.active(c));assertEquals(0,OfflineSessionJournal.pending(c).length());
+        OfflineSessionJournal.prepareMaintenance(c,maintenanceId);
+        assertTrue(OfflineSessionJournal.maintenanceLocked(c));
+        assertFalse(ManagedAccess.sessionAllows(c));
+        try{OfflineSessionJournal.request(c,"NV001");fail("maintenance allows offline challenge");}catch(IllegalStateException expected){}
+        try{OfflineSessionJournal.borrowLocal(c,"NV001");fail("maintenance allows offline borrow");}catch(IllegalStateException expected){}
+        OfflineSessionJournal.cancelPreparedMaintenance(c,maintenanceId);
+        assertFalse(OfflineSessionJournal.maintenanceLocked(c));
+        assertFalse("LAB must not authorize live maintenance",OwnerMaintenance.eligible(c));
     }
 }
