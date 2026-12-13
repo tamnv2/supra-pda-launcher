@@ -109,7 +109,8 @@ final class RemoteApkInstall {
         if(j!=null&&!key.equals(j.optString("device_key"))){clear(c,j);j=null;}
         if(j!=null&&terminal(j.optString("phase"))){
             try{report(t,j,j.getString("phase"));}catch(ManagedRelay.Rejected e){if(e.status!=404&&e.status!=409)throw e;}
-            clear(c,j);j=null;
+            boolean same=m!=null&&j.optString("job_id").equals(m.optString("job_id"));
+            clear(c,j);j=null;if(same)return;
         }
         if(j!=null&&m==null){
             if(server.optLong("server_now_ms")>=j.optLong("expires_at",Long.MAX_VALUE))clear(c,j);

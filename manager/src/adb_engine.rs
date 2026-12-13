@@ -52,6 +52,21 @@ pub fn parse_installed(s:&str,package:&str)->Result<Option<u64>,String>{
     }
     Ok(found)
 }
+pub fn parse_signer(s:&str)->Result<String,String>{
+    let mut hashes=Vec::new();
+    for l in s.lines(){
+        if let Some((head,digest))=l.trim().split_once(" certificate SHA-256 digest: "){
+            if let Some(index)=head.strip_prefix("Signer #"){
+                if index.parse::<u32>().is_err(){continue}
+                let h=digest.trim().to_ascii_lowercase();
+                if h.len()!=64||!h.bytes().all(|b|b.is_ascii_hexdigit()){return Err("Invalid APK signer digest".into())}
+                hashes.push(h);
+            }
+        }
+    }
+    if hashes.len()!=1{return Err("Exactly one verified APK signer required".into())}
+    Ok(hashes.remove(0))
+}
 pub struct Engine { adb:PathBuf, aapt:PathBuf }
 impl Engine {
     pub fn new(adb:PathBuf,aapt:PathBuf)->Result<Self,String>{
@@ -132,11 +147,19 @@ impl Engine {
         if !valid_serial(serial)||!self.devices()?.iter().any(|d|d.serial==serial&&d.state=="device"){return Err("Selected ADB device is not authorized and online".into())}
         Ok(())
     }
-    pub fn inspect_apk(&self,path:&Path)->Result<ApkInfo,String>{
+    pub fn inspect_apk(&self,path:&Path)->Result<ApkInfo,String>{Self::inspect_apk_with(&self.aapt,path)}
+    pub fn inspect_apk_with(aapt:&Path,path:&Path)->Result<ApkInfo,String>{
+        if !aapt.is_absolute()||!aapt.is_file(){return Err("Invalid aapt path".into())}
         if !path.is_absolute()||!path.is_file()||!path.extension().and_then(OsStr::to_str).is_some_and(|s|s.eq_ignore_ascii_case("apk")){return Err("Select an existing absolute APK path".into())}
-        let (ok,text)=Self::output(&self.aapt,&["dump".into(),"badging".into(),path.as_os_str().to_owned()])?;
+        let (ok,text)=Self::output(aapt,&["dump".into(),"badging".into(),path.as_os_str().to_owned()])?;
         if !ok{return Err(text)}
         parse_badging(&text)
+    }
+    pub fn inspect_signer(java:&Path,jar:&Path,path:&Path)->Result<String,String>{
+        if !java.is_absolute()||!java.is_file()||!jar.is_absolute()||!jar.is_file(){return Err("Select java.exe and Android SDK apksigner.jar".into())}
+        let (ok,out)=Self::output(java,&["-jar".into(),jar.as_os_str().to_owned(),"verify".into(),"--print-certs".into(),path.as_os_str().to_owned()])?;
+        if !ok{return Err("APK signature verification failed".into())}
+        parse_signer(&out)
     }
     fn installed(&self,serial:&str,package:&str)->Result<Option<u64>,String>{
         let (ok,text)=self.adb(&["-s",serial,"shell","pm","list","packages","--show-versioncode","--user","0",package])?;

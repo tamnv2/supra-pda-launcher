@@ -109,13 +109,14 @@ struct Dashboard{
     online:bool,busy:bool,common_only:bool,active_only:bool,filter_status:u8,page:Page,
     user:String,proof:String,search:String,status:String,latency:Option<u128>,last_sync:Option<Instant>,
     challenge:String,recovery:String,confirm:Option<(String,String)>,global_scope:bool,review:bool,maintenance_proof:String,maintenance_results:BTreeMap<String,Value>,
+    apk_panel:RemotePanel,
     lock_targets:Vec<String>,lock_minutes:u32,row_action:Option<String>,return_targets:Vec<(String,String,i64)>,panel_fraction:f32,adb_panel:adb_panel::Panel,notice_targets:Vec<String>,notice_text:String,notice_id:String,notice_ttl:u32,notice_result:Option<Value>,notice_open:bool,notice_sent:bool,notice_attempted:bool,
     tray:Option<crate::desktop::Tray>,hidden:bool,initial_hide:bool,exiting:bool,startup:bool,
     capture:Option<PathBuf>,capture_requested:bool,capture_start:Instant,lifecycle_marker:Option<PathBuf>,lifecycle_frames:u64,
     #[cfg(test)] approval_bounds:Option<(egui::Rect,egui::Rect)>,
 }
 impl Dashboard{
-    fn empty()->Self{Self{tx:None,rx:None,fleet:Arc::new(Mutex::new(None)),rows:Vec::new(),history:Vec::new(),history_offset:0,selected:BTreeSet::new(),app_selected:BTreeSet::new(),focused_device:None,focused_app:None,device_sort:(0,true),app_sort:(0,true),apps:Vec::new(),drafts:BTreeMap::new(),draft_rev:None,revision:-1,online:false,busy:false,common_only:true,active_only:false,filter_status:0,page:Page::Pda,user:String::new(),proof:String::new(),search:String::new(),status:"Chưa đăng nhập".into(),latency:None,last_sync:None,challenge:String::new(),recovery:String::new(),confirm:None,global_scope:false,review:false,maintenance_proof:String::new(),maintenance_results:BTreeMap::new(),lock_targets:Vec::new(),lock_minutes:15,row_action:None,return_targets:Vec::new(),panel_fraction:0.60,adb_panel:adb_panel::Panel::default(),notice_targets:Vec::new(),notice_text:String::new(),notice_id:String::new(),notice_ttl:60,notice_result:None,notice_open:false,notice_sent:false,notice_attempted:false,tray:None,hidden:false,initial_hide:false,exiting:false,startup:false,capture:None,capture_requested:false,capture_start:Instant::now(),lifecycle_marker:None,lifecycle_frames:0,#[cfg(test)] approval_bounds:None}}
+    fn empty()->Self{Self{apk_panel:RemotePanel::default(),tx:None,rx:None,fleet:Arc::new(Mutex::new(None)),rows:Vec::new(),history:Vec::new(),history_offset:0,selected:BTreeSet::new(),app_selected:BTreeSet::new(),focused_device:None,focused_app:None,device_sort:(0,true),app_sort:(0,true),apps:Vec::new(),drafts:BTreeMap::new(),draft_rev:None,revision:-1,online:false,busy:false,common_only:true,active_only:false,filter_status:0,page:Page::Pda,user:String::new(),proof:String::new(),search:String::new(),status:"Chưa đăng nhập".into(),latency:None,last_sync:None,challenge:String::new(),recovery:String::new(),confirm:None,global_scope:false,review:false,maintenance_proof:String::new(),maintenance_results:BTreeMap::new(),lock_targets:Vec::new(),lock_minutes:15,row_action:None,return_targets:Vec::new(),panel_fraction:0.60,adb_panel:adb_panel::Panel::default(),notice_targets:Vec::new(),notice_text:String::new(),notice_id:String::new(),notice_ttl:60,notice_result:None,notice_open:false,notice_sent:false,notice_attempted:false,tray:None,hidden:false,initial_hide:false,exiting:false,startup:false,capture:None,capture_requested:false,capture_start:Instant::now(),lifecycle_marker:None,lifecycle_frames:0,#[cfg(test)] approval_bounds:None}}
     fn production(ctx:&egui::Context,path:PathBuf)->Self{
         let mut d=Self::empty();let (tx,rx)=mpsc::channel();let (out,updates)=mpsc::channel();let fleet=d.fleet.clone();let ctx=ctx.clone();
         let wake=tx.clone();thread::spawn(move||worker(path,rx,out,ctx,fleet,wake));d.tx=Some(tx);d.rx=Some(updates);d
@@ -151,6 +152,9 @@ impl Dashboard{
             if let Some(history)=u.history{self.history=history;}
             if let Some(output)=u.output{self.recovery=output;}
             if let Some((key,value))=u.maintenance{self.maintenance_results.insert(key,value);}
+            if let Some(m)=u.apk_manifest{self.apk_panel.manifest=Some(m);}
+            if let Some(v)=u.apk{self.apk_panel.result=Some(v);}
+            if !u.online{self.apk_panel.proof.zeroize();self.apk_panel.open=false;}
             if let Some(value)=u.notice{if string(&value,"message_id")==self.notice_id{self.notice_sent=true;self.notice_result=Some(value);}}
             for k in u.saved{self.drafts.remove(&k);}
             if self.drafts.is_empty(){self.draft_rev=None;}else if u.saved_rev==Some(self.revision){self.draft_rev=Some(self.revision);}
@@ -275,6 +279,7 @@ impl Dashboard{
                     if !self.online&&button(ui,"Đăng nhập",!self.busy&&!self.user.trim().is_empty()&&!self.proof.is_empty(),true){self.login();}
                     if self.online&&button(ui,"Đăng xuất",!self.busy&&!self.adb_panel.busy()&&self.drafts.is_empty(),false){self.send(Cmd::Logout);}
                     if icon_button(ui,"sync","Đồng bộ dữ liệu",self.online&&!self.busy){self.send(Cmd::RefreshState);}
+                    if button(ui,"Đẩy APK",self.online&&!self.review&&!self.busy&&self.user.eq_ignore_ascii_case("tamnv2"),false){self.apk_panel.open=true;}
                     if button(ui,"Cài APK",self.online&&!self.review&&!self.adb_panel.busy(),false){self.adb_panel.open=true;}
                     if self.review{ui.label(T::new("KIỂM THỬ").color(AMBER));}
                 });
@@ -556,6 +561,8 @@ impl Dashboard{
             }
         });
         self.adb_panel.show(ctx,self.online&&!self.review);
+        let targets:Vec<String>=self.rows.iter().filter(|r|!pending(r)&&self.selected.contains(&identity(r))).map(|r|string(r,"device_key").to_owned()).collect();
+        if let Some(cmd)=self.apk_panel.show(ctx,self.online&&!self.review&&!self.busy&&self.user.eq_ignore_ascii_case("tamnv2"),&targets){self.send(cmd);}
         if let Some(id)=self.row_action.clone(){
             let row=self.rows.iter().find(|r|identity(r)==id).cloned();
             if let Some(r)=row{
@@ -844,5 +851,53 @@ mod dashboard_tests{
         let before=d.drafts.clone();d.selected.clear();d.selected.insert(identity(&d.rows[0]));d.rebuild_apps();
         assert_eq!(d.drafts,before);
         d.revision=8;d.save();assert!(matches!(rx.try_recv(),Err(mpsc::TryRecvError::Empty)));
+    }
+}
+
+#[derive(Default)]
+struct RemotePanel{
+    open:bool,aapt:String,java:String,jar:String,path:String,proof:String,id:String,ttl:u32,
+    manifest:Option<supra_pda_manager_core::remote_apk::Manifest>,result:Option<Value>,targets:Vec<String>,attempted:bool,
+}
+impl Drop for RemotePanel{fn drop(&mut self){self.proof.zeroize();}}
+impl RemotePanel{
+    fn show(&mut self,ctx:&egui::Context,ready:bool,selected:&[String])->Option<Cmd>{
+        if !self.open{return None}
+        if self.id.is_empty(){self.id=uuid::Uuid::new_v4().to_string();self.ttl=1440;}
+        let mut open=self.open;let mut cmd=None;
+        egui::Window::new("Phân phối APK từ xa • OWNER").open(&mut open).default_width(650.0).vscroll(true).show(ctx,|ui|{
+            let mut changed=false;
+            ui.add_enabled_ui(ready&&!self.attempted,|ui|{
+                for (label,v) in [("aapt.exe",&mut self.aapt),("java.exe",&mut self.java),("apksigner.jar",&mut self.jar),("APK",&mut self.path)]{
+                    ui.label(label);changed|=ui.text_edit_singleline(v).changed();
+                }
+                ui.add(egui::Slider::new(&mut self.ttl,1..=1440).text("Thời hạn phút"));
+            });
+            if changed{self.manifest=None;}
+            if ui.add_enabled(ready&&!self.attempted,egui::Button::new("Kiểm tra APK")).clicked(){
+                self.manifest=None;
+                cmd=Some(Cmd::ApkInspect(self.aapt.trim().into(),self.java.trim().into(),self.jar.trim().into(),self.path.trim().into()));
+            }
+            if let Some(m)=&self.manifest{
+                ui.label(format!("{} • versionCode {} • {} byte",m.package,m.version,m.bytes));
+                ui.label(format!("SHA-256: {}",m.hash));ui.label(format!("Signer: {}",m.cert));
+            }
+            if !self.attempted{self.targets=selected.to_vec();}
+            ui.label(format!("{} PDA đã chọn • Job {}",self.targets.len(),self.id));
+            ui.add_enabled(ready,egui::TextEdit::singleline(&mut self.proof).password(true).hint_text("OTP OWNER (khi cần xác thực mới)"));
+            if ui.add_enabled(ready,egui::Button::new("Gửi OTP Email")).clicked(){cmd=Some(Cmd::RequestCode("tamnv2".into()));}
+            if ui.add_enabled(ready&&self.manifest.is_some()&&!self.targets.is_empty()&&(!self.proof.is_empty()||self.attempted),egui::Button::new("Xác nhận đẩy / thử lại cùng mã")).clicked(){
+                self.attempted=true;
+                cmd=Some(Cmd::ApkSend(self.id.clone(),self.targets.clone(),self.ttl,self.manifest.clone().unwrap(),self.path.trim().into(),Zeroizing::new(std::mem::take(&mut self.proof))));
+            }
+            if ui.add_enabled(ready&&self.attempted,egui::Button::new("Kiểm tra trạng thái")).clicked(){cmd=Some(Cmd::ApkStatus(self.id.clone(),false,Zeroizing::new(std::mem::take(&mut self.proof))));}
+            if ui.add_enabled(ready&&self.attempted,egui::Button::new("Hủy job chưa cài")).clicked(){cmd=Some(Cmd::ApkStatus(self.id.clone(),true,Zeroizing::new(std::mem::take(&mut self.proof))));}
+            if let Some(v)=&self.result{
+                ui.label(format!("Đã tải {}/{} phần • Dispatch: {}",v["uploaded_chunks"],v["chunk_count"],v["dispatched"]));
+                if let Some(rows)=v["targets"].as_array(){for row in rows{ui.label(format!("{} • {} • {}",string(row,"device_key"),string(row,"status"),string(row,"error_code")));}}
+            }
+            if ui.add_enabled(ready,egui::Button::new("Job mới")).clicked(){self.id=uuid::Uuid::new_v4().to_string();self.attempted=false;self.result=None;}
+        });
+        self.open=open;if !open{self.proof.zeroize();}cmd
     }
 }
