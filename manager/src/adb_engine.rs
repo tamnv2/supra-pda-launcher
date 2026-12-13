@@ -80,6 +80,21 @@ pub fn parse_signer(s:&str)->Result<String,String>{
 // Exact UI package allowlists from the supplied Unified R7. No providers, sync adapters or security packages.
 const OPTIONAL_GOOGLE:[&str;17]=["com.google.android.youtube","com.google.android.music","com.google.android.videos","com.google.android.play.games","com.google.android.apps.youtube.music","com.google.android.apps.books","com.google.android.apps.magazines","com.google.android.apps.podcasts","com.google.android.apps.tv","com.google.android.contacts","com.android.contacts","com.google.android.apps.docs","com.google.android.googlequicksearchbox","com.google.android.apps.googleassistant","com.google.android.apps.photos","com.google.android.calendar","com.android.calendar"];
 const CORE_OPTIONAL_COUNT:usize=9;
+const R7_BATTERY:[(&str,&str,&str);10]=[
+    ("global","window_animation_scale","0.5"),("global","transition_animation_scale","0.5"),
+    ("global","animator_duration_scale","0.5"),("system","screen_off_timeout","60000"),
+    ("system","screen_brightness_mode","0"),("system","screen_brightness","77"),
+    ("system","accelerometer_rotation","0"),("system","haptic_feedback_enabled","0"),
+    ("system","sound_effects_enabled","0"),("global","stay_on_while_plugged_in","0")
+];
+fn valid_setting_value(s:&str)->bool{
+    if s=="null"{return true}
+    if s.is_empty()||s.len()>32{return false}
+    let v=s.strip_prefix('-').unwrap_or(s);
+    let mut parts=v.split('.');
+    let digits=|p:&str|!p.is_empty()&&p.bytes().all(|b|b.is_ascii_digit());
+    parts.next().is_some_and(digits)&&parts.next().map_or(true,digits)&&parts.next().is_none()
+}
 fn package_enabled_state(raw:&str)->Result<u8,String>{
     let mut rows=raw.lines().map(str::trim).filter(|l|l.starts_with("User 0:"));
     let row=rows.next().ok_or("Missing user-0 package state")?;
@@ -328,6 +343,25 @@ impl Engine {
                 InstallResult::Blocked{reason}|InstallResult::Failed{reason}=>return Err(reason)
             }
         }
+        // R7 preserves a verified stock HOME before changing Launcher.
+        let homes=self.shell(serial,&["cmd","package","query-activities","--brief","--components","--user","0","-a","android.intent.action.MAIN","-c","android.intent.category.HOME"])?;
+        let stock:Vec<_>=homes.lines().map(str::trim).filter(|v|valid_component(v)&&!v.starts_with("vn.supra.pdalauncher/")).collect();
+        if stock.is_empty(){return Err("No verified fallback HOME; Launcher configuration stopped".into())}
+        let original=self.shell(serial,&["cmd","package","resolve-activity","--brief","--user","0","-a","android.intent.action.MAIN","-c","android.intent.category.HOME"])?;
+        if restore.is_absolute(){
+            let current=original.lines().map(str::trim).find(|v|stock.contains(v));
+            if let Some(current)=current{
+                let fp_raw=self.shell(serial,&["getprop","ro.build.fingerprint"])?;
+                let fp=backup_fingerprint(&fp_raw)?;
+                let home_path=restore.with_extension("home.tsv");
+                let old=if home_path.exists(){std::fs::read_to_string(&home_path).map_err(|e|e.to_string())?}else{String::new()};
+                let recorded=old.lines().any(|l|l.split('\t').next()==Some(hardware.as_str()));
+                if !recorded{
+                    let mut file=std::fs::OpenOptions::new().create(true).append(true).open(&home_path).map_err(|e|e.to_string())?;
+                    writeln!(file,"{hardware}\t{fp}\t{current}").map_err(|e|e.to_string())?;file.sync_all().map_err(|e|e.to_string())?;
+                }
+            }
+        }
         let owners=self.shell(serial,&["dumpsys","device_policy"])?;
         let users=self.shell(serial,&["pm","list","users"]).unwrap_or_default();
         let preflight=owner_preflight(&owners,&users);
@@ -347,16 +381,16 @@ impl Engine {
                 lines.push(format!("Owner diagnostics • account counts {counts:?} • types {types:?} (no account names)"));
             }
         }
-        let current=self.shell(serial,&["settings","get","secure","enabled_accessibility_services"])?;
+        let current=self.shell(serial,&["settings","--user","0","get","secure","enabled_accessibility_services"])?;
         let mut services:Vec<&str>=current.split(':').filter(|s|!s.is_empty()&&*s!="null").collect();
         if services.iter().any(|s|!valid_component(s)){return Err("Existing accessibility component malformed; preserved".into())}
         if !services.contains(&GUARD){services.push(GUARD);}
         let combined=services.join(":");
-        self.shell(serial,&["settings","put","secure","enabled_accessibility_services",&combined])?;
-        self.shell(serial,&["settings","put","secure","accessibility_enabled","1"])?;
-        let verified=self.shell(serial,&["settings","get","secure","enabled_accessibility_services"])?;
+        self.shell(serial,&["settings","--user","0","put","secure","enabled_accessibility_services",&combined])?;
+        self.shell(serial,&["settings","--user","0","put","secure","accessibility_enabled","1"])?;
+        let verified=self.shell(serial,&["settings","--user","0","get","secure","enabled_accessibility_services"])?;
         lines.push(if verified.split(':').any(|v|v==GUARD){"Guard PASS".into()}else{"Guard NOT_CONFIRMED".into()});
-        let permission=self.shell(serial,&["pm","grant",PKG,"android.permission.READ_PHONE_STATE"]);
+        let permission=self.shell(serial,&["pm","grant","--user","0",PKG,"android.permission.READ_PHONE_STATE"]);
         lines.push(if permission.is_ok(){"READ_PHONE_STATE request accepted".into()}else{"READ_PHONE_STATE NOT_CONFIRMED".into()});
         for k in ["auto_time","auto_time_zone"]{
             let ok=self.shell(serial,&["settings","put","global",k,"1"]).is_ok()&&self.shell(serial,&["settings","get","global",k]).is_ok_and(|v|v=="1");
@@ -377,55 +411,70 @@ impl Engine {
             let ok=self.shell(serial,&["dumpsys","deviceidle","whitelist","+vn.supra.pdalauncher"]).is_ok()&&self.shell(serial,&["dumpsys","deviceidle","whitelist"]).is_ok_and(|v|v.lines().any(|l|l.split(',').any(|p|p==PKG)));
             lines.push(format!("Battery exemption {}",if ok{"PASS"}else{"NOT_CONFIRMED"}));
         }
+        self.shell(serial,&["cmd","package","set-home-activity","--user","0",HOME])?;
+        let home=self.shell(serial,&["cmd","package","resolve-activity","--brief","--user","0","-a","android.intent.action.MAIN","-c","android.intent.category.HOME"])?;
+        let home_ok=home.lines().any(|l|l.trim()==HOME||l.trim()=="vn.supra.pdalauncher/vn.supra.pdalauncher.MainActivity");
+        lines.push(if home_ok{"HOME PASS".into()}else{"HOME NOT_CONFIRMED • select default Home".into()});
+        if home_ok{self.shell(serial,&["am","start","--user","0","-n",HOME])?;}
         if optimize{
-            let all_raw=self.shell(serial,&["pm","list","packages","--user","0"])?;
-            let disabled_raw=self.shell(serial,&["pm","list","packages","-d","--user","0"])?;
-            let all=package_list(&all_raw);let disabled=package_list(&disabled_raw);
-            if all.is_empty(){return Err("OPTIMIZER_NOT_CONFIRMED: empty package inventory; no packages changed".into())}
-            let mut protected=business_packages.clone();
-            protected.insert(PKG.into());
-            let home=self.shell(serial,&["cmd","package","query-activities","--brief","--components","--user","0","-a","android.intent.action.MAIN","-c","android.intent.category.HOME"])?;
-            let imes=self.shell(serial,&["ime","list","-a","-s"])?;
-            if !home.lines().any(|l|valid_component(l.trim()))||!imes.lines().any(|l|valid_component(l.trim())){return Err("HOME/IME inventory not verified; no optimizer mutation".into())}
-            let admins=self.shell(serial,&["dumpsys","device_policy"])?;
-            let services=self.shell(serial,&["settings","get","secure","enabled_accessibility_services"])?;
-            if !admins.lines().any(|l|l.contains("Device Policy Manager state")){return Err("Device policy not verified; no optimizer mutation".into())}
-            for pkg in OPTIONAL_GOOGLE{
-                let marker=format!("{pkg}/");
-                if [&home,&imes,&services].iter().any(|s|s.contains(&marker))||admins.contains(pkg){protected.insert(pkg.into());}
-            }
-            let fingerprint_raw=self.shell(serial,&["getprop","ro.build.fingerprint"])?;
-            let fingerprint=backup_fingerprint(&fingerprint_raw)?;
-            let warehouse=model.eq_ignore_ascii_case("NLS-MT90")||model.eq_ignore_ascii_case("MT90")||model.eq_ignore_ascii_case("DT50")||serial.starts_with("emulator-");
-            let prior=if restore.exists(){std::fs::read_to_string(restore).map_err(|e|e.to_string())?}else{String::new()};
-            let mut log=std::fs::OpenOptions::new().create(true).append(true).open(restore).map_err(|e|e.to_string())?;
-            let mut candidates=0;let mut verified=0;
-            for (index,pkg) in OPTIONAL_GOOGLE.into_iter().enumerate(){
-                if index>=CORE_OPTIONAL_COUNT&&!warehouse{lines.push(format!("OPTIMIZER_SKIP {pkg} KEEP_USER_CHOICE"));continue;}
-                let reason=optional_reason(pkg,&all,&disabled,&protected);
-                if reason!="CANDIDATE"{lines.push(format!("OPTIMIZER_SKIP {pkg} {reason}"));continue}
-                candidates+=1;
-                // Check physical identity again before mutation and keep a durable restore record.
-                if self.hardware_serial(serial)?!=hardware{return Err("Hardware serial changed; stop setup".into())}
-                let state=package_enabled_state(&self.shell(serial,&["dumpsys","package",pkg])?)?;
-                if !matches!(state,0|1){lines.push(format!("OPTIMIZER_SKIP {pkg} ORIGINAL_DISABLED_STATE"));candidates-=1;continue}
-                if self.shell(serial,&["getprop","ro.build.fingerprint"])?!=fingerprint{return Err("Firmware changed; stop optimizer".into())}
-                let records:Vec<_>=prior.lines().map(|l|l.split('\t').collect::<Vec<_>>()).filter(|v|v.first()==Some(&hardware.as_str())&&(v.get(1)==Some(&pkg)||v.get(2)==Some(&pkg))).collect();
-                if records.iter().any(|v|v.len()!=4||v[1]!=fingerprint||!matches!(v[3],"0"|"1")){return Err("Legacy or mismatched backup; choose a new restore log before changing packages".into())}
-                if records.is_empty(){writeln!(log,"{hardware}\t{fingerprint}\t{pkg}\t{state}").map_err(|e|e.to_string())?;log.sync_all().map_err(|e|e.to_string())?;}
-                let result=self.shell(serial,&["pm","disable-user","--user","0",pkg]);
-                let ok=result.is_ok()&&self.shell(serial,&["pm","list","packages","-d","--user","0"]).is_ok_and(|v|package_list(&v).contains(pkg))&&self.shell(serial,&["dumpsys","package",pkg]).is_ok_and(|v|package_enabled_state(&v)==Ok(3));
-                if ok{verified+=1;}
-                lines.push(format!("OPTIMIZER {} {pkg}",if ok{"PASS"}else{"NOT_CONFIRMED"}));
-                if let Err(e)=result{lines.push(format!("Disable result: {e}"));}
-            }
-            lines.push(format!("OPTIMIZER_SUMMARY installed={} candidates={candidates} verified={verified} not_confirmed={}",all.len(),candidates-verified));
-            if candidates==0{lines.push("OPTIMIZER_NO_CANDIDATES; see per-package reasons".into());}
+            if home_ok&&verified.split(':').any(|v|v==GUARD)&&!lines.iter().any(|l|l.contains("auto_time")&&l.contains("NOT_CONFIRMED")){
+                lines.extend(self.optimize_optional(serial,restore,business_packages)?);
+            }else{lines.push("OPTIMIZER_SKIPPED • Launcher configuration not verified".into());}
         }
-        let _=self.shell(serial,&["cmd","package","set-home-activity","--user","0",HOME]);
-        let home=self.shell(serial,&["cmd","package","resolve-activity","--brief","-a","android.intent.action.MAIN","-c","android.intent.category.HOME"])?;
-        lines.push(if home.lines().any(|l|l.trim()==HOME||l.trim()=="vn.supra.pdalauncher/vn.supra.pdalauncher.MainActivity"){"HOME PASS".into()}else{"HOME NOT_CONFIRMED • select default Home".into()});
-        let _=self.shell(serial,&["am","start","-n",HOME])?;
+        Ok(lines)
+    }
+    // Standalone R7 menu 4; full setup calls this same implementation only after HOME.
+    pub fn optimize_optional(&self,serial:&str,restore:&Path,business_packages:&std::collections::BTreeSet<String>)->Result<Vec<String>,String>{
+        const PKG:&str="vn.supra.pdalauncher";
+        if !restore.is_absolute()||restore.is_dir(){return Err("Choose an absolute backup file path".into())}
+        let hardware=self.hardware_serial(serial)?;
+        let model=self.shell(serial,&["getprop","ro.product.model"])?;
+        let sdk=self.shell(serial,&["getprop","ro.build.version.sdk"])?;
+        if sdk.parse::<u32>().unwrap_or(0)<26{return Err("Optimizer requires Android 8 or later".into())}
+        let mut lines=Vec::new();
+        let all_raw=self.shell(serial,&["pm","list","packages","--user","0"])?;
+        let disabled_raw=self.shell(serial,&["pm","list","packages","-d","--user","0"])?;
+        let all=package_list(&all_raw);let disabled=package_list(&disabled_raw);
+        if all.is_empty(){return Err("OPTIMIZER_NOT_CONFIRMED: empty package inventory; no packages changed".into())}
+        let mut protected=business_packages.clone();
+        protected.insert(PKG.into());
+        let home=self.shell(serial,&["cmd","package","query-activities","--brief","--components","--user","0","-a","android.intent.action.MAIN","-c","android.intent.category.HOME"])?;
+        let imes=self.shell(serial,&["ime","list","-a","-s"])?;
+        if !home.lines().any(|l|valid_component(l.trim()))||!imes.lines().any(|l|valid_component(l.trim())){return Err("HOME/IME inventory not verified; no optimizer mutation".into())}
+        let admins=self.shell(serial,&["dumpsys","device_policy"])?;
+        let services=self.shell(serial,&["settings","get","secure","enabled_accessibility_services"])?;
+        if !admins.lines().any(|l|l.contains("Device Policy Manager state")){return Err("Device policy not verified; no optimizer mutation".into())}
+        for pkg in OPTIONAL_GOOGLE{
+            let marker=format!("{pkg}/");
+            if [&home,&imes,&services].iter().any(|s|s.contains(&marker))||admins.contains(pkg){protected.insert(pkg.into());}
+        }
+        let fingerprint_raw=self.shell(serial,&["getprop","ro.build.fingerprint"])?;
+        let fingerprint=backup_fingerprint(&fingerprint_raw)?;
+        let warehouse=model.eq_ignore_ascii_case("NLS-MT90")||model.eq_ignore_ascii_case("MT90")||model.eq_ignore_ascii_case("DT50")||serial.starts_with("emulator-");
+        let prior=if restore.exists(){std::fs::read_to_string(restore).map_err(|e|e.to_string())?}else{String::new()};
+        let mut log=std::fs::OpenOptions::new().create(true).append(true).open(restore).map_err(|e|e.to_string())?;
+        let mut candidates=0;let mut verified=0;
+        for (index,pkg) in OPTIONAL_GOOGLE.into_iter().enumerate(){
+            if index>=CORE_OPTIONAL_COUNT&&!warehouse{lines.push(format!("OPTIMIZER_SKIP {pkg} KEEP_USER_CHOICE"));continue;}
+            let reason=optional_reason(pkg,&all,&disabled,&protected);
+            if reason!="CANDIDATE"{lines.push(format!("OPTIMIZER_SKIP {pkg} {reason}"));continue}
+            candidates+=1;
+            // Check physical identity again before mutation and keep a durable restore record.
+            if self.hardware_serial(serial)?!=hardware{return Err("Hardware serial changed; stop setup".into())}
+            let state=package_enabled_state(&self.shell(serial,&["dumpsys","package",pkg])?)?;
+            if !matches!(state,0|1){lines.push(format!("OPTIMIZER_SKIP {pkg} ORIGINAL_DISABLED_STATE"));candidates-=1;continue}
+            if self.shell(serial,&["getprop","ro.build.fingerprint"])?!=fingerprint{return Err("Firmware changed; stop optimizer".into())}
+            let records:Vec<_>=prior.lines().map(|l|l.split('\t').collect::<Vec<_>>()).filter(|v|v.first()==Some(&hardware.as_str())&&(v.get(1)==Some(&pkg)||v.get(2)==Some(&pkg))).collect();
+            if records.iter().any(|v|v.len()!=4||v[1]!=fingerprint||!matches!(v[3],"0"|"1")){return Err("Legacy or mismatched backup; choose a new restore log before changing packages".into())}
+            if records.is_empty(){writeln!(log,"{hardware}\t{fingerprint}\t{pkg}\t{state}").map_err(|e|e.to_string())?;log.sync_all().map_err(|e|e.to_string())?;}
+            let result=self.shell(serial,&["pm","disable-user","--user","0",pkg]);
+            let ok=result.is_ok()&&self.shell(serial,&["pm","list","packages","-d","--user","0"]).is_ok_and(|v|package_list(&v).contains(pkg))&&self.shell(serial,&["dumpsys","package",pkg]).is_ok_and(|v|package_enabled_state(&v)==Ok(3));
+            if ok{verified+=1;}
+            lines.push(format!("OPTIMIZER {} {pkg}",if ok{"PASS"}else{"NOT_CONFIRMED"}));
+            if let Err(e)=result{lines.push(format!("Disable result: {e}"));}
+        }
+        lines.push(format!("OPTIMIZER_SUMMARY installed={} candidates={candidates} verified={verified} not_confirmed={}",all.len(),candidates-verified));
+        if candidates==0{lines.push("OPTIMIZER_NO_CANDIDATES; see per-package reasons".into());}
         Ok(lines)
     }
     pub fn restore_optional(&self,serial:&str,restore:&Path)->Result<Vec<String>,String>{
@@ -453,6 +502,85 @@ impl Engine {
             results.push(format!("{p} {}",if ok{"RESTORED"}else{"NOT_CONFIRMED"}));
         }
         Ok(results)
+    }
+    // Separate R7 menu 5. Keep the exact battery settings profile and original state.
+    pub fn optimize_battery(&self,serial:&str,restore:&Path)->Result<Vec<String>,String>{
+        if !restore.is_absolute()||restore.is_dir(){return Err("Choose an absolute backup file path".into())}
+        let hardware=self.hardware_serial(serial)?;
+        let fp_raw=self.shell(serial,&["getprop","ro.build.fingerprint"])?;
+        let fp=backup_fingerprint(&fp_raw)?;
+        let sdk=self.shell(serial,&["getprop","ro.build.version.sdk"])?;
+        if sdk.parse::<u32>().unwrap_or(0)<26{return Err("Battery profile requires Android 8 or later".into())}
+        let file=restore.with_extension("battery.tsv");
+        let prior=if file.exists(){std::fs::read_to_string(&file).map_err(|e|e.to_string())?}else{String::new()};
+        let mut backup=std::collections::BTreeMap::new();
+        for line in prior.lines(){
+            let v:Vec<_>=line.split('\t').collect();
+            if v.first()!=Some(&hardware.as_str()){continue}
+            if v.len()!=5||v[1]!=fp||!R7_BATTERY.iter().any(|(n,k,_)|*n==v[2]&&*k==v[3])||!valid_setting_value(v[4]){return Err("Invalid or firmware-mismatched battery backup; no changes".into())}
+            if backup.insert((v[2],v[3]),v[4]).is_some_and(|old|old!=v[4]){return Err("Conflicting battery backup; no changes".into())}
+        }
+        // Read every setting before making any changes, so a vendor refusal cannot
+        // cause an unrecorded partial write.
+        let mut values=Vec::new();
+        for (ns,key,target) in R7_BATTERY{
+            let old=self.shell(serial,&["settings","--user","0","get",ns,key])?;
+            if !valid_setting_value(&old){return Err(format!("Unknown original setting {ns}/{key}; no changes"))}
+            values.push((ns,key,target,old));
+        }
+        let mut out=std::fs::OpenOptions::new().create(true).append(true).open(&file).map_err(|e|e.to_string())?;
+        for (ns,key,_,old) in &values{
+            if !backup.contains_key(&(*ns,*key)){writeln!(out,"{hardware}\t{fp}\t{ns}\t{key}\t{old}").map_err(|e|e.to_string())?;}
+        }
+        out.sync_all().map_err(|e|e.to_string())?;
+        let mut lines=Vec::new();
+        for (ns,key,target,_) in values{
+            if self.hardware_serial(serial)?!=hardware||self.shell(serial,&["getprop","ro.build.fingerprint"])?!=fp{return Err("Device identity changed; stop battery profile".into())}
+            let ok=self.shell(serial,&["settings","--user","0","put",ns,key,target]).is_ok()&&self.shell(serial,&["settings","--user","0","get",ns,key]).is_ok_and(|v|v==target);
+            lines.push(format!("BATTERY {ns}/{key} {}",if ok{"PASS"}else{"NOT_CONFIRMED"}));
+        }
+        Ok(lines)
+    }
+    pub fn restore_battery(&self,serial:&str,restore:&Path)->Result<Vec<String>,String>{
+        let hardware=self.hardware_serial(serial)?;
+        let fp_raw=self.shell(serial,&["getprop","ro.build.fingerprint"])?;
+        let fp=backup_fingerprint(&fp_raw)?;
+        let data=std::fs::read_to_string(restore.with_extension("battery.tsv")).map_err(|e|e.to_string())?;
+        let mut plan=std::collections::BTreeMap::new();
+        for line in data.lines(){
+            let v:Vec<_>=line.split('\t').collect();
+            if v.first()!=Some(&hardware.as_str()){continue}
+            if v.len()!=5||v[1]!=fp||!R7_BATTERY.iter().any(|(n,k,_)|*n==v[2]&&*k==v[3])||!valid_setting_value(v[4]){return Err("Invalid or firmware-mismatched battery backup; no changes".into())}
+            if plan.insert((v[2],v[3]),v[4]).is_some_and(|old|old!=v[4]){return Err("Conflicting battery backup; no changes".into())}
+        }
+        if plan.is_empty(){return Err("No battery backup for selected hardware and firmware".into())}
+        let mut lines=Vec::new();
+        for ((ns,key),old) in plan{
+            if self.hardware_serial(serial)?!=hardware||self.shell(serial,&["getprop","ro.build.fingerprint"])?!=fp{return Err("Device identity changed; stop restore".into())}
+            let result=if old=="null"{self.shell(serial,&["settings","--user","0","delete",ns,key])}else{self.shell(serial,&["settings","--user","0","put",ns,key,old])};
+            let ok=result.is_ok()&&self.shell(serial,&["settings","--user","0","get",ns,key]).is_ok_and(|v|v==old);
+            lines.push(format!("RESTORE {ns}/{key} {}",if ok{"PASS"}else{"NOT_CONFIRMED"}));
+        }
+        Ok(lines)
+    }
+    pub fn verification_status(&self,serial:&str)->Result<Vec<String>,String>{
+        let mut lines=Vec::new();
+        for key in ["verifier_verify_adb_installs","package_verifier_enable"]{
+            let v=self.shell(serial,&["settings","get","global",key])?;
+            if !matches!(v.as_str(),"0"|"1"|"null"){return Err("Unknown verification preference".into())}
+            lines.push(format!("{key}: {v}"));
+        }
+        lines.push("Read-only: preferences do not establish Play Protect state; verify actual PDA warning and APK signer. No verification policy changed.".into());
+        Ok(lines)
+    }
+    pub fn adb_diagnostics(&self)->Result<Vec<String>,String>{
+        let (ok,version)=self.adb(&["version"])?;
+        if !ok{return Err("ADB version could not be verified".into())}
+        let mut lines=vec![version];
+        let devices=self.devices()?;
+        for d in devices{lines.push(format!("{} | {}",d.serial,d.state));}
+        for args in [["mdns","check"],["mdns","services"]]{if let Ok((true,out))=self.adb(&args){lines.push(out);}}
+        Ok(lines)
     }
     // R7 menu 8: read-only audit, never emit the raw account dump.
     pub fn audit(&self,serial:&str)->Result<Vec<String>,String>{
@@ -628,6 +756,9 @@ mod tests{
         assert_eq!(package_enabled_state("  User 0: installed=true enabled=3").unwrap(),3);
         assert!(package_enabled_state("User 10: enabled=1").is_err());
         assert_eq!(OPTIONAL_GOOGLE.len(),17);
+        assert_eq!(R7_BATTERY.len(),10);
+        for v in ["null","0","77","0.5","-1"]{assert!(valid_setting_value(v));}
+        for v in ["","1;cmd","1.2.3","1e9","-",".5"]{assert!(!valid_setting_value(v));}
     }
     #[cfg(windows)]
     #[test]fn r7_reads_binary_manifest_without_aapt(){
