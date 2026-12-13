@@ -55,9 +55,7 @@ impl Tray{
         let sync=MenuItem::new("Đồng bộ dữ liệu",true,None);
         let exit=MenuItem::new("Thoát",true,None);
         menu.append_items(&[&show,&sync,&exit]).map_err(|_|"Không tạo được menu tray")?;
-        let mut rgba=vec![0u8;32*32*4];
-        // Consistent SUPRA purple shield with white outline, actual pixels not glyphs.
-        for y in 0..32i32{for x in 0..32i32{let dx=(x-16).abs();let edge=if y<8{(y-2)*2}else if y<20{12}else{(30-y)*12/10};if y>=3&&y<30&&dx<=edge{let i=((y*32+x)*4)as usize;let c=if dx>=edge-1||y==3||y==29{[224,219,255,255]}else{[89,62,215,255]};rgba[i..i+4].copy_from_slice(&c);}}}
+        let rgba=crate::brand_icon::rgba(32);
         let icon=Icon::from_rgba(rgba,32,32).map_err(|_|"Icon tray không hợp lệ")?;
         let tray=TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip(NAME).with_icon(icon).build().map_err(|_|"Không tạo được tray")?;
         Ok(Self{_icon:tray,show,sync,exit})
