@@ -16,6 +16,7 @@ final class TimedLock {
     private static SharedPreferences prefs(Context c){return c.getSharedPreferences("managed_timed_lock",Context.MODE_PRIVATE);}
     private static int boot(Context c){return Settings.Global.getInt(c.getContentResolver(),Settings.Global.BOOT_COUNT,-1);}
     static long revision(Context c){return prefs(c).getLong("revision",0);}
+    static synchronized long localUnlockRevision(Context c){long rev=prefs(c).getLong("local_unlock_revision",0);return rev==revision(c)?rev:0;}
     static synchronized long remaining(Context c){
         SharedPreferences p=prefs(c);long duration=p.getLong("duration",0);
         if(duration<=0)return 0;
@@ -65,7 +66,7 @@ final class TimedLock {
         synchronized(TimedLock.class){
             if(revision(c)!=expectedRevision||!active(c)||OfflineSessionJournal.maintenanceLocked(c))return false;
             if(!AdminOtp.verify(c,code,recovery))return false;
-            if(!prefs(c).edit().putLong("duration",0).putLong("checkpoint_remaining",0)
+            if(!prefs(c).edit().putLong("duration",0).putLong("checkpoint_remaining",0).putLong("local_unlock_revision",expectedRevision)
                 .putLong("checkpoint_at",SystemClock.elapsedRealtime()).commit())
                 throw new IllegalStateException("Unlock persist failed");
         }
