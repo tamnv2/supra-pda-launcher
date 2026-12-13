@@ -147,11 +147,11 @@ impl Dashboard{
                 let c=r.center();let p=ui.painter();let pts=[c+egui::vec2(0.0,-16.0),c+egui::vec2(14.0,-8.0),c+egui::vec2(14.0,9.0),c+egui::vec2(0.0,17.0),c+egui::vec2(-14.0,9.0),c+egui::vec2(-14.0,-8.0)];
                 p.add(egui::Shape::convex_polygon(pts.to_vec(),PURPLE,Stroke::new(1.5_f32,WHITE)));
                 p.line_segment([pts[0],c],Stroke::new(1.0_f32,WHITE));p.line_segment([pts[1],c],Stroke::new(1.0_f32,WHITE));p.line_segment([pts[4],c],Stroke::new(1.0_f32,WHITE));p.line_segment([pts[3],c],Stroke::new(1.0_f32,WHITE));
-                ui.vertical(|ui|{ui.label(T::new("SUPRA").size(19.0).strong());ui.label(T::new("PDA Manager").size(13.0));});
+                ui.vertical(|ui|{ui.label(T::new("SUPRA").size(19.0).strong().color(WHITE));ui.label(T::new("PDA Manager").size(13.0).color(MUTED));});
             });
             ui.add_space(25.0);
             for (page,label) in [(Page::Overview,"⌂  Tổng quan"),(Page::Pda,"▣  PDA"),(Page::Sessions,"♙  Phiên nhân viên"),(Page::History,"▤  Nhật ký"),(Page::Settings,"⚙  Cài đặt")]{
-                let b=egui::Button::new(T::new(label).size(15.0)).fill(if self.page==page{PURPLE}else{SIDE}).stroke(Stroke::NONE).corner_radius(6);
+                let b=egui::Button::new(T::new(label).size(15.0).color(WHITE)).fill(if self.page==page{PURPLE}else{SIDE}).stroke(Stroke::NONE).corner_radius(6);
                 if ui.add_sized([ui.available_width(),43.0],b).clicked(){
                     self.page=page;
                     if page==Page::Sessions{self.active_only=true;}
@@ -186,14 +186,15 @@ impl Dashboard{
         // following the approved dashboard rather than a stacked legacy toolbar.
         let total=self.rows.iter().filter(|r|!pending(r)).count();let active=self.rows.iter().filter(|r|!string(r,"session").is_empty()).count();
         let pending_count=self.rows.iter().filter(|r|pending(r)).count();
-        let wide=ui.available_width()>=1060.0;
-        ui.horizontal_top(|ui|{
-            let w=ui.available_width();let metrics=if wide{w*0.46}else{w*0.43};let otp_w=((w-metrics-16.0)/2.0).max(180.0);
+        let w=ui.available_width();let wide=w>=1060.0;
+        let metrics=if wide{w*0.46}else{w};
+        let otp_w=if wide{((w-metrics-16.0)/2.0).max(180.0)}else{((w-12.0)/2.0).max(160.0)};
+        ui.horizontal_wrapped(|ui|{
             ui.allocate_ui_with_layout(egui::vec2(metrics,174.0),Layout::top_down(Align::Min),|ui|{
                 ui.horizontal_wrapped(|ui|{ui.label(T::new("SUPRA PDA Manager").size(if wide{26.0}else{20.0}).strong().color(WHITE));ui.label(T::new("| Pick Pack 1291").size(if wide{22.0}else{17.0}).strong().color(ACCENT));});
                 ui.add_space(12.0);
                 let entries=[("▣","Tổng PDA",if self.online{total.to_string()}else{"—".into()},ACCENT),("◷","Chờ duyệt",if self.online{pending_count.to_string()}else{"—".into()},GREEN),("♙","Đang mượn",if self.online{active.to_string()}else{"—".into()},AMBER),("⇩","APP chờ lưu",self.drafts.len().to_string(),C::from_rgb(85,181,240)),("◴","Đồng bộ",self.latency.map_or("—".into(),|n|format!("{n} ms")),C::from_rgb(104,157,248))];
-                let cw=((metrics-24.0)/5.0).max(42.0);
+                let cw=((metrics-32.0)/5.0).max(42.0);
                 ui.horizontal(|ui|{ui.spacing_mut().item_spacing.x=6.0;for (icon,l,v,c) in entries{Self::metric(ui,icon,l,&v,c,cw);}});
             });
             ui.allocate_ui_with_layout(egui::vec2(otp_w,174.0),Layout::top_down(Align::Min),|ui|{
@@ -216,7 +217,7 @@ impl Dashboard{
                     ui.label(T::new("▣  OTP mở khóa PDA").size(16.0).strong().color(ACCENT));
                     let (digits,left)=display.as_deref().and_then(|d|d.split_once('|')).map(|(a,b)|(a.trim(),b.trim())).unwrap_or(("------","—"));
                     ui.horizontal_wrapped(|ui|{
-                        for digit in digits.chars(){egui::Frame::default().fill(HEADER).corner_radius(4).inner_margin(5).show(ui,|ui|{ui.label(T::new(digit.to_string()).monospace().size(22.0).strong());});}
+                        for digit in digits.chars(){egui::Frame::default().fill(HEADER).corner_radius(4).inner_margin(5).show(ui,|ui|{ui.label(T::new(digit.to_string()).monospace().size(22.0).strong().color(WHITE));});}
                         ui.label(T::new(left).size(16.0).color(GREEN));
                     });
                     muted(ui,"PDA đã đăng ký • tự đổi mỗi 30 giây");
@@ -371,10 +372,14 @@ impl Dashboard{
     fn main_panels(&mut self,ui:&mut egui::Ui){
         self.filter(ui);ui.add_space(8.0);
         let width=ui.available_width();let height=(ui.available_height()-145.0).max(200.0);let left=(width*0.43-5.0).max(360.0);
-        ui.horizontal_top(|ui|{
-            ui.allocate_ui_with_layout(Vec2::new(left,0.0),Layout::top_down(Align::Min),|ui|{ui.set_width(left);self.devices_panel(ui,height);});
-            let right=ui.available_width();ui.allocate_ui_with_layout(Vec2::new(right,0.0),Layout::top_down(Align::Min),|ui|{ui.set_width(right);self.apps_panel(ui,height);});
-        });
+        if width<950.0{
+            self.devices_panel(ui,220.0);ui.add_space(8.0);self.apps_panel(ui,250.0);
+        }else{
+            ui.horizontal_top(|ui|{
+                ui.allocate_ui_with_layout(Vec2::new(left,0.0),Layout::top_down(Align::Min),|ui|{ui.set_width(left);self.devices_panel(ui,height);});
+                let right=ui.available_width();ui.allocate_ui_with_layout(Vec2::new(right,0.0),Layout::top_down(Align::Min),|ui|{ui.set_width(right);self.apps_panel(ui,height);});
+            });
+        }
     }
     fn history_page(&mut self,ui:&mut egui::Ui){
         card(PANEL).show(ui,|ui|{
@@ -451,8 +456,15 @@ impl Dashboard{
     fn render(&mut self,ctx:&egui::Context){
         self.sidebar(ctx);self.footer(ctx);
         egui::CentralPanel::default().frame(egui::Frame::default().fill(BG).inner_margin(14)).show(ctx,|ui|{
-            self.top(ui,ctx);ui.add_space(9.0);
-            match self.page{Page::History=>self.history_page(ui),Page::Settings=>self.settings_page(ui,ctx),_=>self.main_panels(ui)}
+            if ui.available_width()<1060.0{
+                egui::ScrollArea::vertical().id_salt("compact-dashboard").auto_shrink([false,false]).show(ui,|ui|{
+                    self.top(ui,ctx);ui.add_space(9.0);
+                    match self.page{Page::History=>self.history_page(ui),Page::Settings=>self.settings_page(ui,ctx),_=>self.main_panels(ui)}
+                });
+            }else{
+                self.top(ui,ctx);ui.add_space(9.0);
+                match self.page{Page::History=>self.history_page(ui),Page::Settings=>self.settings_page(ui,ctx),_=>self.main_panels(ui)}
+            }
         });
     }
 }
@@ -468,6 +480,11 @@ impl eframe::App for Dashboard{
             }
             let screenshot=ctx.input(|i|i.events.iter().find_map(|e|if let egui::Event::Screenshot{image,..}=e{Some(image.clone())}else{None}));
             if let Some(img)=screenshot{
+                let expected=if std::env::args_os().any(|a|a=="--ui-review-compact"){[1280,800]}else{[1600,900]};
+                if img.size!=expected{
+                    let _=std::fs::write(path.with_extension("error.txt"),format!("Expected {:?}, actual screenshot {:?}",expected,img.size));
+                    std::process::exit(4);
+                }
                 let bytes:Vec<u8>=img.pixels.iter().flat_map(|p|p.to_array()).collect();
                 match image::save_buffer(&path,&bytes,img.size[0] as u32,img.size[1] as u32,image::ColorType::Rgba8){
                     Ok(())=>ctx.send_viewport_cmd(egui::ViewportCommand::Close),
@@ -479,6 +496,7 @@ impl eframe::App for Dashboard{
     }
 }
 fn configure(ctx:&egui::Context){
+    ctx.set_theme(egui::Theme::Dark);
     let mut style=(*ctx.style()).clone();style.visuals=egui::Visuals::dark();
     style.visuals.panel_fill=BG;style.visuals.window_fill=PANEL;style.visuals.extreme_bg_color=BG;
     style.visuals.override_text_color=Some(WHITE);
@@ -500,7 +518,10 @@ pub fn review_path()->Option<PathBuf>{
 pub fn run()->Result<(),String>{
     let capture=review_path();
     let path=if capture.is_none(){Some(data_path()?)}else{None};
-    let options=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([1600.0,900.0]).with_min_inner_size([1200.0,720.0]),renderer:eframe::Renderer::Wgpu,..Default::default()};
+    let compact=std::env::args_os().any(|a|a=="--ui-review-compact");
+    let size=if compact&&capture.is_some(){[1280.0,800.0]}else{[1600.0,900.0]};
+    let viewport=egui::ViewportBuilder::default().with_inner_size(size).with_min_inner_size([960.0,640.0]).with_clamp_size_to_monitor_size(capture.is_none());
+    let options=eframe::NativeOptions{viewport,renderer:eframe::Renderer::Wgpu,..Default::default()};
     eframe::run_native("SUPRA PDA Manager | Pick Pack 1291",options,Box::new(move|cc|{
         configure(&cc.egui_ctx);
         let mut d=if let Some(path)=path{Dashboard::production(&cc.egui_ctx,path)}else{Dashboard::fixture()};
