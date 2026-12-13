@@ -1,6 +1,7 @@
 //! Local, explicitly selected ADB transports only. Relay/OTA is a separate capability.
 use eframe::egui;
-use supra_pda_manager_core::adb_engine::{Engine,Device,ApkInfo,InstallResult};
+use supra_pda_manager_core::adb_engine::{Engine,Device,ApkInfo,InstallResult,valid_debug_address,valid_pair_code};
+use zeroize::{Zeroize,Zeroizing};
 use std::{collections::BTreeSet,path::PathBuf,sync::{mpsc,Arc,atomic::{AtomicBool,Ordering}},thread};
 use sha2::{Sha256,Digest};
 use std::io::Read;
@@ -9,7 +10,7 @@ use std::io::Read;
 struct Input{adb:PathBuf,aapt:PathBuf,apk:PathBuf}
 #[derive(Clone)]
 struct Preview{input:Input,info:ApkInfo,digest:[u8;32],devices:Vec<Device>}
-enum Event{Scanned(Result<Preview,String>),Row(String,String),Done}
+enum Event{Scanned(Result<Preview,String>),Connection(Result<String,String>),Row(String,String),Done}
 fn digest(path:&std::path::Path)->Result<[u8;32],String>{
     let mut f=std::fs::File::open(path).map_err(|e|e.to_string())?;
     let mut h=Sha256::new();let mut b=[0u8;65536];
@@ -22,10 +23,10 @@ fn targets(p:&Preview,selected:&BTreeSet<String>)->Vec<String>{
 #[derive(Default)]
 pub(super) struct Panel{
     pub open:bool,
-    adb:String,aapt:String,apk:String,preview:Option<Preview>,selected:BTreeSet<String>,
+    adb:String,aapt:String,apk:String,pair_addr:String,pair_code:String,connect_addr:String,preview:Option<Preview>,selected:BTreeSet<String>,
     rx:Option<mpsc::Receiver<Event>>,cancel:Option<Arc<AtomicBool>>,rows:Vec<(String,String)>,status:String,confirm:bool,
 }
-impl Drop for Panel{fn drop(&mut self){self.stop();}}
+impl Drop for Panel{fn drop(&mut self){self.stop();self.pair_code.zeroize();}}
 impl Panel{
     pub fn busy(&self)->bool{self.rx.is_some()}
     pub fn stop(&self){if let Some(flag)=&self.cancel{flag.store(true,Ordering::Relaxed);}}
@@ -37,11 +38,25 @@ impl Panel{
         for event in messages{match event{
             Event::Scanned(Ok(p))=>{self.preview=Some(p);self.status="Đã kiểm tra APK và danh sách ADB".into();finished=true;}
             Event::Scanned(Err(e))=>{self.status=e;finished=true;}
+            Event::Connection(result)=>{self.status=result.unwrap_or_else(|e|e);finished=true;}
             Event::Row(serial,state)=>self.rows.push((serial,state)),
             Event::Done=>{self.status="Đã kết thúc lượt cài; xem kết quả từng PDA".into();finished=true;}
         }}
         if disconnected&&!finished{self.status="Luồng ADB kết thúc bất thường; kết quả chưa xác nhận".into();}
         if finished||disconnected{self.rx=None;self.cancel=None;self.confirm=false;}
+    }
+    fn wireless(&mut self,ctx:egui::Context,pair:bool){
+        if self.busy(){return}
+        let address=if pair{self.pair_addr.trim()}else{self.connect_addr.trim()}.to_owned();
+        let code=Zeroizing::new(std::mem::take(&mut self.pair_code));
+        let adb=PathBuf::from(self.adb.trim());
+        self.invalidate();self.status="Đang xử lý kết nối ADB…".into();
+        let (tx,rx)=mpsc::channel();self.rx=Some(rx);
+        thread::spawn(move||{
+            let result=if pair{Engine::pair(&adb,&address,&code).map(|_|"Đã ghép nối. Nhập IP:cổng CONNECT trên màn hình Wireless debugging chính.".into())}
+                else{Engine::connect(&adb,&address).map(|_|"Đã xác nhận ADB online. Quét lại danh sách PDA trước khi cài.".into())};
+            let _=tx.send(Event::Connection(result));ctx.request_repaint();
+        });
     }
     fn scan(&mut self,ctx:egui::Context){
         self.invalidate();self.rows.clear();self.status="Đang kiểm tra...".into();
@@ -80,7 +95,7 @@ impl Panel{
     }
     pub fn show(&mut self,ctx:&egui::Context,allowed:bool){
         self.poll();
-        if !allowed{self.stop();self.confirm=false;self.selected.clear();self.preview=None;}
+        if !allowed{self.stop();self.confirm=false;self.selected.clear();self.preview=None;self.pair_code.zeroize();}
         if !self.open{return}
         let mut open=self.open;
         egui::Window::new("Cài APK qua ADB").open(&mut open).default_width(680.0).vscroll(true).show(ctx,|ui|{
@@ -93,6 +108,17 @@ impl Panel{
                 }
             });
             if changed{self.invalidate();}
+            ui.collapsing("Kết nối ADB Wi-Fi",|ui|{
+                ui.label("Bước 1: mở Pair device with pairing code trên PDA; nhập địa chỉ và mã 6 số.");
+                ui.add_enabled_ui(ready,|ui|{
+                    ui.add(egui::TextEdit::singleline(&mut self.pair_addr).hint_text("IP:cổng PAIRING"));
+                    ui.add(egui::TextEdit::singleline(&mut self.pair_code).password(true).hint_text("Mã 6 số"));
+                });
+                if ui.add_enabled(ready&&valid_debug_address(self.pair_addr.trim())&&valid_pair_code(&self.pair_code),egui::Button::new("Ghép nối")).clicked(){self.wireless(ctx.clone(),true);}
+                ui.label("Bước 2: nhập địa chỉ CONNECT từ màn hình Wireless debugging chính (không dùng lại cổng pairing).");
+                ui.add_enabled_ui(ready,|ui|{ui.add(egui::TextEdit::singleline(&mut self.connect_addr).hint_text("IP:cổng CONNECT"));});
+                if ui.add_enabled(ready&&valid_debug_address(self.connect_addr.trim())&&(self.pair_addr.trim().is_empty()||self.pair_addr.trim()!=self.connect_addr.trim()),egui::Button::new("Kết nối")).clicked(){self.wireless(ctx.clone(),false);}
+            });
             if ui.add_enabled(ready&&!self.adb.trim().is_empty()&&!self.aapt.trim().is_empty()&&!self.apk.trim().is_empty(),egui::Button::new("Kiểm tra APK / PDA")).clicked(){self.scan(ctx.clone());}
             if let Some(p)=&self.preview{
                 ui.label(format!("{} • versionCode {}",p.info.package,p.info.version));
@@ -116,7 +142,7 @@ impl Panel{
             for (serial,state) in &self.rows{ui.label(format!("{serial}: {state}"));}
         });
         self.open=open;
-        if !open{self.stop();self.confirm=false;}
+        if !open{self.stop();self.confirm=false;self.pair_code.zeroize();}
     }
 }
 #[cfg(test)]

@@ -1,6 +1,6 @@
 //! Native ADB command core. The caller must select an authorized device and
 //! run these blocking operations on a worker thread, not the UI thread.
-use std::{ffi::{OsStr,OsString},path::{Path,PathBuf},process::{Command,Stdio},io::Read,thread,time::{Duration,Instant}};
+use std::{ffi::{OsStr,OsString},path::{Path,PathBuf},process::{Command,Stdio},io::{Read,Write},thread,time::{Duration,Instant}};
 
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct Device { pub serial:String, pub state:String }
@@ -15,6 +15,12 @@ fn valid_serial(s:&str)->bool {
 fn valid_package(s:&str)->bool {
     s.contains('.') && s.split('.').all(|p|!p.is_empty() && p.bytes().next().is_some_and(|b|b.is_ascii_alphabetic()) && p.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'))
 }
+// Wireless debugging displays a numeric IP and port; never accept shell syntax,
+// a hostname alias, a missing port or a pairing code in an address.
+pub fn valid_debug_address(s:&str)->bool {
+    s.parse::<std::net::SocketAddr>().is_ok_and(|a|a.port()!=0&&!a.ip().is_unspecified()&&!a.ip().is_multicast())
+}
+pub fn valid_pair_code(s:&str)->bool{s.len()==6&&s.bytes().all(|b|b.is_ascii_digit())}
 pub fn parse_devices(s:&str)->Vec<Device>{
     s.lines().filter_map(|line|{
         let mut fields=line.split_whitespace();
@@ -53,13 +59,20 @@ impl Engine {
         Ok(Self{adb,aapt})
     }
     fn output(exe:&Path,args:&[OsString])->Result<(bool,String),String>{
+        Self::output_with_input(exe,args,None)
+    }
+    fn output_with_input(exe:&Path,args:&[OsString],input:Option<&[u8]>)->Result<(bool,String),String>{
         let mut cmd=Command::new(exe);
         cmd.args(args);
         #[cfg(windows)] {use std::os::windows::process::CommandExt;cmd.creation_flags(0x08000000);}
         let is_install=args.iter().any(|a|a==OsStr::new("install"));
         let timeout=if is_install{Duration::from_secs(300)}else{Duration::from_secs(45)};
-        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.stdin(if input.is_some(){Stdio::piped()}else{Stdio::null()}).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child=cmd.spawn().map_err(|e|e.to_string())?;
+        if let Some(data)=input{
+            let result=child.stdin.take().ok_or("Missing ADB stdin").and_then(|mut pipe|pipe.write_all(data).and_then(|_|pipe.write_all(b"\n")).map_err(|_|"ADB pairing input failed"));
+            if let Err(e)=result{let _=child.kill();let _=child.wait();return Err(e.into())}
+        }
         let stdout=child.stdout.take().expect("piped stdout");
         let stderr=child.stderr.take().expect("piped stderr");
         // Drain both streams concurrently so a verbose adb process cannot block on a pipe.
@@ -90,6 +103,25 @@ impl Engine {
     }
     fn adb(&self,args:&[&str])->Result<(bool,String),String>{
         Self::output(&self.adb,&args.iter().map(|s|OsString::from(*s)).collect::<Vec<_>>())
+    }
+    pub fn pair(adb:&Path,address:&str,code:&str)->Result<(),String>{
+        if !adb.is_absolute()||!adb.is_file(){return Err("Select an existing absolute adb path".into())}
+        if !valid_debug_address(address)||!valid_pair_code(code){return Err("Invalid pairing address or six-digit code".into())}
+        // Pass the pairing code only through stdin; never put it in arguments,
+        // logs, saved settings, or returned errors.
+        let result=Self::output_with_input(adb,&["pair".into(),address.into()],Some(code.as_bytes()));
+        match result{
+            Ok((true,text)) if text.lines().any(|l|l.trim_start().starts_with("Successfully paired to "))=>Ok(()),
+            _=>Err("ADB pairing not confirmed. Keep the PDA pairing dialog open and retry with its current code/port.".into())
+        }
+    }
+    pub fn connect(adb:&Path,address:&str)->Result<(),String>{
+        if !adb.is_absolute()||!adb.is_file()||!valid_debug_address(address){return Err("Invalid adb path or debug address".into())}
+        let (ok,_)=Self::output(adb,&["connect".into(),address.into()])?;
+        if !ok{return Err("ADB connect command failed".into())}
+        let (ok,devices)=Self::output(adb,&["devices".into(),"-l".into()])?;
+        if ok&&parse_devices(&devices).iter().any(|d|d.serial==address&&d.state=="device"){Ok(())}
+        else{Err("Connection not confirmed online; use the debugging main-screen port, not the pairing port.".into())}
     }
     pub fn devices(&self)->Result<Vec<Device>,String>{
         let (ok,text)=self.adb(&["devices","-l"])?;
@@ -139,6 +171,11 @@ mod tests{
     #[test]fn discovery_keeps_authorization_state(){
         let ds=parse_devices("List of devices attached\nABC device product:x\n192.168.1.5:5555 unauthorized\nXYZ offline\n");
         assert_eq!(ds.len(),3);assert_eq!(ds[1].state,"unauthorized");assert!(!valid_serial("-s"));
+    }
+    #[test]fn wireless_addresses_and_codes_are_strict(){
+        for good in ["192.168.1.20:37001","127.0.0.1:45002","[fe80::1234]:4567"]{assert!(valid_debug_address(good));}
+        for bad in ["192.168.1.20","192.168.1.20:0","192.168.1.20:65536","-s","1.2.3.4:55;cmd","0.0.0.0:123","224.0.0.1:123"]{assert!(!valid_debug_address(bad));}
+        assert!(valid_pair_code("001234"));assert!(!valid_pair_code("12345"));assert!(!valid_pair_code("12a456"));
     }
     #[test]fn metadata_requires_exact_package(){
         assert_eq!(parse_badging("package: name='vn.supra.test' versionCode='19' versionName='1.9'").unwrap(),ApkInfo{package:"vn.supra.test".into(),version:19});
