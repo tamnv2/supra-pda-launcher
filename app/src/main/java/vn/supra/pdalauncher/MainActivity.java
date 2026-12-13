@@ -159,6 +159,7 @@ public class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        Prefs.clearAdminSession(this);
         if(EnterprisePolicy.isOwner(this))MANAGED_IO.execute(()->{
             try{EnterprisePolicy.ensureOwnerDefaults(getApplicationContext());DeviceRegistryClient.syncIfNeeded(getApplicationContext());}
             catch(RuntimeException e){android.util.Log.w("SUPRA_SETUP","OWNER_DEFAULTS_"+e.getClass().getSimpleName());}
@@ -494,7 +495,7 @@ public class MainActivity extends Activity {
             else if(local.optBoolean("conflict"))managedSessionButton.setText("Xung đột • Đồng bộ");
             else if(local.has("return_ack"))managedSessionButton.setText("Chờ trả • Đồng bộ");
             else if(state.active()){managedEmployeeInput.setText("");managedSessionButton.setText("Đang sử dụng • "+state.employee);}
-            else managedSessionButton.setText("Nhận PDA");
+            else managedSessionButton.setText("Xác nhận mã nhân viên");
         }catch(Exception e){
             managedEmployeeInput.setVisibility(View.GONE);
             managedSessionButton.setText("Lỗi trạng thái quản lý");managedSessionButton.setEnabled(false);

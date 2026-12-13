@@ -15,6 +15,17 @@ public class GuardService extends AccessibilityService {
     private static volatile boolean connected;
     private SharedPreferences.OnSharedPreferenceChangeListener managedListener;
     private String lastMeaningfulPackage;
+    private final android.os.Handler maintenanceHandler=new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable maintenanceExpiry=()->{
+        if(Prefs.isAdminSession(this)){scheduleMaintenanceExpiry();return;}
+        enforceManagedRevocation();
+    };
+    private void scheduleMaintenanceExpiry(){
+        maintenanceHandler.removeCallbacks(maintenanceExpiry);
+        long remaining=Prefs.adminRemainingMs();
+        if(remaining>0)maintenanceHandler.postDelayed(maintenanceExpiry,remaining+20);
+        else enforceManagedRevocation();
+    }
     private Set<String> allowedPackages = Collections.emptySet();
     private Set<String> imePackages = Collections.emptySet();
     private SharedPreferences.OnSharedPreferenceChangeListener preferenceListener;
@@ -29,17 +40,20 @@ public class GuardService extends AccessibilityService {
             @Override public void onSharedPreferenceChanged(
                     SharedPreferences sharedPreferences, String key) {
                 if (Prefs.KEY_ALLOWED.equals(key)) reloadAllowedPackages();
+                if (Prefs.KEY_ADMIN_UNTIL.equals(key)) scheduleMaintenanceExpiry();
             }
         };
         Prefs.preferences(this).registerOnSharedPreferenceChangeListener(preferenceListener);
         managedListener=(prefs,key)->enforceManagedRevocation();
         OfflineSessionJournal.prefs(this).registerOnSharedPreferenceChangeListener(managedListener);
+        scheduleMaintenanceExpiry();
     }
 
     static boolean isConnected(){return connected;}
 
     @Override public void onDestroy() {
         connected=false;
+        maintenanceHandler.removeCallbacks(maintenanceExpiry);
         if(managedListener!=null){OfflineSessionJournal.prefs(this).unregisterOnSharedPreferenceChangeListener(managedListener);managedListener=null;}
         if (preferenceListener != null) {
             try {
@@ -70,6 +84,10 @@ public class GuardService extends AccessibilityService {
 
         if (isAlwaysAllowedSystem(pkg)) return;
 
+        // Explicit, authenticated maintenance only. No foreground-origin
+        // inference is used to grant an employee access to an unapproved app.
+        if(Prefs.isAdminSession(this)){lastMeaningfulPackage=pkg;return;}
+
         boolean allowedApp = OfflineSessionJournal.enrolled(this) ? ManagedAccess.mayLaunch(this,pkg) : allowedPackages.contains(pkg);
         if (allowedApp) {
             lastMeaningfulPackage = pkg;
@@ -95,7 +113,6 @@ public class GuardService extends AccessibilityService {
         }
 
         if (Prefs.isUninstallPackageAllowed(this, pkg)) return;
-        if (Prefs.isAdminSession(this) && isAdminSystemPackage(pkg)) return;
         if (Prefs.isTimeFixSession(this) && "com.android.settings".equals(pkg)) return;
 
         Prefs.clearUninstallSession(this);
@@ -106,11 +123,11 @@ public class GuardService extends AccessibilityService {
 
     private void enforceManagedRevocation() {
         if (EnterprisePolicy.isOwner(this) || !EnterprisePolicy.isDefaultHome(this)) return;
-        if(!OfflineSessionJournal.enrolled(this)||Prefs.isGuardPaused(this))return;
+        if(Prefs.isGuardPaused(this))return;
         String foreground=lastMeaningfulPackage;
         if(foreground!=null&&!foreground.equals(getPackageName())&&!isAlwaysAllowedSystem(foreground)
             &&!ManagedAccess.mayLaunch(this,foreground)&&
-            !(Prefs.isAdminSession(this)&&isAdminSystemPackage(foreground))){
+            !Prefs.isAdminSession(this)){
             lastMeaningfulPackage=getPackageName();
             performGlobalAction(GLOBAL_ACTION_HOME);
         }

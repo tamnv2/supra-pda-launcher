@@ -53,8 +53,8 @@ public class AdminActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        if(!Prefs.isAdminSession(this)){finish();return;}
         refreshStatus();
-        refreshUninstallableApps();
     }
 
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
@@ -495,7 +495,6 @@ public class AdminActivity extends Activity {
 
     private void openSystemSettings(String action) {
         if(!Prefs.isAdminSession(this)){finish();return;}
-        Prefs.beginAdminSession(this);
         try {
             Intent intent = new Intent(action);
             if (intent.resolveActivity(getPackageManager()) != null) {
