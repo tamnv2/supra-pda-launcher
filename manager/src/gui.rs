@@ -20,12 +20,12 @@ const GREEN:C=C::from_rgb(91,226,158);
 const AMBER:C=C::from_rgb(255,204,100);
 const RED:C=C::from_rgb(255,124,143);
 
-fn card(fill:C)->egui::Frame{egui::Frame::default().fill(fill).stroke(Stroke::new(1.0,BORDER)).corner_radius(8).inner_margin(12)}
+fn card(fill:C)->egui::Frame{egui::Frame::default().fill(fill).stroke(Stroke::new(1.0_f32,BORDER)).corner_radius(8).inner_margin(12)}
 fn title(ui:&mut egui::Ui,s:&str){ui.label(T::new(s).size(17.0).strong().color(WHITE));}
 fn muted(ui:&mut egui::Ui,s:impl Into<String>){ui.label(T::new(s.into()).size(13.0).color(MUTED));}
 fn button(ui:&mut egui::Ui,s:&str,enabled:bool,primary:bool)->bool{
     let b=egui::Button::new(T::new(s).color(if enabled{WHITE}else{MUTED})).min_size(egui::vec2(0.0,32.0))
-        .fill(if primary&&enabled{PURPLE}else{PANEL}).stroke(Stroke::new(1.0,if primary&&enabled{PURPLE}else{BORDER})).corner_radius(5);
+        .fill(if primary&&enabled{PURPLE}else{PANEL}).stroke(Stroke::new(1.0_f32,if primary&&enabled{PURPLE}else{BORDER})).corner_radius(5);
     ui.add_enabled(enabled,b).clicked()
 }
 fn state_text(s:AppState)->(&'static str,C){match s{AppState::On=>("Bật",GREEN),AppState::Off=>("Tắt",RED),AppState::Mixed=>("Không đồng nhất",AMBER),AppState::Missing=>("Thiếu APP",AMBER),AppState::Unknown=>("Chờ đồng bộ",MUTED)}}
@@ -45,13 +45,13 @@ fn table_line(ui:&mut egui::Ui,cols:&[(f32,&str,C)],selected:bool,head:bool,chec
     let w=ui.available_width().max(1.0);let (rect,res)=ui.allocate_exact_size(egui::vec2(w,36.0),if head{Sense::hover()}else{Sense::click()});
     let fill=if head{HEADER}else if selected{SELECT}else if res.hovered(){HEADER}else{PANEL};
     ui.painter().rect_filled(rect,if head{4.0}else{0.0},fill);
-    ui.painter().line_segment([rect.left_bottom(),rect.right_bottom()],Stroke::new(0.7,BORDER));
+    ui.painter().line_segment([rect.left_bottom(),rect.right_bottom()],Stroke::new(0.7_f32,BORDER));
     let mut x=rect.left();
     if let Some(check)=checked{
         let box_rect=egui::Rect::from_center_size(egui::pos2(x+18.0,rect.center().y),egui::vec2(17.0,17.0));
         ui.painter().rect_filled(box_rect,3.0,if check{PURPLE}else{BG});
-        ui.painter().rect_stroke(box_rect,3.0,Stroke::new(1.0,if check{ACCENT}else{MUTED}),egui::StrokeKind::Inside);
-        if check{ui.painter().line_segment([box_rect.left_center()+egui::vec2(3.0,0.0),box_rect.center()+egui::vec2(-1.0,4.0)],Stroke::new(2.0,WHITE));ui.painter().line_segment([box_rect.center()+egui::vec2(-1.0,4.0),box_rect.right_center()+egui::vec2(-3.0,-4.0)],Stroke::new(2.0,WHITE));}
+        ui.painter().rect_stroke(box_rect,3.0,Stroke::new(1.0_f32,if check{ACCENT}else{MUTED}),egui::StrokeKind::Inside);
+        if check{ui.painter().line_segment([box_rect.left_center()+egui::vec2(3.0,0.0),box_rect.center()+egui::vec2(-1.0,4.0)],Stroke::new(2.0_f32,WHITE));ui.painter().line_segment([box_rect.center()+egui::vec2(-1.0,4.0),box_rect.right_center()+egui::vec2(-3.0,-4.0)],Stroke::new(2.0_f32,WHITE));}
         x+=36.0;
     }
     let avail=(rect.right()-x).max(1.0);
@@ -144,8 +144,8 @@ impl Dashboard{
             ui.add_space(8.0);ui.horizontal(|ui|{
                 let (r,_)=ui.allocate_exact_size(egui::vec2(34.0,37.0),Sense::hover());
                 let c=r.center();let p=ui.painter();let pts=[c+egui::vec2(0.0,-16.0),c+egui::vec2(14.0,-8.0),c+egui::vec2(14.0,9.0),c+egui::vec2(0.0,17.0),c+egui::vec2(-14.0,9.0),c+egui::vec2(-14.0,-8.0)];
-                p.add(egui::Shape::convex_polygon(pts.to_vec(),PURPLE,Stroke::new(1.5,WHITE)));
-                p.line_segment([pts[0],c],Stroke::new(1.0,WHITE));p.line_segment([pts[1],c],Stroke::new(1.0,WHITE));p.line_segment([pts[4],c],Stroke::new(1.0,WHITE));p.line_segment([pts[3],c],Stroke::new(1.0,WHITE));
+                p.add(egui::Shape::convex_polygon(pts.to_vec(),PURPLE,Stroke::new(1.5_f32,WHITE)));
+                p.line_segment([pts[0],c],Stroke::new(1.0_f32,WHITE));p.line_segment([pts[1],c],Stroke::new(1.0_f32,WHITE));p.line_segment([pts[4],c],Stroke::new(1.0_f32,WHITE));p.line_segment([pts[3],c],Stroke::new(1.0_f32,WHITE));
                 ui.vertical(|ui|{ui.label(T::new("SUPRA").size(19.0).strong());ui.label(T::new("PDA Manager").size(13.0));});
             });
             ui.add_space(25.0);
@@ -174,7 +174,7 @@ impl Dashboard{
     }
     fn metric(ui:&mut egui::Ui,icon:&str,label:&str,value:&str,color:C,w:f32){
         ui.allocate_ui_with_layout(egui::vec2(w,102.0),Layout::top_down(Align::Center),|ui|{
-            egui::Frame::default().fill(color.gamma_multiply(0.32)).stroke(Stroke::new(1.0,color.gamma_multiply(0.65))).corner_radius(7).inner_margin(8).show(ui,|ui|{
+            egui::Frame::default().fill(color.gamma_multiply(0.32)).stroke(Stroke::new(1.0_f32,color.gamma_multiply(0.65))).corner_radius(7).inner_margin(8).show(ui,|ui|{
                 ui.set_min_size(egui::vec2((w-18.0).max(40.0),84.0));
                 ui.vertical_centered(|ui|{ui.label(T::new(icon).size(20.0).color(color));ui.add_space(4.0);ui.label(T::new(value).size(25.0).strong().color(WHITE));ui.label(T::new(label).size(12.5).color(WHITE));});
             });
@@ -210,7 +210,7 @@ impl Dashboard{
             });
             ui.allocate_ui_with_layout(egui::vec2(otp_w,174.0),Layout::top_down(Align::Min),|ui|{
                 let display=if self.review{Some("847192    |    23s".to_owned())}else{self.fleet.lock().ok().and_then(|f|f.as_ref().and_then(FleetClock::display))};
-                card(C::from_rgb(32,30,57)).stroke(Stroke::new(1.0,ACCENT)).show(ui,|ui|{
+                card(C::from_rgb(32,30,57)).stroke(Stroke::new(1.0_f32,ACCENT)).show(ui,|ui|{
                     ui.set_min_size(egui::vec2((otp_w-26.0).max(100.0),148.0));
                     ui.label(T::new("▣  OTP mở khóa PDA").size(16.0).strong().color(ACCENT));
                     let (digits,left)=display.as_deref().and_then(|d|d.split_once('|')).map(|(a,b)|(a.trim(),b.trim())).unwrap_or(("------","—"));
@@ -436,9 +436,9 @@ impl eframe::App for Dashboard{
                 let bytes:Vec<u8>=img.pixels.iter().flat_map(|p|p.to_array()).collect();
                 match image::save_buffer(&path,&bytes,img.size[0] as u32,img.size[1] as u32,image::ColorType::Rgba8){
                     Ok(())=>ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-                    Err(_)=>std::process::exit(2),
+                    Err(e)=>{let _=std::fs::write(path.with_extension("error.txt"),format!("Screenshot save: {e}"));std::process::exit(2);},
                 }
-            }else if self.capture_start.elapsed()>Duration::from_secs(30){std::process::exit(3);}
+            }else if self.capture_start.elapsed()>Duration::from_secs(30){let _=std::fs::write(path.with_extension("error.txt"),"No screenshot event within 30 seconds");std::process::exit(3);}
             ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
@@ -447,7 +447,7 @@ fn configure(ctx:&egui::Context){
     let mut style=(*ctx.style()).clone();style.visuals=egui::Visuals::dark();
     style.visuals.panel_fill=BG;style.visuals.window_fill=PANEL;style.visuals.extreme_bg_color=BG;
     style.visuals.override_text_color=Some(WHITE);
-    style.visuals.widgets.inactive.bg_fill=PANEL;style.visuals.widgets.inactive.bg_stroke=Stroke::new(1.0,BORDER);
+    style.visuals.widgets.inactive.bg_fill=PANEL;style.visuals.widgets.inactive.bg_stroke=Stroke::new(1.0_f32,BORDER);
     style.visuals.widgets.hovered.bg_fill=HEADER;style.visuals.selection.bg_fill=PURPLE;
     style.spacing.item_spacing=Vec2::new(7.0,6.0);style.spacing.button_padding=Vec2::new(10.0,5.0);
     for (key,size) in [(egui::TextStyle::Body,14.0),(egui::TextStyle::Button,14.0),(egui::TextStyle::Heading,23.0)]{style.text_styles.insert(key,egui::FontId::proportional(size));}
@@ -458,9 +458,12 @@ fn configure(ctx:&egui::Context){
         fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0,"Segoe UI".into());ctx.set_fonts(fonts);
     }
 }
-pub fn run()->Result<(),String>{
+pub fn review_path()->Option<PathBuf>{
     let args:Vec<_>=std::env::args_os().collect();
-    let capture=args.iter().position(|a|a=="--ui-review").and_then(|i|args.get(i+1)).map(PathBuf::from);
+    args.iter().position(|a|a=="--ui-review").and_then(|i|args.get(i+1)).map(PathBuf::from)
+}
+pub fn run()->Result<(),String>{
+    let capture=review_path();
     let path=if capture.is_none(){Some(data_path()?)}else{None};
     let options=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([1600.0,900.0]).with_min_inner_size([1200.0,720.0]),renderer:eframe::Renderer::Wgpu,..Default::default()};
     eframe::run_native("SUPRA PDA Manager | Pick Pack 1291",options,Box::new(move|cc|{

@@ -89,9 +89,15 @@ jobs:
           if ($proc.ExitCode -ne 0) { throw "Manager self-test failed" }
           New-Item -ItemType Directory -Force dist | Out-Null
           $review = Join-Path (Resolve-Path dist) 'SUPRA-PDA-Manager-UI-review.png'
-          $ui = Start-Process -FilePath $exe -ArgumentList @('--ui-review', ('"' + $review + '"')) -PassThru
+          $env:WGPU_BACKEND = 'dx12'
+          $env:RUST_LOG = 'warn,wgpu_core=info,egui_wgpu=debug'
+          $ui = Start-Process -FilePath $exe -ArgumentList @('--ui-review', ('"' + $review + '"')) -RedirectStandardOutput dist/ui-stdout.txt -RedirectStandardError dist/ui-stderr.txt -PassThru
           if (-not $ui.WaitForExit(60000)) { $ui.Kill(); throw "Actual EXE dashboard screenshot timed out" }
-          if ($ui.ExitCode -ne 0 -or -not (Test-Path $review)) { throw "Actual EXE dashboard screenshot failed" }
+          if ($ui.ExitCode -ne 0 -or -not (Test-Path $review)) {
+            Get-ChildItem dist -Filter '*.txt' | ForEach-Object { Write-Host $_.Name; Get-Content $_.FullName -Tail 100 }
+            throw "Actual EXE dashboard screenshot failed: exit=$($ui.ExitCode)"
+          }
+          Remove-Item dist/ui-stdout.txt,dist/ui-stderr.txt -ErrorAction SilentlyContinue
           Copy-Item $exe dist/SUPRA-PDA-Manager-CANDIDATE.exe
           $hash = (Get-FileHash dist/SUPRA-PDA-Manager-CANDIDATE.exe -Algorithm SHA256).Hash.ToLower()
           "$hash  SUPRA-PDA-Manager-CANDIDATE.exe" | Set-Content -Encoding ascii dist/SHA256SUMS.txt
