@@ -32,6 +32,10 @@ fn device_status(r:&Value,at:i64)->(u8,&'static str,C){
     else if string(r,"session").is_empty(){(2,"Chưa mượn",MUTED)}
     else{(1,"Đang dùng",GREEN)}
 }
+fn panel_left_width(available:f32,fraction:f32)->f32{
+    let max_left=(available-300.0).max(360.0);
+    (available*fraction).clamp(360.0,max_left)
+}
 fn card(fill:C)->egui::Frame{egui::Frame::default().fill(fill).stroke(Stroke::new(1.0_f32,BORDER)).corner_radius(8).inner_margin(12)}
 fn title(ui:&mut egui::Ui,s:&str){ui.label(T::new(s).size(15.0).strong().color(WHITE));}
 fn muted(ui:&mut egui::Ui,s:impl Into<String>){ui.label(T::new(s.into()).size(13.0).color(MUTED));}
@@ -103,13 +107,13 @@ struct Dashboard{
     online:bool,busy:bool,common_only:bool,active_only:bool,filter_status:u8,page:Page,
     user:String,proof:String,search:String,status:String,latency:Option<u128>,last_sync:Option<Instant>,
     challenge:String,recovery:String,confirm:Option<(String,String)>,global_scope:bool,review:bool,maintenance_proof:String,maintenance_results:BTreeMap<String,Value>,
-    lock_targets:Vec<String>,lock_minutes:u32,row_action:Option<String>,return_targets:Vec<(String,String,i64)>,
+    lock_targets:Vec<String>,lock_minutes:u32,row_action:Option<String>,return_targets:Vec<(String,String,i64)>,panel_fraction:f32,
     tray:Option<crate::desktop::Tray>,hidden:bool,initial_hide:bool,exiting:bool,startup:bool,
     capture:Option<PathBuf>,capture_requested:bool,capture_start:Instant,lifecycle_marker:Option<PathBuf>,lifecycle_frames:u64,
     #[cfg(test)] approval_bounds:Option<(egui::Rect,egui::Rect)>,
 }
 impl Dashboard{
-    fn empty()->Self{Self{tx:None,rx:None,fleet:Arc::new(Mutex::new(None)),rows:Vec::new(),history:Vec::new(),history_offset:0,selected:BTreeSet::new(),app_selected:BTreeSet::new(),focused_device:None,focused_app:None,device_sort:(0,true),app_sort:(0,true),apps:Vec::new(),drafts:BTreeMap::new(),draft_rev:None,revision:-1,online:false,busy:false,common_only:true,active_only:false,filter_status:0,page:Page::Pda,user:String::new(),proof:String::new(),search:String::new(),status:"Chưa đăng nhập".into(),latency:None,last_sync:None,challenge:String::new(),recovery:String::new(),confirm:None,global_scope:false,review:false,maintenance_proof:String::new(),maintenance_results:BTreeMap::new(),lock_targets:Vec::new(),lock_minutes:15,row_action:None,return_targets:Vec::new(),tray:None,hidden:false,initial_hide:false,exiting:false,startup:false,capture:None,capture_requested:false,capture_start:Instant::now(),lifecycle_marker:None,lifecycle_frames:0,#[cfg(test)] approval_bounds:None}}
+    fn empty()->Self{Self{tx:None,rx:None,fleet:Arc::new(Mutex::new(None)),rows:Vec::new(),history:Vec::new(),history_offset:0,selected:BTreeSet::new(),app_selected:BTreeSet::new(),focused_device:None,focused_app:None,device_sort:(0,true),app_sort:(0,true),apps:Vec::new(),drafts:BTreeMap::new(),draft_rev:None,revision:-1,online:false,busy:false,common_only:true,active_only:false,filter_status:0,page:Page::Pda,user:String::new(),proof:String::new(),search:String::new(),status:"Chưa đăng nhập".into(),latency:None,last_sync:None,challenge:String::new(),recovery:String::new(),confirm:None,global_scope:false,review:false,maintenance_proof:String::new(),maintenance_results:BTreeMap::new(),lock_targets:Vec::new(),lock_minutes:15,row_action:None,return_targets:Vec::new(),panel_fraction:0.60,tray:None,hidden:false,initial_hide:false,exiting:false,startup:false,capture:None,capture_requested:false,capture_start:Instant::now(),lifecycle_marker:None,lifecycle_frames:0,#[cfg(test)] approval_bounds:None}}
     fn production(ctx:&egui::Context,path:PathBuf)->Self{
         let mut d=Self::empty();let (tx,rx)=mpsc::channel();let (out,updates)=mpsc::channel();let fleet=d.fleet.clone();let ctx=ctx.clone();
         let wake=tx.clone();thread::spawn(move||worker(path,rx,out,ctx,fleet,wake));d.tx=Some(tx);d.rx=Some(updates);d
@@ -445,12 +449,20 @@ impl Dashboard{
         // A zero-height child leaves ScrollArea with only its minimum viewport.
         // Reserve the remaining dashboard height before constructing the tables.
         let panel_h=ui.available_height().min(ui.ctx().screen_rect().height()).max(100.0);
-        let height=(panel_h-100.0).max(72.0);let left=((width-8.0)*0.60).max(360.0);
+        let height=(panel_h-100.0).max(72.0);
         if width<950.0{
             self.devices_panel(ui,220.0);ui.add_space(8.0);self.apps_panel(ui,250.0);
         }else{
             ui.horizontal_top(|ui|{
+                ui.spacing_mut().item_spacing.x=0.0;
+                let available=(ui.available_width()-10.0).max(660.0);
+                let left=panel_left_width(available,self.panel_fraction);
                 ui.allocate_ui_with_layout(Vec2::new(left,panel_h),Layout::top_down(Align::Min),|ui|{ui.set_width(left);self.devices_panel(ui,height);});
+                let (rect,split)=ui.allocate_exact_size(Vec2::new(10.0,panel_h),Sense::click_and_drag());
+                let split=split.on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+                if split.double_clicked(){self.panel_fraction=0.60;}
+                else if split.dragged(){let dx=ui.input(|i|i.pointer.delta().x);self.panel_fraction=panel_left_width(available,(left+dx)/available)/available;}
+                ui.painter().line_segment([rect.center_top(),rect.center_bottom()],Stroke::new(2.0,if split.hovered()||split.dragged(){ACCENT}else{BORDER}));
                 let right=ui.available_width();ui.allocate_ui_with_layout(Vec2::new(right,panel_h),Layout::top_down(Align::Min),|ui|{ui.set_width(right);self.apps_panel(ui,height);});
             });
         }
@@ -756,6 +768,12 @@ mod dashboard_tests{
                     serde_json::json!({"device_key":"a".repeat(64),"session":"","loan_rev":7})]{
             assert!(Dashboard::return_item(&bad).is_none());
         }
+    }
+    #[test]fn splitter_preserves_minimum_panel_widths(){
+        assert_eq!(panel_left_width(1000.0,0.60),600.0);
+        assert_eq!(panel_left_width(1000.0,0.1),360.0);
+        assert_eq!(panel_left_width(1000.0,0.99),700.0);
+        assert_eq!(panel_left_width(660.0,0.60),360.0);
     }
     #[test]fn device_status_filters_match_display_and_sort(){
         let mut d=Dashboard::fixture();d.active_only=false;d.search.clear();
