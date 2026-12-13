@@ -70,17 +70,36 @@ fn draw_icon(p:&egui::Painter,c:egui::Pos2,kind:&str,color:C){
     }
 }
 fn state_text(s:AppState)->(&'static str,C){match s{AppState::On=>("Bật",GREEN),AppState::Off=>("Tắt",RED),AppState::Mixed=>("Không đồng nhất",AMBER),AppState::Missing=>("Thiếu APP",AMBER),AppState::Unknown=>("Chờ đồng bộ",MUTED)}}
+// Keep compact table cells readable without cutting glyphs; full row values remain in hover details.
+fn fit_cell_text(p:&egui::Painter,text:&str,color:C,mut font:egui::FontId,max:f32)->(String,egui::FontId){
+    let width=|s:&str,f:&egui::FontId|p.layout_no_wrap(s.to_owned(),f.clone(),color).size().x;
+    if width(text,&font)<=max{return (text.to_owned(),font);}
+    font.size=11.0;
+    if width(text,&font)<=max{return (text.to_owned(),font);}
+    if width("…",&font)>max{return (String::new(),font);}
+    let mut short=text.to_owned();
+    while short.pop().is_some(){
+        let candidate=format!("{short}…");
+        if width(&candidate,&font)<=max{return (candidate,font);}
+    }
+    ("…".into(),font)
+}
 fn td(ui:&egui::Ui,rect:egui::Rect,text:&str,color:C,strong:bool){
     let font=egui::FontId::proportional(if strong{13.5}else{13.0});
     let p=ui.painter().with_clip_rect(rect.shrink(3.0));
     if !strong&&[GREEN,RED,AMBER,ACCENT].contains(&color){
-        let galley=p.layout_no_wrap(text.to_owned(),font.clone(),color);
-        let size=egui::vec2((galley.size().x+22.0).min((rect.width()-8.0).max(1.0)),24.0);
+        let max=(rect.width()-8.0).max(1.0);
+        let (label,font)=fit_cell_text(&p,text,color,font,(max-20.0).max(0.0));
+        let galley=p.layout_no_wrap(label.clone(),font.clone(),color);
+        let size=egui::vec2((galley.size().x+20.0).min(max),24.0);
         let pill=egui::Rect::from_min_size(egui::pos2(rect.left()+4.0,rect.center().y-12.0),size);
         p.rect_filled(pill,10.0,color.gamma_multiply(0.18));
-        p.circle_filled(pill.left_center()+egui::vec2(8.0,0.0),3.0,color);
-        p.with_clip_rect(pill.shrink(1.0)).text(pill.left_center()+egui::vec2(15.0,0.0),egui::Align2::LEFT_CENTER,text,font,color);
-    }else{p.text(rect.left_center()+egui::vec2(7.0,0.0),egui::Align2::LEFT_CENTER,text,font,color);}
+        p.circle_filled(pill.left_center()+egui::vec2(7.0,0.0),3.0,color);
+        p.with_clip_rect(pill.shrink(1.0)).text(pill.left_center()+egui::vec2(13.0,0.0),egui::Align2::LEFT_CENTER,label,font,color);
+    }else{
+        let (label,font)=fit_cell_text(&p,text,color,font,(rect.width()-12.0).max(0.0));
+        p.text(rect.left_center()+egui::vec2(7.0,0.0),egui::Align2::LEFT_CENTER,label,font,color);
+    }
 }
 fn table_line(ui:&mut egui::Ui,cols:&[(f32,&str,C)],selected:bool,head:bool,checked:Option<bool>)->egui::Response{
     let w=ui.available_width().max(1.0);let (rect,res)=ui.allocate_exact_size(egui::vec2(w,36.0),Sense::click());
@@ -320,7 +339,7 @@ impl Dashboard{
     fn login(&mut self){if self.online||self.busy{return;}let proof=Zeroizing::new(std::mem::take(&mut self.proof));self.send(Cmd::Login(self.user.trim().into(),proof));}
     fn filter(&mut self,ui:&mut egui::Ui){
         ui.horizontal(|ui|{
-            let width=(ui.available_width()-154.0).max(80.0);
+            let width=(ui.available_width()-154.0-ui.spacing().item_spacing.x).max(80.0);
             ui.add_sized([width,32.0],egui::TextEdit::singleline(&mut self.search).hint_text("Serial, MNV, tên nhân viên…"));
             let labels=["Tất cả","Đang dùng","Chưa mượn","Chờ duyệt","Xung đột","Chờ trả","Chờ khôi phục","Chờ PDA nhận","Chờ áp dụng","Đã khóa APP"];
             egui::ComboBox::from_id_salt("pda-status").selected_text(labels[self.filter_status as usize]).width(130.0).show_ui(ui,|ui|{
@@ -340,6 +359,8 @@ impl Dashboard{
     }
     fn devices_panel(&mut self,ui:&mut egui::Ui,h:f32){
         card(PANEL).show(ui,|ui|{
+            ui.spacing_mut().item_spacing.x=8.0;
+            ui.set_min_height(h+72.0);
             title(ui,"DANH SÁCH PDA");self.filter(ui);
             ui.horizontal_wrapped(|ui|{
                 // Header checkbox is the sole select-all control.
@@ -420,6 +441,8 @@ impl Dashboard{
     }
     fn apps_panel(&mut self,ui:&mut egui::Ui,h:f32){
         card(PANEL).show(ui,|ui|{
+            ui.spacing_mut().item_spacing.x=8.0;
+            ui.set_min_height(h+72.0);
             ui.horizontal_wrapped(|ui|{title(ui,"ỨNG DỤNG TRÊN PDA");if ui.checkbox(&mut self.common_only,"Chỉ hiển thị ứng dụng chung").changed(){self.rebuild_apps();}});
             let count=self.view_rows().iter().filter(|r|!pending(r)).count();
             let applied=self.view_rows().iter().filter(|r|!pending(r)&&self.revision>=0&&r.get("policy_applied_rev").and_then(Value::as_i64).unwrap_or(-1)>=self.revision).count();
@@ -446,7 +469,7 @@ impl Dashboard{
                 });
             }
             ui.add_space(6.0);ui.spacing_mut().item_spacing.y=0.0;
-            let names=["Tên ứng dụng","Package","Trạng thái","Đồng nhất"];let labels:Vec<_>=names.iter().enumerate().map(|(i,v)|sort_label(v,i,self.app_sort)).collect();let widths=[0.28,0.30,0.25,0.17];let cols:Vec<_>=widths.iter().zip(&labels).map(|(w,l)|(*w,l.as_str(),MUTED)).collect();
+            let names=["Tên ứng dụng","Package","Trạng thái","Đồng nhất"];let labels:Vec<_>=names.iter().enumerate().map(|(i,v)|sort_label(v,i,self.app_sort)).collect();let widths=[0.25,0.25,0.29,0.21];let cols:Vec<_>=widths.iter().zip(&labels).map(|(w,l)|(*w,l.as_str(),MUTED)).collect();
             let count=self.apps.iter().filter(|a|self.app_selected.contains(&a.key)).count();let all=!self.apps.is_empty()&&count==self.apps.len();
             let header=table_line(ui,&cols,false,true,Some(all));header_partial(ui,&header,count>0&&!all);
             if header.clicked()&&checkbox_hit(&header)&&!self.busy{if all{self.app_selected.clear();}else{self.app_selected=self.apps.iter().map(|a|a.key.clone()).collect();}}else if header.clicked()&&!self.busy{if let Some(col)=header_column(&header,&widths){self.app_sort=(col,if self.app_sort.0==col{!self.app_sort.1}else{true});}}
@@ -457,7 +480,7 @@ impl Dashboard{
                     let (s,c)=self.draft_state(&a);
                     let actual=a.state(&BTreeMap::new());
                     let (same,sc)=if a.devices.len()!=a.total{(format!("{}/{} PDA",a.devices.len(),a.total),AMBER)}else if actual==AppState::Mixed{("Khác quyền".into(),AMBER)}else if actual==AppState::Unknown{("Chưa rõ".into(),MUTED)}else{("Đồng nhất".into(),GREEN)};
-                    let cols=[(0.28,a.label.as_str(),WHITE),(0.30,a.key.0.as_str(),MUTED),(0.25,s.as_str(),c),(0.17,same.as_str(),sc)];
+                    let cols=[(widths[0],a.label.as_str(),WHITE),(widths[1],a.key.0.as_str(),MUTED),(widths[2],s.as_str(),c),(widths[3],same.as_str(),sc)];
                     let response=table_line(ui,&cols,self.focused_app.as_ref()==Some(&a.key),false,Some(selected)).on_hover_text(format!("{}\n{}\nChữ ký: {}\n{}\n{}",a.label,a.key.0,a.key.1,s,if a.editable(){"Nhấp đúp để đổi trạng thái (chưa lưu)"}else{"Không đủ APP hoặc chưa có quyền xác nhận; chỉ xem"}));
                     if response.double_clicked()&&!checkbox_hit(&response)&&a.editable()&&self.can_stage(){
                         let allow=a.state(&self.drafts)!=AppState::On;
