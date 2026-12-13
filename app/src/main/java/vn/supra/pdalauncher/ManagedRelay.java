@@ -52,13 +52,14 @@ final class ManagedRelay {
         long now=SystemClock.elapsedRealtime();
         boolean refresh=now-directoryUpdated<0||now-directoryUpdated>=DIRECTORY_PERIOD;
         JSONObject request=new JSONObject().put("policy_rev",local.optLong("policy_rev",-1))
-            .put("employee_directory",refresh).put("fleet_version",AdminOtp.version(c)).put("timed_lock_v1",true).put("lock_received_revision",TimedLock.revision(c));
+            .put("employee_directory",refresh).put("fleet_version",AdminOtp.version(c)).put("notice_v1",true).put("timed_lock_v1",true).put("lock_received_revision",TimedLock.revision(c));
         long locallyReleased=TimedLock.localUnlockRevision(c);
         if(locallyReleased>0)request.put("lock_local_unlock_revision",locallyReleased);
         if(OwnerMaintenance.eligible(c))request.put("maintenance_v1",true).put("owner_present",EnterprisePolicy.ownerPresentVerified(c));
         JSONObject value=call(c,"sync",request);
         if(!local.getString("device").equals(value.getString("device_key")))throw new IllegalStateException("Wrong PDA");
         TimedLock.accept(c,value.optJSONObject("timed_lock"));
+        try{NoticeInbox.accept(c,value.optJSONArray("notices"));}catch(Exception ignored){LauncherDiagnostics.recordOperationalEvent(c,"managed_notice","snapshot_invalid");}
         AdminOtp.observe(c,value);
         if(refresh&&value.optJSONArray("employee_codes")!=null){
             ManagedCredential.storeDirectory(c,local.getString("device"),value.getJSONArray("employee_codes"));
@@ -185,6 +186,7 @@ final class ManagedRelay {
         if(!OfflineSessionJournal.enrolled(c)||OwnerMaintenance.receiptConfirmed(c))return;
         JSONObject server=remote(c);
         if(OwnerMaintenance.process(c,server,(op,body)->call(c,op,body)))return;
+        try{NoticeInbox.flush(c,(op,body)->call(c,op,body));}catch(Exception ignored){LauncherDiagnostics.recordOperationalEvent(c,"managed_notice","receipt_pending");}
         JSONArray apps=ManagedApps.snapshot(c);
         OfflineSessionJournal.applyPolicy(c,server,apps);
         for(int count=0;count<100;count++){

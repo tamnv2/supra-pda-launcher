@@ -1,4 +1,5 @@
 package vn.supra.pdalauncher;
+import org.json.JSONObject;
 
 import android.app.Activity;
 import android.app.AlertDialog;
@@ -70,6 +71,8 @@ public class MainActivity extends Activity {
     private TextView managedEmployeeCode, managedEmployeeContractor, managedEmployeeName;
     private EditText managedEmployeeInput;
     private LinearLayout managedEmployeeRow;
+    private AlertDialog noticeDialog;
+    private boolean noticeForeground;
     private LinearLayout timedLockPanel;
     private TextView timedLockCountdown,timedLockHint;
     private EditText timedLockOtp;
@@ -85,7 +88,7 @@ public class MainActivity extends Activity {
     private long discoveryInterval=5000L;
     private final Runnable managedUiRefresh=()->{if(!isFinishing()&&!isDestroyed()){refreshManagedSession();loadAllowedApps();}};
     private final android.content.SharedPreferences.OnSharedPreferenceChangeListener journalUiListener=(prefs,key)->{handler.removeCallbacks(managedUiRefresh);handler.post(managedUiRefresh);};
-    private final Runnable managedTick=new Runnable(){public void run(){ManagedEvents.tick(MainActivity.this,()->handler.post(()->discoverIfNeeded(true)));syncManaged(false);discoverIfNeeded(false);if(TimedLock.reconcile(MainActivity.this)){refreshManagedSession();loadAllowedApps();}if(TimedLock.active(MainActivity.this)||(timedLockPanel!=null&&timedLockPanel.getVisibility()==View.VISIBLE)){refreshManagedSession();loadAllowedApps();}handler.postDelayed(this,5000L);}};
+    private final Runnable managedTick=new Runnable(){public void run(){ManagedEvents.tick(MainActivity.this,()->handler.post(()->discoverIfNeeded(true)));syncManaged(false);showManagedNotice();discoverIfNeeded(false);if(TimedLock.reconcile(MainActivity.this)){refreshManagedSession();loadAllowedApps();}if(TimedLock.active(MainActivity.this)||(timedLockPanel!=null&&timedLockPanel.getVisibility()==View.VISIBLE)){refreshManagedSession();loadAllowedApps();}handler.postDelayed(this,5000L);}};
     private String discoveryStatus="Đang đồng bộ danh tính";
     private static final int LOCAL_MAINTENANCE=4202;
     private final Runnable setupRetry=()->trySetupEnrollment();
@@ -182,6 +185,7 @@ public class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        noticeForeground=true;
         OfflineSessionJournal.prefs(this).registerOnSharedPreferenceChangeListener(journalUiListener);
         if(!packageReceiverRegistered){
             if(android.os.Build.VERSION.SDK_INT>=33)registerReceiver(packageReceiver,AndroidAppState.changes(),Context.RECEIVER_NOT_EXPORTED);
@@ -212,6 +216,7 @@ public class MainActivity extends Activity {
         handler.removeCallbacks(clockTick);
         handler.post(clockTick);
         handler.removeCallbacks(managedTick);handler.post(managedTick);
+        showManagedNotice();
 
         if (!timeReceiverRegistered) {
             IntentFilter timeFilter = new IntentFilter();
@@ -236,6 +241,8 @@ public class MainActivity extends Activity {
     }
 
     @Override protected void onPause() {
+        noticeForeground=false;
+        if(noticeDialog!=null){noticeDialog.dismiss();noticeDialog=null;}
         super.onPause();
         OfflineSessionJournal.prefs(this).unregisterOnSharedPreferenceChangeListener(journalUiListener);handler.removeCallbacks(managedUiRefresh);
         if(packageReceiverRegistered){unregisterReceiver(packageReceiver);packageReceiverRegistered=false;}
@@ -661,10 +668,28 @@ public class MainActivity extends Activity {
             else timedLockOtp.setError("Mã sai, hết hạn hoặc trạng thái khóa đã thay đổi");
         }catch(Exception e){timedLockOtp.setError("Không xác thực được OTP");}
     }
+    private void showManagedNotice(){
+        if(!noticeForeground||isFinishing()||isDestroyed()||noticeDialog!=null||OfflineSessionJournal.maintenanceLocked(this))return;
+        JSONObject next=NoticeInbox.next(this);if(next==null)return;
+        String id=next.optString("message_id");
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Thông báo quản trị")
+            .setMessage(next.optString("text")).setPositiveButton("Đóng",null).setCancelable(false).create();
+        noticeDialog=dialog;
+        dialog.setOnDismissListener(d->{if(noticeDialog==dialog)noticeDialog=null;});
+        dialog.setOnShowListener(d->{
+            if(NoticeInbox.mark(this,id,1))ManagedSync.invalidate(this);
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
+                if(NoticeInbox.mark(this,id,2)){dialog.dismiss();ManagedSync.invalidate(this);handler.post(this::showManagedNotice);}
+                else{dialog.dismiss();}
+            });
+        });
+        dialog.show();
+    }
     private void syncManaged(boolean manual) {
         ManagedSync.run(this,manual,ok -> runOnUiThread(() -> {
             if(isFinishing()||isDestroyed())return;
             refreshManagedSession();loadAllowedApps();
+            showManagedNotice();
             if(manual)Toast.makeText(this,ok?"Đã đồng bộ":"Chưa đồng bộ được",Toast.LENGTH_SHORT).show();
         }));
     }
