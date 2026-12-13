@@ -1,0 +1,124 @@
+//! Native ADB command core. The caller must select an authorized device and
+//! run these blocking operations on a worker thread, not the UI thread.
+use std::{ffi::{OsStr,OsString},path::{Path,PathBuf},process::Command};
+
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct Device { pub serial:String, pub state:String }
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct ApkInfo { pub package:String, pub version:u64 }
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub enum InstallResult { Skipped{installed:u64}, Installed{version:u64}, Blocked{reason:String}, Failed{reason:String} }
+
+fn valid_serial(s:&str)->bool {
+    !s.is_empty() && !s.starts_with('-') && s.bytes().all(|b|b.is_ascii_alphanumeric() || b"._:-[]".contains(&b))
+}
+fn valid_package(s:&str)->bool {
+    s.contains('.') && s.split('.').all(|p|!p.is_empty() && p.bytes().next().is_some_and(|b|b.is_ascii_alphabetic()) && p.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'))
+}
+pub fn parse_devices(s:&str)->Vec<Device>{
+    s.lines().filter_map(|line|{
+        let mut fields=line.split_whitespace();
+        let serial=fields.next()?;let state=fields.next()?;
+        if !valid_serial(serial)||!matches!(state,"device"|"offline"|"unauthorized"|"recovery"|"sideload"|"bootloader"){return None}
+        Some(Device{serial:serial.into(),state:state.into()})
+    }).collect()
+}
+pub fn parse_badging(s:&str)->Result<ApkInfo,String>{
+    let line=s.lines().find(|l|l.starts_with("package: ")).ok_or("Missing APK package metadata")?;
+    fn get_field<'a>(line:&'a str,key:&str)->Option<&'a str>{
+        let prefix=format!("{key}='");
+        line.split_whitespace().find_map(|p|p.strip_prefix(&prefix).and_then(|p|p.strip_suffix('\'')))
+    }
+    let package=get_field(line,"name").filter(|s|valid_package(s)).ok_or("Invalid APK package name")?;
+    let version=get_field(line,"versionCode").and_then(|s|s.parse::<u64>().ok()).filter(|v|*v>0).ok_or("Invalid APK versionCode")?;
+    if get_field(line,"versionCodeMajor").is_some_and(|v|v!="0"){return Err("APK long versionCode not supported by this inspector".into())}
+    Ok(ApkInfo{package:package.into(),version})
+}
+// pm's package filter is a substring match. Never confuse similarly named packages.
+pub fn parse_installed(s:&str,package:&str)->Result<Option<u64>,String>{
+    let expected=format!("package:{package}");
+    let mut found=None;
+    for line in s.lines(){
+        let mut fields=line.split_whitespace();
+        if fields.next()!=Some(expected.as_str()){continue}
+        let version=fields.find_map(|f|f.strip_prefix("versionCode:")).and_then(|v|v.parse::<u64>().ok()).ok_or("Missing installed versionCode")?;
+        if found.replace(version).is_some(){return Err("Ambiguous installed package metadata".into())}
+    }
+    Ok(found)
+}
+pub struct Engine { adb:PathBuf, aapt:PathBuf }
+impl Engine {
+    pub fn new(adb:PathBuf,aapt:PathBuf)->Result<Self,String>{
+        if !adb.is_absolute()||!adb.is_file()||!aapt.is_absolute()||!aapt.is_file(){return Err("Select absolute paths to existing Android SDK adb and aapt executables".into())}
+        Ok(Self{adb,aapt})
+    }
+    fn output(exe:&Path,args:&[OsString])->Result<(bool,String),String>{
+        let mut cmd=Command::new(exe);
+        cmd.args(args);
+        #[cfg(windows)] {use std::os::windows::process::CommandExt;cmd.creation_flags(0x08000000);}
+        let o=cmd.output().map_err(|e|e.to_string())?;
+        let mut text=String::from_utf8_lossy(&o.stdout).into_owned();
+        if !o.stderr.is_empty(){text.push('\n');text.push_str(&String::from_utf8_lossy(&o.stderr));}
+        Ok((o.status.success(),text))
+    }
+    fn adb(&self,args:&[&str])->Result<(bool,String),String>{
+        Self::output(&self.adb,&args.iter().map(|s|OsString::from(*s)).collect::<Vec<_>>())
+    }
+    pub fn devices(&self)->Result<Vec<Device>,String>{
+        let (ok,text)=self.adb(&["devices","-l"])?;
+        if !ok{return Err(text)}
+        Ok(parse_devices(&text))
+    }
+    fn require_device(&self,serial:&str)->Result<(),String>{
+        if !valid_serial(serial)||!self.devices()?.iter().any(|d|d.serial==serial&&d.state=="device"){return Err("Selected ADB device is not authorized and online".into())}
+        Ok(())
+    }
+    pub fn inspect_apk(&self,path:&Path)->Result<ApkInfo,String>{
+        if !path.is_absolute()||!path.is_file()||!path.extension().and_then(OsStr::to_str).is_some_and(|s|s.eq_ignore_ascii_case("apk")){return Err("Select an existing absolute APK path".into())}
+        let (ok,text)=Self::output(&self.aapt,&["dump".into(),"badging".into(),path.as_os_str().to_owned()])?;
+        if !ok{return Err(text)}
+        parse_badging(&text)
+    }
+    fn installed(&self,serial:&str,package:&str)->Result<Option<u64>,String>{
+        let (ok,text)=self.adb(&["-s",serial,"shell","pm","list","packages","--show-versioncode","--user","0",package])?;
+        if !ok||text.lines().any(|l|l.trim_start().starts_with("Error:")||l.contains("Unknown option")){return Err(text)}
+        parse_installed(&text,package)
+    }
+    // Standard ADB install only. No downgrade, uninstall, verification bypass,
+    // security-setting changes or generic success when the device refuses.
+    pub fn install(&self,serial:&str,path:&Path)->Result<InstallResult,String>{
+        self.require_device(serial)?;
+        let info=self.inspect_apk(path)?;
+        if let Some(installed)=self.installed(serial,&info.package)?{
+            if installed>=info.version{return Ok(InstallResult::Skipped{installed})}
+        }
+        self.require_device(serial)?;
+        let (ok,text)=Self::output(&self.adb,&["-s".into(),serial.into(),"install".into(),"-r".into(),path.as_os_str().to_owned()])?;
+        if !ok||!text.lines().any(|l|l.trim()=="Success"){
+            if ["VERIFICATION","BLOCKED","USER_RESTRICTED","INSTALL_FAILED_ABORTED"].iter().any(|x|text.contains(x)){
+                return Ok(InstallResult::Blocked{reason:text})
+            }
+            return Ok(InstallResult::Failed{reason:text})
+        }
+        match self.installed(serial,&info.package)?{
+            Some(version) if version==info.version=>Ok(InstallResult::Installed{version}),
+            _=>Ok(InstallResult::Failed{reason:"Install returned Success but installed version was not confirmed".into()})
+        }
+    }
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]fn discovery_keeps_authorization_state(){
+        let ds=parse_devices("List of devices attached\nABC device product:x\n192.168.1.5:5555 unauthorized\nXYZ offline\n");
+        assert_eq!(ds.len(),3);assert_eq!(ds[1].state,"unauthorized");assert!(!valid_serial("-s"));
+    }
+    #[test]fn metadata_requires_exact_package(){
+        assert_eq!(parse_badging("package: name='vn.supra.test' versionCode='19' versionName='1.9'").unwrap(),ApkInfo{package:"vn.supra.test".into(),version:19});
+        assert!(parse_badging("package: name='bad;command' versionCode='19'").is_err());
+        assert!(parse_badging("package: name='vn.supra.test' versionCode='19' versionCodeMajor='1'").is_err());
+        assert_eq!(parse_installed("package:vn.supra.test.other versionCode:88\npackage:vn.supra.test versionCode:19","vn.supra.test").unwrap(),Some(19));
+        assert_eq!(parse_installed("package:vn.supra.test.other versionCode:88","vn.supra.test").unwrap(),None);
+        assert!(parse_installed("package:vn.supra.test","vn.supra.test").is_err());
+    }
+}
