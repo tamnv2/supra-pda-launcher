@@ -167,6 +167,10 @@ fn resolved_home(raw:&str)->Option<&str>{
 fn no_launch_activity(raw:&str,pkg:&str)->bool{
     raw.to_ascii_lowercase().contains("no activity found")&&!raw.contains(&format!("{pkg}/"))
 }
+fn local_backup_id(raw:&str)->Option<String>{
+    if raw.len()!=16||!raw.bytes().all(|b|b.is_ascii_hexdigit())||raw=="0000000000000000"{return None}
+    Some(format!("local-android-id:{}",raw.to_ascii_lowercase()))
+}
 fn warehouse_model(model:&str)->bool{
     let m=model.trim().to_ascii_uppercase();
     ["MT90","NLS-MT90","NLS MT90","NLSMT90","DT50"].into_iter().any(|prefix|
@@ -351,6 +355,19 @@ impl Engine {
         if hardware.is_empty()||hardware.eq_ignore_ascii_case("unknown")||!valid_serial(&hardware){return Err("Hardware serial unconfirmed".into())}
         Ok(hardware)
     }
+    // R7 restricts device operations to Android user 0. Local Android ID is
+    // only a backup identity when hardware serial is unavailable, never an
+    // enrollment or maintenance identity.
+    pub fn require_user_zero(&self,serial:&str)->Result<(),String>{
+        if self.shell(serial,&["am","get-current-user"])?!="0"{return Err("Android user 0 required; no changes to another user".into())}
+        Ok(())
+    }
+    fn optimizer_identity(&self,serial:&str)->Result<String,String>{
+        self.require_user_zero(serial)?;
+        if let Ok(hardware)=self.hardware_serial(serial){return Ok(hardware)}
+        let local=self.shell(serial,&["settings","--user","0","get","secure","android_id"])?;
+        local_backup_id(&local).ok_or("No stable local backup identity; no configuration changes".into())
+    }
     pub fn setup_launcher(&self,serial:&str,path:&Path,keyboard:Option<&str>,optimize:bool,battery:bool,restore:&Path,business_packages:&std::collections::BTreeSet<String>)->Result<Vec<String>,String>{
         self.configure_launcher(serial,Some(path),keyboard,optimize,battery,restore,business_packages)
     }
@@ -362,6 +379,7 @@ impl Engine {
         const ADMIN:&str="vn.supra.pdalauncher/.LauncherAdminReceiver";
         const HOME:&str="vn.supra.pdalauncher/.MainActivity";
         const GUARD:&str="vn.supra.pdalauncher/.GuardService";
+        self.require_user_zero(serial)?;
         if let Some(path)=path{if self.inspect_apk(path)?.package!=PKG{return Err("Setup requires Launcher APK".into())}}
         else if self.installed(serial,PKG)?.is_none(){return Err("Launcher is not installed; install it before configuration".into())}
         if let Some(ime)=keyboard{if !valid_component(ime){return Err("Invalid keyboard component".into())}}
@@ -471,7 +489,7 @@ impl Engine {
     pub fn optimize_optional(&self,serial:&str,restore:&Path,business_packages:&std::collections::BTreeSet<String>)->Result<Vec<String>,String>{
         const PKG:&str="vn.supra.pdalauncher";
         if !restore.is_absolute()||restore.is_dir(){return Err("Choose an absolute backup file path".into())}
-        let hardware=self.hardware_serial(serial)?;
+        let hardware=self.optimizer_identity(serial)?;
         let model=self.shell(serial,&["getprop","ro.product.model"])?;
         let sdk=self.shell(serial,&["getprop","ro.build.version.sdk"])?;
         if sdk.parse::<u32>().unwrap_or(0)<26{return Err("Optimizer requires Android 8 or later".into())}
@@ -504,7 +522,7 @@ impl Engine {
             if reason!="CANDIDATE"{lines.push(format!("OPTIMIZER_SKIP {pkg} {reason}"));continue}
             candidates+=1;
             // Check physical identity again before mutation and keep a durable restore record.
-            if self.hardware_serial(serial)?!=hardware{return Err("Hardware serial changed; stop setup".into())}
+            if self.optimizer_identity(serial)?!=hardware{return Err("Hardware serial changed; stop setup".into())}
             let state=package_enabled_state(&self.shell(serial,&["dumpsys","package",pkg])?)?;
             if !matches!(state,0|1){lines.push(format!("OPTIMIZER_SKIP {pkg} ORIGINAL_DISABLED_STATE"));candidates-=1;continue}
             if self.shell(serial,&["getprop","ro.build.fingerprint"])?!=fingerprint{return Err("Firmware changed; stop optimizer".into())}
@@ -523,7 +541,7 @@ impl Engine {
         Ok(lines)
     }
     pub fn restore_optional(&self,serial:&str,restore:&Path)->Result<Vec<String>,String>{
-        let hardware=self.hardware_serial(serial)?;
+        let hardware=self.optimizer_identity(serial)?;
         let fingerprint_raw=self.shell(serial,&["getprop","ro.build.fingerprint"])?;
         let fingerprint=backup_fingerprint(&fingerprint_raw)?;
         let data=std::fs::read_to_string(restore).map_err(|e|e.to_string())?;
@@ -537,7 +555,7 @@ impl Engine {
         if plan.is_empty(){return Err("No restore entries for this hardware serial and firmware".into())}
         let mut results=Vec::new();
         for (p,state) in plan{
-            if self.hardware_serial(serial)?!=hardware||self.shell(serial,&["getprop","ro.build.fingerprint"])?!=fingerprint{return Err("Device identity changed; stop restore".into())}
+            if self.optimizer_identity(serial)?!=hardware||self.shell(serial,&["getprop","ro.build.fingerprint"])?!=fingerprint{return Err("Device identity changed; stop restore".into())}
             let original=state.parse::<u8>().map_err(|_|"Invalid original state")?;
             let current=package_enabled_state(&self.shell(serial,&["dumpsys","package",p])?)?;
             if current==original{results.push(format!("{p} ALREADY_RESTORED"));continue}
@@ -551,7 +569,7 @@ impl Engine {
     // Separate R7 menu 5. Keep the exact battery settings profile and original state.
     pub fn optimize_battery(&self,serial:&str,restore:&Path)->Result<Vec<String>,String>{
         if !restore.is_absolute()||restore.is_dir(){return Err("Choose an absolute backup file path".into())}
-        let hardware=self.hardware_serial(serial)?;
+        let hardware=self.optimizer_identity(serial)?;
         let fp_raw=self.shell(serial,&["getprop","ro.build.fingerprint"])?;
         let fp=backup_fingerprint(&fp_raw)?;
         let sdk=self.shell(serial,&["getprop","ro.build.version.sdk"])?;
@@ -580,14 +598,14 @@ impl Engine {
         out.sync_all().map_err(|e|e.to_string())?;
         let mut lines=Vec::new();
         for (ns,key,target,_) in values{
-            if self.hardware_serial(serial)?!=hardware||self.shell(serial,&["getprop","ro.build.fingerprint"])?!=fp{return Err("Device identity changed; stop battery profile".into())}
+            if self.optimizer_identity(serial)?!=hardware||self.shell(serial,&["getprop","ro.build.fingerprint"])?!=fp{return Err("Device identity changed; stop battery profile".into())}
             let ok=self.shell(serial,&["settings","--user","0","put",ns,key,target]).is_ok()&&self.shell(serial,&["settings","--user","0","get",ns,key]).is_ok_and(|v|v==target);
             lines.push(format!("BATTERY {ns}/{key} {}",if ok{"PASS"}else{"NOT_CONFIRMED"}));
         }
         Ok(lines)
     }
     pub fn restore_battery(&self,serial:&str,restore:&Path)->Result<Vec<String>,String>{
-        let hardware=self.hardware_serial(serial)?;
+        let hardware=self.optimizer_identity(serial)?;
         let fp_raw=self.shell(serial,&["getprop","ro.build.fingerprint"])?;
         let fp=backup_fingerprint(&fp_raw)?;
         let data=std::fs::read_to_string(restore.with_extension("battery.tsv")).map_err(|e|e.to_string())?;
@@ -601,7 +619,7 @@ impl Engine {
         if plan.is_empty(){return Err("No battery backup for selected hardware and firmware".into())}
         let mut lines=Vec::new();
         for ((ns,key),old) in plan{
-            if self.hardware_serial(serial)?!=hardware||self.shell(serial,&["getprop","ro.build.fingerprint"])?!=fp{return Err("Device identity changed; stop restore".into())}
+            if self.optimizer_identity(serial)?!=hardware||self.shell(serial,&["getprop","ro.build.fingerprint"])?!=fp{return Err("Device identity changed; stop restore".into())}
             let result=if old=="null"{self.shell(serial,&["settings","--user","0","delete",ns,key])}else{self.shell(serial,&["settings","--user","0","put",ns,key,old])};
             let ok=result.is_ok()&&self.shell(serial,&["settings","--user","0","get",ns,key]).is_ok_and(|v|v==old);
             lines.push(format!("RESTORE {ns}/{key} {}",if ok{"PASS"}else{"NOT_CONFIRMED"}));
@@ -658,7 +676,7 @@ impl Engine {
     }
     // R7: APK success and warnings are distinct; never infer Play Protect was disabled.
     pub fn install_report(&self,serial:&str,path:&Path)->Result<(InstallResult,Option<&'static str>),String>{
-        self.require_device(serial)?;
+        self.require_user_zero(serial)?;
         let info=self.inspect_apk(path)?;
         if let Some(installed)=self.installed(serial,&info.package)?{
             if installed>=info.version{return Ok((InstallResult::Skipped{installed},None))}
@@ -832,6 +850,10 @@ mod tests{
         assert!(no_launch_activity("No activity found","com.google.android.youtube"));
         assert!(!no_launch_activity("No activity found\ncom.google.android.youtube/.Main","com.google.android.youtube"));
         assert!(!no_launch_activity("","com.google.android.youtube"));
+    }
+    #[test]fn r7_local_backup_identity_is_strict(){
+        assert_eq!(local_backup_id("A0123456789ABCDE").as_deref(),Some("local-android-id:a0123456789abcde"));
+        for invalid in ["","null","unknown","0000000000000000","123","0123456789abcdeg","0123456789abcdef\n"]{assert!(local_backup_id(invalid).is_none());}
     }
     #[test]fn metadata_requires_exact_package(){
         assert_eq!(parse_badging("package: name='vn.supra.test' versionCode='19' versionName='1.9'").unwrap(),ApkInfo{package:"vn.supra.test".into(),version:19});
