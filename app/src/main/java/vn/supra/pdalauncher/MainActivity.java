@@ -622,7 +622,7 @@ public class MainActivity extends Activity {
         if(timedLockPanel.getVisibility()!=View.GONE){timedLockPanel.setVisibility(View.GONE);displayedLockRevision=-1;resetTimedLockInput();}
         if(OfflineSessionJournal.reapprovalPending(this)){
             managedEmployeeRow.setVisibility(View.VISIBLE);managedEmployeeInput.setVisibility(View.GONE);
-            managedSessionButton.setEnabled(false);managedSessionButton.setText("Chờ duyệt PDA • "+ManagedRelay.discoveryFingerprint(this));return;
+            managedSessionButton.setEnabled(false);managedSessionButton.setText(OfflineSessionJournal.deletionResetRevision(this)>0?"Đang đặt lại đăng ký PDA":("Chờ duyệt PDA • "+ManagedRelay.discoveryFingerprint(this)));return;
         }
         if(OfflineSessionJournal.maintenanceLocked(this)){
             managedEmployeeRow.setVisibility(View.VISIBLE);
@@ -931,7 +931,7 @@ public class MainActivity extends Activity {
         developerIcon.setContentDescription(!owner?"Gỡ lỗi: cần Device Owner":blocked==null?"Gỡ lỗi: chưa xác minh":blocked?"Gỡ lỗi đang bị hạn chế":"Gỡ lỗi được phép; không đồng nghĩa ADB đang bật");
     }
     private void showDeveloperControl(){
-        if(!EnterprisePolicy.isOwner(this)||!AdminOtp.available(this)||OfflineSessionJournal.maintenanceLocked(this)){
+        if(!EnterprisePolicy.isOwner(this)||!AdminOtp.available(this)||OfflineSessionJournal.maintenanceLocked(this)||OfflineSessionJournal.reapprovalPending(this)){
             Toast.makeText(this,"Cần Device Owner và OTP quản trị hợp lệ.",Toast.LENGTH_LONG).show();return;
         }
         showFleetAdminOtp("Quản lý tùy chọn nhà phát triển",()->{
@@ -941,7 +941,7 @@ public class MainActivity extends Activity {
                 .setMessage(blocked?"Bỏ hạn chế do Launcher đặt. Có thể vẫn cần bật tùy chọn trong Android.":"Chặn gỡ lỗi có thể ngắt ADB USB/Wi-Fi đang kết nối.")
                 .setNegativeButton("Hủy",null).setPositiveButton("Xác nhận",(d,w)->{
                     try{
-                        if(!EnterprisePolicy.isOwner(this)||OfflineSessionJournal.maintenanceLocked(this))throw new IllegalStateException();
+                        if(!EnterprisePolicy.isOwner(this)||OfflineSessionJournal.maintenanceLocked(this)||OfflineSessionJournal.reapprovalPending(this))throw new IllegalStateException();
                         android.app.admin.DevicePolicyManager policy=(android.app.admin.DevicePolicyManager)getSystemService(Context.DEVICE_POLICY_SERVICE);
                         android.content.ComponentName admin=new android.content.ComponentName(this,LauncherAdminReceiver.class);
                         String restriction=android.os.UserManager.DISALLOW_DEBUGGING_FEATURES;
@@ -955,6 +955,7 @@ public class MainActivity extends Activity {
     }
 
     private void showAdminLogin() {
+        if(OfflineSessionJournal.reapprovalPending(this)){Toast.makeText(this,"PDA đang chờ duyệt hoặc đặt lại đăng ký.",Toast.LENGTH_LONG).show();return;}
         if(AdminOtp.available(this)){
             showFleetAdminOtp("Cài đặt quản trị",()->{
                 Prefs.beginAdminSession(this);
@@ -1002,6 +1003,7 @@ public class MainActivity extends Activity {
     }
 
     private void showGuardPauseLogin() {
+        if(OfflineSessionJournal.reapprovalPending(this))return;
         if(AdminOtp.available(this)){
             showFleetAdminOtp("Tạm hoãn chống lách 5 phút",()->{
                 Prefs.beginGuardPause(this);syncEnterprisePolicy();updateGuardPauseUi();
