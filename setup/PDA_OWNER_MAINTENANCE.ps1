@@ -1,6 +1,6 @@
-﻿# SUPRA PDA SETUP 1291 — maintenance adapter candidate for Unified R1.
+﻿# SUPRA PDA SETUP 1291 — maintenance adapter candidate for Unified R7.
 # No login proof, bearer token, ticket or privileged ADB removal command.
-# Call this script in a child PowerShell process from the existing R1 menu.
+# Call this script in a child PowerShell process from the existing R7 workflow.
 param(
     [Parameter(Mandatory=$true)][string]$AdbPath,
     [Parameter(Mandatory=$true)][string]$Device,
@@ -53,10 +53,22 @@ function Get-SystemHomes{
     $lines=(Invoke-TargetAdb @('shell','cmd','package','query-activities','--brief','--components','--user','0','-a','android.intent.action.MAIN','-c','android.intent.category.HOME')) -split '\r?\n'
     $homes=@($lines | ForEach-Object{
         $line=$_.Trim()
+        if($line -match '(?i)FallbackHome|ResolverActivity|SetupWizard|Provision'){return}
         if($line -match '^([A-Za-z0-9_.]+)/[A-Za-z0-9_.$]+$' -and $Matches[1] -ne $pkg -and $system -contains $Matches[1]){$line}
     } | Sort-Object -Unique)
     if($homes.Count -eq 0){throw 'NO_VERIFIED_SYSTEM_HOME'}
     return $homes
+}
+function Normalize-Home([string]$value){
+    if($value -notmatch '^([A-Za-z0-9_.]+)/([A-Za-z0-9_.$]+)$'){return ''}
+    $p=$Matches[1];$a=$Matches[2]
+    if($a.StartsWith('.')){$a=$p+$a}
+    return "$p/$a"
+}
+function Assert-Home([string]$Expected){
+    $resolved=Invoke-TargetAdb @('shell','cmd','package','resolve-activity','--brief','--user','0','-a','android.intent.action.MAIN','-c','android.intent.category.HOME')
+    $rows=@($resolved -split '\r?\n' | ForEach-Object {$_.Trim()} | Where-Object {$_ -match '^[A-Za-z0-9_.]+/[A-Za-z0-9_.$]+$'})
+    if($rows.Count -ne 1 -or (Normalize-Home $rows[0]) -cne (Normalize-Home $Expected)){throw 'HOME_VERIFY_FAILED'}
 }
 function Get-GuardServices{
     $raw=Invoke-TargetAdb @('shell','settings','--user','0','get','secure','enabled_accessibility_services')
@@ -105,6 +117,7 @@ try{
     if((Read-Host 'Type UNINSTALL LAUNCHER to remove only this APK and restore selected HOME') -cne 'UNINSTALL LAUNCHER'){throw 'CANCELLED'}
     Assert-Target $target
     Assert-Released
+    if(@(Get-SystemHomes) -cnotcontains $HomeComponent){throw 'HOME_NOT_VERIFIED'}
     $services=@(Get-GuardServices)
     $kept=@($services | Where-Object {$_ -notmatch $guardPattern})
     if($kept.Count -ne $services.Count){
@@ -116,17 +129,16 @@ try{
     }
     Assert-Target $target
     [void](Invoke-TargetAdb @('shell','cmd','package','set-home-activity','--user','0',$HomeComponent))
-    $resolved=Invoke-TargetAdb @('shell','cmd','package','resolve-activity','--brief','--user','0','-a','android.intent.action.MAIN','-c','android.intent.category.HOME')
-    if(@($resolved -split '\r?\n' | Where-Object {$_.Trim() -ceq $HomeComponent}).Count -ne 1){throw 'HOME_VERIFY_FAILED'}
+    Assert-Home $HomeComponent
     [void](Invoke-TargetAdb @('shell','am','start','--user','0','-a','android.intent.action.MAIN','-c','android.intent.category.HOME','-n',$HomeComponent))
     Assert-Target $target
     Assert-Released
+    Assert-Home $HomeComponent
     $uninstall=Invoke-TargetAdb @('shell','pm','uninstall','--user','0',$pkg)
     if($uninstall -notmatch '^Success$'){throw 'UNINSTALL_FAILED'}
     $packages=Invoke-TargetAdb @('shell','pm','list','packages','--user','0',$pkg)
     if(($packages -split '\r?\n') -contains "package:$pkg"){throw 'UNINSTALL_NOT_VERIFIED'}
-    $resolved=Invoke-TargetAdb @('shell','cmd','package','resolve-activity','--brief','--user','0','-a','android.intent.action.MAIN','-c','android.intent.category.HOME')
-    if(@($resolved -split '\r?\n' | Where-Object {$_.Trim() -ceq $HomeComponent}).Count -ne 1){throw 'HOME_VERIFY_FAILED'}
+    Assert-Home $HomeComponent
     Write-Host 'UNINSTALL_PASS: exact Launcher removed for user 0; system HOME verified.'
     exit 0
 }catch{
