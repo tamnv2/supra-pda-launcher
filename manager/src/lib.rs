@@ -3,6 +3,8 @@
 pub mod store;
 pub mod directory;
 pub mod relay;
+pub mod adb_engine;
+pub mod remote_apk;
 
 use hmac::{Hmac, Mac};
 use sha2::Sha256;

@@ -28,9 +28,10 @@ final class ManagedApps {
         return out;
     }
     static String hash(byte[] b)throws Exception{return hex(MessageDigest.getInstance("SHA-256").digest(b));}
-    private static String cert(PackageInfo info)throws Exception{
+    static String cert(PackageInfo info)throws Exception{
         Signature[] signers=Build.VERSION.SDK_INT>=28?
             (info.signingInfo==null?null:info.signingInfo.getApkContentsSigners()):info.signatures;
+        if(signers==null||signers.length==0)signers=info.signatures;
         if(signers==null||signers.length==0)throw new IllegalStateException("Missing signer");
         List<String> hashes=new ArrayList<>();
         for(Signature s:signers)hashes.add(hash(s.toByteArray()));

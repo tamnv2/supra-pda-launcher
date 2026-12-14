@@ -44,6 +44,73 @@ public class OtaUpgradeInstrumentedTest {
     @Test public void verifyBeforeUpgrade()throws Exception{
         phase("before");Context c=context();assertEquals(403,version(c));assertPreserved(c);
     }
+    /** Actual PackageInstaller session on an isolated Device Owner emulator.
+     * Synthetic relay supplies bytes; no live backend or production credentials. */
+    @Test public void verifyOwnerApkInstall()throws Exception{
+        phase("owner-apk");Context c=context();assertPreserved(c);
+        OfflineSessionState loan=OfflineSessionJournal.current(c);
+        OfflineSessionJournal.acknowledgeVerified(c,loan.session,1);
+        JSONObject returning=new JSONObject().put("device_key",DEVICE).put("session",loan.session)
+            .put("employee_code","NV001").put("loan_rev",1).put("return_pending",true);
+        OfflineSessionJournal.applyServerSession(c,returning);
+        OfflineSessionJournal.acknowledgeReturn(c,loan.session,2);
+        // Ensure callback-triggered normal sync cannot authenticate or contact production.
+        assertTrue(c.getSharedPreferences("managed_relay_credential",0).edit().clear().commit());
+        assertFalse(OfflineSessionJournal.active(c));
+        String pkg="vn.supra.pkgstatefixture";
+        try{c.getPackageManager().getPackageInfo(pkg,0);fail("Fixture must not be installed before job");}catch(android.content.pm.PackageManager.NameNotFoundException expected){}
+        java.io.File source=new java.io.File(c.getCacheDir(),"owner-apk-fixture.apk");
+        android.os.ParcelFileDescriptor fd=InstrumentationRegistry.getInstrumentation().getUiAutomation().executeShellCommand("cat /data/local/tmp/supra-owner-apk-fixture.apk");
+        try(java.io.InputStream in=new android.os.ParcelFileDescriptor.AutoCloseInputStream(fd);java.io.OutputStream out=new java.io.FileOutputStream(source)){
+            byte[] buffer=new byte[32768];int n;while((n=in.read(buffer))!=-1)out.write(buffer,0,n);
+        }
+        android.content.pm.PackageInfo p=c.getPackageManager().getPackageArchiveInfo(source.getAbsolutePath(),
+            android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES|android.content.pm.PackageManager.GET_SIGNATURES);
+        assertNotNull(p);assertEquals(pkg,p.packageName);
+        assertEquals("Fixture must be an ordinary installable APK, not testOnly",0,p.applicationInfo.flags&android.content.pm.ApplicationInfo.FLAG_TEST_ONLY);
+        String cert=ManagedApps.cert(p),id="bbaaaaaa-1234-4321-abcd-123456789012";
+        byte[] bytes;
+        try(java.io.InputStream in=new java.io.FileInputStream(source);java.io.ByteArrayOutputStream out=new java.io.ByteArrayOutputStream()){
+            byte[] buffer=new byte[32768];int n;while((n=in.read(buffer))!=-1)out.write(buffer,0,n);bytes=out.toByteArray();
+        }
+        JSONObject m=new JSONObject().put("job_id",id).put("package_name",pkg).put("version_code",p.getLongVersionCode())
+            .put("byte_size",bytes.length).put("sha256",RemoteApkInstall.fileHash(source)).put("cert_hash",cert)
+            .put("chunk_bytes",98304).put("chunk_count",(bytes.length+98303)/98304).put("remaining_ms",120000)
+            .put("expires_at",System.currentTimeMillis()+120000).put("status","pending");
+        JSONObject wire=new JSONObject().put("device_key",DEVICE).put("server_now_ms",System.currentTimeMillis()).put("apk_jobs",new JSONArray().put(m));
+        java.util.List<String> receipts=new java.util.ArrayList<>();
+        java.util.List<String> errors=new java.util.ArrayList<>();
+        java.util.concurrent.atomic.AtomicInteger chunks=new java.util.concurrent.atomic.AtomicInteger();
+        RemoteApkInstall.Transport relay=(op,body)->{
+            assertEquals(id,body.getString("job_id"));
+            if(op.equals("apk-chunk")){
+                int ix=body.getInt("chunk_index");assertEquals(chunks.getAndIncrement(),ix);
+                return new JSONObject().put("chunk_index",ix).put("data",android.util.Base64.encodeToString(
+                    Arrays.copyOfRange(bytes,ix*98304,Math.min(bytes.length,(ix+1)*98304)),android.util.Base64.NO_WRAP));
+            }
+            assertEquals("apk-result",op);String status=body.getString("status");receipts.add(status);errors.add(body.optString("error_code"));m.put("status",status);
+            if(status.equals("installed")){assertEquals(cert,body.getString("installed_cert"));assertEquals(p.getLongVersionCode(),body.getLong("installed_version"));}
+            return new JSONObject().put("status",status);
+        };
+        try{
+            RemoteApkInstall.run(c,wire,relay);
+            assertEquals(Arrays.asList("downloading","installing"),receipts);
+            assertEquals(m.getInt("chunk_count"),chunks.get());
+            long end=android.os.SystemClock.elapsedRealtime()+45000;
+            while(!receipts.contains("installed")&&android.os.SystemClock.elapsedRealtime()<end){
+                android.os.SystemClock.sleep(250);
+                wire.put("server_now_ms",System.currentTimeMillis());
+                RemoteApkInstall.run(c,wire,relay);
+                assertFalse("Device Owner unexpectedly requested confirmation",receipts.contains("awaiting_confirmation"));
+                assertFalse("Android install failed: "+errors,receipts.contains("failed"));
+            }
+            assertEquals(Arrays.asList("downloading","installing","installed"),receipts);
+            android.content.pm.PackageInfo actual=c.getPackageManager().getPackageInfo(pkg,
+                android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES|android.content.pm.PackageManager.GET_SIGNATURES);
+            assertEquals(p.getLongVersionCode(),actual.getLongVersionCode());assertEquals(cert,ManagedApps.cert(actual));
+            wire.put("apk_jobs",new JSONArray());RemoteApkInstall.run(c,wire,relay);assertEquals(3,receipts.size());
+        }finally{source.delete();}
+    }
     private static void assertPreserved(Context c)throws Exception{
         assertTrue(owner(c));
         assertEquals(DEVICE,Prefs.getRegistryDeviceKey(c));assertEquals(TOKEN,ManagedCredential.load(c,DEVICE));

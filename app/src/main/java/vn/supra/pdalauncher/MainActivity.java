@@ -1,4 +1,5 @@
 package vn.supra.pdalauncher;
+import org.json.JSONObject;
 
 import android.app.Activity;
 import android.app.AlertDialog;
@@ -49,6 +50,7 @@ public class MainActivity extends Activity {
     private static final int GRID_COLUMNS = 3;
 
     private LinearLayout appArea;
+    private AlertDialog otherAppsDialog;
     private TextView clock;
     private TextView battery;
     private LinearLayout timeWarningCard;
@@ -65,9 +67,18 @@ public class MainActivity extends Activity {
     private boolean timeReceiverRegistered;
     private String lastAllowedKey;
     private Button managedSessionButton;
-    private TextView managedEmployeeInfo;
+    private LinearLayout managedEmployeeInfo;
+    private TextView managedEmployeeCode, managedEmployeeContractor, managedEmployeeName;
     private EditText managedEmployeeInput;
     private LinearLayout managedEmployeeRow;
+    private AlertDialog noticeDialog;
+    private boolean noticeForeground;
+    private LinearLayout timedLockPanel;
+    private TextView timedLockCountdown,timedLockHint;
+    private EditText timedLockOtp;
+    private Button timedLockRecovery;
+    private long displayedLockRevision=-1;
+    private boolean timedLockRecoveryMode;
     private boolean managedBusy;
     private String setupTicket;
     private long setupUntil;
@@ -77,7 +88,7 @@ public class MainActivity extends Activity {
     private long discoveryInterval=5000L;
     private final Runnable managedUiRefresh=()->{if(!isFinishing()&&!isDestroyed()){refreshManagedSession();loadAllowedApps();}};
     private final android.content.SharedPreferences.OnSharedPreferenceChangeListener journalUiListener=(prefs,key)->{handler.removeCallbacks(managedUiRefresh);handler.post(managedUiRefresh);};
-    private final Runnable managedTick=new Runnable(){public void run(){ManagedEvents.tick(MainActivity.this,()->handler.post(()->discoverIfNeeded(true)));syncManaged(false);discoverIfNeeded(false);if(TimedLock.reconcile(MainActivity.this)){refreshManagedSession();loadAllowedApps();}if(TimedLock.active(MainActivity.this))refreshManagedSession();handler.postDelayed(this,5000L);}};
+    private final Runnable managedTick=new Runnable(){public void run(){ManagedEvents.tick(MainActivity.this,()->handler.post(()->discoverIfNeeded(true)));syncManaged(false);showManagedNotice();if(noticeForeground&&noticeDialog==null)RemoteApkInstall.showConfirmation(MainActivity.this);discoverIfNeeded(false);if(TimedLock.reconcile(MainActivity.this)){refreshManagedSession();loadAllowedApps();}if(TimedLock.active(MainActivity.this)||(timedLockPanel!=null&&timedLockPanel.getVisibility()==View.VISIBLE)){refreshManagedSession();loadAllowedApps();}handler.postDelayed(this,5000L);}};
     private String discoveryStatus="Đang đồng bộ danh tính";
     private static final int LOCAL_MAINTENANCE=4202;
     private final Runnable setupRetry=()->trySetupEnrollment();
@@ -174,6 +185,7 @@ public class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        noticeForeground=true;
         OfflineSessionJournal.prefs(this).registerOnSharedPreferenceChangeListener(journalUiListener);
         if(!packageReceiverRegistered){
             if(android.os.Build.VERSION.SDK_INT>=33)registerReceiver(packageReceiver,AndroidAppState.changes(),Context.RECEIVER_NOT_EXPORTED);
@@ -204,6 +216,7 @@ public class MainActivity extends Activity {
         handler.removeCallbacks(clockTick);
         handler.post(clockTick);
         handler.removeCallbacks(managedTick);handler.post(managedTick);
+        showManagedNotice();
 
         if (!timeReceiverRegistered) {
             IntentFilter timeFilter = new IntentFilter();
@@ -228,6 +241,8 @@ public class MainActivity extends Activity {
     }
 
     @Override protected void onPause() {
+        noticeForeground=false;
+        if(noticeDialog!=null){noticeDialog.dismiss();noticeDialog=null;}
         super.onPause();
         OfflineSessionJournal.prefs(this).unregisterOnSharedPreferenceChangeListener(journalUiListener);handler.removeCallbacks(managedUiRefresh);
         if(packageReceiverRegistered){unregisterReceiver(packageReceiver);packageReceiverRegistered=false;}
@@ -371,9 +386,35 @@ public class MainActivity extends Activity {
         managedSessionButton.setAllCaps(false);managedSessionButton.setTextSize(compact?12f:14f);
         managedSessionButton.setOnClickListener(v -> submitManagedEmployee());
         managedEmployeeRow.addView(managedSessionButton,new LinearLayout.LayoutParams(0,dp(44),1f));
-        managedEmployeeInfo=new TextView(this);managedEmployeeInfo.setTextSize(compact?13f:15f);managedEmployeeInfo.setTextColor(0xFF263445);managedEmployeeInfo.setGravity(Gravity.CENTER_VERTICAL);managedEmployeeInfo.setVisibility(View.GONE);
-        managedEmployeeRow.addView(managedEmployeeInfo,new LinearLayout.LayoutParams(0,dp(44),1f));
+        managedEmployeeInfo=new LinearLayout(this);
+        managedEmployeeInfo.setOrientation(LinearLayout.HORIZONTAL);
+        managedEmployeeInfo.setGravity(Gravity.CENTER_VERTICAL);
+        managedEmployeeInfo.setVisibility(View.GONE);
+        managedEmployeeCode=addEmployeeCell("Mã nhân viên",compact);
+        managedEmployeeContractor=addEmployeeCell("NCC",compact);
+        managedEmployeeName=addEmployeeCell("Họ và tên",compact);
+        managedEmployeeRow.addView(managedEmployeeInfo,new LinearLayout.LayoutParams(0,LinearLayout.LayoutParams.WRAP_CONTENT,1f));
         root.addView(managedEmployeeRow);
+        timedLockPanel=new LinearLayout(this);timedLockPanel.setOrientation(LinearLayout.VERTICAL);
+        timedLockPanel.setPadding(dp(10),dp(8),dp(10),dp(8));
+        timedLockPanel.setBackground(roundRect(0xFFFFF7E6,13f,true));timedLockPanel.setVisibility(View.GONE);
+        timedLockCountdown=new TextView(this);timedLockCountdown.setGravity(Gravity.CENTER);
+        timedLockCountdown.setTextSize(19f);timedLockCountdown.setTypeface(Typeface.DEFAULT,Typeface.BOLD);
+        timedLockCountdown.setTextColor(0xFF8A4B08);timedLockPanel.addView(timedLockCountdown);
+        timedLockHint=new TextView(this);timedLockHint.setGravity(Gravity.CENTER);timedLockHint.setTextSize(12f);
+        timedLockHint.setText("Tự động mở khóa khi hết thời gian");timedLockPanel.addView(timedLockHint);
+        timedLockOtp=new EditText(this);timedLockOtp.setSingleLine(true);timedLockOtp.setGravity(Gravity.CENTER);
+        timedLockOtp.setInputType(InputType.TYPE_CLASS_NUMBER|InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+        timedLockOtp.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(6)});
+        timedLockOtp.setHint("OTP mở khóa 6 số");
+        timedLockPanel.addView(timedLockOtp,new LinearLayout.LayoutParams(-1,dp(48)));
+        LinearLayout lockActions=new LinearLayout(this);lockActions.setOrientation(LinearLayout.HORIZONTAL);
+        Button open=new Button(this);open.setAllCaps(false);open.setText("Mở khóa");open.setOnClickListener(v->submitTimedLockOtp());
+        lockActions.addView(open,new LinearLayout.LayoutParams(0,dp(48),1f));
+        timedLockRecovery=new Button(this);timedLockRecovery.setAllCaps(false);timedLockRecovery.setText("Khôi phục OTP");
+        timedLockRecovery.setOnClickListener(v->toggleTimedLockRecovery());
+        lockActions.addView(timedLockRecovery,new LinearLayout.LayoutParams(0,dp(48),1f));
+        timedLockPanel.addView(lockActions);root.addView(timedLockPanel);
 
         timeWarningCard = new LinearLayout(this);
         timeWarningCard.setOrientation(LinearLayout.VERTICAL);
@@ -505,6 +546,29 @@ public class MainActivity extends Activity {
         setContentView(root);
     }
 
+    private TextView addEmployeeCell(String label,boolean compact){
+        LinearLayout cell=new LinearLayout(this);
+        cell.setOrientation(LinearLayout.VERTICAL);
+        cell.setGravity(Gravity.CENTER);
+        cell.setPadding(dp(4),dp(7),dp(4),dp(7));
+        cell.setMinimumHeight(dp(66));
+        cell.setBackground(roundRect(0xFFFFFFFF,10f,true));
+        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,LinearLayout.LayoutParams.WRAP_CONTENT,1f);
+        if(managedEmployeeInfo.getChildCount()>0)lp.leftMargin=dp(6);
+        managedEmployeeInfo.addView(cell,lp);
+        TextView caption=new TextView(this);
+        caption.setText(label);caption.setGravity(Gravity.CENTER);
+        caption.setTextSize(compact?10f:11f);caption.setTextColor(0xFF64748B);
+        cell.addView(caption,new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,LinearLayout.LayoutParams.WRAP_CONTENT));
+        TextView value=new TextView(this);
+        value.setGravity(Gravity.CENTER);value.setTextColor(0xFF263445);
+        value.setTextSize(compact?12f:14f);value.setTypeface(Typeface.DEFAULT,Typeface.BOLD);
+        value.setMaxLines(2);value.setMinLines(2);value.setEllipsize(TextUtils.TruncateAt.END);
+        value.setPadding(0,dp(2),0,0);
+        cell.addView(value,new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,LinearLayout.LayoutParams.WRAP_CONTENT));
+        return value;
+    }
+
     private void discoverIfNeeded(boolean manual){
         if(OfflineSessionJournal.enrolled(this)||discoveryRunning||setupRunning||setupTicket!=null)return;
         long now=android.os.SystemClock.elapsedRealtime();
@@ -530,7 +594,15 @@ public class MainActivity extends Activity {
     private void refreshManagedSession() {
         if(managedSessionButton==null)return;
         managedSessionButton.setVisibility(View.VISIBLE);managedEmployeeInfo.setVisibility(View.GONE);
-        if(TimedLock.active(this)){managedEmployeeRow.setVisibility(View.VISIBLE);managedEmployeeInput.setVisibility(View.GONE);managedSessionButton.setEnabled(false);managedSessionButton.setText("Đang khóa APP • "+((TimedLock.remaining(this)+59999)/60000)+" phút");return;}
+        if(TimedLock.active(this)&&!OfflineSessionJournal.maintenanceLocked(this)){
+            managedEmployeeRow.setVisibility(View.GONE);managedEmployeeInput.setVisibility(View.GONE);
+            long rev=TimedLock.revision(this);
+            if(displayedLockRevision!=rev){displayedLockRevision=rev;resetTimedLockInput();}
+            long seconds=(TimedLock.remaining(this)+999)/1000;
+            timedLockCountdown.setText(String.format(Locale.ROOT,"Đang khóa PDA • %02d:%02d",seconds/60,seconds%60));
+            timedLockPanel.setVisibility(View.VISIBLE);return;
+        }
+        if(timedLockPanel.getVisibility()!=View.GONE){timedLockPanel.setVisibility(View.GONE);displayedLockRevision=-1;resetTimedLockInput();}
         if(OfflineSessionJournal.maintenanceLocked(this)){
             managedEmployeeRow.setVisibility(View.VISIBLE);
             managedEmployeeInput.setVisibility(View.GONE);
@@ -563,7 +635,9 @@ public class MainActivity extends Activity {
                 managedEmployeeInput.setText("");managedSessionButton.setVisibility(View.GONE);
                 managedEmployeeInfo.setVisibility(View.VISIBLE);
                 String name=local.optString("employee_full_name",""),ncc=local.optString("employee_contractor","");
-                managedEmployeeInfo.setText(state.employee+" • "+(ncc.isEmpty()?"Chưa đồng bộ NCC":ncc)+" • "+(name.isEmpty()?"Chưa đồng bộ họ tên":name));
+                managedEmployeeCode.setText(state.employee);
+                managedEmployeeContractor.setText(ncc.isEmpty()?"—":ncc);
+                managedEmployeeName.setText(name.isEmpty()?"—":name);
             }
             else managedSessionButton.setText("Xác nhận mã nhân viên");
         }catch(Exception e){
@@ -571,10 +645,51 @@ public class MainActivity extends Activity {
             managedSessionButton.setText("Lỗi trạng thái quản lý");managedSessionButton.setEnabled(false);
         }
     }
+    private void resetTimedLockInput(){
+        timedLockRecoveryMode=false;timedLockOtp.setText("");timedLockOtp.setError(null);
+        timedLockOtp.setHint("OTP mở khóa 6 số");timedLockRecovery.setText("Khôi phục OTP");
+        timedLockHint.setText("Tự động mở khóa khi hết thời gian");
+    }
+    private void toggleTimedLockRecovery(){
+        if(timedLockRecoveryMode){resetTimedLockInput();return;}
+        try{
+            if(!AdminOtp.available(this))throw new IllegalStateException("OTP unavailable");
+            String challenge=AdminOtp.challenge(this);timedLockRecoveryMode=true;timedLockOtp.setText("");
+            timedLockOtp.setHint("Mã khôi phục 6 số");timedLockRecovery.setText("Nhập OTP");
+            timedLockHint.setText("Mã yêu cầu: "+challenge+" • Gửi quản trị viên");
+        }catch(Exception e){timedLockOtp.setError("Không tạo được mã khôi phục");}
+    }
+    private void submitTimedLockOtp(){
+        try{
+            if(!TimedLock.active(this)){refreshManagedSession();loadAllowedApps();return;}
+            boolean ok=TimedLock.unlockWithOtp(this,displayedLockRevision,timedLockOtp.getText().toString().trim(),timedLockRecoveryMode);
+            LauncherDiagnostics.recordSecurityEvent(this,"timed_lock_otp",ok);
+            if(ok){refreshManagedSession();loadAllowedApps();ManagedSync.invalidate(this);}
+            else timedLockOtp.setError("Mã sai, hết hạn hoặc trạng thái khóa đã thay đổi");
+        }catch(Exception e){timedLockOtp.setError("Không xác thực được OTP");}
+    }
+    private void showManagedNotice(){
+        if(!noticeForeground||isFinishing()||isDestroyed()||noticeDialog!=null||OfflineSessionJournal.maintenanceLocked(this))return;
+        JSONObject next=NoticeInbox.next(this);if(next==null)return;
+        String id=next.optString("message_id");
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Thông báo quản trị")
+            .setMessage(next.optString("text")).setPositiveButton("Đóng",null).setCancelable(false).create();
+        noticeDialog=dialog;
+        dialog.setOnDismissListener(d->{if(noticeDialog==dialog)noticeDialog=null;});
+        dialog.setOnShowListener(d->{
+            if(NoticeInbox.mark(this,id,1))ManagedSync.invalidate(this);
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
+                if(NoticeInbox.mark(this,id,2)){dialog.dismiss();ManagedSync.invalidate(this);handler.post(this::showManagedNotice);}
+                else{dialog.dismiss();}
+            });
+        });
+        dialog.show();
+    }
     private void syncManaged(boolean manual) {
         ManagedSync.run(this,manual,ok -> runOnUiThread(() -> {
             if(isFinishing()||isDestroyed())return;
             refreshManagedSession();loadAllowedApps();
+            showManagedNotice();
             if(manual)Toast.makeText(this,ok?"Đã đồng bộ":"Chưa đồng bộ được",Toast.LENGTH_SHORT).show();
         }));
     }
@@ -624,19 +739,20 @@ public class MainActivity extends Activity {
     private void loadAllowedApps() {
         if (appArea == null) return;
 
-        Set<String> allowed = ManagedAccess.effectivePackages(this);
+        Set<String> allowed = ManagedAccess.policyPackages(this);
         List<String> allowedSorted = new ArrayList<String>(allowed);
         Collections.sort(allowedSorted);
         List<ResolveInfo> apps = queryLauncherApps();
         List<String> installedKeys = new ArrayList<>();
         for (ResolveInfo r : apps) {
             if (r.activityInfo != null)
-                installedKeys.add(r.activityInfo.packageName + "/" + r.activityInfo.name);
+                installedKeys.add(r.activityInfo.packageName + "/" + r.activityInfo.name + ":" + AndroidAppState.launchable(this,r.activityInfo.packageName));
         }
         Collections.sort(installedKeys);
-        boolean awaitingBorrow=OfflineSessionJournal.enrolled(this)&&!OfflineSessionJournal.active(this);
+        boolean awaitingBorrow=!ManagedAccess.sessionAllows(this);
         String allowedKey = (awaitingBorrow?"LOCKED|":"READY|")+TextUtils.join("|", allowedSorted) + "\\n" + TextUtils.join("|", installedKeys);
         if (allowedKey.equals(lastAllowedKey) && appArea.getChildCount() > 0) return;
+        if(otherAppsDialog!=null){otherAppsDialog.dismiss();otherAppsDialog=null;}
         appArea.removeAllViews();
         lastAllowedKey = allowedKey;
         // Visible installed apps remain dimmed until a valid employee session.
@@ -667,12 +783,13 @@ public class MainActivity extends Activity {
         for(ResolveInfo app:visible){
             if(allowed.contains(app.activityInfo.packageName))approvedApps.add(app);else lockedApps.add(app);
         }
-        visible=approvedApps;visible.addAll(lockedApps);
+        visible=approvedApps;
+        final int tileCount=visible.size()+(lockedApps.isEmpty()?0:1);
 
         final int tileHeight = calculateTileHeightDp();
         LinearLayout row = null;
 
-        for (int index = 0; index < visible.size(); index++) {
+        for (int index = 0; index < tileCount; index++) {
             if (index % GRID_COLUMNS == 0) {
                 row = new LinearLayout(this);
                 row.setOrientation(LinearLayout.HORIZONTAL);
@@ -686,10 +803,10 @@ public class MainActivity extends Activity {
             LinearLayout.LayoutParams tileLp =
                     new LinearLayout.LayoutParams(0, dp(tileHeight), 1f);
             tileLp.setMargins(dp(3), 0, dp(3), 0);
-            row.addView(createTile(visible.get(index)), tileLp);
+            row.addView(index<visible.size()?createTile(visible.get(index)):createOtherFolder(lockedApps), tileLp);
         }
 
-        int remainder = visible.size() % GRID_COLUMNS;
+        int remainder = tileCount % GRID_COLUMNS;
         if (row != null && remainder != 0) {
             for (int i = remainder; i < GRID_COLUMNS; i++) {
                 LinearLayout.LayoutParams filler = new LinearLayout.LayoutParams(0, dp(1), 1f);
@@ -699,7 +816,49 @@ public class MainActivity extends Activity {
         }
     }
 
-    private View createTile(final ResolveInfo info) {
+    private View createOtherFolder(List<ResolveInfo> lockedApps){
+        LinearLayout tile=new LinearLayout(this);tile.setOrientation(LinearLayout.VERTICAL);tile.setGravity(Gravity.CENTER);
+        tile.setPadding(dp(5),dp(8),dp(5),dp(7));tile.setBackground(roundRect(0xFFFFFFFF,15f,true));
+        LinearLayout folder=new LinearLayout(this);folder.setOrientation(LinearLayout.VERTICAL);
+        folder.setPadding(dp(4),dp(4),dp(4),dp(4));folder.setBackground(roundRect(0xFFE2E7EC,10f,false));
+        int size=calculateIconSizeDp();
+        for(int y=0;y<2;y++){LinearLayout row=new LinearLayout(this);row.setOrientation(LinearLayout.HORIZONTAL);
+            for(int x=0;x<2;x++){int i=y*2+x;ImageView image=new ImageView(this);
+                image.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                if(i<lockedApps.size())image.setImageDrawable(lockedApps.get(i).loadIcon(getPackageManager()));
+                LinearLayout.LayoutParams cell=new LinearLayout.LayoutParams(0,0,1f);cell.height=LinearLayout.LayoutParams.MATCH_PARENT;
+                cell.setMargins(dp(1),dp(1),dp(1),dp(1));row.addView(image,cell);}
+            folder.addView(row,new LinearLayout.LayoutParams(-1,0,1f));}
+        tile.addView(folder,new LinearLayout.LayoutParams(dp(size),dp(size)));
+        TextView label=new TextView(this);label.setText("Khác");label.setTextSize(isCompactWidth()?11.2f:12f);
+        label.setTypeface(Typeface.DEFAULT,Typeface.BOLD);label.setTextColor(0xFF263445);label.setGravity(Gravity.CENTER);
+        label.setPadding(0,dp(7),0,0);tile.addView(label,new LinearLayout.LayoutParams(-1,-2));
+        tile.setContentDescription("Khác • ứng dụng đang khóa");tile.setFocusable(true);tile.setOnClickListener(v->showOtherFolder());
+        return tile;
+    }
+    private void showOtherFolder(){
+        List<ResolveInfo> locked=new ArrayList<>();Set<String> seen=new HashSet<>();
+        Set<String> allowed=ManagedAccess.policyPackages(this);
+        for(ResolveInfo r:queryLauncherApps()){
+            String pkg=r.activityInfo.packageName;
+            if(!pkg.equals(getPackageName())&&seen.add(pkg)&&!allowed.contains(pkg))locked.add(r);
+        }
+        if(locked.isEmpty()){lastAllowedKey="";loadAllowedApps();return;}
+        ScrollView scroll=new ScrollView(this);LinearLayout grid=new LinearLayout(this);grid.setOrientation(LinearLayout.VERTICAL);
+        grid.setPadding(dp(8),dp(4),dp(8),dp(4));scroll.addView(grid);
+        LinearLayout row=null;
+        for(int i=0;i<locked.size();i++){
+            if(i%GRID_COLUMNS==0){row=new LinearLayout(this);row.setOrientation(LinearLayout.HORIZONTAL);row.setBaselineAligned(false);
+                grid.addView(row,new LinearLayout.LayoutParams(-1,-2));}
+            row.addView(createTile(locked.get(i),true),new LinearLayout.LayoutParams(0,dp(calculateTileHeightDp()),1f));
+        }
+        int rem=locked.size()%GRID_COLUMNS;
+        if(row!=null&&rem!=0)for(int i=rem;i<GRID_COLUMNS;i++)row.addView(new View(this),new LinearLayout.LayoutParams(0,1,1f));
+        otherAppsDialog=new AlertDialog.Builder(this).setTitle("Khác").setView(scroll).setPositiveButton("Đóng",null).create();
+        otherAppsDialog.setOnDismissListener(d->otherAppsDialog=null);otherAppsDialog.show();
+    }
+    private View createTile(final ResolveInfo info){return createTile(info,false);}
+    private View createTile(final ResolveInfo info,boolean inFolder) {
         final boolean compact = isCompactWidth();
         final int iconDp = calculateIconSizeDp();
 
@@ -733,7 +892,7 @@ public class MainActivity extends Activity {
 
         final String pkg = info.activityInfo.packageName;
         final boolean approved = ManagedAccess.mayLaunch(this,pkg);
-        if (!approved) {
+        if (!approved && !inFolder) {
             icon.setAlpha(0.35f);
             label.setAlpha(0.55f);
         }
@@ -1045,7 +1204,7 @@ public class MainActivity extends Activity {
 
         if (result.isAvailable()) {
             deviceIdText.setText(result.label + ": " + result.value);
-            deviceIdHint.setText("Quét mã vạch hoặc đọc trực tiếp số thiết bị");
+            deviceIdHint.setVisibility(View.GONE);
             deviceBarcode.setVisibility(View.VISIBLE);
 
             if (!result.value.equals(lastDeviceBarcodeValue)) {
@@ -1058,6 +1217,7 @@ public class MainActivity extends Activity {
                 } catch (Exception e) {
                     deviceBarcode.setImageDrawable(null);
                     deviceBarcode.setVisibility(View.GONE);
+                    deviceIdHint.setVisibility(View.VISIBLE);
                     deviceIdHint.setText("Đã đọc được số thiết bị nhưng chưa tạo được mã vạch");
                 }
             }
@@ -1069,6 +1229,7 @@ public class MainActivity extends Activity {
         deviceBarcode.setVisibility(View.GONE);
         deviceIdText.setText(result.label + ": Không đọc được");
 
+        deviceIdHint.setVisibility(View.VISIBLE);
         deviceIdHint.setText("Không đọc được S/N thiết bị • chạm để thử lại");
     }
 

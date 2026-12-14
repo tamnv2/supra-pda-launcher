@@ -13,11 +13,13 @@ import java.util.Set;
 
 public class GuardService extends AccessibilityService {
     private static volatile boolean connected;
+    private static volatile GuardService active;
     private SharedPreferences.OnSharedPreferenceChangeListener managedListener,lockListener;
     private String lastMeaningfulPackage;
     private final android.os.Handler maintenanceHandler=new android.os.Handler(android.os.Looper.getMainLooper());
     private final Runnable activeSync=new Runnable(){public void run(){
-        if(!connected||releaseRequested())return;
+        if(!connected)return;
+        if(releaseRequested()){disableSelf();return;}
         android.os.PowerManager pm=(android.os.PowerManager)getSystemService(Context.POWER_SERVICE);
         if(pm!=null&&pm.isInteractive()&&OfflineSessionJournal.enrolled(GuardService.this)&&EnterprisePolicy.isDefaultHome(GuardService.this))
             {ManagedEvents.tick(GuardService.this,null);ManagedSync.run(GuardService.this,false,null);}
@@ -41,7 +43,7 @@ public class GuardService extends AccessibilityService {
     @Override protected void onServiceConnected() {
         super.onServiceConnected();
         if(releaseRequested()){disableSelf();return;}
-        connected=true;
+        active=this;connected=true;
         reloadAllowedPackages();
         reloadInputMethodPackages();
 
@@ -62,9 +64,12 @@ public class GuardService extends AccessibilityService {
     }
 
     static boolean isConnected(){return connected;}
+    static void requestMaintenanceRelease(){
+        GuardService s=active;if(s!=null)s.maintenanceHandler.post(()->{if(s.releaseRequested())s.disableSelf();});
+    }
 
     @Override public void onDestroy() {
-        connected=false;
+        connected=false;if(active==this)active=null;
         maintenanceHandler.removeCallbacks(maintenanceExpiry);maintenanceHandler.removeCallbacks(activeSync);
         if(lockListener!=null){getSharedPreferences("managed_timed_lock",Context.MODE_PRIVATE).unregisterOnSharedPreferenceChangeListener(lockListener);lockListener=null;}
         if(managedListener!=null){OfflineSessionJournal.prefs(this).unregisterOnSharedPreferenceChangeListener(managedListener);managedListener=null;}
@@ -102,7 +107,7 @@ public class GuardService extends AccessibilityService {
             return;
         }
 
-        if (isAlwaysAllowedSystem(pkg)) return;
+        if (isAlwaysAllowedSystem(pkg)||RemoteApkInstall.confirmationAllowed(this,pkg,className)) return;
         // Before management enrollment, allow only the network panel and
         // Android's own credential confirmation, not arbitrary settings.
         if(!OfflineSessionJournal.enrolled(this)&&"com.android.settings".equals(pkg)
@@ -159,7 +164,7 @@ public class GuardService extends AccessibilityService {
     }
 
     @Override public boolean onUnbind(android.content.Intent intent) {
-        connected=false;
+        connected=false;if(active==this)active=null;
         return super.onUnbind(intent);
     }
 

@@ -304,6 +304,20 @@ mod tests {
         assert!(db.save_device_page(1,2,&[]).is_ok());
     }
     #[test]
+    fn restored_serial_reuses_snapshot_identity_and_history(){
+        let mut db=Store::open(":memory:").unwrap();
+        let key="a".repeat(64);
+        let before=serde_json::json!({"device_key":key,"state_rev":1,"serial":"MT90-TEST","session":"s1"});
+        db.save_device_page(0,1,&[before]).unwrap();
+        let event=LoanEvent{id:"borrow1",device:&key,revision:1,session:"s1",employee:"NV001",name:"Synthetic",contractor:"Test",at:100,returned:false};
+        db.apply_loan(&event).unwrap();
+        let after=serde_json::json!({"device_key":key,"state_rev":2,"serial":"MT90-TEST","session":"s1","lock_until_ms":500});
+        db.save_device_page(1,2,&[after]).unwrap();
+        let rows=db.device_page(100,0).unwrap();assert_eq!(rows.len(),1);
+        let v:serde_json::Value=serde_json::from_str(&rows[0]).unwrap();assert_eq!(v["session"],"s1");assert_eq!(v["lock_until_ms"],500);
+        assert_eq!(db.apply_loan(&event).unwrap(),Apply::Duplicate);
+    }
+    #[test]
     fn outbox_and_policy() {
         let db=Store::open(":memory:").unwrap();
         assert!(db.enqueue("e1",b"first").unwrap());

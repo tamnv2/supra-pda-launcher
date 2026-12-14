@@ -44,3 +44,9 @@ run_phase before verifyBeforeUpgrade
 adb install -t -r app/build/outputs/apk/debug/app-debug.apk
 run_phase verify verifyUpgrade
 echo 'OTA_DEBUG_BASE_043_TO_CANDIDATE_OWNER_AND_SESSION_PASS'
+# A real signed synthetic APK, not a production package. No live relay calls.
+adb uninstall vn.supra.pkgstatefixture
+adb push package-state-fixture/build/outputs/apk/debug/package-state-fixture-debug.apk /data/local/tmp/supra-owner-apk-fixture.apk
+run_phase owner-apk verifyOwnerApkInstall
+adb shell rm /data/local/tmp/supra-owner-apk-fixture.apk
+echo 'REMOTE_APK_DEVICE_OWNER_INSTALL_AND_RECEIPT_PASS'

@@ -25,9 +25,10 @@ final class OwnerMaintenance {
         if(local!=null){
             String id=local.getString("requestId");
             String phase=local.getString("phase");
-            if(local.optBoolean("receipt_confirmed"))return true;
+            if(local.optBoolean("receipt_confirmed")&&!cleanupPending(c,local))return true;
             if("REVOKE_PASS".equals(phase)||"REVOKE_PARTIAL".equals(phase)){
-                sendReceipt(c,transport,id,phase,local.optBoolean("policy_released"));return true;
+                if(cleanupPending(c,local))finish(c,transport,id,true);
+                else sendReceipt(c,transport,id,phase,local.optBoolean("policy_released"));return true;
             }
             if("EXECUTING".equals(phase)){
                 // Do not repeat privileged mutations after process death or lost claim.
@@ -70,8 +71,9 @@ final class OwnerMaintenance {
         // owner has been released. Give Android time to finish asynchronous
         // admin removal and the in-process preference listener.
         if(released&&!EnterprisePolicy.ownerPresentVerified(c)){
-            OfflineSessionJournal.maintenancePhase(c,id,"EXECUTING",true);
-            long deadline=SystemClock.elapsedRealtime()+4000L;
+            try{EnterprisePolicy.finishReleasedMaintenance(c,id);}catch(RuntimeException ignored){}
+            GuardService.requestMaintenanceRelease();
+            long deadline=SystemClock.elapsedRealtime()+6000L;
             while(SystemClock.elapsedRealtime()<deadline&&(EnterprisePolicy.adminPresentVerified(c)||!guardReleased(c)))
                 SystemClock.sleep(150);
         }
@@ -88,9 +90,12 @@ final class OwnerMaintenance {
         }
         return !GuardService.isConnected();
     }
+    private static boolean cleanupPending(Context c,JSONObject m){
+        return "REVOKE_PARTIAL".equals(m.optString("phase"))&&m.optBoolean("policy_released")&&!EnterprisePolicy.ownerPresentVerified(c);
+    }
     static boolean receiptConfirmed(Context c){
         if(!OfflineSessionJournal.maintenanceLocked(c))return false;
-        try{JSONObject m=OfflineSessionJournal.maintenance(c);return m!=null&&m.optBoolean("receipt_confirmed");}
+        try{JSONObject m=OfflineSessionJournal.maintenance(c);return m!=null&&m.optBoolean("receipt_confirmed")&&!cleanupPending(c,m);}
         catch(Exception e){return false;}
     }
     private static void sendReceipt(Context c,Transport transport,String id,String status,boolean released)throws Exception{

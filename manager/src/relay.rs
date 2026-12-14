@@ -167,6 +167,13 @@ impl RelayClient{
         self.call("limit",json!({"employee_code":employee_code,"max_devices":max_devices}))
     }
     pub fn timed_lock(&self,keys:&[String],minutes:u32)->Result<Value,RelayError>{self.call("timed-lock",json!({"device_keys":keys,"minutes":minutes}))}
+    pub fn notice_send(&self,id:&str,keys:&[String],text:&str,ttl:u32)->Result<Value,RelayError>{self.call("notice-send",json!({"message_id":id,"device_keys":keys,"text":text,"ttl_minutes":ttl}))}
+    pub fn notice_status(&self,id:&str)->Result<Value,RelayError>{self.call("notice-status",json!({"message_id":id}))}
+    pub fn apk_create(&self,manifest:Value)->Result<Value,RelayError>{self.call("apk-create",manifest)}
+    pub fn apk_upload(&self,id:&str,index:usize,data:&str)->Result<Value,RelayError>{self.call("apk-upload",json!({"job_id":id,"chunk_index":index,"data":data}))}
+    pub fn apk_dispatch(&self,id:&str)->Result<Value,RelayError>{self.call("apk-dispatch",json!({"job_id":id}))}
+    pub fn apk_status(&self,id:&str)->Result<Value,RelayError>{self.call("apk-status",json!({"job_id":id}))}
+    pub fn apk_cancel(&self,id:&str)->Result<Value,RelayError>{self.call("apk-cancel",json!({"job_id":id}))}
     pub fn set_policy(&self,device_key:&str,package_name:&str,cert_hash:&str,allowed:bool,expected_revision:i64)->Result<Value,RelayError>{
         self.call("policy",json!({"device_key":device_key,"package_name":package_name,"cert_hash":cert_hash,"allowed":allowed,"expected_revision":expected_revision}))
     }

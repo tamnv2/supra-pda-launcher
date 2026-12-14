@@ -52,11 +52,15 @@ final class ManagedRelay {
         long now=SystemClock.elapsedRealtime();
         boolean refresh=now-directoryUpdated<0||now-directoryUpdated>=DIRECTORY_PERIOD;
         JSONObject request=new JSONObject().put("policy_rev",local.optLong("policy_rev",-1))
-            .put("employee_directory",refresh).put("fleet_version",AdminOtp.version(c)).put("timed_lock_v1",true).put("lock_received_revision",TimedLock.revision(c));
+            .put("employee_directory",refresh).put("fleet_version",AdminOtp.version(c)).put("notice_v1",true).put("timed_lock_v1",true).put("lock_received_revision",TimedLock.revision(c));
+        if(android.os.Build.VERSION.SDK_INT>=29)request.put("apk_v1",true);
+        long locallyReleased=TimedLock.localUnlockRevision(c);
+        if(locallyReleased>0)request.put("lock_local_unlock_revision",locallyReleased);
         if(OwnerMaintenance.eligible(c))request.put("maintenance_v1",true).put("owner_present",EnterprisePolicy.ownerPresentVerified(c));
         JSONObject value=call(c,"sync",request);
         if(!local.getString("device").equals(value.getString("device_key")))throw new IllegalStateException("Wrong PDA");
         TimedLock.accept(c,value.optJSONObject("timed_lock"));
+        try{NoticeInbox.accept(c,value.optJSONArray("notices"));}catch(Exception ignored){LauncherDiagnostics.recordOperationalEvent(c,"managed_notice","snapshot_invalid");}
         AdminOtp.observe(c,value);
         if(refresh&&value.optJSONArray("employee_codes")!=null){
             ManagedCredential.storeDirectory(c,local.getString("device"),value.getJSONArray("employee_codes"));
@@ -183,6 +187,7 @@ final class ManagedRelay {
         if(!OfflineSessionJournal.enrolled(c)||OwnerMaintenance.receiptConfirmed(c))return;
         JSONObject server=remote(c);
         if(OwnerMaintenance.process(c,server,(op,body)->call(c,op,body)))return;
+        try{NoticeInbox.flush(c,(op,body)->call(c,op,body));}catch(Exception ignored){LauncherDiagnostics.recordOperationalEvent(c,"managed_notice","receipt_pending");}
         JSONArray apps=ManagedApps.snapshot(c);
         OfflineSessionJournal.applyPolicy(c,server,apps);
         for(int count=0;count<100;count++){
@@ -240,6 +245,10 @@ final class ManagedRelay {
         }
         reportPolicyReceipt(c,server);
         reportLockReceipt(c,server);
+        if(android.os.Build.VERSION.SDK_INT>=29){
+            String device=OfflineSessionJournal.current(c).deviceKey,token=ManagedCredential.load(c,device);
+            RemoteApkInstall.accept(c,server,(op,body)->call(c,device,token,op,body));
+        }
     }
     /** Report durable receipt separately from verified local enforcement.
      * A maintenance pause or unresolved local policy never becomes an applied
@@ -251,7 +260,7 @@ final class ManagedRelay {
         // Application means platform policy is reconciled, not an unverified promise
         // that every OEM allows a foreground activity launch.
         if(EnterprisePolicy.isOwner(c))EnterprisePolicy.sync(c);
-        boolean applied=ManagedAccess.enforcementReady(c)&&!Prefs.isAdminSession(c);
+        boolean applied=ManagedAccess.enforcementReady(c)&&!Prefs.isAdminSession(c)&&((lease.optLong("remaining_ms",0)>0)==TimedLock.active(c));
         if(lease.optLong("received_revision",-1)>=revision&&(!applied||lease.optLong("applied_revision",-1)>=revision))return;
         JSONObject request=new JSONObject().put("policy_rev",OfflineSessionJournal.syncState(c).optLong("policy_rev",-1))
             .put("fleet_version",AdminOtp.version(c)).put("timed_lock_v1",true).put("lock_received_revision",revision);

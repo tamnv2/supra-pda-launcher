@@ -18,3 +18,14 @@ class OwnerMaintenanceTests(unittest.TestCase):
         self.assertIn("if(!enabled(c))return;",p)
         self.assertIn("if(OfflineSessionJournal.maintenanceLocked(c))return;",p)
         self.assertIn("requireAdmin(c);",p)
+
+    def test_cleanup_after_owner_clear_does_not_repeat_owner_mutation(self):
+        m=(JAVA/"OwnerMaintenance.java").read_text()
+        self.assertIn("EnterprisePolicy.finishReleasedMaintenance(c,id)",m)
+        self.assertIn("GuardService.requestMaintenanceRelease()",m)
+        self.assertIn('!cleanupPending(c,m)',m)
+        p=(JAVA/"EnterprisePolicy.java").read_text().split("static synchronized void finishReleasedMaintenance",1)[1].split("static boolean hasSystemHome",1)[0]
+        self.assertIn("ownerPresentVerified(c)",p)
+        self.assertNotIn("clearDeviceOwnerApp",p)
+        g=(JAVA/"GuardService.java").read_text()
+        self.assertIn("if(releaseRequested()){disableSelf();return;}",g)
