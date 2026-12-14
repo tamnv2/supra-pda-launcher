@@ -5,6 +5,7 @@ pub mod directory;
 pub mod relay;
 pub mod adb_engine;
 pub mod remote_apk;
+pub mod manager_ota;
 
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
