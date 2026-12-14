@@ -141,7 +141,7 @@ final class EnterprisePolicy {
         if(Prefs.isGuardPaused(c)&&!TimedLock.active(c)) { releasePackages(c);return; }
         Set<String> desired=new HashSet<>(prefs(c).getStringSet(APPROVED,Collections.emptySet()));
         desired.retainAll(candidates(c));desired.removeAll(Prefs.getAllowed(c));
-        if(OfflineSessionJournal.enrolled(c)) {
+        if(OfflineSessionJournal.enrolled(c)||OfflineSessionJournal.reapprovalPending(c)) {
             // Enrollment is authenticated opt-in. The managed session policy
             // applies only to eligible user-installed packages; critical
             // Android components remain excluded by candidates().
