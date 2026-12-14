@@ -148,7 +148,13 @@ impl RelayClient{
         Ok(rows.clone())
     }
     pub fn approve_device(&self,key:&str,credential:&str,recover:bool)->Result<Value,RelayError>{
-        self.call("approve-device",json!({"device_key":key,"credential_hash":credential,"recover":recover}))
+        self.approve_device_revision(key,credential,recover,0)
+    }
+    pub fn approve_device_revision(&self,key:&str,credential:&str,recover:bool,revision:i64)->Result<Value,RelayError>{
+        self.call("approve-device",json!({"device_key":key,"credential_hash":credential,"recover":recover,"reapproval_revision":revision}))
+    }
+    pub fn reset_device_approval(&self,key:&str,revision:i64)->Result<Value,RelayError>{
+        self.call("reset-device-approval",json!({"device_key":key,"expected_revision":revision}))
     }
     pub fn employee(&self,code:&str)->Result<Option<Employee>,RelayError>{
         let value=match self.call("employee",json!({"employee_code":code})){
