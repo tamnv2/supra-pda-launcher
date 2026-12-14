@@ -37,7 +37,7 @@ enum Cmd{
     Otp(String,String),TimedLock(Vec<String>,u32),Return(Vec<(String,String,i64)>),Save(Vec<Edit>,i64),History(u32),
     NoticeSend(String,Vec<String>,String,u32),NoticeStatus(String),
     ApkInspect(PathBuf,PathBuf,PathBuf,PathBuf),ApkSend(String,Vec<String>,u32,supra_pda_manager_core::remote_apk::Manifest,PathBuf,Zeroizing<String>),ApkStatus(String,bool,Zeroizing<String>),
-    Approve(String,String,bool,i64),ResetDeviceApproval(String,i64),ResolveConflict(String,String,i64),MaintenanceRequest(String,String,String,Zeroizing<String>),MaintenanceStatus(String),Exit,
+    Approve(String,String,bool,i64),ResetDeviceApproval(String,i64),ResetDeviceApprovalBatch(Vec<(String,i64)>),ResolveConflict(String,String,i64),MaintenanceRequest(String,String,String,Zeroizing<String>),MaintenanceStatus(String),Exit,
 }
 struct Update{
     operator:Option<String>,status:String, rows:Option<Vec<Value>>,
@@ -186,8 +186,22 @@ impl Worker{
             Cmd::RefreshState|Cmd::RealtimeWake=>{self.sync()?;out.rows=Some(self.devices()?);Ok("Đã làm mới trạng thái PDA".into())}
             Cmd::ResetDeviceApproval(device,rev)=>{
                 let result=self.relay()?.reset_device_approval(&device,rev).map_err(err)?;
-                if result.get("pending").and_then(Value::as_bool)!=Some(true){return Err("Chưa xác nhận yêu cầu xóa PDA".into())}
+                if result.get("pending").and_then(Value::as_bool)!=Some(true){return Err("Chưa xác nhận yêu cầu chuyển chờ duyệt".into())}
                 self.sync()?;out.rows=Some(self.devices()?);Ok("Đã chuyển PDA sang chờ duyệt; chờ PDA xác nhận".into())
+            }
+            Cmd::ResetDeviceApprovalBatch(targets)=>{
+                if targets.is_empty()||targets.len()>500||targets.iter().map(|(k,_)|k).collect::<BTreeSet<_>>().len()!=targets.len(){return Err("Danh sách PDA không hợp lệ".into())}
+                let mut accepted=0usize;let mut failed=Vec::new();
+                for (device,rev) in &targets{
+                    match self.relay()?.reset_device_approval(device,*rev){
+                        Ok(result) if result.get("pending").and_then(Value::as_bool)==Some(true)=>accepted+=1,
+                        Ok(_)=>failed.push(format!("{device}: chưa xác nhận")),
+                        Err(e)=>failed.push(format!("{device}: {}",err(e))),
+                    }
+                }
+                let refresh=self.sync();
+                if refresh.is_ok(){out.rows=Some(self.devices()?);}
+                Ok(format!("Chờ duyệt: {accepted}/{}; chưa xác nhận: {}{}{}",targets.len(),failed.len(),if failed.is_empty(){String::new()}else{format!(" | {}",failed.join("; "))},if refresh.is_err(){" | Chưa đồng bộ lại danh sách"}else{""}))
             }
             Cmd::Approve(device,credential,recover,revision)=>{
                 self.relay()?.approve_device_revision(&device,&credential,recover,revision).map_err(err)?;
