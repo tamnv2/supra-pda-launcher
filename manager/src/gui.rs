@@ -146,7 +146,7 @@ struct Dashboard{
     tx:Option<mpsc::Sender<Cmd>>,rx:Option<mpsc::Receiver<Update>>,fleet:FleetState,
     rows:Vec<Value>,history:Vec<Value>,history_offset:u32,selected:BTreeSet<String>,app_selected:BTreeSet<model::AppKey>,
     focused_device:Option<String>,focused_app:Option<model::AppKey>,device_sort:(usize,bool),app_sort:(usize,bool),apps:Vec<AppRow>,drafts:BTreeMap<RuleKey,bool>,draft_rev:Option<i64>,revision:i64,
-    online:bool,busy:bool,common_only:bool,active_only:bool,filter_status:u8,page:Page,
+    online:bool,authenticated:bool,busy:bool,common_only:bool,active_only:bool,filter_status:u8,page:Page,
     user:String,proof:String,search:String,status:String,latency:Option<u128>,last_sync:Option<Instant>,
     challenge:String,recovery:String,confirm:Option<(String,String)>,global_scope:bool,review:bool,maintenance_proof:String,maintenance_results:BTreeMap<String,Value>,
     apk_panel:RemotePanel,
@@ -157,7 +157,7 @@ struct Dashboard{
     #[cfg(test)] approval_bounds:Option<(egui::Rect,egui::Rect)>,
 }
 impl Dashboard{
-    fn empty()->Self{Self{apk_panel:RemotePanel::default(),ota_rx:None,ota_candidate:None,ota_staged:None,ota_status:String::new(),ota_checked:None,tx:None,rx:None,fleet:Arc::new(Mutex::new(None)),rows:Vec::new(),history:Vec::new(),history_offset:0,selected:BTreeSet::new(),app_selected:BTreeSet::new(),focused_device:None,focused_app:None,device_sort:(0,true),app_sort:(0,true),apps:Vec::new(),drafts:BTreeMap::new(),draft_rev:None,revision:-1,online:false,busy:false,common_only:true,active_only:false,filter_status:0,page:Page::Pda,user:String::new(),proof:String::new(),search:String::new(),status:"Chưa đăng nhập".into(),latency:None,last_sync:None,challenge:String::new(),recovery:String::new(),confirm:None,global_scope:false,review:false,maintenance_proof:String::new(),maintenance_results:BTreeMap::new(),lock_targets:Vec::new(),lock_minutes:15,row_action:None,approval_target:None,return_targets:Vec::new(),panel_fraction:0.60,adb_panel:adb_panel::Panel::default(),notice_targets:Vec::new(),notice_text:String::new(),notice_id:String::new(),notice_ttl:60,notice_result:None,notice_open:false,notice_sent:false,notice_attempted:false,tray:None,hidden:false,initial_hide:false,exiting:false,startup:false,capture:None,capture_requested:false,capture_start:Instant::now(),lifecycle_marker:None,lifecycle_frames:0,#[cfg(test)] approval_bounds:None}}
+    fn empty()->Self{Self{apk_panel:RemotePanel::default(),ota_rx:None,ota_candidate:None,ota_staged:None,ota_status:String::new(),ota_checked:None,tx:None,rx:None,fleet:Arc::new(Mutex::new(None)),rows:Vec::new(),history:Vec::new(),history_offset:0,selected:BTreeSet::new(),app_selected:BTreeSet::new(),focused_device:None,focused_app:None,device_sort:(0,true),app_sort:(0,true),apps:Vec::new(),drafts:BTreeMap::new(),draft_rev:None,revision:-1,online:false,authenticated:false,busy:false,common_only:true,active_only:false,filter_status:0,page:Page::Pda,user:String::new(),proof:String::new(),search:String::new(),status:"Chưa đăng nhập".into(),latency:None,last_sync:None,challenge:String::new(),recovery:String::new(),confirm:None,global_scope:false,review:false,maintenance_proof:String::new(),maintenance_results:BTreeMap::new(),lock_targets:Vec::new(),lock_minutes:15,row_action:None,approval_target:None,return_targets:Vec::new(),panel_fraction:0.60,adb_panel:adb_panel::Panel::default(),notice_targets:Vec::new(),notice_text:String::new(),notice_id:String::new(),notice_ttl:60,notice_result:None,notice_open:false,notice_sent:false,notice_attempted:false,tray:None,hidden:false,initial_hide:false,exiting:false,startup:false,capture:None,capture_requested:false,capture_start:Instant::now(),lifecycle_marker:None,lifecycle_frames:0,#[cfg(test)] approval_bounds:None}}
     fn production(ctx:&egui::Context,path:PathBuf)->Self{
         let mut d=Self::empty();let (tx,rx)=mpsc::channel();let (out,updates)=mpsc::channel();let fleet=d.fleet.clone();let ctx=ctx.clone();
         let wake=tx.clone();thread::spawn(move||worker(path,rx,out,ctx,fleet,wake));d.tx=Some(tx);d.rx=Some(updates);d
@@ -187,7 +187,7 @@ impl Dashboard{
     fn updates(&mut self){
         let mut updates=Vec::new();if let Some(rx)=&self.rx{while let Ok(u)=rx.try_recv(){updates.push(u);}}
         for u in updates{
-            if u.command_done{self.busy=false;}if let Some(name)=u.operator{self.user=name;}self.online=u.online;self.status=u.status;self.revision=u.policy_rev;
+            if u.command_done{self.busy=false;}if let Some(name)=u.operator{self.user=name;}self.online=u.online;self.authenticated=u.authenticated;self.status=u.status;self.revision=u.policy_rev;
             if let Some(n)=u.latency{self.latency=Some(n);self.last_sync=Some(Instant::now());}
             if let Some(rows)=u.rows{self.rows=rows;let identities:BTreeSet<_>=self.rows.iter().map(identity).collect();self.selected.retain(|id|identities.contains(id));if self.focused_device.as_ref().is_some_and(|id|!identities.contains(id)){self.focused_device=None;}}
             if let Some(history)=u.history{self.history=history;}
@@ -301,8 +301,8 @@ impl Dashboard{
             let w=cols[0].available_width();
             card(PANEL).show(&mut cols[0],|ui|{
                 ui.set_min_size(egui::vec2((w-26.0).max(10.0),128.0));
-                ui.horizontal_wrapped(|ui|{title(ui,"ĐĂNG NHẬP QUẢN TRỊ");ui.label(T::new(if self.online{"Đã xác thực"}else{"Chưa xác thực"}).color(if self.online{GREEN}else{MUTED}));});
-                if self.online {
+                ui.horizontal_wrapped(|ui|{title(ui,"ĐĂNG NHẬP QUẢN TRỊ");ui.label(T::new(if self.online{"Đã xác thực"}else if self.authenticated{"Chờ đồng bộ"}else{"Chưa xác thực"}).color(if self.online{GREEN}else{MUTED}));});
+                if self.online||self.authenticated {
                     ui.label(T::new(&self.user).size(23.0).strong().color(WHITE));
                 } else {
                 ui.horizontal_wrapped(|ui|{
@@ -315,9 +315,9 @@ impl Dashboard{
                 });
                 }
                 ui.horizontal_wrapped(|ui|{
-                    if !self.online&&button(ui,"Đăng nhập",!self.busy&&!self.user.trim().is_empty()&&!self.proof.is_empty(),true){self.login();}
-                    if self.online&&button(ui,"Đăng xuất",!self.busy&&!self.adb_panel.busy()&&self.drafts.is_empty(),false){self.send(Cmd::Logout);}
-                    if icon_button(ui,"sync","Đồng bộ dữ liệu",self.online&&!self.busy){self.send(Cmd::RefreshState);}
+                    if !self.online&&!self.authenticated&&button(ui,"Đăng nhập",!self.busy&&!self.user.trim().is_empty()&&!self.proof.is_empty(),true){self.login();}
+                    if (self.online||self.authenticated)&&button(ui,"Đăng xuất",!self.busy&&!self.adb_panel.busy()&&self.drafts.is_empty(),false){self.send(Cmd::Logout);}
+                    if icon_button(ui,"sync","Đồng bộ dữ liệu",(self.online||self.authenticated)&&!self.busy){self.send(Cmd::RefreshState);}
                     if button(ui,"Setup PDA",self.online&&!self.review&&!self.adb_panel.busy(),false){self.adb_panel.open=true;}
                     if self.review{ui.label(T::new("KIỂM THỬ").color(AMBER));}
                 });
@@ -341,7 +341,7 @@ impl Dashboard{
             card(PANEL).show(&mut cols[2],|ui|{
                 ui.set_min_size(egui::vec2((w-26.0).max(10.0),128.0));
                 title(ui,"OTP MỞ KHÓA PDA");
-                let display=if self.review{Some("847192    |    23s".to_owned())}else{self.fleet.lock().ok().and_then(|f|f.as_ref().and_then(FleetClock::display))};
+                let display=if self.review{Some("847192    |    23s".to_owned())}else if self.online{self.fleet.lock().ok().and_then(|f|f.as_ref().and_then(FleetClock::display))}else{None};
                 let (digits,left)=display.as_deref().and_then(|d|d.split_once('|')).map(|(a,b)|(a.trim(),b.trim())).unwrap_or(("------","—"));
                 ui.horizontal_wrapped(|ui|{
                     ui.label(T::new(digits).monospace().size(36.0).strong().color(WHITE));
@@ -355,7 +355,7 @@ impl Dashboard{
             });
         });
     }
-    fn login(&mut self){if self.online||self.busy{return;}let proof=Zeroizing::new(std::mem::take(&mut self.proof));self.send(Cmd::Login(self.user.trim().into(),proof));}
+    fn login(&mut self){if self.online||self.authenticated||self.busy{return;}let proof=Zeroizing::new(std::mem::take(&mut self.proof));self.send(Cmd::Login(self.user.trim().into(),proof));}
     fn filter(&mut self,ui:&mut egui::Ui){
         ui.horizontal(|ui|{
             let width=(ui.available_width()-154.0-ui.spacing().item_spacing.x).max(80.0);
