@@ -715,6 +715,15 @@ impl Engine {
         ];
         let more:&[(&str,&[&str])]=&[
             ("board",&["getprop","ro.product.board"]),
+            ("product",&["getprop","ro.product.name"]),
+            ("ram",&["cat","/proc/meminfo"]),
+            ("uptime",&["cat","/proc/uptime"]),
+            ("timezone",&["getprop","persist.sys.timezone"]),
+            ("locale",&["getprop","persist.sys.locale"]),
+            ("power_saver",&["settings","get","global","low_power"]),
+            ("user_id",&["am","get-current-user"]),
+            ("package_versions",&["pm","list","packages","--show-versioncode","--user","0"]),
+            ("third_party_packages",&["pm","list","packages","-3","--user","0"]),
             ("hardware",&["getprop","ro.hardware"]),
             ("build",&["getprop","ro.build.display.id"]),
             ("kernel",&["uname","-r"]),
@@ -736,12 +745,30 @@ impl Engine {
                     let safe=if *key=="battery"{
                         raw.lines().filter(|line|{
                             let k=line.trim().split(':').next().unwrap_or("");
-                            matches!(k,"AC powered"|"USB powered"|"Wireless powered"|"Dock powered"|"status"|"health"|"present"|"level"|"scale"|"voltage"|"temperature"|"Charge counter")
+                            matches!(k,"AC powered"|"USB powered"|"Wireless powered"|"Dock powered"|"status"|"health"|"present"|"level"|"scale"|"voltage"|"temperature"|"Charge counter"|"UPDATES STOPPED")
                         }).map(str::trim).collect::<Vec<_>>().join("; ")
-                    }else{raw.chars().take(100_000).collect::<String>()};
+                    }else if *key=="ram"{
+                        raw.lines().filter(|l|l.starts_with("MemTotal:")||l.starts_with("MemAvailable:")||l.starts_with("MemFree:")).collect::<Vec<_>>().join("; ")
+                    }else if matches!(*key,"packages"|"disabled_packages"|"system_packages"|"third_party_packages"|"package_versions"){
+                        raw.lines().filter(|l|l.starts_with("package:")&&l.chars().all(|c|c.is_ascii_alphanumeric()||matches!(c,'.'|'_'|':'|' '))).take(4000).collect::<Vec<_>>().join("\n")
+                    }else{raw.chars().take(4096).collect::<String>()};
                     rows.push(format!("{key}: {}",if safe.trim().is_empty()||safe.trim()=="null"{"UNAVAILABLE".into()}else{safe}));
                 }
                 Err(_)=>rows.push(format!("{key}: UNAVAILABLE (query failed or unsupported)")),
+            }
+        }
+        if full{
+            match (self.shell(serial,&["dumpsys","device_policy"]),self.shell(serial,&["pm","list","users"])){
+                (Ok(policy),Ok(users))=>rows.push(format!("owner_preflight: {}",owner_preflight(&policy,&users))),
+                _=>rows.push("owner_preflight: UNAVAILABLE".into()),
+            }
+            // Only the count and numeric Android user IDs, never profile names.
+            match self.shell(serial,&["pm","list","users"]){
+                Ok(raw)=>{
+                    let ids=raw.lines().filter_map(|l|l.split("UserInfo{").nth(1)?.split(':').next()?.parse::<u32>().ok()).collect::<Vec<_>>();
+                    rows.push(if ids.is_empty(){"android_users: UNAVAILABLE".into()}else{format!("android_users: {ids:?}")});
+                }
+                Err(_)=>rows.push("android_users: UNAVAILABLE".into()),
             }
         }
         match self.installed(serial,"vn.supra.pdalauncher"){
@@ -750,6 +777,26 @@ impl Engine {
             Err(_)=>rows.push("launcher_version_code: UNAVAILABLE".into()),
         }
         if self.target_identity(serial)?!=identity{return Err("ADB target identity changed during profile".into())}
+        Ok(rows)
+    }
+    /// Deep diagnostics: aggregate only, no raw logcat or bugreport content.
+    pub fn deep_device_profile(&self,serial:&str)->Result<Vec<String>,String>{
+        let identity=self.target_identity(serial)?;
+        let mut rows=self.device_profile(serial,true)?;
+        for (key,args) in [
+            ("launcher_memory",vec!["dumpsys","meminfo","vn.supra.pdalauncher"]),
+            ("launcher_pid",vec!["pidof","vn.supra.pdalauncher"]),
+        ]{
+            match self.shell(serial,&args){
+                Ok(raw)=>{
+                    let value=if key=="launcher_memory"{raw.lines().filter(|l|l.trim_start().starts_with("TOTAL PSS:")||l.trim_start().starts_with("TOTAL RSS:")||l.trim_start().starts_with("TOTAL ")).take(5).map(str::trim).collect::<Vec<_>>().join("; ")}else if raw.chars().all(|c|c.is_ascii_digit()||c.is_ascii_whitespace()){raw}else{String::new()};
+                    rows.push(format!("{key}: {}",if value.is_empty(){"UNAVAILABLE".into()}else{value}));
+                }
+                Err(_)=>rows.push(format!("{key}: UNAVAILABLE")),
+            }
+        }
+        rows.push("raw_logcat: NOT_COLLECTED (privacy; separate authorized field investigation)".into());
+        if self.target_identity(serial)?!=identity{return Err("ADB target identity changed during diagnostics".into())}
         Ok(rows)
     }
     pub fn verification_status(&self,serial:&str)->Result<Vec<String>,String>{
