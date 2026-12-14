@@ -1,7 +1,7 @@
 //! Independent, on-demand local setup. The supplied Unified R7 is the
 //! business reference; no Inventory ticket or remote APK transport here.
 use eframe::egui;
-use supra_pda_manager_core::adb_engine::{Engine,Device,ApkInfo,InstallResult,valid_debug_address,valid_pair_code,connect_address,discover_adb};
+use supra_pda_manager_core::adb_engine::{Engine,Device,TargetIdentity,ApkInfo,InstallResult,valid_debug_address,valid_pair_code,connect_address,discover_adb};
 use zeroize::{Zeroize,Zeroizing};
 use std::{collections::{BTreeMap,BTreeSet},path::{Path,PathBuf},sync::{mpsc,Arc,atomic::{AtomicBool,Ordering}},thread,io::{Read,Write}};
 use sha2::{Sha256,Digest};
@@ -28,7 +28,7 @@ struct PlannedApk{path:PathBuf,info:ApkInfo,digest:[u8;32]}
 #[derive(Clone)]
 struct Input{adb:PathBuf,aapt:PathBuf,apk_root:PathBuf,operation:Operation}
 #[derive(Clone)]
-struct Preview{input:Input,plan:Vec<PlannedApk>,devices:Vec<Device>}
+struct Preview{input:Input,plan:Vec<PlannedApk>,devices:Vec<Device>,verified:BTreeMap<String,TargetIdentity>}
 enum Event{Scanned(Result<Preview,String>),Connection(Result<String,String>),Row(String,String),Done}
 fn digest(path:&Path)->Result<[u8;32],String>{
     let mut f=std::fs::File::open(path).map_err(|e|e.to_string())?;
@@ -71,7 +71,13 @@ fn build_plan(engine:&Engine,root:&Path,allow_empty:bool)->Result<Vec<PlannedApk
     choose_versions(items)
 }
 fn targets(p:&Preview,selected:&BTreeSet<String>)->Vec<String>{
-    p.devices.iter().filter(|d|d.state=="device"&&selected.contains(&d.serial)).map(|d|d.serial.clone()).collect()
+    p.devices.iter().filter(|d|d.state=="device"&&selected.contains(&d.serial)&&p.verified.contains_key(&d.serial)).map(|d|d.serial.clone()).collect()
+}
+fn require_preview_target(engine:&Engine,serial:&str,p:&Preview)->Result<(),String>{
+    let expected=p.verified.get(serial).ok_or("Thiết bị chưa được xác minh")?;
+    let current=engine.target_identity(serial)?;
+    if &current!=expected{return Err("PDA/model/firmware đã thay đổi sau khi kiểm tra; quét lại trước khi tiếp tục".into())}
+    Ok(())
 }
 fn ensure_backup(path:&Path)->Result<(),String>{
     if !path.is_absolute()||path.is_dir(){return Err("Chọn đường dẫn file sao lưu tuyệt đối".into())}
@@ -91,7 +97,10 @@ fn installation(engine:&Engine,serial:&str,p:&Preview,cancel:&AtomicBool)->Resul
         if cancel.load(Ordering::Relaxed){lines.push("Đã dừng; các APK còn lại chưa xử lý".into());return Ok(lines)}
         if full&&failed&&apk.info.package==LAUNCHER{lines.push("SKIP Launcher: APK nghiệp vụ lỗi".into());break}
         if digest(&apk.path)?!=apk.digest{lines.push(format!("FAIL {}: APK đã thay đổi",apk.info.package));failed=true;continue}
-        match engine.install_report(serial,&apk.path){
+        require_preview_target(engine,serial,p)?;
+        let result=engine.install_report(serial,&apk.path);
+        require_preview_target(engine,serial,p)?;
+        match result{
             Ok((InstallResult::Skipped{installed},_))=>lines.push(format!("SKIP {}: đã có versionCode {installed}",apk.info.package)),
             Ok((InstallResult::Installed{version},notice))=>{
                 lines.push(format!("PASS {}: versionCode {version}{}",apk.info.package,notice.map_or(String::new(),|n|format!(" | {n}"))));
@@ -129,6 +138,10 @@ impl Panel{
                 PlannedApk{path:"Launcher.apk".into(),info:ApkInfo{package:LAUNCHER.into(),version:404},digest:[0;32]}
             ],
             devices:vec![Device{serial:"PDA-MT90-DEMO".into(),state:"device".into()},Device{serial:"PDA-DT50-DEMO".into(),state:"device".into()}],
+            verified:[
+                ("PDA-MT90-DEMO".into(),TargetIdentity{identity:"DEMO-MT90".into(),model:"NLS-MT90".into(),sdk:29,fingerprint:"synthetic".into()}),
+                ("PDA-DT50-DEMO".into(),TargetIdentity{identity:"DEMO-DT50".into(),model:"DT50".into(),sdk:30,fingerprint:"synthetic".into()})
+            ].into_iter().collect(),
         });
         self.selected.insert("PDA-MT90-DEMO".into());
         self.rows=vec![("PDA-MT90-DEMO".into(),"Nhật ký minh họa • Chờ xác nhận".into())];
@@ -181,7 +194,8 @@ impl Panel{
                     build_plan(&e,&input.apk_root,matches!(input.operation,Operation::Apps|Operation::Test))?
                 }else{Vec::new()};
                 let devices=if input.operation.needs_device(){e.devices()?}else{Vec::new()};
-                Ok(Preview{input,plan,devices})
+                let verified=devices.iter().filter(|d|d.state=="device").filter_map(|d|e.target_identity(&d.serial).ok().map(|id|(d.serial.clone(),id))).collect();
+                Ok(Preview{input,plan,devices,verified})
             })();
             if input_is_test(&result){
                 if let Ok(p)=&result{
@@ -208,7 +222,7 @@ impl Panel{
                 let run=(||->Result<Vec<String>,String>{
                     if cancel.load(Ordering::Relaxed){return Err("Đã dừng trước khi thực thi".into())}
                     let e=engine.as_ref().map_err(|e|e.clone())?;
-                    e.require_user_zero(&serial)?;
+                    require_preview_target(e,&serial,&p)?;
                     if p.input.operation.needs_backup(){ensure_backup(&restore)?;}
                     let ime=if keyboard.is_empty(){None}else{Some(keyboard.as_str())};
                     match p.input.operation{
@@ -216,6 +230,7 @@ impl Panel{
                         Operation::Setup=>{
                             let mut lines=installation(e,&serial,&p,&cancel)?;
                             if cancel.load(Ordering::Relaxed)||lines.iter().any(|l|l.starts_with("FAIL ")||l.starts_with("CONFIGURATION_SKIPPED")||l.starts_with("Đã dừng")){return Ok(lines)}
+                            require_preview_target(e,&serial,&p)?;
                             lines.extend(e.configure_existing_launcher(&serial,ime,true,&restore,&protected)?);Ok(lines)
                         }
                         Operation::Configure=>e.configure_existing_launcher(&serial,ime,false,&restore,&protected),
@@ -364,17 +379,20 @@ impl Panel{
                     if p.input.operation.needs_device(){
                         ui.add_enabled_ui(ready&&!self.confirm,|ui|{
                             ui.horizontal_wrapped(|ui|{
-                                if ui.button("Chọn tất cả online").clicked(){self.selected=p.devices.iter().filter(|d|d.state=="device").map(|d|d.serial.clone()).collect();}
+                                if ui.button("Chọn tất cả online").clicked(){self.selected=p.devices.iter().filter(|d|d.state=="device"&&p.verified.contains_key(&d.serial)).map(|d|d.serial.clone()).collect();}
                                 if ui.button("Bỏ chọn").clicked(){self.selected.clear();}
                                 ui.label(format!("Đã chọn: {}",targets(&p,&self.selected).len()));
                             });
                             egui::ScrollArea::vertical().id_salt("adb-targets").max_height(112.0).show(ui,|ui|{
-                                egui::Grid::new("adb-devices-grid").num_columns(2).spacing([18.0,6.0]).striped(true).show(ui,|ui|{
-                                    ui.strong("Thiết bị ADB");ui.strong("Trạng thái");ui.end_row();
+                                egui::Grid::new("adb-devices-grid").num_columns(4).spacing([12.0,6.0]).striped(true).show(ui,|ui|{
+                                    ui.strong("Thiết bị ADB");ui.strong("Serial / ID");ui.strong("Model / SDK");ui.strong("Trạng thái");ui.end_row();
                                     for d in &p.devices{
                                         let mut checked=self.selected.contains(&d.serial);
-                                        if ui.add_enabled(d.state=="device",egui::Checkbox::new(&mut checked,&d.serial)).changed(){if checked{self.selected.insert(d.serial.clone());}else{self.selected.remove(&d.serial);}}
-                                        ui.label(&d.state);ui.end_row();
+                                        let identity=p.verified.get(&d.serial);
+                                        if ui.add_enabled(d.state=="device"&&identity.is_some(),egui::Checkbox::new(&mut checked,&d.serial)).changed(){if checked{self.selected.insert(d.serial.clone());}else{self.selected.remove(&d.serial);}}
+                                        ui.label(identity.map(|i|i.serial_label()).unwrap_or("—"));
+                                        ui.label(identity.map(|i|format!("{} / {}",i.model,i.sdk)).unwrap_or_else(||"—".into()));
+                                        ui.label(if d.state=="device"&&identity.is_none(){"Chưa xác minh user 0 / ID"}else{d.state.as_str()});ui.end_row();
                                     }
                                 });
                             });
@@ -419,8 +437,8 @@ mod tests{
     use super::*;
     fn apk(package:&str,version:u64,hash:u8)->PlannedApk{PlannedApk{path:format!("{package}-{version}.apk").into(),info:ApkInfo{package:package.into(),version},digest:[hash;32]}}
     #[test]fn only_explicitly_selected_online_transports(){
-        let p=Preview{input:Input{adb:"a".into(),aapt:"b".into(),apk_root:"c".into(),operation:Operation::Setup},plan:vec![],devices:vec![Device{serial:"A".into(),state:"device".into()},Device{serial:"B".into(),state:"unauthorized".into()},Device{serial:"C".into(),state:"device".into()}]};
-        assert_eq!(targets(&p,&["A".into(),"B".into(),"missing".into()].into_iter().collect()),vec!["A".to_owned()]);
+        let p=Preview{input:Input{adb:"a".into(),aapt:"b".into(),apk_root:"c".into(),operation:Operation::Setup},plan:vec![],devices:vec![Device{serial:"A".into(),state:"device".into()},Device{serial:"B".into(),state:"unauthorized".into()},Device{serial:"C".into(),state:"device".into()}],verified:[("A".into(),TargetIdentity{identity:"A".into(),model:"MT90".into(),sdk:29,fingerprint:"test".into()})].into_iter().collect()};
+        assert_eq!(targets(&p,&["A".into(),"B".into(),"C".into(),"missing".into()].into_iter().collect()),vec!["A".to_owned()]);
     }
     #[test]fn r7_plan_highest_version_launcher_last_and_conflicting_hash(){
         let plan=choose_versions(vec![apk(LAUNCHER,2,1),apk("zzz.business",3,2),apk("aaa.business",4,3),apk("zzz.business",7,4)]).unwrap();

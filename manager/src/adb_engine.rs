@@ -4,6 +4,14 @@ use std::{ffi::{OsStr,OsString},path::{Path,PathBuf},process::{Command,Stdio},io
 
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct Device { pub serial:String, pub state:String }
+// This identity is local to the authorized ADB operation, never a registry key.
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct TargetIdentity { pub identity:String,pub model:String,pub sdk:u32,pub fingerprint:String }
+impl TargetIdentity{
+    pub fn serial_label(&self)->&str{
+        if self.identity.starts_with("local-android-id:"){"Android ID cục bộ"}else{&self.identity}
+    }
+}
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct ApkInfo { pub package:String, pub version:u64 }
 #[derive(Debug,Clone,PartialEq,Eq)]
@@ -367,6 +375,16 @@ impl Engine {
         if let Ok(hardware)=self.hardware_serial(serial){return Ok(hardware)}
         let local=self.shell(serial,&["settings","--user","0","get","secure","android_id"])?;
         local_backup_id(&local).ok_or("No stable local backup identity; no configuration changes".into())
+    }
+    pub fn target_identity(&self,serial:&str)->Result<TargetIdentity,String>{
+        let identity=self.optimizer_identity(serial)?;
+        let model=self.shell(serial,&["getprop","ro.product.model"])?;
+        if model.is_empty()||model.eq_ignore_ascii_case("unknown"){return Err("Model not confirmed".into())}
+        let sdk=self.shell(serial,&["getprop","ro.build.version.sdk"])?.parse::<u32>().map_err(|_|"Android SDK not confirmed")?;
+        if sdk==0{return Err("Android SDK not confirmed".into())}
+        let raw=self.shell(serial,&["getprop","ro.build.fingerprint"])?;
+        let fingerprint=backup_fingerprint(&raw)?.to_owned();
+        Ok(TargetIdentity{identity,model,sdk,fingerprint})
     }
     pub fn setup_launcher(&self,serial:&str,path:&Path,keyboard:Option<&str>,optimize:bool,battery:bool,restore:&Path,business_packages:&std::collections::BTreeSet<String>)->Result<Vec<String>,String>{
         self.configure_launcher(serial,Some(path),keyboard,optimize,battery,restore,business_packages)
