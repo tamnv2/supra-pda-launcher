@@ -309,7 +309,7 @@ impl Dashboard{
                     ui.add_enabled_ui(!self.online&&!self.busy,|ui|{
                         let field_width=((ui.available_width()-8.0)/2.0).clamp(65.0,140.0);
                         ui.add_sized([field_width,32.0],egui::TextEdit::singleline(&mut self.user).hint_text("Tài khoản"));
-                        ui.add_sized([field_width,32.0],egui::TextEdit::singleline(&mut self.proof).password(true).hint_text("Mã xác thực"));
+                        ui.add_sized([field_width,32.0],egui::TextEdit::singleline(&mut self.proof).password(true).hint_text("Mật khẩu / mã OTP"));
                     });
                     if button(ui,"Gửi OTP Email",!self.online&&!self.busy&&!self.user.trim().is_empty(),false){self.send(Cmd::RequestCode(self.user.trim().into()));}
                 });
