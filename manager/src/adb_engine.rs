@@ -145,6 +145,20 @@ pub fn discover_adb()->Option<PathBuf>{
     if let Some(path)=std::env::var_os("PATH"){paths.extend(std::env::split_paths(&path).map(|p|p.join(if cfg!(windows){"adb.exe"}else{"adb"})));}
     paths.into_iter().find(|p|p.is_absolute()&&p.is_file())
 }
+fn parse_discovery_endpoints(raw:&str)->Vec<(String,String)>{
+    let mut result=std::collections::BTreeSet::new();
+    for line in raw.lines(){
+        let fields:Vec<_>=line.split_whitespace().collect();
+        if fields.len()!=3||!valid_debug_address(fields[2]){continue}
+        let kind=match fields[1].trim_end_matches('.'){
+            "_adb-tls-pairing._tcp"=>"PAIRING",
+            "_adb-tls-connect._tcp"=>"CONNECT",
+            _=>continue,
+        };
+        result.insert((kind.to_owned(),fields[2].to_owned()));
+    }
+    result.into_iter().collect()
+}
 fn online_endpoint(address:&str,devices:&[Device],mdns:&str)->Option<String>{
     let endpoint=address.parse::<std::net::SocketAddr>().ok()?;
     if devices.iter().any(|d|d.serial==address&&d.state=="device"){return Some(address.to_owned())}
@@ -316,6 +330,12 @@ impl Engine {
         let (ok,text)=self.adb(&["devices","-l"])?;
         if !ok{return Err(text)}
         Ok(parse_devices(&text))
+    }
+    /// mDNS endpoints are discovery hints only, never authorized ADB targets.
+    pub fn discovery_endpoints(&self)->Result<Vec<(String,String)>,String>{
+        let (ok,raw)=self.adb(&["mdns","services"])?;
+        if !ok{return Err("ADB mDNS discovery unavailable".into())}
+        Ok(parse_discovery_endpoints(&raw))
     }
     fn require_device(&self,serial:&str)->Result<(),String>{
         if !valid_serial(serial)||!self.devices()?.iter().any(|d|d.serial==serial&&d.state=="device"){return Err("Selected ADB device is not authorized and online".into())}
@@ -896,6 +916,10 @@ mod tests{
         for good in ["192.168.1.20:37001","127.0.0.1:45002","[fe80::1234]:4567"]{assert!(valid_debug_address(good));}
         for bad in ["192.168.1.20","192.168.1.20:0","192.168.1.20:65536","-s","1.2.3.4:55;cmd","0.0.0.0:123","224.0.0.1:123"]{assert!(!valid_debug_address(bad));}
         assert!(valid_pair_code("001234"));assert!(!valid_pair_code("12345"));assert!(!valid_pair_code("12a456"));
+    }
+    #[test]fn discovery_only_accepts_typed_valid_endpoints(){
+        let raw="abc _adb-tls-pairing._tcp. 192.168.8.97:34591\nabc _adb-tls-connect._tcp. 192.168.8.97:45000\nabc _adb-tls-connect._tcp. 192.168.8.97:45000\nwrong _other._tcp 192.168.8.97:12345\nwrong _adb-tls-connect._tcp invalid";
+        assert_eq!(parse_discovery_endpoints(raw),vec![("CONNECT".into(),"192.168.8.97:45000".into()),("PAIRING".into(),"192.168.8.97:34591".into())]);
     }
     #[test]fn owner_and_component_validation(){
         assert!(has_launcher_owner("Device Owner:\n admin=ComponentInfo{vn.supra.pdalauncher/.LauncherAdminReceiver}"));
