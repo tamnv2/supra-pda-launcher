@@ -243,20 +243,34 @@ impl Panel{
                         Operation::Setup=>{
                             e.emit_progress(&serial,"PRECHECK • thu thập thông tin thiết bị");
                             let before=e.device_profile(&serial,true)?;
-                            if cancel.load(Ordering::Relaxed){return Err("Đã dừng trước khi cài APK".into())}
-                            require_preview_target(e,&serial,&p)?;
-                            e.emit_progress(&serial,"STAGE 1 • cài / cập nhật APK");
                             let mut lines=vec!["=== BEFORE SETUP ===".into()];
                             lines.extend(before);
                             lines.push("=== SETUP RESULT ===".into());
-                            lines.extend(installation(e,&serial,&p,&cancel)?);
-                            if cancel.load(Ordering::Relaxed)||lines.iter().any(|l|l.starts_with("FAIL ")||l.starts_with("CONFIGURATION_SKIPPED")||l.starts_with("Đã dừng")){return Ok(lines)}
-                            require_preview_target(e,&serial,&p)?;
-                            e.emit_progress(&serial,"STAGE 2 • Device Owner, Home, quyền, giờ và bàn phím");
-                            lines.extend(e.configure_existing_launcher(&serial,ime,false,&restore,&protected)?);
-                            require_preview_target(e,&serial,&p)?;
-                            lines.push("=== AFTER SETUP ===".into());
-                            lines.extend(e.device_profile(&serial,true)?);
+                            let work=(||->Result<&'static str,String>{
+                                if cancel.load(Ordering::Relaxed){return Ok("CANCELLED")}
+                                require_preview_target(e,&serial,&p)?;
+                                e.emit_progress(&serial,"STAGE 1 • cài / cập nhật APK");
+                                let installed=installation(e,&serial,&p,&cancel)?;
+                                let failed=installed.iter().any(|l|l.starts_with("FAIL ")||l.starts_with("CONFIGURATION_SKIPPED"));
+                                let stopped=installed.iter().any(|l|l.starts_with("Đã dừng"));
+                                lines.extend(installed);
+                                if cancel.load(Ordering::Relaxed)||stopped{return Ok("CANCELLED")}
+                                if failed{return Ok("APK_FAILED")}
+                                require_preview_target(e,&serial,&p)?;
+                                e.emit_progress(&serial,"STAGE 2 • Device Owner, Home, quyền, giờ và bàn phím");
+                                let configuration=e.configure_existing_launcher(&serial,ime,false,&restore,&protected)?;
+                                let confirmed=configuration.iter().any(|l|l.starts_with("LAUNCHER_CONFIGURATION_PASS"));
+                                lines.extend(configuration);
+                                Ok(if confirmed{"CONFIGURATION_VERIFIED"}else{"CONFIGURATION_UNCONFIRMED"})
+                            })();
+                            let status=match work{Ok(v)=>v,Err(error)=>{lines.push(format!("CHƯA HOÀN TẤT: {error}"));"EXECUTION_FAILED"}};
+                            lines.push(format!("SETUP_STATUS: {status}"));
+                            // Preserve the preflight and capture readback even after an installation
+                            // failure. Never query a different or no-longer-verified PDA.
+                            match require_preview_target(e,&serial,&p).and_then(|_|e.device_profile(&serial,true)){
+                                Ok(after)=>{lines.push("=== AFTER SETUP ===".into());lines.extend(after);}
+                                Err(error)=>{lines.push(format!("AFTER_UNCONFIRMED: {error}"));}
+                            }
                             Ok(lines)
                         }
                         Operation::Configure=>e.configure_existing_launcher(&serial,ime,false,&restore,&protected),
@@ -292,7 +306,7 @@ impl Panel{
                 // Export only the allowlisted inspector output; omit raw failure strings.
                 let entries=self.rows.iter().map(|(serial,state)|{
                     let fields=if self.operation==Operation::Setup{setup_snapshots(state).1}else{profile_fields(state)};
-                    serde_json::json!({"adb_transport":serial,"status":if fields.is_empty(){"UNCONFIRMED"}else{"COLLECTED"},"fields":fields})
+                    serde_json::json!({"adb_transport":serial,"status":if fields.is_empty(){"UNCONFIRMED"}else{"COLLECTED"},"setup_status":if self.operation==Operation::Setup{Some(setup_report_status(state))}else{None},"fields":fields})
                 }).collect::<Vec<_>>();
                 let report=serde_json::json!({"schema":"supra-pda-profile-v1","operation":self.operation.label(),"captured_at_unix_s":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs(),"devices":entries});
                 let json=serde_json::to_vec_pretty(&report).map_err(|e|e.to_string())?;
@@ -310,7 +324,7 @@ impl Panel{
                     if self.operation==Operation::Setup{
                         before.push(serde_json::json!({"adb_transport":serial,"fields":b}));
                         after.push(serde_json::json!({"adb_transport":serial,"fields":a}));
-                        changes.push(serde_json::json!({"adb_transport":serial,"comparison":profile_changes(&b,&a)}));
+                        changes.push(serde_json::json!({"adb_transport":serial,"setup_status":setup_report_status(state),"comparison":profile_changes(&b,&a)}));
                     }
                     if !a.is_empty(){evidence.push(compatibility_evidence(&a));}
                 }
@@ -567,6 +581,20 @@ fn profile_fields(state:&str)->BTreeMap<String,String>{
     }
     out
 }
+fn setup_report_status(state:&str)->&'static str{
+    let result=state.split_once("=== SETUP RESULT ===\n").map(|(_,tail)|tail.split("\n=== AFTER SETUP ===").next().unwrap_or("")).unwrap_or("");
+    for line in result.lines(){
+        match line{
+            "SETUP_STATUS: CANCELLED"=>return "CANCELLED",
+            "SETUP_STATUS: APK_FAILED"=>return "APK_FAILED",
+            "SETUP_STATUS: EXECUTION_FAILED"=>return "EXECUTION_FAILED",
+            "SETUP_STATUS: CONFIGURATION_UNCONFIRMED"=>return "CONFIGURATION_UNCONFIRMED",
+            "SETUP_STATUS: CONFIGURATION_VERIFIED"=>return if setup_snapshots(state).1.is_empty(){"READBACK_UNCONFIRMED"}else{"CONFIGURATION_VERIFIED_ENROLLMENT_SEPARATE"},
+            _=>{}
+        }
+    }
+    "UNCONFIRMED"
+}
 fn setup_snapshots(state:&str)->(BTreeMap<String,String>,BTreeMap<String,String>){
     let before=state.split_once("=== BEFORE SETUP ===\n").and_then(|(_,tail)|tail.split_once("\n=== SETUP RESULT ===").map(|(b,_)|profile_fields(b))).unwrap_or_default();
     let after=state.split_once("\n=== AFTER SETUP ===\n").map(|(_,a)|profile_fields(a)).unwrap_or_default();
@@ -590,7 +618,10 @@ fn compatibility_evidence(fields:&BTreeMap<String,String>)->serde_json::Value{
 #[cfg(test)]
 #[test]
 fn snapshots_are_separate_and_missing_after_is_not_pass(){
-    let (b,a)=setup_snapshots("=== BEFORE SETUP ===\nmodel: MT90\nlauncher_version_code: 405\n=== SETUP RESULT ===\nFAIL: x\n=== AFTER SETUP ===\nmodel: MT90\nlauncher_version_code: 406");
+    let failed="=== BEFORE SETUP ===\nmodel: MT90\nlauncher_version_code: 405\n=== SETUP RESULT ===\nFAIL: x\nSETUP_STATUS: APK_FAILED\n=== AFTER SETUP ===\nmodel: MT90\nlauncher_version_code: 406";
+    let (b,a)=setup_snapshots(failed);
+    assert_eq!(setup_report_status(failed),"APK_FAILED");
+    assert_eq!(setup_report_status("=== SETUP RESULT ===\nSETUP_STATUS: CONFIGURATION_VERIFIED"),"READBACK_UNCONFIRMED");
     assert_eq!(b.get("launcher_version_code").unwrap(),"405");assert_eq!(a.get("launcher_version_code").unwrap(),"406");
     assert!(profile_changes(&b,&a).iter().any(|x|x["field"]=="launcher_version_code"&&x["state"]=="CHANGED"));
     assert!(profile_changes(&b,&BTreeMap::new()).iter().all(|x|x["state"]=="UNCONFIRMED"));
