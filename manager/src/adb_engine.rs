@@ -702,7 +702,7 @@ impl Engine {
     pub fn device_profile(&self,serial:&str,full:bool)->Result<Vec<String>,String>{
         let identity=self.target_identity(serial)?;
         let mut rows=vec![format!("model: {}",identity.model),format!("sdk: {}",identity.sdk),
-            format!("fingerprint: {}",identity.fingerprint)];
+            format!("fingerprint: {}",identity.fingerprint),format!("physical_serial: {}",identity.serial_label())];
         let quick:&[(&str,&[&str])]=&[
             ("manufacturer",&["getprop","ro.product.manufacturer"]),
             ("android",&["getprop","ro.build.version.release"]),
@@ -733,6 +733,9 @@ impl Engine {
             ("adb_enabled",&["settings","get","global","adb_enabled"]),
             ("wireless_debugging",&["settings","get","global","adb_wifi_enabled"]),
             ("default_ime",&["settings","get","secure","default_input_method"]),
+            ("verifier_adb",&["settings","get","global","verifier_verify_adb_installs"]),
+            ("verifier_packages",&["settings","get","global","package_verifier_enable"]),
+            ("wifi_enabled",&["settings","get","global","wifi_on"]),
             ("packages",&["pm","list","packages","--user","0"]),
             ("disabled_packages",&["pm","list","packages","-d","--user","0"]),
             ("system_packages",&["pm","list","packages","-s","--user","0"]),
@@ -757,11 +760,13 @@ impl Engine {
                 Err(_)=>rows.push(format!("{key}: UNAVAILABLE (query failed or unsupported)")),
             }
         }
-        if full{
+        {
             match (self.shell(serial,&["dumpsys","device_policy"]),self.shell(serial,&["pm","list","users"])){
                 (Ok(policy),Ok(users))=>rows.push(format!("owner_preflight: {}",owner_preflight(&policy,&users))),
                 _=>rows.push("owner_preflight: UNAVAILABLE".into()),
             }
+        }
+        if full{
             // Only the count and numeric Android user IDs, never profile names.
             match self.shell(serial,&["pm","list","users"]){
                 Ok(raw)=>{
@@ -794,6 +799,23 @@ impl Engine {
                 }
                 Err(_)=>rows.push(format!("{key}: UNAVAILABLE")),
             }
+        }
+        // Count Launcher-specific exit reasons from the system exit-info service, not raw logs.
+        // Android 10 / vendor firmware may not expose this service.
+        match self.shell(serial,&["dumpsys","activity","exit-info","vn.supra.pdalauncher"]){
+            Ok(raw)=>{
+                let mut crash=0usize;let mut anr=0usize;let mut found=false;
+                for line in raw.lines(){
+                    let text=line.trim();
+                    if text.contains("reason="){
+                        found=true;
+                        if text.contains("(CRASH)")||text.contains("(CRASH_NATIVE)"){crash+=1;}
+                        if text.contains("(ANR)"){anr+=1;}
+                    }
+                }
+                rows.push(if found{format!("launcher_exit_counts: crash={crash}; anr={anr} (retained records only)")}else{"launcher_exit_counts: UNAVAILABLE (no recognized records)".into()});
+            }
+            Err(_)=>rows.push("launcher_exit_counts: UNAVAILABLE".into()),
         }
         rows.push("raw_logcat: NOT_COLLECTED (privacy; separate authorized field investigation)".into());
         if self.target_identity(serial)?!=identity{return Err("ADB target identity changed during diagnostics".into())}
