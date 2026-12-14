@@ -79,6 +79,17 @@ public class MainActivity extends Activity {
     private Button timedLockRecovery;
     private long displayedLockRevision=-1;
     private boolean timedLockRecoveryMode;
+    private final Runnable lockUiTick=new Runnable(){public void run(){
+        if(!noticeForeground||timedLockPanel==null||timedLockPanel.getVisibility()!=View.VISIBLE)return;
+        long remaining=TimedLock.remaining(MainActivity.this);
+        if(remaining<=0){TimedLock.reconcile(MainActivity.this);refreshManagedSession();loadAllowedApps();return;}
+        renderLockCountdown(remaining);
+        handler.postDelayed(this,((remaining-1)%1000)+1);
+    }};
+    private void renderLockCountdown(long remaining){
+        long seconds=(remaining+999)/1000;
+        timedLockCountdown.setText(String.format(Locale.ROOT,"Đang khóa PDA • %02d:%02d",seconds/60,seconds%60));
+    }
     private boolean managedBusy;
     private String setupTicket;
     private long setupUntil;
@@ -246,7 +257,7 @@ public class MainActivity extends Activity {
         super.onPause();
         OfflineSessionJournal.prefs(this).unregisterOnSharedPreferenceChangeListener(journalUiListener);handler.removeCallbacks(managedUiRefresh);
         if(packageReceiverRegistered){unregisterReceiver(packageReceiver);packageReceiverRegistered=false;}
-        handler.removeCallbacks(clockTick);handler.removeCallbacks(managedTick);ManagedEvents.clearDiscovery();
+        handler.removeCallbacks(clockTick);handler.removeCallbacks(managedTick);handler.removeCallbacks(lockUiTick);ManagedEvents.clearDiscovery();
         if (timeReceiverRegistered) {
             try { unregisterReceiver(timeReceiver); } catch (Exception ignored) { }
             timeReceiverRegistered = false;
@@ -378,6 +389,9 @@ public class MainActivity extends Activity {
 
         managedEmployeeInput=new EditText(this);
         managedEmployeeInput.setSingleLine(true);managedEmployeeInput.setTextSize(compact?14f:16f);
+        managedEmployeeInput.setKeyListener(android.text.method.DigitsKeyListener.getInstance("0123456789"));
+        managedEmployeeInput.setRawInputType(InputType.TYPE_CLASS_NUMBER);
+        managedEmployeeInput.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(64)});
         managedEmployeeInput.setHint("Nhập mã nhân viên");managedEmployeeInput.setVisibility(View.GONE);
         root.addView(managedEmployeeInput,new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,dp(48)));
         managedEmployeeRow=new LinearLayout(this);managedEmployeeRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -593,14 +607,17 @@ public class MainActivity extends Activity {
     }
     private void refreshManagedSession() {
         if(managedSessionButton==null)return;
+        handler.removeCallbacks(lockUiTick);
         managedSessionButton.setVisibility(View.VISIBLE);managedEmployeeInfo.setVisibility(View.GONE);
         if(TimedLock.active(this)&&!OfflineSessionJournal.maintenanceLocked(this)){
             managedEmployeeRow.setVisibility(View.GONE);managedEmployeeInput.setVisibility(View.GONE);
             long rev=TimedLock.revision(this);
             if(displayedLockRevision!=rev){displayedLockRevision=rev;resetTimedLockInput();}
-            long seconds=(TimedLock.remaining(this)+999)/1000;
-            timedLockCountdown.setText(String.format(Locale.ROOT,"Đang khóa PDA • %02d:%02d",seconds/60,seconds%60));
-            timedLockPanel.setVisibility(View.VISIBLE);return;
+            long remaining=TimedLock.remaining(this);
+            renderLockCountdown(remaining);
+            timedLockPanel.setVisibility(View.VISIBLE);
+            if(noticeForeground)handler.postDelayed(lockUiTick,remaining>0?((remaining-1)%1000)+1:1);
+            return;
         }
         if(timedLockPanel.getVisibility()!=View.GONE){timedLockPanel.setVisibility(View.GONE);displayedLockRevision=-1;resetTimedLockInput();}
         if(OfflineSessionJournal.maintenanceLocked(this)){
@@ -703,7 +720,7 @@ public class MainActivity extends Activity {
             }
         }catch(Exception e){managedError();return;}
         final String code=managedEmployeeInput.getText().toString().trim();
-        if(!code.matches("[A-Za-z0-9_-]{1,64}")){managedEmployeeInput.setError("Mã nhân viên không hợp lệ");return;}
+        if(!code.matches("[0-9]{1,64}")){managedEmployeeInput.setError("Mã nhân viên không hợp lệ");return;}
         if(!ManagedAccess.enforcementReady(this)){
             Toast.makeText(this,"Cần bật Launcher mặc định và chế độ bảo vệ trước khi mở khóa.",Toast.LENGTH_LONG).show();return;
         }
@@ -892,7 +909,7 @@ public class MainActivity extends Activity {
 
         final String pkg = info.activityInfo.packageName;
         final boolean approved = ManagedAccess.mayLaunch(this,pkg);
-        if (!approved && !inFolder) {
+        if (!approved) {
             icon.setAlpha(0.35f);
             label.setAlpha(0.55f);
         }
@@ -1234,11 +1251,13 @@ public class MainActivity extends Activity {
     }
 
     private void applyImmersive() {
-        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
-        getWindow().getDecorView().setSystemUiVisibility(0);
         if(Build.VERSION.SDK_INT>=30){
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+            getWindow().setDecorFitsSystemWindows(false);
             WindowInsetsController c=getWindow().getInsetsController();
-            if(c!=null)c.show(WindowInsets.Type.systemBars());
+            if(c!=null){c.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);c.hide(WindowInsets.Type.systemBars());}
+        }else{
+            getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE|View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN|View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION|View.SYSTEM_UI_FLAG_FULLSCREEN|View.SYSTEM_UI_FLAG_HIDE_NAVIGATION|View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
         }
     }
 
