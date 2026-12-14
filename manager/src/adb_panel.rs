@@ -31,7 +31,7 @@ struct PlannedApk{path:PathBuf,info:ApkInfo,digest:[u8;32]}
 struct Input{adb:PathBuf,aapt:PathBuf,apk_root:PathBuf,operation:Operation}
 #[derive(Clone)]
 struct Preview{input:Input,plan:Vec<PlannedApk>,devices:Vec<Device>,verified:BTreeMap<String,TargetIdentity>,plan_error:Option<String>,endpoints:Vec<(String,String)>}
-enum Event{Scanned(Result<Preview,String>),Connection(Result<String,String>),Progress(String,String),Row(String,String),Done}
+enum Event{Scanned(Result<Preview,String>),Discovered(Result<Vec<(String,String)>,String>),Connection(Result<String,String>),Progress(String,String),Row(String,String),Done}
 fn digest(path:&Path)->Result<[u8;32],String>{
     let mut f=std::fs::File::open(path).map_err(|e|e.to_string())?;
     let mut h=Sha256::new();let mut b=[0u8;65536];
@@ -124,6 +124,7 @@ pub(super) struct Panel{
     adb:String,aapt:String,apk:String,pair_addr:String,pair_code:String,connect_addr:String,preview:Option<Preview>,selected:BTreeSet<String>,
     operation:Operation,keyboard:String,restore:String,export_package:String,
     rescan_pending:bool,progress:Vec<(String,String)>,
+    discovery:Vec<(String,String)>,
     rx:Option<mpsc::Receiver<Event>>,cancel:Option<Arc<AtomicBool>>,rows:Vec<(String,String)>,status:String,confirm:bool,initialized:bool,review:bool,
 }
 impl Drop for Panel{fn drop(&mut self){self.stop();self.pair_code.zeroize();}}
@@ -162,6 +163,7 @@ impl Panel{
         for event in messages{match event{
             Event::Scanned(Ok(p))=>{self.preview=Some(p);self.status="Đã kiểm tra; chọn đúng PDA trước khi thực thi".into();finished=true;}
             Event::Scanned(Err(e))=>{self.status=e;finished=true;}
+            Event::Discovered(result)=>{match result{Ok(endpoints)=>{self.discovery=endpoints;self.status=format!("mDNS: {} điểm kết nối phát hiện; chưa xác minh quyền",self.discovery.len());},Err(e)=>{self.discovery.clear();self.status=format!("mDNS chưa xác nhận: {e}");}}finished=true;}
             Event::Connection(result)=>{self.rescan_pending=result.is_ok();self.status=result.unwrap_or_else(|e|e);finished=true;}
             Event::Progress(serial,state)=>{self.status=format!("{serial} • {state}");self.progress.push((serial,state));},
             Event::Row(serial,state)=>self.rows.push((serial,state)),
@@ -182,6 +184,18 @@ impl Panel{
             let result=if pair{Engine::pair(&adb,&address,&code).map(|_|"Đã ghép nối. Nhập cổng CONNECT trên màn hình Wireless debugging chính.".into())}
                 else{Engine::connect(&adb,&address).map(|_|"Đã xác nhận ADB online. Kiểm tra và chọn đúng thiết bị.".into())};
             let _=tx.send(Event::Connection(result));ctx.request_repaint();
+        });
+    }
+    // Discovery never requires an APK plan or an authorized device. It only
+    // fills address hints; setup must still pass the existing identity preview.
+    fn discover_wireless(&mut self,ctx:egui::Context){
+        if self.busy(){return}
+        let adb=self.adb_path();self.discovery.clear();
+        self.status="Đang tìm thiết bị Wireless debugging…".into();
+        let (tx,rx)=mpsc::channel();self.rx=Some(rx);
+        thread::spawn(move||{
+            let result=Engine::new(adb,PathBuf::new()).and_then(|e|e.discovery_endpoints());
+            let _=tx.send(Event::Discovered(result));ctx.request_repaint();
         });
     }
     fn scan(&mut self,ctx:egui::Context){
@@ -353,7 +367,7 @@ impl Panel{
     }
     pub fn poll_and_authorize(&mut self,allowed:bool){
         self.poll();
-        if !allowed&&!self.review{self.stop();self.confirm=false;self.selected.clear();self.preview=None;self.pair_code.zeroize();}
+        if !allowed&&!self.review{self.stop();self.confirm=false;self.selected.clear();self.preview=None;self.discovery.clear();self.rows.clear();self.progress.clear();self.pair_code.zeroize();}
     }
     pub fn show_embedded(&mut self,ui:&mut egui::Ui,ctx:&egui::Context,allowed:bool){
         if !self.initialized{
@@ -421,7 +435,7 @@ impl Panel{
                         ui.collapsing("AAPT (không bắt buộc)",|ui|{
                             changed|=ui.add(egui::TextEdit::singleline(&mut self.aapt).hint_text("Trống = đọc AXML tích hợp").desired_width(f32::INFINITY)).changed();
                         });
-                        if self.operation.needs_backup()||matches!(self.operation,Operation::Audit|Operation::Export){
+                        if self.operation.needs_backup()||self.operation.has_report()||matches!(self.operation,Operation::Audit|Operation::Export){
                             ui.label("File sao lưu / thư mục nhật ký");
                             changed|=ui.add(egui::TextEdit::singleline(&mut self.restore).desired_width(f32::INFINITY)).changed();
                         }
@@ -434,7 +448,7 @@ impl Panel{
                             changed|=ui.add(egui::TextEdit::singleline(&mut self.keyboard).desired_width(f32::INFINITY)).changed();
                         }
                     });
-                    if changed{self.invalidate();}
+                    if changed{self.invalidate();self.discovery.clear();}
                 });
                 ui.separator();
                 ui.scope(|ui|{
@@ -452,6 +466,20 @@ impl Panel{
                     ui.label("Wi-Fi • CONNECT");
                     ui.add_enabled_ui(ready,|ui|{ui.add(egui::TextEdit::singleline(&mut self.connect_addr).hint_text("IP:cổng hoặc chỉ số cổng").desired_width(f32::INFINITY));});
                     if ui.add_enabled(ready&&connect_address(&self.pair_addr,&self.connect_addr).is_some(),egui::Button::new("Kết nối")).clicked(){self.wireless(ctx.clone(),false);}
+                    if ui.add_enabled(ready&&!self.adb_path().as_os_str().is_empty(),egui::Button::new("Tìm PDA qua mDNS")).clicked(){self.discover_wireless(ctx.clone());}
+                    if allowed&&!self.discovery.is_empty(){
+                        ui.label("Chỉ là địa chỉ gợi ý, chưa cấp quyền ADB.");
+                        egui::ScrollArea::vertical().id_salt("independent-mdns").max_height(60.0).show(ui,|ui|{
+                            for (kind,address) in &self.discovery{
+                                ui.horizontal_wrapped(|ui|{
+                                    ui.label(format!("{kind} • {address}"));
+                                    if ui.add_enabled(ready,egui::Button::new("Chọn")).clicked(){
+                                        if kind=="PAIRING"{self.pair_addr=address.clone();}else{self.connect_addr=address.clone();}
+                                    }
+                                });
+                            }
+                        });
+                    }
 
                 });
                 });
@@ -520,7 +548,7 @@ impl Panel{
                     ui.strong("05   TIẾN TRÌNH & KẾT QUẢ");
                     if self.busy(){ui.spinner();if ui.button("Dừng sau thao tác hiện tại").clicked(){self.stop();}}
                     if !self.rows.is_empty()||!self.progress.is_empty(){
-                        if ui.button("Sao chép").clicked(){ctx.copy_text(self.progress.iter().chain(self.rows.iter()).map(|(s,v)|format!("{s}: {v}")).collect::<Vec<_>>().join("\n"));}
+                        if ui.add_enabled(allowed&&!self.review,egui::Button::new("Sao chép")).clicked(){ctx.copy_text(self.progress.iter().chain(self.rows.iter()).map(|(s,v)|format!("{s}: {v}")).collect::<Vec<_>>().join("\n"));}
                         if ui.add_enabled(ready,egui::Button::new(if self.operation.has_report(){"Xuất ZIP báo cáo"}else{"Lưu nhật ký"})).clicked(){self.save_report();}
                     }
                 });
