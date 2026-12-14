@@ -144,49 +144,7 @@ try {
     $clockOk=[long]::TryParse($clock,[ref]$epoch) -and [Math]::Abs($epoch-[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()) -le 60
     if($clockOk){Write-Setup 'DEVICE_CLOCK_WITHIN_PC_60S PASS'}
     else{Write-Setup 'DEVICE_CLOCK_NOT_CONFIRMED; verify network time and PC clock. Auto sync remains enabled.'}
-    Write-Setup 'PHASE 4/5 OPTIONAL APPS AND DEFAULT HOME'
-    if(!$SkipDebloat){
-        # Exact allowlist only. Include user-installed optional Google apps as well as system apps.
-        $optional=@('com.google.android.youtube','com.google.android.music','com.google.android.videos','com.google.android.play.games','com.google.android.apps.youtube.music')
-        $disabledResult=Device-Adb -Arguments @('shell','pm','list','packages','-d','--user','0') -Label 'DISABLED_BEFORE'
-        $installedResult=Device-Adb -Arguments @('shell','pm','list','packages','--user','0') -Label 'INSTALLED_PACKAGES'
-        $enabledResult=Device-Adb -Arguments @('shell','pm','list','packages','-e','--user','0') -Label 'ENABLED_BEFORE'
-        if($disabledResult.Code -ne 0 -or $installedResult.Code -ne 0 -or $enabledResult.Code -ne 0){
-            Write-Setup 'OPTIMIZER_NOT_CONFIRMED; package inventory failed, no changes.'
-        }else{
-            $disabled=@($disabledResult.Text -split '\r?\n' | ForEach-Object {$_.Trim()} | Where-Object {$_ -match '^package:[A-Za-z0-9_.]+$'})
-            $installed=@($installedResult.Text -split '\r?\n' | ForEach-Object {$_.Trim()} | Where-Object {$_ -match '^package:[A-Za-z0-9_.]+$'})
-            $enabled=@($enabledResult.Text -split '\r?\n' | ForEach-Object {$_.Trim()} | Where-Object {$_ -match '^package:[A-Za-z0-9_.]+$'})
-            $restore=Join-Path $logDir (([IO.Path]::GetFileNameWithoutExtension($log))+'-restore.txt')
-            $candidateCount=0
-            $verifiedCount=0
-            $unconfirmedCount=0
-            if($installed.Count -eq 0){Write-Setup 'OPTIMIZER_NOT_CONFIRMED; empty package inventory, no changes.'}
-            else{
-                foreach($p in $optional){
-                    if($installed -notcontains "package:$p"){Write-Setup "OPTIMIZER_SKIP $p NOT_INSTALLED";continue}
-                    if(($disabled -contains "package:$p") -and ($enabled -contains "package:$p")){Write-Setup "OPTIMIZER_SKIP $p AMBIGUOUS_USER0_STATE";continue}
-                    if($disabled -contains "package:$p"){Write-Setup "OPTIMIZER_SKIP $p ALREADY_DISABLED";continue}
-                    if($enabled -notcontains "package:$p"){Write-Setup "OPTIMIZER_SKIP $p NOT_CONFIRMED_ENABLED";continue}
-                    $candidateCount++
-                    # Persist recovery instructions before attempting any mutation.
-                    Add-Content -LiteralPath $restore -Value "adb -s $script:device shell pm enable --user 0 $p" -Encoding ASCII
-                    $result=Device-Adb -Arguments @('shell','pm','disable-user','--user','0',$p) -Label "DISABLE_OPTIONAL $p"
-                    $check=Device-Adb -Arguments @('shell','pm','list','packages','-d','--user','0') -Label "VERIFY_DISABLED $p"
-                    $afterDisabled=@($check.Text -split '\r?\n' | ForEach-Object {$_.Trim()})
-                    if($result.Code -eq 0 -and $check.Code -eq 0 -and $afterDisabled -contains "package:$p"){
-                        $verifiedCount++
-                        Write-Setup "OPTIMIZER_PASS $p"
-                    }else{
-                        $unconfirmedCount++
-                        Write-Setup "OPTIMIZER_NOT_CONFIRMED $p; inspect command and state above."
-                    }
-                }
-                Write-Setup "OPTIMIZER_SUMMARY installed=$($installed.Count) candidates=$candidateCount verified=$verifiedCount not_confirmed=$unconfirmedCount"
-                if($candidateCount -eq 0){Write-Setup 'OPTIMIZER_NO_CANDIDATES; see per-package reasons, not a device refusal.'}
-            }
-        }
-    }
+    Write-Setup 'PHASE 4/5 DEFAULT HOME; optimizer retired, no packages disabled.'
     [void](Device-Adb -Arguments @('shell','cmd','package','set-home-activity','--user','0',$component) -Label 'SET_DEFAULT_HOME')
     $homeCheck=Device-Adb -Arguments @('shell','cmd','package','resolve-activity','--brief','-a','android.intent.action.MAIN','-c','android.intent.category.HOME') -Label 'VERIFY_DEFAULT_HOME'
     if($homeCheck.Text -notmatch 'vn\.supra\.pdalauncher/'){Write-Setup 'HOME NOT_CONFIRMED; select Launcher PDA in Android Home settings.'}
