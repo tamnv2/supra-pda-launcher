@@ -46,7 +46,11 @@ final class Prefs {
 
     static Set<String> getAllowed(Context c) {
         Set<String> s = c.getSharedPreferences(NAME, Context.MODE_PRIVATE).getStringSet(KEY_ALLOWED, null);
-        return s == null ? new HashSet<String>() : new HashSet<String>(s);
+        if(s!=null)return new HashSet<String>(s); // explicit local approvals/denials are retained
+        Set<String> defaults=new HashSet<>();
+        for(String pkg:new String[]{"com.android.settings","cd.cc.supra.inventory.beta"})
+            if(ManagedApps.defaultInstalled(c,pkg))defaults.add(pkg);
+        return defaults;
     }
 
     static void setAllowed(Context c, Set<String> s) {

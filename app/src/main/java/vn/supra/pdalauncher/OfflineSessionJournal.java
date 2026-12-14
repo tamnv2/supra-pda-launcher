@@ -98,6 +98,15 @@ final class OfflineSessionJournal {
         try {return current(c).active()&&!cachedConflict;} catch(Exception e){return false;}
     }
     static boolean maintenanceLocked(Context c){return prefs(c).getBoolean("maintenance_lock",false);}
+    static boolean reapprovalPending(Context c){return prefs(c).getLong("reapproval_revision",0L)>0;}
+    static synchronized boolean reapprovalLocalIdle(Context c)throws Exception{
+        JSONObject j=read(c);
+        return !state(j).active()&&j.getJSONArray("pending").length()==0&&localPolicyQueue(j).length()==0&&!j.has("return_ack")&&!j.has("discard_ack")&&!j.optBoolean("conflict")&&!maintenanceLocked(c);
+    }
+    static synchronized void setReapproval(Context c,long revision)throws Exception{
+        if(revision<0)throw new IllegalArgumentException("Invalid reapproval revision");
+        if(prefs(c).getLong("reapproval_revision",0L)!=revision&&!prefs(c).edit().putLong("reapproval_revision",revision).commit())throw new IllegalStateException("Reapproval persist failed");
+    }
     static synchronized JSONObject maintenance(Context c)throws Exception{
         JSONObject m=read(c).optJSONObject("owner_maintenance");
         return m==null?null:new JSONObject(m.toString());
@@ -135,7 +144,7 @@ final class OfflineSessionJournal {
     /** Employee code identifies a borrower, not an administrator. Offline
      * admission is provisional and reconciled against the central limit later. */
     static synchronized OfflineSessionState borrowLocal(Context c,String employee) throws Exception {
-        if(maintenanceLocked(c))throw new IllegalStateException("Maintenance locked");
+        if(reapprovalPending(c)||maintenanceLocked(c))throw new IllegalStateException("Maintenance locked");
         JSONObject j=read(c);
         if(j.optBoolean("conflict")||j.has("return_ack")||j.has("discard_ack")||j.optLong("policy_rev",-1)<0)
             throw new IllegalStateException("Synchronization required");

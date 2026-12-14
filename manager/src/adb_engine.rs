@@ -103,11 +103,27 @@ fn valid_setting_value(s:&str)->bool{
     let digits=|p:&str|!p.is_empty()&&p.bytes().all(|b|b.is_ascii_digit());
     parts.next().is_some_and(digits)&&parts.next().map_or(true,digits)&&parts.next().is_none()
 }
-fn package_enabled_state(raw:&str)->Result<u8,String>{
-    let mut rows=raw.lines().map(str::trim).filter(|l|l.starts_with("User 0:"));
-    let row=rows.next().ok_or("Missing user-0 package state")?;
-    if rows.next().is_some(){return Err("Ambiguous package state".into())}
-    row.split_whitespace().find_map(|f|f.strip_prefix("enabled=")).and_then(|s|s.parse::<u8>().ok()).filter(|s|*s<=4).ok_or("Unknown package enabled state".into())
+// dumpsys may print the active package and its original hidden system APK.
+// Only the exact package inside the active Packages section is authoritative.
+fn package_enabled_state(raw:&str,pkg:&str)->Result<u8,String>{
+    if !valid_package(pkg){return Err("Invalid package name".into())}
+    let mut active=false;let mut matched=false;let mut found=false;let mut state=None;
+    for raw_line in raw.lines(){
+        let line=raw_line.trim();
+        if line=="Packages:"{active=true;matched=false;continue}
+        if !raw_line.starts_with(char::is_whitespace)&&!line.is_empty(){active=false;matched=false;}
+        if !active{continue}
+        if let Some(rest)=line.strip_prefix("Package ["){
+            matched=rest.split_once(']').is_some_and(|(name,_)|name==pkg);
+            if matched{if found{return Err("Ambiguous active package record".into())}found=true;}
+            continue
+        }
+        if matched&&line.starts_with("User 0:"){
+            if state.is_some(){return Err("Ambiguous active user-0 package state".into())}
+            state=Some(line.split_whitespace().find_map(|f|f.strip_prefix("enabled=")).and_then(|v|v.parse::<u8>().ok()).filter(|v|*v<=4).ok_or("Unknown package enabled state")?);
+        }
+    }
+    state.ok_or_else(||"Missing exact active user-0 package state".into())
 }
 fn backup_fingerprint(raw:&str)->Result<&str,String>{
     if raw.is_empty()||raw.eq_ignore_ascii_case("unknown")||raw.chars().any(char::is_control){Err("Firmware fingerprint unconfirmed".into())}else{Ok(raw)}
@@ -205,13 +221,16 @@ fn account_summary(raw:&str)->(Vec<u32>,std::collections::BTreeSet<String>){
     let types=raw.lines().filter_map(|l|l.trim().strip_prefix("Account {")?.rsplit_once(", type=")?.1.strip_suffix('}')).filter(|s|!s.is_empty()&&s.len()<=128&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b"_.-".contains(&b))).map(str::to_owned).collect();
     (counts,types)
 }
-pub struct Engine { adb:PathBuf, aapt:PathBuf }
+type Progress=std::sync::Arc<dyn Fn(&str,&str)+Send+Sync>;
+pub struct Engine { adb:PathBuf, aapt:PathBuf, progress:Option<Progress> }
 impl Engine {
     pub fn new(adb:PathBuf,aapt:PathBuf)->Result<Self,String>{
         if !adb.is_absolute()||!adb.is_file(){return Err("Select an absolute path to existing ADB".into())}
         if !aapt.as_os_str().is_empty()&&(!aapt.is_absolute()||!aapt.is_file()){return Err("Invalid optional AAPT path".into())}
-        Ok(Self{adb,aapt})
+        Ok(Self{adb,aapt,progress:None})
     }
+    pub fn with_progress(mut self,progress:impl Fn(&str,&str)+Send+Sync+'static)->Self{self.progress=Some(std::sync::Arc::new(progress));self}
+    pub fn emit_progress(&self,serial:&str,message:&str){if let Some(p)=&self.progress{p(serial,message);}}
     fn output(exe:&Path,args:&[OsString])->Result<(bool,String),String>{
         Self::output_with_input(exe,args,None)
     }
@@ -349,11 +368,21 @@ impl Engine {
         parse_signer(&out)
     }
     fn shell(&self,serial:&str,args:&[&str])->Result<String,String>{
-        self.require_device(serial)?;
-        let mut command=vec!["-s",serial,"shell"];command.extend_from_slice(args);
-        let (ok,out)=self.adb(&command)?;
-        if !ok||out.lines().any(|l|l.trim_start().starts_with("Error:")||l.contains("SecurityException")||l.contains("Exception occurred")){return Err(out)}
-        Ok(out.trim().to_owned())
+        // Report command names, not raw results (which may contain device/account data).
+        let label=args.first().copied().unwrap_or("shell");
+        let detail=if matches!(label,"pm"|"cmd"|"dpm"|"getprop"|"ime"|"date"|"dumpsys"){args.join(" ")}
+            else if label=="settings"{args.iter().take(5).copied().collect::<Vec<_>>().join(" ")}
+            else{args.iter().take(2).copied().collect::<Vec<_>>().join(" ")};
+        self.emit_progress(serial,&format!("RUN adb shell {detail}"));
+        let result=(||{
+            self.require_device(serial)?;
+            let mut command=vec!["-s",serial,"shell"];command.extend_from_slice(args);
+            let (ok,out)=self.adb(&command)?;
+            if !ok||out.lines().any(|l|l.trim_start().starts_with("Error:")||l.contains("SecurityException")||l.contains("Exception occurred")){return Err(out)}
+            Ok(out.trim().to_owned())
+        })();
+        self.emit_progress(serial,&format!("{} adb shell {detail}",if result.is_ok(){"DONE"}else{"FAIL"}));
+        result
     }
     fn hardware_serial(&self,serial:&str)->Result<String,String>{
         let mut hardware=self.shell(serial,&["getprop","ro.serialno"])?;
@@ -541,14 +570,16 @@ impl Engine {
             candidates+=1;
             // Check physical identity again before mutation and keep a durable restore record.
             if self.optimizer_identity(serial)?!=hardware{return Err("Hardware serial changed; stop setup".into())}
-            let state=package_enabled_state(&self.shell(serial,&["dumpsys","package",pkg])?)?;
+            let state=match self.shell(serial,&["dumpsys","package",pkg]).and_then(|v|package_enabled_state(&v,pkg)){
+                Ok(v)=>v,Err(e)=>{lines.push(format!("OPTIMIZER_NOT_CONFIRMED {pkg}: {e}; no change"));continue}
+            };
             if !matches!(state,0|1){lines.push(format!("OPTIMIZER_SKIP {pkg} ORIGINAL_DISABLED_STATE"));candidates-=1;continue}
             if self.shell(serial,&["getprop","ro.build.fingerprint"])?!=fingerprint{return Err("Firmware changed; stop optimizer".into())}
             let records:Vec<_>=prior.lines().map(|l|l.split('\t').collect::<Vec<_>>()).filter(|v|v.first()==Some(&hardware.as_str())&&(v.get(1)==Some(&pkg)||v.get(2)==Some(&pkg))).collect();
             if records.iter().any(|v|v.len()!=4||v[1]!=fingerprint||!matches!(v[3],"0"|"1")){return Err("Legacy or mismatched backup; choose a new restore log before changing packages".into())}
             if records.is_empty(){writeln!(log,"{hardware}\t{fingerprint}\t{pkg}\t{state}").map_err(|e|e.to_string())?;log.sync_all().map_err(|e|e.to_string())?;}
             let result=self.shell(serial,&["pm","disable-user","--user","0",pkg]);
-            let ok=result.is_ok()&&self.shell(serial,&["pm","list","packages","-d","--user","0"]).is_ok_and(|v|package_list(&v).contains(pkg))&&self.shell(serial,&["dumpsys","package",pkg]).is_ok_and(|v|package_enabled_state(&v)==Ok(3))
+            let ok=result.is_ok()&&self.shell(serial,&["pm","list","packages","-d","--user","0"]).is_ok_and(|v|package_list(&v).contains(pkg))&&self.shell(serial,&["dumpsys","package",pkg]).is_ok_and(|v|package_enabled_state(&v,pkg)==Ok(3))
                 &&self.shell(serial,&["cmd","package","resolve-activity","--brief","--user","0","-a","android.intent.action.MAIN","-c","android.intent.category.LAUNCHER","-p",pkg]).is_ok_and(|v|no_launch_activity(&v,pkg));
             if ok{verified+=1;}
             lines.push(format!("OPTIMIZER {} {pkg}",if ok{"PASS"}else{"NOT_CONFIRMED"}));
@@ -575,11 +606,13 @@ impl Engine {
         for (p,state) in plan{
             if self.optimizer_identity(serial)?!=hardware||self.shell(serial,&["getprop","ro.build.fingerprint"])?!=fingerprint{return Err("Device identity changed; stop restore".into())}
             let original=state.parse::<u8>().map_err(|_|"Invalid original state")?;
-            let current=package_enabled_state(&self.shell(serial,&["dumpsys","package",p])?)?;
+            let current=match self.shell(serial,&["dumpsys","package",p]).and_then(|v|package_enabled_state(&v,p)){
+                Ok(v)=>v,Err(e)=>{results.push(format!("{p} NOT_CONFIRMED • {e}; no change"));continue}
+            };
             if current==original{results.push(format!("{p} ALREADY_RESTORED"));continue}
             if current!=3{results.push(format!("{p} NOT_CONFIRMED • current state changed outside optimizer"));continue}
             let verb=if original==0{"default-state"}else{"enable"};
-            let ok=self.shell(serial,&["pm",verb,"--user","0",p]).is_ok()&&self.shell(serial,&["dumpsys","package",p]).is_ok_and(|v|package_enabled_state(&v)==Ok(original));
+            let ok=self.shell(serial,&["pm",verb,"--user","0",p]).is_ok()&&self.shell(serial,&["dumpsys","package",p]).is_ok_and(|v|package_enabled_state(&v,p)==Ok(original));
             results.push(format!("{p} {}",if ok{"RESTORED"}else{"NOT_CONFIRMED"}));
         }
         Ok(results)
@@ -700,7 +733,10 @@ impl Engine {
             if installed>=info.version{return Ok((InstallResult::Skipped{installed},None))}
         }
         self.require_device(serial)?;
-        let (ok,text)=Self::output(&self.adb,&["-s".into(),serial.into(),"install".into(),"-r".into(),"--user".into(),"0".into(),path.as_os_str().to_owned()])?;
+        self.emit_progress(serial,&format!("RUN install {} versionCode {}",info.package,info.version));
+        let result=Self::output(&self.adb,&["-s".into(),serial.into(),"install".into(),"-r".into(),"--user".into(),"0".into(),path.as_os_str().to_owned()]);
+        self.emit_progress(serial,&format!("{} install {}",if result.as_ref().is_ok_and(|(ok,text)|*ok&&text.lines().any(|l|l.trim()=="Success")){"ADB SUCCESS • verifying installed version"}else{"FAIL / BLOCKED"},info.package));
+        let (ok,text)=result?;
         let lower=text.to_ascii_lowercase();
         if !ok||!text.lines().any(|l|l.trim()=="Success"){
             if ["verification","blocked","user_restricted","install_failed_aborted","play protect"].iter().any(|x|lower.contains(x)){
@@ -834,8 +870,10 @@ mod tests{
         assert_eq!(owner_preflight("unknown","Users:"),"UNKNOWN_POLICY");
         let (counts,types)=account_summary("Accounts: 1\n Account {name=private@example.com, type=com.google}");
         assert_eq!(counts,vec![1]);assert!(types.contains("com.google"));assert!(!format!("{types:?}").contains('@'));
-        assert_eq!(package_enabled_state("  User 0: installed=true enabled=3").unwrap(),3);
-        assert!(package_enabled_state("User 10: enabled=1").is_err());
+        assert_eq!(package_enabled_state("Packages:\n  Package [com.example.app] (abc):\n    User 0: installed=true enabled=3\nHidden system packages:\n  Package [com.example.app] (def):\n    User 0: installed=true enabled=0","com.example.app").unwrap(),3);
+        assert!(package_enabled_state("Packages:\n  Package [com.example.app] (abc):\n    User 10: enabled=1","com.example.app").is_err());
+        assert!(package_enabled_state("Packages:\n  Package [com.example.app] (abc):\n    User 0: enabled=1\n    User 0: enabled=3","com.example.app").is_err());
+        assert!(package_enabled_state("Packages:\n  Package [com.example.other] (abc):\n    User 0: enabled=1","com.example.app").is_err());
         assert_eq!(OPTIONAL_GOOGLE.len(),17);
         assert_eq!(R7_BATTERY.len(),10);
         for v in ["null","0","77","0.5","-1"]{assert!(valid_setting_value(v));}

@@ -11,6 +11,10 @@ mod desktop;
 fn main(){
     let _=env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).try_init();
     let args:Vec<_>=std::env::args_os().collect();
+    if args.get(1).is_some_and(|a|a=="--apply-manager-ota"){
+        if let Err(e)=supra_pda_manager_core::manager_ota::apply(&args){native_windows_gui::simple_message("SUPRA PDA Manager OTA",&e);std::process::exit(1);}
+        return;
+    }
     if let Some(i)=args.iter().position(|a|a=="--maintenance-capabilities"){
         let Some(path)=args.get(i+1)else{std::process::exit(2);};
         let value=serde_json::json!({"version":env!("CARGO_PKG_VERSION"),"protocol":"OWNER_MAINTENANCE_GUI_V1","minimum_apk":"0.4.3","status":"CANDIDATE"});

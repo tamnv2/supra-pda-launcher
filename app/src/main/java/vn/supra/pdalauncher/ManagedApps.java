@@ -58,7 +58,17 @@ final class ManagedApps {
     }
     static boolean defaultBusinessApp(String pkg,String cert){
         return ("com.supra.fulfillment.prod".equals(pkg)&&"91dc66cfe45d1bd8713a29601ccd72c37a089a009505783c42ea8f90ed8dd03c".equals(cert))
-            ||("com.ov.sft_rural.prod".equals(pkg)&&"0c0fba12123f6f1b4974336050c6820902cd7dd61fc358ae825b16a4c023a509".equals(cert));
+            ||("com.ov.sft_rural.prod".equals(pkg)&&"0c0fba12123f6f1b4974336050c6820902cd7dd61fc358ae825b16a4c023a509".equals(cert))
+            ||("cd.cc.supra.inventory.beta".equals(pkg)&&"cd428e9a816eb5ba2f10d4ef4d1d415a3d04cdc2f88362be7a316290c3a3992b".equals(cert))
+            // AndroidAppState accepts this package only when it is an OEM system app.
+            ||("com.android.settings".equals(pkg)&&cert!=null&&cert.matches("[0-9a-f]{64}"));
+    }
+    static boolean defaultInstalled(Context c,String pkg){
+        if(!AndroidAppState.hasEnabledLauncher(c,pkg))return false;
+        try{
+            PackageInfo info=c.getPackageManager().getPackageInfo(pkg,Build.VERSION.SDK_INT>=28?PackageManager.GET_SIGNING_CERTIFICATES:PackageManager.GET_SIGNATURES);
+            return defaultBusinessApp(pkg,cert(info));
+        }catch(Exception e){return false;}
     }
     static Set<String> approved(String device,JSONArray policy,JSONArray apps)throws Exception{
         Map<String,Boolean> global=new HashMap<>(),local=new HashMap<>();

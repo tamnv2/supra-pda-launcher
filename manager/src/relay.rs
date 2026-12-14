@@ -28,6 +28,7 @@ fn decode(r:reqwest::blocking::Response)->Result<Value,RelayError>{
                     "PRIVILEGED_AUTH_RATE_LIMITED"=>Some("PRIVILEGED_AUTH_RATE_LIMITED"),
                     "ISSUE_COOLDOWN"|"PRIVILEGED_CODE_COOLDOWN"=>Some("PRIVILEGED_CODE_COOLDOWN"),
                     "MANAGER_ID_CONFLICT"=>Some("MANAGER_ID_CONFLICT"),
+                    "PDA_MANAGER_PASSWORD_REQUIRED"=>Some("PDA_MANAGER_PASSWORD_REQUIRED"),
                     "PRIVILEGED_AUTH_UNAVAILABLE"=>Some("PRIVILEGED_AUTH_UNAVAILABLE"),
                     _=>None,
                 };
@@ -148,7 +149,13 @@ impl RelayClient{
         Ok(rows.clone())
     }
     pub fn approve_device(&self,key:&str,credential:&str,recover:bool)->Result<Value,RelayError>{
-        self.call("approve-device",json!({"device_key":key,"credential_hash":credential,"recover":recover}))
+        self.approve_device_revision(key,credential,recover,0)
+    }
+    pub fn approve_device_revision(&self,key:&str,credential:&str,recover:bool,revision:i64)->Result<Value,RelayError>{
+        self.call("approve-device",json!({"device_key":key,"credential_hash":credential,"recover":recover,"reapproval_revision":revision}))
+    }
+    pub fn reset_device_approval(&self,key:&str,revision:i64)->Result<Value,RelayError>{
+        self.call("reset-device-approval",json!({"device_key":key,"expected_revision":revision}))
     }
     pub fn employee(&self,code:&str)->Result<Option<Employee>,RelayError>{
         let value=match self.call("employee",json!({"employee_code":code})){
@@ -245,19 +252,37 @@ impl RelayClient{
             if (!page.events.is_empty()||page.history_gap)&&delivered>0&&delivered<=next{self.call("ack",json!({"seq":delivered}))?;}
             return Ok((page.more,page.policy_rev));
         }
+        // Validate sequence before mutating the projection. A valid authenticated
+        // page can still have a local per-device projection gap after account switch.
+        let mut previous=0i64;
+        for wire in &page.events{
+            if wire.seq<=0||(previous>0&&previous.checked_add(1)!=Some(wire.seq))||
+                (previous==0&&wire.seq>history.saturating_add(1)){return Err(RelayError::HistoryBootstrap);}
+            previous=wire.seq;
+        }
         let mut last=0i64;
-        for wire in page.events{
+        let mut projection_gap=false;
+        for wire in &page.events{
             if wire.seq<=0||(last>0&&last.checked_add(1)!=Some(wire.seq))||
                 (last==0&&wire.seq>history.saturating_add(1)){return Err(RelayError::HistoryBootstrap);}
-            let e=wire.event;
+            let e=&wire.event;
             let loan=LoanEvent{id:&e.id,device:&e.device,revision:e.revision,session:&e.session,employee:&e.employee,name:&e.name,contractor:&e.contractor,at:e.at,returned:e.returned};
             match store.apply_loan(&loan).map_err(|_|RelayError::LocalStorage)?{
                 Apply::Applied if wire.seq>history=>{},
                 Apply::Duplicate=>{},
-                Apply::Applied=>return Err(RelayError::HistoryBootstrap),
-                Apply::Gap|Apply::Conflict=>return Err(RelayError::HistoryBootstrap),
+                Apply::Applied=>{projection_gap=true;break;},
+                Apply::Gap|Apply::Conflict=>{projection_gap=true;break;},
             }
             last=wire.seq;
+        }
+        if projection_gap{
+            // Retain original authenticated records and flag the historical view
+            // incomplete. Never invent missing per-device revisions or erase data.
+            let records=page.events.iter().map(|e|serde_json::to_string(e).map(|v|(e.seq,v))).collect::<Result<Vec<_>,_>>().map_err(|_|RelayError::Malformed)?;
+            let next=store.retain_gap_page(history,page.history_floor,&records).map_err(|_|RelayError::LocalStorage)?;
+            store.save_device_page(cursor,page.state_cursor,&page.devices).map_err(|_|RelayError::LocalStorage)?;
+            if let Some(delivered)=page.events.last().map(|e|e.seq).filter(|n|*n<=next){self.call("ack",json!({"seq":delivered}))?;}
+            return Ok((page.more,page.policy_rev));
         }
         store.save_device_page(cursor,page.state_cursor,&page.devices).map_err(|_|RelayError::LocalStorage)?;
         if last>history{store.advance_history_cursor(history,last).map_err(|_|RelayError::LocalStorage)?;}
