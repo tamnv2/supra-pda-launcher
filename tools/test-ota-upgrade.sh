@@ -49,27 +49,13 @@ for baseline in "$baseline"; do
   run_phase prepare prepare
   run_phase before verifyBeforeUpgrade
   # Real OTA replaces a previously used app, not one deliberately force-stopped.
-  # Kill only a background process; don't mark the package stopped.
   adb shell input keyevent KEYCODE_HOME
   adb shell am kill vn.supra.pdalauncher
   adb logcat -c
   adb install -t -r app/build/outputs/apk/debug/app-debug.apk
-  # No manual launch: check HOME resolution after the replacement broadcast.
   home=""
   home_ok(){
-    grep -Eq '^vn\.supra\.pdalauncher/(\.MainActivity|vn\.supra\.pdalauncher\.MainActivity)
-  run_phase verify verifyUpgrade
-  echo "OTA_DEBUG_BASE_${label}_TO_CANDIDATE_OWNER_AND_SESSION_PASS"
-  git worktree remove --force "$old"
-  trap - EXIT
-done
-# A real signed synthetic APK, not a production package. No live relay calls.
-adb uninstall vn.supra.pkgstatefixture
-adb push package-state-fixture/build/outputs/apk/debug/package-state-fixture-debug.apk /data/local/tmp/supra-owner-apk-fixture.apk
-run_phase owner-apk verifyOwnerApkInstall
-adb shell rm /data/local/tmp/supra-owner-apk-fixture.apk
-echo 'REMOTE_APK_DEVICE_OWNER_INSTALL_AND_RECEIPT_PASS'
- <<<"$home"
+    grep -Eq '^vn\.supra\.pdalauncher/(\.MainActivity|vn\.supra\.pdalauncher\.MainActivity)$' <<<"$home"
   }
   for attempt in {1..30}; do
     home="$(adb shell cmd package resolve-activity --brief --user 0 -a android.intent.action.MAIN -c android.intent.category.HOME | tr -d '\r')"
