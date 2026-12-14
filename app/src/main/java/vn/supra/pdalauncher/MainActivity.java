@@ -55,6 +55,7 @@ public class MainActivity extends Activity {
     private LinearLayout timeWarningCard;
     private TextView timeWarningText;
     private ImageView guardPauseIcon;
+    private TextView developerIcon;
     private LinearLayout deviceIdentityCard;
     private ImageView deviceBarcode;
     private TextView deviceIdText;
@@ -111,6 +112,7 @@ public class MainActivity extends Activity {
         @Override public void run() {
             updateClock();
             updateGuardPauseUi();
+        updateDeveloperIcon();
             syncEnterprisePolicy();
             ManagedNetworkPolicy.maintain(MainActivity.this,false);
             LauncherDiagnostics.tick(MainActivity.this);
@@ -297,7 +299,7 @@ public class MainActivity extends Activity {
 
         topRow.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
 
-        int settingsSize = dp(compact ? 42 : 44);
+        int settingsSize = dp(compact ? 36 : 40);
 
         ImageView update = new ImageView(this);
         update.setImageResource(R.drawable.ic_supra_update);
@@ -316,6 +318,18 @@ public class MainActivity extends Activity {
         ImageView sync=new ImageView(this);sync.setImageResource(R.drawable.ic_supra_sync);sync.setPadding(dp(10),dp(10),dp(10),dp(10));sync.setBackground(roundRect(0xFFFFFFFF,12f,true));sync.setContentDescription("Đồng bộ dữ liệu Launcher");
         sync.setOnClickListener(v->{if(OfflineSessionJournal.enrolled(this))syncManaged(true);else discoverIfNeeded(true);});
         LinearLayout.LayoutParams syncLp=new LinearLayout.LayoutParams(settingsSize,settingsSize);syncLp.setMargins(0,0,dp(7),0);topRow.addView(sync,syncLp);
+
+        developerIcon = new TextView(this);
+        developerIcon.setText("</>");
+        developerIcon.setTextSize(15f);
+        developerIcon.setGravity(Gravity.CENTER);
+        developerIcon.setTypeface(Typeface.DEFAULT,Typeface.BOLD);
+        developerIcon.setBackground(roundRect(0xFFFFFFFF,12f,true));
+        developerIcon.setOnClickListener(v -> showDeveloperControl());
+        LinearLayout.LayoutParams devLp = new LinearLayout.LayoutParams(settingsSize,settingsSize);
+        devLp.setMargins(0,0,dp(5),0);
+        topRow.addView(developerIcon,devLp);
+        updateDeveloperIcon();
 
         guardPauseIcon = new ImageView(this);
         guardPauseIcon.setImageResource(R.drawable.ic_supra_shield);
@@ -900,6 +914,44 @@ public class MainActivity extends Activity {
             }
         });
         return result;
+    }
+
+    private Boolean debuggingRestricted(){
+        try{
+            android.os.UserManager um=(android.os.UserManager)getSystemService(Context.USER_SERVICE);
+            return um==null?null:um.hasUserRestriction(android.os.UserManager.DISALLOW_DEBUGGING_FEATURES);
+        }catch(RuntimeException e){return null;}
+    }
+    private void updateDeveloperIcon(){
+        if(developerIcon==null)return;
+        Boolean blocked=debuggingRestricted();
+        boolean owner=EnterprisePolicy.isOwner(this);
+        developerIcon.setAlpha(owner?1f:0.45f);
+        developerIcon.setTextColor(Boolean.TRUE.equals(blocked)?0xFFB45309:0xFF334155);
+        developerIcon.setContentDescription(!owner?"Gỡ lỗi: cần Device Owner":blocked==null?"Gỡ lỗi: chưa xác minh":blocked?"Gỡ lỗi đang bị hạn chế":"Gỡ lỗi được phép; không đồng nghĩa ADB đang bật");
+    }
+    private void showDeveloperControl(){
+        if(!EnterprisePolicy.isOwner(this)||!AdminOtp.available(this)||OfflineSessionJournal.maintenanceLocked(this)){
+            Toast.makeText(this,"Cần Device Owner và OTP quản trị hợp lệ.",Toast.LENGTH_LONG).show();return;
+        }
+        showFleetAdminOtp("Quản lý tùy chọn nhà phát triển",()->{
+            Boolean blocked=debuggingRestricted();
+            if(blocked==null){Toast.makeText(this,"Không xác minh được chính sách Android.",Toast.LENGTH_LONG).show();return;}
+            new AlertDialog.Builder(this).setTitle(blocked?"Cho phép gỡ lỗi":"Chặn gỡ lỗi")
+                .setMessage(blocked?"Bỏ hạn chế do Launcher đặt. Có thể vẫn cần bật tùy chọn trong Android.":"Chặn gỡ lỗi có thể ngắt ADB USB/Wi-Fi đang kết nối.")
+                .setNegativeButton("Hủy",null).setPositiveButton("Xác nhận",(d,w)->{
+                    try{
+                        if(!EnterprisePolicy.isOwner(this)||OfflineSessionJournal.maintenanceLocked(this))throw new IllegalStateException();
+                        android.app.admin.DevicePolicyManager policy=(android.app.admin.DevicePolicyManager)getSystemService(Context.DEVICE_POLICY_SERVICE);
+                        android.content.ComponentName admin=new android.content.ComponentName(this,LauncherAdminReceiver.class);
+                        String restriction=android.os.UserManager.DISALLOW_DEBUGGING_FEATURES;
+                        if(blocked)policy.clearUserRestriction(admin,restriction);else policy.addUserRestriction(admin,restriction);
+                        Boolean actual=debuggingRestricted();
+                        updateDeveloperIcon();
+                        Toast.makeText(this,actual!=null&&actual!=blocked.booleanValue()?(actual?"Đã chặn gỡ lỗi":"Đã cho phép gỡ lỗi"):"Chưa xác nhận thay đổi; có thể còn chính sách khác.",Toast.LENGTH_LONG).show();
+                    }catch(RuntimeException e){Toast.makeText(this,"Firmware không cho phép thay đổi chính sách.",Toast.LENGTH_LONG).show();}
+                }).show();
+        });
     }
 
     private void showAdminLogin() {
