@@ -9,13 +9,13 @@ use sha2::{Sha256,Digest};
 const LAUNCHER:&str="vn.supra.pdalauncher";
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 enum Operation{
-    #[default] Setup,Install,Configure,Apps,Battery,RestoreApps,RestoreBattery,Maintenance,Audit,Adb,Test,Verification,QuickProfile,Profile,DeepProfile
+    #[default] Setup,Install,Configure,Apps,Battery,RestoreApps,RestoreBattery,Maintenance,Audit,Export,Adb,Test,Verification,QuickProfile,Profile,DeepProfile
 }
 impl Operation{
     fn label(self)->&'static str{match self{
         Self::Setup=>"01  Setup đầy đủ",Self::Install=>"02  Cài / cập nhật APK",Self::Configure=>"03  Cấu hình Launcher",
         Self::Apps=>"04  Tắt app thừa",Self::Battery=>"05  Tối ưu pin",Self::RestoreApps=>"06  Khôi phục ứng dụng",
-        Self::RestoreBattery=>"06  Khôi phục pin",Self::Maintenance=>"07  Bảo trì Launcher",Self::Audit=>"08  Kiểm tra / xuất APK",
+        Self::RestoreBattery=>"06  Khôi phục pin",Self::Maintenance=>"07  Bảo trì Launcher",Self::Audit=>"08  Kiểm tra ứng dụng",Self::Export=>"Xuất APK từ PDA",
         Self::Adb=>"09  Kiểm tra ADB",Self::Test=>"10  Self-test bộ setup",Self::Verification=>"11  Kiểm tra xác minh APK",Self::QuickProfile=>"Quét nhanh PDA",Self::Profile=>"Quét đầy đủ PDA",Self::DeepProfile=>"Chẩn đoán chuyên sâu"
     }}
     fn needs_plan(self)->bool{matches!(self,Self::Setup|Self::Install|Self::Apps|Self::Test)}
@@ -104,7 +104,7 @@ fn installation(engine:&Engine,serial:&str,p:&Preview,cancel:&AtomicBool)->Resul
         let result=engine.install_report(serial,&apk.path);
         require_preview_target(engine,serial,p)?;
         match result{
-            Ok((InstallResult::Skipped{installed},_))=>lines.push(format!("SKIP {}: đã có versionCode {installed}",apk.info.package)),
+            Ok((InstallResult::Skipped{installed},reason))=>lines.push(format!("SKIP {}: versionCode {installed} | {}",apk.info.package,reason.unwrap_or("VERIFIED"))),
             Ok((InstallResult::Installed{version},notice))=>{
                 lines.push(format!("PASS {}: versionCode {version}{}",apk.info.package,notice.map_or(String::new(),|n|format!(" | {n}"))));
                 if notice.is_some(){lines.push("ADB có cảnh báo; kiểm tra trực tiếp trên PDA, không suy ra Play Protect đã tắt.".into());}
@@ -122,7 +122,7 @@ fn installation(engine:&Engine,serial:&str,p:&Preview,cancel:&AtomicBool)->Resul
 pub(super) struct Panel{
     pub open:bool,
     adb:String,aapt:String,apk:String,pair_addr:String,pair_code:String,connect_addr:String,preview:Option<Preview>,selected:BTreeSet<String>,
-    operation:Operation,keyboard:String,restore:String,
+    operation:Operation,keyboard:String,restore:String,export_package:String,
     rescan_pending:bool,progress:Vec<(String,String)>,
     rx:Option<mpsc::Receiver<Event>>,cancel:Option<Arc<AtomicBool>>,rows:Vec<(String,String)>,status:String,confirm:bool,initialized:bool,review:bool,
 }
@@ -217,7 +217,7 @@ impl Panel{
         if p.input.operation!=self.operation||p.plan_error.is_some(){return}
         let ids=targets(&p,&self.selected);
         if ids.is_empty()||self.busy()||!self.operation.needs_device(){return}
-        let keyboard=self.keyboard.trim().to_owned();let restore=PathBuf::from(self.restore.trim());
+        let keyboard=self.keyboard.trim().to_owned();let restore=PathBuf::from(self.restore.trim());let export_package=self.export_package.trim().to_owned();
         self.rows.clear();self.progress.clear();self.confirm=false;self.status="Chuẩn bị xác minh thiết bị…".into();
         let (tx,rx)=mpsc::channel();self.rx=Some(rx);
         let cancel=Arc::new(AtomicBool::new(false));self.cancel=Some(cancel.clone());
@@ -282,6 +282,7 @@ impl Panel{
                         Operation::RestoreApps=>e.restore_optional(&serial,&restore),
                         Operation::RestoreBattery=>e.restore_battery(&serial,&restore),
                         Operation::Audit=>e.audit(&serial),
+                        Operation::Export=>{ensure_backup(&restore)?;let dir=restore.parent().ok_or("Thiếu thư mục xuất APK")?.join(format!("APK-{}",uuid::Uuid::new_v4()));e.export_apk(&serial,&export_package,&dir)},
                         Operation::Verification=>e.verification_status(&serial),
                         Operation::QuickProfile=>e.device_profile(&serial,false),
                         Operation::Profile=>e.device_profile(&serial,true),
@@ -377,7 +378,7 @@ impl Panel{
                         for (column,(heading,ops)) in [
                             ("Cài đặt & kết nối",vec![Operation::Setup,Operation::Install,Operation::Configure,Operation::Adb]),
                             ("Hồ sơ thiết bị",vec![Operation::QuickProfile,Operation::Profile,Operation::DeepProfile]),
-                            ("Bảo trì & kiểm tra",vec![Operation::Maintenance,Operation::Audit,Operation::Test,Operation::Verification])
+                            ("Bảo trì & kiểm tra",vec![Operation::Maintenance,Operation::Audit,Operation::Export,Operation::Test,Operation::Verification])
                         ].into_iter().enumerate(){
                             cols[column].vertical_centered(|ui|{ui.strong(heading);});
                             for op in ops{
@@ -420,9 +421,13 @@ impl Panel{
                         ui.collapsing("AAPT (không bắt buộc)",|ui|{
                             changed|=ui.add(egui::TextEdit::singleline(&mut self.aapt).hint_text("Trống = đọc AXML tích hợp").desired_width(f32::INFINITY)).changed();
                         });
-                        if self.operation.needs_backup()||self.operation==Operation::Audit{
+                        if self.operation.needs_backup()||matches!(self.operation,Operation::Audit|Operation::Export){
                             ui.label("File sao lưu / thư mục nhật ký");
                             changed|=ui.add(egui::TextEdit::singleline(&mut self.restore).desired_width(f32::INFINITY)).changed();
+                        }
+                        if self.operation==Operation::Export{
+                            ui.label("Package cần xuất (chỉ mã APK, không xuất dữ liệu ứng dụng)");
+                            ui.add(egui::TextEdit::singleline(&mut self.export_package).hint_text(LAUNCHER).desired_width(f32::INFINITY));
                         }
                         if matches!(self.operation,Operation::Setup|Operation::Configure){
                             ui.label("IME component tùy chọn");
@@ -500,7 +505,7 @@ impl Panel{
                                 ui.label(format!("Xác nhận {} trên {n} PDA?",self.operation.label()));
                                 if ui.add_enabled(ready&&n>0&&p.plan_error.is_none(),egui::Button::new("Xác nhận thực thi")).clicked(){self.start(ctx.clone());}
                                 if ui.button("Hủy").clicked(){self.confirm=false;}
-                            }else if ui.add_enabled(ready&&n>0&&p.plan_error.is_none(),egui::Button::new(format!("{} ({n} PDA)",if self.operation.mutates(){"Thực thi"}else{"Kiểm tra"}))).clicked(){
+                            }else if ui.add_enabled(ready&&n>0&&p.plan_error.is_none()&&(self.operation!=Operation::Export||!self.export_package.trim().is_empty()),egui::Button::new(format!("{} ({n} PDA)",if self.operation==Operation::Export{"Xuất APK"}else if self.operation.mutates(){"Thực thi"}else{"Kiểm tra"}))).clicked(){
                                 if self.operation.mutates(){self.confirm=true;}else{self.start(ctx.clone());}
                             }
                         });
