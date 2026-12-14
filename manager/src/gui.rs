@@ -800,6 +800,7 @@ pub fn run()->Result<(),String>{
         configure(&cc.egui_ctx);
         let mut d=if let Some(path)=path{Dashboard::production(&cc.egui_ctx,path)}else{Dashboard::fixture()};
         d.capture=capture;d.lifecycle_marker=lifecycle.clone();
+        if d.capture.is_some()&&std::env::args_os().any(|a|a=="--ui-review-setup"){d.adb_panel.prepare_review();}
         if d.capture.is_none(){
             use raw_window_handle::{HasWindowHandle,RawWindowHandle};
             let hwnd=cc.window_handle().ok().and_then(|h|match h.as_raw(){RawWindowHandle::Win32(w)=>Some(w.hwnd.get() as usize),_=>None}).unwrap_or(0);
