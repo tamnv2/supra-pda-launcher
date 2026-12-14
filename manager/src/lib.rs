@@ -55,7 +55,9 @@ pub fn admin_recovery(key:&[u8;32],device:&str,challenge:&str)->Result<String,&'
     Ok(if short{format!("{n:06}")}else{format!("{n:08}")})
 }
 pub fn default_business_app(pkg:&str,cert:&str)->bool{
-    matches!((pkg,cert),("com.supra.fulfillment.prod","91dc66cfe45d1bd8713a29601ccd72c37a089a009505783c42ea8f90ed8dd03c")|("com.ov.sft_rural.prod","0c0fba12123f6f1b4974336050c6820902cd7dd61fc358ae825b16a4c023a509"))
+    // The launcher inventory excludes non-system impostors of the Settings package.
+    (pkg=="com.android.settings"&&cert.len()==64&&cert.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f')))
+        ||matches!((pkg,cert),("com.supra.fulfillment.prod","91dc66cfe45d1bd8713a29601ccd72c37a089a009505783c42ea8f90ed8dd03c")|("com.ov.sft_rural.prod","0c0fba12123f6f1b4974336050c6820902cd7dd61fc358ae825b16a4c023a509")|("cd.cc.supra.inventory.beta","cd428e9a816eb5ba2f10d4ef4d1d415a3d04cdc2f88362be7a316290c3a3992b"))
 }
 #[cfg(test)]
 mod tests {
@@ -71,6 +73,10 @@ mod tests {
         assert!(admin_recovery(&key,&device,"12345").is_err());
         assert!(default_business_app("com.supra.fulfillment.prod","91dc66cfe45d1bd8713a29601ccd72c37a089a009505783c42ea8f90ed8dd03c"));
         assert!(!default_business_app("com.supra.fulfillment.prod",&"0".repeat(64)));
+        assert!(default_business_app("cd.cc.supra.inventory.beta","cd428e9a816eb5ba2f10d4ef4d1d415a3d04cdc2f88362be7a316290c3a3992b"));
+        assert!(!default_business_app("cd.cc.supra.inventory.beta",&"0".repeat(64)));
+        assert!(default_business_app("com.android.settings",&"a".repeat(64)));
+        assert!(!default_business_app("com.android.settings","invalid"));
     }
     #[test]
     fn java_compatible_vector() {
