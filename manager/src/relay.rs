@@ -235,7 +235,7 @@ impl RelayClient{
     pub fn pull(&self,store:&mut Store)->Result<(bool,i64),RelayError>{
         let cursor=store.state_cursor().map_err(|_|RelayError::LocalStorage)?;
         let (policy_rev,_)=cached_policy(store)?;
-        let page:SyncPage=serde_json::from_value(self.call("sync",json!({"state_cursor":cursor,"policy_rev":policy_rev}))?).map_err(|_|RelayError::Malformed)?;
+        let page:SyncPage=serde_json::from_value(self.call("sync",json!({"state_cursor":cursor,"policy_rev":policy_rev,"delete_v1":true}))?).map_err(|_|RelayError::Malformed)?;
         if page.events.len()>100||page.devices.len()>100||page.state_cursor<cursor||page.policy_rev<policy_rev{return Err(RelayError::Malformed);}
         if let Some(rules)=&page.policy{
             if !validate_rules(rules){return Err(RelayError::Malformed);}
