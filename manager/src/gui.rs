@@ -73,6 +73,7 @@ fn draw_icon(p:&egui::Painter,c:egui::Pos2,kind:&str,color:C){
     match kind{
         "sync"=>{let pts=(0..=22).map(|i|{let a=0.45+i as f32*5.0/22.0;c+egui::vec2(a.cos()*8.0,a.sin()*8.0)}).collect::<Vec<_>>();p.add(egui::Shape::line(pts,s));line((8.0,-2.0),(8.0,-8.0));line((8.0,-2.0),(2.0,-2.0));},
         "lock"|"unlock"=>{let body=egui::Rect::from_center_size(c+egui::vec2(0.0,3.0),egui::vec2(15.0,11.0));p.rect_stroke(body,2.0,s,egui::StrokeKind::Inside);line((-5.0,-2.0),(-5.0,-6.0));line((-5.0,-6.0),(-2.0,-9.0));line((-2.0,-9.0),(3.0,-9.0));line((3.0,-9.0),(6.0,-6.0));if kind=="lock"{line((6.0,-6.0),(6.0,-2.0));}p.circle_filled(c+egui::vec2(0.0,3.0),1.4,color);},
+        "download"=>{line((0.0,-8.0),(0.0,4.0));line((-4.0,0.0),(0.0,4.0));line((4.0,0.0),(0.0,4.0));line((-8.0,6.0),(-8.0,9.0));line((-8.0,9.0),(8.0,9.0));line((8.0,9.0),(8.0,6.0));},
         "history"=>{p.circle_stroke(c,8.0,s);line((0.0,-5.0),(0.0,0.0));line((0.0,0.0),(4.0,3.0));},
         "settings"=>{p.circle_stroke(c,6.0,s);p.circle_stroke(c,2.0,s);for i in 0..8{let a=i as f32*std::f32::consts::TAU/8.0;let u=egui::vec2(a.cos(),a.sin());p.line_segment([c+u*6.0,c+u*9.0],s);}},
         "save"=>{p.rect_stroke(egui::Rect::from_center_size(c,egui::vec2(17.0,17.0)),2.0,s,egui::StrokeKind::Inside);line((-5.0,-8.0),(-5.0,-2.0));line((-5.0,-2.0),(5.0,-2.0));line((5.0,-2.0),(5.0,-8.0));line((-5.0,5.0),(5.0,5.0));},
@@ -321,6 +322,7 @@ impl Dashboard{
                     if !self.online&&!self.authenticated&&button(ui,"Đăng nhập",!self.busy&&!self.user.trim().is_empty()&&!self.proof.is_empty(),true){self.login();}
                     if (self.online||self.authenticated)&&button(ui,"Đăng xuất",!self.busy&&!self.adb_panel.busy()&&self.drafts.is_empty(),false){self.send(Cmd::Logout);}
                     if icon_button(ui,"sync","Đồng bộ dữ liệu",(self.online||self.authenticated)&&!self.busy){self.send(Cmd::RefreshState);}
+                    if icon_button(ui,"download","Kiểm tra cập nhật Manager",!self.review&&self.ota_rx.is_none()){self.ota_check(ctx);self.page=Page::Settings;}
                     if ui.add_enabled(!self.review,egui::Checkbox::new(&mut self.startup,"Khởi động cùng Windows")).changed(){if let Err(e)=crate::desktop::set_startup(self.startup){self.startup=!self.startup;self.status=e;}}
                     if self.review{ui.label(T::new("KIỂM THỬ").color(AMBER));}
                 });
@@ -390,14 +392,14 @@ impl Dashboard{
                 if button(ui,"Bỏ chọn",!self.selected.is_empty(),false){self.selected.clear();self.focused_device=None;self.app_selected.clear();self.focused_app=None;self.maintenance_proof.zeroize();self.confirm=None;self.rebuild_apps();}
                 let targets:Vec<String>=self.selected_rows().iter().filter(|r|!pending(r)).map(|r|string(r,"device_key").to_owned()).collect();
                 let ready=self.online&&!self.busy&&!targets.is_empty()&&targets.len()==self.selected.len()&&self.selected_rows().iter().all(|r|r.get("timed_lock_supported").and_then(Value::as_bool)==Some(true));
-                if button(ui,"Thông báo",self.online&&!self.busy&&!self.notice_open&&!targets.is_empty()&&targets.len()==self.selected.len(),false){self.open_notice(targets.clone());}
+                if icon_button(ui,"message","Gửi thông báo các PDA đã chọn",self.online&&!self.busy&&!self.notice_open&&!targets.is_empty()&&targets.len()==self.selected.len()){self.open_notice(targets.clone());}
                 let at=now();
                 let to_lock:Vec<String>=self.selected_rows().iter().filter(|r|!pending(r)&&number(r,"lock_until_ms")<=at).map(|r|string(r,"device_key").to_owned()).collect();
                 let to_unlock:Vec<String>=self.selected_rows().iter().filter(|r|!pending(r)&&number(r,"lock_until_ms")>at).map(|r|string(r,"device_key").to_owned()).collect();
                 if !to_lock.is_empty()&&icon_button(ui,"lock","Khóa APP trên PDA chưa khóa",ready){self.lock_targets=to_lock;}
                 if !to_unlock.is_empty()&&icon_button(ui,"unlock","Mở khóa trước hạn",ready){self.send(Cmd::TimedLock(to_unlock,0));}
                 let returns:Vec<_>=self.selected_rows().into_iter().filter_map(Self::return_item).collect();
-                if button(ui,"Trả PDA",self.online&&!self.busy&&!returns.is_empty(),false){self.return_targets=returns;}
+                if icon_button(ui,"return","Trả các PDA đã chọn",self.online&&!self.busy&&!returns.is_empty()){self.return_targets=returns;}
             });
             ui.add_space(4.0);
             let names=["Serial / ID","MNV","Nhân viên","NCC","Trạng thái","Thao tác"].map(|v|v.to_owned());let labels:Vec<_>=names.iter().enumerate().map(|(i,v)|sort_label(v,i,self.device_sort)).collect();let action_fraction=(150.0/(ui.available_width()-36.0).max(150.0)).clamp(0.26,0.58);
@@ -624,12 +626,12 @@ impl Dashboard{
                 let can_reset=self.online&&!self.busy&&idle&&self.drafts.is_empty()&&!self.adb_panel.busy()&&number(&r,"lock_until_ms")<=now()&&r.get("reapproval_supported").and_then(Value::as_bool)==Some(true);
                 let reset_id=identity(&r);
                 if self.confirm.as_ref()==Some(&("reset-approval".into(),reset_id.clone())){
-                    ui.label(T::new("Xóa trạng thái đăng ký của PDA này? Máy sẽ chờ duyệt lại. Giữ lịch sử và serial.").color(AMBER));
+                    ui.label(T::new("Chuyển PDA này về chờ duyệt? Giữ lịch sử và serial; đây không phải xóa vĩnh viễn.").color(AMBER));
                     ui.horizontal_wrapped(|ui|{
-                        if button(ui,"Xác nhận xóa PDA",can_reset,true){self.confirm=None;self.send(Cmd::ResetDeviceApproval(device.clone(),number(&r,"state_rev")));}
+                        if button(ui,"Xác nhận chuyển chờ duyệt",can_reset,true){self.confirm=None;self.send(Cmd::ResetDeviceApproval(device.clone(),number(&r,"state_rev")));}
                         if button(ui,"Hủy",true,false){self.confirm=None;}
                     });
-                }else if button(ui,"Xóa thông tin PDA",can_reset,false){self.confirm=Some(("reset-approval".into(),reset_id));}
+                }else if button(ui,"Chuyển chờ duyệt",can_reset,false){self.confirm=Some(("reset-approval".into(),reset_id));}
                 if r.get("reapproval_supported").and_then(Value::as_bool)!=Some(true){muted(ui,"Cần Launcher hỗ trợ duyệt lại và đồng bộ ít nhất một lần.");}
                 title(ui,"THU HỒI QUYỀN LAUNCHER");
                 if self.confirm.as_ref()==Some(&("owner-maintenance".into(),identity(&r))){
