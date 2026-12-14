@@ -17,20 +17,8 @@ run_gradle() {
 run_gradle :package-state-fixture:assembleDebug
 adb install -t -r package-state-fixture/build/outputs/apk/debug/package-state-fixture-debug.apk
 run_gradle :app:connectedDebugAndroidTest
-# Separate fixture, never touch production. Fetch the real previously released source.
-BASE=81111778bc80f5befea94fc59947e6a49b259fa4
-git fetch --no-tags --depth=1 origin "$BASE"
-old="$(mktemp -d)"
-rmdir "$old"
-git worktree add --detach "$old" "$BASE"
-trap 'git worktree remove --force "$old"' EXIT
-(cd "$old"; run_gradle :app:assembleDebug)
+# Separate fixture, never touch production. Test both released source baselines.
 run_gradle :app:assembleDebug :app:assembleDebugAndroidTest
-adb uninstall vn.supra.pdalauncher.test || true
-adb uninstall vn.supra.pdalauncher || true
-adb install -t "$old/app/build/outputs/apk/debug/app-debug.apk"
-adb shell dpm set-device-owner vn.supra.pdalauncher/.LauncherAdminReceiver
-adb install -t app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
 run_phase() {
   local phase="$1" method="$2" result
   result="$(adb shell am instrument -w -e ota_phase "$phase" -e class "vn.supra.pdalauncher.OtaUpgradeInstrumentedTest#$method" vn.supra.pdalauncher.test/androidx.test.runner.AndroidJUnitRunner)"
@@ -38,12 +26,29 @@ run_phase() {
   grep -Fq 'OK (1 test)' <<<"$result"
   ! grep -Eq 'FAILURES!!!|INSTRUMENTATION_FAILED' <<<"$result"
 }
-run_phase prepare prepare
-adb shell am force-stop vn.supra.pdalauncher
-run_phase before verifyBeforeUpgrade
-adb install -t -r app/build/outputs/apk/debug/app-debug.apk
-run_phase verify verifyUpgrade
-echo 'OTA_DEBUG_BASE_043_TO_CANDIDATE_OWNER_AND_SESSION_PASS'
+for baseline in "043:81111778bc80f5befea94fc59947e6a49b259fa4" "045:870520fbcc645f326fcf91e6d922b65dcdf4fff5"; do
+  label="${baseline%%:*}"
+  BASE="${baseline#*:}"
+  git fetch --no-tags --depth=1 origin "$BASE"
+  old="$(mktemp -d)"
+  rmdir "$old"
+  git worktree add --detach "$old" "$BASE"
+  trap 'git worktree remove --force "$old"' EXIT
+  (cd "$old"; run_gradle :app:assembleDebug)
+  adb uninstall vn.supra.pdalauncher.test || true
+  adb uninstall vn.supra.pdalauncher || true
+  adb install -t "$old/app/build/outputs/apk/debug/app-debug.apk"
+  adb shell dpm set-device-owner vn.supra.pdalauncher/.LauncherAdminReceiver
+  adb install -t app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+  run_phase prepare prepare
+  adb shell am force-stop vn.supra.pdalauncher
+  run_phase before verifyBeforeUpgrade
+  adb install -t -r app/build/outputs/apk/debug/app-debug.apk
+  run_phase verify verifyUpgrade
+  echo "OTA_DEBUG_BASE_${label}_TO_CANDIDATE_OWNER_AND_SESSION_PASS"
+  git worktree remove --force "$old"
+  trap - EXIT
+done
 # A real signed synthetic APK, not a production package. No live relay calls.
 adb uninstall vn.supra.pkgstatefixture
 adb push package-state-fixture/build/outputs/apk/debug/package-state-fixture-debug.apk /data/local/tmp/supra-owner-apk-fixture.apk
