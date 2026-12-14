@@ -221,13 +221,16 @@ fn account_summary(raw:&str)->(Vec<u32>,std::collections::BTreeSet<String>){
     let types=raw.lines().filter_map(|l|l.trim().strip_prefix("Account {")?.rsplit_once(", type=")?.1.strip_suffix('}')).filter(|s|!s.is_empty()&&s.len()<=128&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b"_.-".contains(&b))).map(str::to_owned).collect();
     (counts,types)
 }
-pub struct Engine { adb:PathBuf, aapt:PathBuf }
+type Progress=std::sync::Arc<dyn Fn(&str,&str)+Send+Sync>;
+pub struct Engine { adb:PathBuf, aapt:PathBuf, progress:Option<Progress> }
 impl Engine {
     pub fn new(adb:PathBuf,aapt:PathBuf)->Result<Self,String>{
         if !adb.is_absolute()||!adb.is_file(){return Err("Select an absolute path to existing ADB".into())}
         if !aapt.as_os_str().is_empty()&&(!aapt.is_absolute()||!aapt.is_file()){return Err("Invalid optional AAPT path".into())}
-        Ok(Self{adb,aapt})
+        Ok(Self{adb,aapt,progress:None})
     }
+    pub fn with_progress(mut self,progress:impl Fn(&str,&str)+Send+Sync+'static)->Self{self.progress=Some(std::sync::Arc::new(progress));self}
+    pub fn emit_progress(&self,serial:&str,message:&str){if let Some(p)=&self.progress{p(serial,message);}}
     fn output(exe:&Path,args:&[OsString])->Result<(bool,String),String>{
         Self::output_with_input(exe,args,None)
     }
@@ -365,11 +368,21 @@ impl Engine {
         parse_signer(&out)
     }
     fn shell(&self,serial:&str,args:&[&str])->Result<String,String>{
-        self.require_device(serial)?;
-        let mut command=vec!["-s",serial,"shell"];command.extend_from_slice(args);
-        let (ok,out)=self.adb(&command)?;
-        if !ok||out.lines().any(|l|l.trim_start().starts_with("Error:")||l.contains("SecurityException")||l.contains("Exception occurred")){return Err(out)}
-        Ok(out.trim().to_owned())
+        // Report command names, not raw results (which may contain device/account data).
+        let label=args.first().copied().unwrap_or("shell");
+        let detail=if matches!(label,"pm"|"cmd"|"dpm"|"getprop"|"ime"|"date"|"dumpsys"){args.join(" ")}
+            else if label=="settings"{args.iter().take(5).copied().collect::<Vec<_>>().join(" ")}
+            else{args.iter().take(2).copied().collect::<Vec<_>>().join(" ")};
+        self.emit_progress(serial,&format!("RUN adb shell {detail}"));
+        let result=(||{
+            self.require_device(serial)?;
+            let mut command=vec!["-s",serial,"shell"];command.extend_from_slice(args);
+            let (ok,out)=self.adb(&command)?;
+            if !ok||out.lines().any(|l|l.trim_start().starts_with("Error:")||l.contains("SecurityException")||l.contains("Exception occurred")){return Err(out)}
+            Ok(out.trim().to_owned())
+        })();
+        self.emit_progress(serial,&format!("{} adb shell {detail}",if result.is_ok(){"DONE"}else{"FAIL"}));
+        result
     }
     fn hardware_serial(&self,serial:&str)->Result<String,String>{
         let mut hardware=self.shell(serial,&["getprop","ro.serialno"])?;
@@ -720,7 +733,10 @@ impl Engine {
             if installed>=info.version{return Ok((InstallResult::Skipped{installed},None))}
         }
         self.require_device(serial)?;
-        let (ok,text)=Self::output(&self.adb,&["-s".into(),serial.into(),"install".into(),"-r".into(),"--user".into(),"0".into(),path.as_os_str().to_owned()])?;
+        self.emit_progress(serial,&format!("RUN install {} versionCode {}",info.package,info.version));
+        let result=Self::output(&self.adb,&["-s".into(),serial.into(),"install".into(),"-r".into(),"--user".into(),"0".into(),path.as_os_str().to_owned()]);
+        self.emit_progress(serial,&format!("{} install {}",if result.as_ref().is_ok_and(|(ok,text)|*ok&&text.lines().any(|l|l.trim()=="Success")){"ADB SUCCESS • verifying installed version"}else{"FAIL / BLOCKED"},info.package));
+        let (ok,text)=result?;
         let lower=text.to_ascii_lowercase();
         if !ok||!text.lines().any(|l|l.trim()=="Success"){
             if ["verification","blocked","user_restricted","install_failed_aborted","play protect"].iter().any(|x|lower.contains(x)){
