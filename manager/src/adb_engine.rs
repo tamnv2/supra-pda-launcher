@@ -616,7 +616,7 @@ impl Engine {
         }
         self.shell(serial,&["cmd","package","set-home-activity","--user","0",HOME])?;
         let home=self.shell(serial,&["cmd","package","resolve-activity","--brief","--user","0","-a","android.intent.action.MAIN","-c","android.intent.category.HOME"])?;
-        let home_ok=home.lines().any(|l|l.trim()==HOME||l.trim()=="vn.supra.pdalauncher/vn.supra.pdalauncher.MainActivity");
+        let home_ok=resolved_home(&home).is_some_and(|v|normalized_component(v)==normalized_component(HOME));
         lines.push(if home_ok{"HOME PASS".into()}else{"HOME NOT_CONFIRMED • select default Home".into()});
         if home_ok{self.shell(serial,&["am","start","--user","0","-n",HOME])?;}
         let configuration_ok=verified_setup(home_ok,guard_ok,guard_enabled,permission_ok,time_ok,zone_ok,keyboard_ok);
@@ -889,10 +889,12 @@ impl Engine {
     pub fn deep_device_profile(&self,serial:&str)->Result<Vec<String>,String>{
         let identity=self.target_identity(serial)?;
         let mut rows=self.device_profile(serial,true)?;
+        if self.target_identity(serial)?!=identity{return Err("ADB target identity changed before deep diagnostics".into())}
         for (key,args) in [
             ("launcher_memory",vec!["dumpsys","meminfo","vn.supra.pdalauncher"]),
             ("launcher_pid",vec!["pidof","vn.supra.pdalauncher"]),
         ]{
+            if self.target_identity(serial)?!=identity{return Err("ADB target identity changed during diagnostics".into())}
             match self.shell(serial,&args){
                 Ok(raw)=>{
                     let value=if key=="launcher_memory"{raw.lines().filter(|l|l.trim_start().starts_with("TOTAL PSS:")||l.trim_start().starts_with("TOTAL RSS:")||l.trim_start().starts_with("TOTAL ")).take(5).map(str::trim).collect::<Vec<_>>().join("; ")}else if raw.chars().all(|c|c.is_ascii_digit()||c.is_ascii_whitespace()){raw}else{String::new()};
@@ -903,6 +905,7 @@ impl Engine {
         }
         // Count Launcher-specific exit reasons from the system exit-info service, not raw logs.
         // Android 10 / vendor firmware may not expose this service.
+        if self.target_identity(serial)?!=identity{return Err("ADB target identity changed before exit diagnostics".into())}
         match self.shell(serial,&["dumpsys","activity","exit-info","vn.supra.pdalauncher"]){
             Ok(raw)=>{
                 let mut crash=0usize;let mut anr=0usize;let mut found=false;
