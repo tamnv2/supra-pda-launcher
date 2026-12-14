@@ -833,6 +833,10 @@ impl Engine {
                             let k=line.trim().split(':').next().unwrap_or("");
                             matches!(k,"AC powered"|"USB powered"|"Wireless powered"|"Dock powered"|"status"|"health"|"present"|"level"|"scale"|"voltage"|"temperature"|"Charge counter"|"UPDATES STOPPED")
                         }).map(str::trim).collect::<Vec<_>>().join("; ")
+                    }else if *key=="home"{
+                        // resolve-activity --brief can prepend a priority/match line.
+                        // Export the unique resolved component, never the metadata line.
+                        resolved_home(&raw).unwrap_or("").to_owned()
                     }else if matches!(*key,"network_ipv4"|"network_default_route"|"wifi_link"|"launcher_package"|"google_services"|"webview_provider"|"ime_list"){
                         profile_detail(key,&raw)
                     }else if *key=="ram"{
@@ -1135,6 +1139,11 @@ mod tests{
         assert_eq!(parse_apk_paths("package:/data/app/~~abc==/com.example-xyz==/base.apk").unwrap().len(),1);
         assert_eq!(parse_apk_paths("package:/product/app/IME/IME.apk").unwrap().len(),1);
         for invalid in ["package:/data/user/0/com.example/private.apk","package:/data/app/a/../b.apk","package:/data/app/a;id.apk","package:/data/app/a.apk\npackage:/data/app/a.apk","Error: no package",""]{assert!(parse_apk_paths(invalid).is_err());}
+    }
+    #[test]fn profile_home_readback_uses_unique_component(){
+        assert_eq!(resolved_home("priority=0 preferredOrder=0 match=0x108000\nvn.supra.pdalauncher/.MainActivity\n"),Some("vn.supra.pdalauncher/.MainActivity"));
+        assert_eq!(resolved_home("No activity found"),None);
+        assert_eq!(resolved_home("vn.supra.pdalauncher/.MainActivity\ncom.android.launcher3/.Launcher"),None);
     }
     #[test]fn profile_details_do_not_export_wifi_secrets(){
         let raw="SSID: PRIVATE, BSSID: 01:02:03:04:05:06, RSSI: -61, Link speed: 144Mbps, Frequency: 5180MHz, password=SECRET";
