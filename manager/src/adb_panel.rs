@@ -282,9 +282,8 @@ impl Panel{
         let result=(||->Result<PathBuf,String>{
             ensure_backup(&backup)?;
             let root=backup.parent().ok_or("Thiếu thư mục log")?;
-            let name=format!("PDA-{}{}",uuid::Uuid::new_v4(),if self.operation.is_profile(){".json"}else if self.operation==Operation::Audit{".packages.txt"}else{".log"});
+            let name=format!("PDA-{}{}",uuid::Uuid::new_v4(),if self.operation.is_profile(){".zip"}else if self.operation==Operation::Audit{".packages.txt"}else{".log"});
             let path=root.join(name);
-            let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(|e|e.to_string())?;
             if self.operation.is_profile(){
                 // Export only the allowlisted inspector output; omit raw failure strings.
                 let entries=self.rows.iter().map(|(serial,state)|{
@@ -292,10 +291,21 @@ impl Panel{
                     serde_json::json!({"adb_transport":serial,"status":if fields.is_empty(){"UNCONFIRMED"}else{"COLLECTED"},"fields":fields})
                 }).collect::<Vec<_>>();
                 let report=serde_json::json!({"schema":"supra-pda-profile-v1","operation":self.operation.label(),"captured_at_unix_s":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs(),"devices":entries});
-                serde_json::to_writer_pretty(&mut file,&report).map_err(|e|e.to_string())?;
+                let json=serde_json::to_vec_pretty(&report).map_err(|e|e.to_string())?;
+                let mut csv=String::from("\u{feff}adb_transport,field,value\r\n");
+                for (serial,state) in &self.rows{
+                    for (field,value) in profile_fields(state){
+                        csv.push_str(&format!("{},{},{}\r\n",csv_cell(serial),csv_cell(&field),csv_cell(&value)));
+                    }
+                }
+                let summary=format!("SUPRA PDA Inspector\n{}\n{} thiết bị; xem trường UNAVAILABLE để biết giới hạn.\nBáo cáo chỉ đọc, không chứa raw logcat, OTP hoặc tài khoản.\nDữ liệu kỹ thuật có thể chứa định danh PDA; chỉ chia sẻ trong phạm vi quản trị.\n",self.operation.label(),self.rows.len());
+                let bytes=stored_zip(&[("DEVICE_PROFILE.json",json.as_slice()),("PROFILE_FIELDS.csv",csv.as_bytes()),("SUMMARY.txt",summary.as_bytes())])?;
+                let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(|e|e.to_string())?;
+                file.write_all(&bytes).map_err(|e|e.to_string())?;
                 file.sync_all().map_err(|e|e.to_string())?;
                 return Ok(path)
             }
+            let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(|e|e.to_string())?;
             writeln!(file,"SUPRA PDA Setup 1291 | {}",self.operation.label()).map_err(|e|e.to_string())?;
             writeln!(file,"\nLIVE COMMAND LOG").map_err(|e|e.to_string())?;
             for (serial,state) in &self.progress{writeln!(file,"{serial} | {state}").map_err(|e|e.to_string())?;}
@@ -495,6 +505,32 @@ impl Panel{
 
     }
 }
+// Stored ZIP (no new dependencies or external executable). Fixed archive member names.
+fn crc32(bytes:&[u8])->u32{
+    let mut c=0xffff_ffffu32;
+    for b in bytes{c^=u32::from(*b);for _ in 0..8{c=(c>>1)^if c&1!=0{0xedb8_8320}else{0};}}
+    !c
+}
+fn stored_zip(entries:&[(&str,&[u8])])->Result<Vec<u8>,String>{
+    fn w16(out:&mut Vec<u8>,v:u16){out.extend_from_slice(&v.to_le_bytes());}
+    fn w32(out:&mut Vec<u8>,v:u32){out.extend_from_slice(&v.to_le_bytes());}
+    if entries.len()>u16::MAX as usize{return Err("Too many ZIP members".into())}
+    let mut out=Vec::new();let mut central=Vec::new();
+    for (name,bytes) in entries{
+        if !name.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'.'|b'_'))||name.len()>u16::MAX as usize{return Err("Invalid ZIP member name".into())}
+        let size=u32::try_from(bytes.len()).map_err(|_|"ZIP member too large")?;
+        let offset=u32::try_from(out.len()).map_err(|_|"ZIP too large")?;let crc=crc32(bytes);let n=name.len() as u16;
+        w32(&mut out,0x04034b50);w16(&mut out,20);w16(&mut out,0);w16(&mut out,0);w16(&mut out,0);w16(&mut out,33);w32(&mut out,crc);w32(&mut out,size);w32(&mut out,size);w16(&mut out,n);w16(&mut out,0);out.extend_from_slice(name.as_bytes());out.extend_from_slice(bytes);
+        w32(&mut central,0x02014b50);w16(&mut central,20);w16(&mut central,20);w16(&mut central,0);w16(&mut central,0);w16(&mut central,0);w16(&mut central,33);w32(&mut central,crc);w32(&mut central,size);w32(&mut central,size);w16(&mut central,n);w16(&mut central,0);w16(&mut central,0);w16(&mut central,0);w16(&mut central,0);w32(&mut central,0);w32(&mut central,offset);central.extend_from_slice(name.as_bytes());
+    }
+    let start=u32::try_from(out.len()).map_err(|_|"ZIP too large")?;let len=u32::try_from(central.len()).map_err(|_|"ZIP directory too large")?;
+    out.extend_from_slice(&central);w32(&mut out,0x06054b50);w16(&mut out,0);w16(&mut out,0);w16(&mut out,entries.len() as u16);w16(&mut out,entries.len() as u16);w32(&mut out,len);w32(&mut out,start);w16(&mut out,0);Ok(out)
+}
+fn csv_cell(value:&str)->String{
+    // Prevent spreadsheet formula interpretation of untrusted device data.
+    let guarded=if value.trim_start().starts_with(['=','+','-','@'])||value.starts_with(['\t','\r','\n']){format!("'{}",value)}else{value.to_owned()};
+    format!("\"{}\"",guarded.replace('"',"\"\""))
+}
 // Only explicitly supported fields are allowed in structured profile exports.
 fn profile_fields(state:&str)->BTreeMap<String,String>{
     if state.starts_with("CHƯA HOÀN TẤT:"){return BTreeMap::new()}
@@ -510,6 +546,20 @@ fn profile_fields(state:&str)->BTreeMap<String,String>{
         }
     }
     out
+}
+#[cfg(test)]
+#[test]
+fn profile_report_excludes_errors_and_guards_csv(){
+    assert_eq!(crc32(b"123456789"),0xcbf43926);
+    let zip=stored_zip(&[("SUMMARY.txt",b"abc")]).unwrap();
+    assert_eq!(&zip[..4],b"PK\x03\x04");
+    assert_eq!(&zip[zip.len()-22..zip.len()-18],b"PK\x05\x06");
+    assert!(stored_zip(&[("../secret",b"abc")]).is_err());
+    assert!(csv_cell("=1+1").starts_with("\"'"));
+    assert!(profile_fields("CHƯA HOÀN TẤT: token: private").is_empty());
+    let f=profile_fields("model: MT90\ncredential: private\npackages: package:one\npackage:two");
+    assert_eq!(f.get("packages").unwrap(),"package:one\npackage:two");
+    assert!(!f.contains_key("credential"));
 }
 fn input_is_test(result:&Result<Preview,String>)->bool{result.as_ref().is_ok_and(|p|p.input.operation==Operation::Test)}
 #[cfg(test)]
