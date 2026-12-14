@@ -25,7 +25,7 @@ const RED:C=C::from_rgb(255,124,143);
 // One classification drives display, filtering and sorting. Use one clock snapshot per list.
 fn device_status(r:&Value,at:i64)->(u8,&'static str,C){
     if pending(r){
-        if number(r,"recovery")==1{(6,"Chờ khôi phục",AMBER)}else{(3,"Chờ duyệt",AMBER)}
+        if number(r,"reapproval")==1{(3,"Chờ duyệt",AMBER)}else if number(r,"recovery")==1{(6,"Chờ khôi phục",AMBER)}else{(3,"Chờ duyệt",AMBER)}
     }else if number(r,"lock_received_revision")<number(r,"lock_revision"){(7,"Chờ PDA nhận",AMBER)}
     else if number(r,"lock_applied_revision")<number(r,"lock_revision"){(8,"Chờ áp dụng",AMBER)}
     else if number(r,"lock_until_ms")>at{(9,"Đã khóa APP",AMBER)}
@@ -607,7 +607,7 @@ impl Dashboard{
             muted(ui,"Mặc định chỉ áp dụng cho PDA đã chọn. Chính sách riêng từng PDA luôn ưu tiên. Thay đổi vẫn phải bấm Lưu ở bảng APP.");
             if button(ui,"Quay lại danh sách PDA",true,false){self.page=Page::Pda;}
             if let Some(r)=self.one().filter(|r|!pending(r)){
-                title(ui,"THU HỒI QUYỀN LAUNCHER");
+                title(ui,"QUẢN LÝ PDA");
                 let device=string(&r,"device_key").to_owned();
                 let serial=string(&r,"serial").to_owned();
                 let model=string(&r,"model").to_owned();
@@ -616,6 +616,17 @@ impl Dashboard{
                 ui.label(T::new(if idle{"Đã trả theo dữ liệu Manager; service sẽ kiểm tra lại"}else{"Còn phiên mượn / trả / xung đột: không được thu hồi"}).color(if idle{GREEN}else{AMBER}));
                 muted(ui,"Chỉ OWNER tamnv2. Không gỡ APK, không reset và không xóa registry. PDA cần online, còn Device Owner và có HOME hệ thống khả dụng.");
                 let can=self.online&&!self.busy&&self.user.trim().eq_ignore_ascii_case("tamnv2")&&idle&&self.drafts.is_empty();
+                let can_reset=self.online&&!self.busy&&idle&&self.drafts.is_empty()&&!self.adb_panel.busy()&&number(&r,"lock_until_ms")<=now()&&r.get("reapproval_supported").and_then(Value::as_bool)==Some(true);
+                let reset_id=identity(&r);
+                if self.confirm.as_ref()==Some(&("reset-approval".into(),reset_id.clone())){
+                    ui.label(T::new("Xóa trạng thái đăng ký của PDA này? Máy sẽ chờ duyệt lại. Giữ lịch sử và serial.").color(AMBER));
+                    ui.horizontal_wrapped(|ui|{
+                        if button(ui,"Xác nhận xóa PDA",can_reset,true){self.confirm=None;self.send(Cmd::ResetDeviceApproval(device.clone(),number(&r,"state_rev")));}
+                        if button(ui,"Hủy",true,false){self.confirm=None;}
+                    });
+                }else if button(ui,"Xóa thông tin PDA",can_reset,false){self.confirm=Some(("reset-approval".into(),reset_id));}
+                if r.get("reapproval_supported").and_then(Value::as_bool)!=Some(true){muted(ui,"Cần Launcher hỗ trợ duyệt lại và đồng bộ ít nhất một lần.");}
+                title(ui,"THU HỒI QUYỀN LAUNCHER");
                 if self.confirm.as_ref()==Some(&("owner-maintenance".into(),identity(&r))){
                     ui.label(T::new("Xác nhận chỉ thu hồi quyền của Launcher trên đúng PDA này.").color(AMBER));
                     ui.horizontal_wrapped(|ui|{
@@ -664,17 +675,19 @@ impl Dashboard{
         let Some((id,credential))=self.approval_target.clone()else{return;};
         let Some(r)=self.rows.iter().find(|r|identity(r)==id&&pending(r)&&string(r,"credential_hash")==credential).cloned()else{self.approval_target=None;return;};
         let recover=number(&r,"recovery")==1;
+        let reapproval=number(&r,"reapproval")==1;
+        let approval_ready=!reapproval||number(&r,"reapproval_ack")==1;
         let mut open=true;let mut close=false;
         centered_window(ctx,if recover{"Khôi phục PDA"}else{"Duyệt PDA"},420.0).id(egui::Id::new("device-approval")).open(&mut open).resizable(false).show(ctx,|ui|{
             let clip=ui.clip_rect();
             let actions=ui.vertical(|ui|{
                 title(ui,string(&r,"serial"));
                 muted(ui,string(&r,"model"));
-                ui.label(if recover{"Đối chiếu mã trên thiết bị trước khi thay khóa kết nối."}else{"Đối chiếu mã trên PDA trước khi xác nhận đăng ký."});
+                ui.label(if reapproval&&!approval_ready{"Chờ PDA nhận yêu cầu xóa đăng ký. Kết nối PDA với mạng."}else if recover{"Đối chiếu mã trên thiết bị trước khi thay khóa kết nối."}else{"Đối chiếu mã trên PDA trước khi xác nhận đăng ký."});
                 ui.label(T::new(credential.chars().take(12).collect::<String>().to_uppercase()).monospace().size(22.0).color(AMBER));
                 ui.horizontal(|ui|{
-                    if button(ui,if recover{"Xác nhận khôi phục"}else{"Xác nhận duyệt"},self.online&&!self.busy,true){
-                        self.send(Cmd::Approve(string(&r,"device_key").into(),credential.clone(),recover));close=true;
+                    if button(ui,if recover{"Xác nhận khôi phục"}else{"Xác nhận duyệt"},self.online&&!self.busy&&approval_ready,true){
+                        self.send(Cmd::Approve(string(&r,"device_key").into(),credential.clone(),recover,number(&r,"reapproval_revision")));close=true;
                     }
                     if button(ui,"Hủy",true,false){close=true;}
                 });
