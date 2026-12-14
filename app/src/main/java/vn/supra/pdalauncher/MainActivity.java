@@ -620,6 +620,10 @@ public class MainActivity extends Activity {
             return;
         }
         if(timedLockPanel.getVisibility()!=View.GONE){timedLockPanel.setVisibility(View.GONE);displayedLockRevision=-1;resetTimedLockInput();}
+        if(OfflineSessionJournal.reapprovalPending(this)){
+            managedEmployeeRow.setVisibility(View.VISIBLE);managedEmployeeInput.setVisibility(View.GONE);
+            managedSessionButton.setEnabled(false);managedSessionButton.setText("Chờ duyệt PDA • "+ManagedRelay.discoveryFingerprint(this));return;
+        }
         if(OfflineSessionJournal.maintenanceLocked(this)){
             managedEmployeeRow.setVisibility(View.VISIBLE);
             managedEmployeeInput.setVisibility(View.GONE);
@@ -712,7 +716,7 @@ public class MainActivity extends Activity {
     }
     private void submitManagedEmployee(){
         if(!OfflineSessionJournal.enrolled(this)){discoverIfNeeded(true);refreshManagedSession();return;}
-        if(managedBusy)return;
+        if(managedBusy||OfflineSessionJournal.reapprovalPending(this))return;
         try{
             org.json.JSONObject local=OfflineSessionJournal.syncState(this);
             if(OfflineSessionJournal.current(this).active()||local.has("return_ack")||local.optBoolean("conflict")){
