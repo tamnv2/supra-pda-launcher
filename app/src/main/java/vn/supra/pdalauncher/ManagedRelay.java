@@ -47,12 +47,38 @@ final class ManagedRelay {
         String device=OfflineSessionJournal.current(c).deviceKey;
         return call(c,device,ManagedCredential.load(c,device),action,body);
     }
+    private static boolean deletionLocalIdle(Context c)throws Exception{
+        return OfflineSessionJournal.reapprovalLocalIdle(c)&&!TimedLock.active(c)&&
+            !Prefs.isAdminSession(c)&&!Prefs.isGuardPaused(c)&&RemoteApkInstall.idleForDeletion(c);
+    }
+    // All cleanup is resumable after process death. Keep the durable local
+    // reapproval gate until a fresh credential is explicitly approved.
+    private static void resumeDeletionReset(Context c)throws Exception{
+        if(OfflineSessionJournal.deletionResetRevision(c)<=0)return;
+        if(!deletionLocalIdle(c))throw new IllegalStateException("Deletion cleanup not idle");
+        ManagedEvents.stop();
+        ManagedCredential.clearForDeletion(c);AdminOtp.clearForDeletion(c);
+        for(String name:new String[]{"managed_relay_sync","managed_timed_lock","managed_notice_v1","remote_apk_v1"}){
+            if(!c.getSharedPreferences(name,Context.MODE_PRIVATE).edit().clear().commit())throw new IllegalStateException("Deletion cache cleanup failed");
+        }
+        Prefs.resetRegistryForDeletion(c);
+        OfflineSessionJournal.finishDeletionReset(c);
+        directoryUpdated=-DIRECTORY_PERIOD;
+        DeviceRegistryClient.syncIfNeeded(c);
+    }
+    private static void acceptDeletionReceipt(Context c,JSONObject value)throws Exception{
+        if(!value.optBoolean("deleted")||!Prefs.getRegistryDeviceKey(c).equals(value.getString("device_key")))
+            throw new IllegalStateException("Deletion receipt mismatch");
+        OfflineSessionJournal.beginDeletionReset(c,value.getLong("delete_revision"));
+        resumeDeletionReset(c);
+        throw new ReapprovalPending();
+    }
     private static JSONObject remote(Context c)throws Exception{
         JSONObject local=OfflineSessionJournal.syncState(c);
         long now=SystemClock.elapsedRealtime();
         boolean refresh=now-directoryUpdated<0||now-directoryUpdated>=DIRECTORY_PERIOD;
         JSONObject request=new JSONObject().put("policy_rev",local.optLong("policy_rev",-1))
-            .put("reapproval_v1",true).put("reapproval_local_idle",OfflineSessionJournal.reapprovalLocalIdle(c))
+            .put("reapproval_v1",true).put("delete_v1",true).put("delete_local_idle",deletionLocalIdle(c)).put("reapproval_local_idle",OfflineSessionJournal.reapprovalLocalIdle(c))
             .put("employee_directory",refresh).put("fleet_version",AdminOtp.version(c)).put("notice_v1",true).put("timed_lock_v1",true).put("lock_received_revision",TimedLock.revision(c));
         if(android.os.Build.VERSION.SDK_INT>=29)request.put("apk_v1",true);
         long locallyReleased=TimedLock.localUnlockRevision(c);
@@ -60,14 +86,20 @@ final class ManagedRelay {
         if(OwnerMaintenance.eligible(c))request.put("maintenance_v1",true).put("owner_present",EnterprisePolicy.ownerPresentVerified(c));
         JSONObject value=call(c,"sync",request);
         if(!local.getString("device").equals(value.getString("device_key")))throw new IllegalStateException("Wrong PDA");
+        if(value.optBoolean("deleted"))acceptDeletionReceipt(c,value);
         if(value.optBoolean("reapproval_pending")){
             long revision=value.getLong("reapproval_revision");
             if(revision<=0)throw new IllegalStateException("Invalid reapproval revision");
             OfflineSessionJournal.setReapproval(c,revision);
             if(EnterprisePolicy.isOwner(c))EnterprisePolicy.sync(c);
-            if(OfflineSessionJournal.reapprovalLocalIdle(c)&&ManagedAccess.enforcementReady(c)){
-                JSONObject ack=call(c,"sync",new JSONObject().put("reapproval_v1",true).put("reapproval_local_idle",true).put("reapproval_ack",revision));
+            boolean deleting=value.optBoolean("delete_pending");
+            boolean idle=deleting?deletionLocalIdle(c):OfflineSessionJournal.reapprovalLocalIdle(c);
+            if(!idle&&deleting){
+                call(c,"sync",new JSONObject().put("reapproval_v1",true).put("delete_v1",true).put("reapproval_local_idle",false));
+            }else if(idle&&ManagedAccess.enforcementReady(c)){
+                JSONObject ack=call(c,"sync",new JSONObject().put("reapproval_v1",true).put("delete_v1",true).put("delete_local_idle",deleting).put("reapproval_local_idle",true).put("reapproval_ack",revision));
                 if(!local.getString("device").equals(ack.getString("device_key")))throw new IllegalStateException("Wrong reapproval ACK");
+                if(ack.optBoolean("deleted"))acceptDeletionReceipt(c,ack);
                 // Reapproval may race with an earlier ACK. Reconcile full state next sync.
             }
             throw new ReapprovalPending();
@@ -88,6 +120,7 @@ final class ManagedRelay {
         }catch(Exception e){return "";}
     }
     static synchronized boolean discover(Context c)throws Exception{
+        resumeDeletionReset(c);
         if(OfflineSessionJournal.enrolled(c))return true;
         String device=Prefs.getRegistryDeviceKey(c);
         if(!device.matches("[0-9a-f]{64}")||!device.equals(DeviceRegistryClient.currentDeviceKey(c)))return false;
@@ -198,7 +231,7 @@ final class ManagedRelay {
     }
     private static final class ReapprovalPending extends Exception {}
     static synchronized void sync(Context c)throws Exception{
-        try{syncApproved(c);}catch(ReapprovalPending pending){/* durable local gate; normal sync retries */}
+        try{resumeDeletionReset(c);syncApproved(c);}catch(ReapprovalPending pending){/* durable local gate; normal sync retries */}
     }
     private static void syncApproved(Context c)throws Exception{
         if(!OfflineSessionJournal.enrolled(c)||OwnerMaintenance.receiptConfirmed(c))return;
