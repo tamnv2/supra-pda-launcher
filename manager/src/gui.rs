@@ -384,8 +384,11 @@ impl Dashboard{
                 let targets:Vec<String>=self.selected_rows().iter().filter(|r|!pending(r)).map(|r|string(r,"device_key").to_owned()).collect();
                 let ready=self.online&&!self.busy&&!targets.is_empty()&&targets.len()==self.selected.len()&&self.selected_rows().iter().all(|r|r.get("timed_lock_supported").and_then(Value::as_bool)==Some(true));
                 if button(ui,"Thông báo",self.online&&!self.busy&&!self.notice_open&&!targets.is_empty()&&targets.len()==self.selected.len(),false){self.open_notice(targets.clone());}
-                if icon_button(ui,"lock","Khóa toàn bộ APP",ready){self.lock_targets=targets.clone();}
-                if icon_button(ui,"unlock","Mở khóa trước hạn",ready&&self.selected_rows().iter().any(|r|number(r,"lock_until_ms")>now())){self.send(Cmd::TimedLock(targets,0));}
+                let at=now();
+                let to_lock:Vec<String>=self.selected_rows().iter().filter(|r|!pending(r)&&number(r,"lock_until_ms")<=at).map(|r|string(r,"device_key").to_owned()).collect();
+                let to_unlock:Vec<String>=self.selected_rows().iter().filter(|r|!pending(r)&&number(r,"lock_until_ms")>at).map(|r|string(r,"device_key").to_owned()).collect();
+                if !to_lock.is_empty()&&icon_button(ui,"lock","Khóa APP trên PDA chưa khóa",ready){self.lock_targets=to_lock;}
+                if !to_unlock.is_empty()&&icon_button(ui,"unlock","Mở khóa trước hạn",ready){self.send(Cmd::TimedLock(to_unlock,0));}
                 let returns:Vec<_>=self.selected_rows().into_iter().filter_map(Self::return_item).collect();
                 if button(ui,"Trả PDA",self.online&&!self.busy&&!returns.is_empty(),false){self.return_targets=returns;}
             });
@@ -411,22 +414,23 @@ impl Dashboard{
                     let response=table_line(ui,&cols,self.focused_device.as_ref()==Some(&id),false,Some(checked));
                     let actions_width=(response.rect.width()-36.0)*widths[5];
                     let actions=egui::Rect::from_min_max(egui::pos2(response.rect.right()-actions_width,response.rect.top()),response.rect.max);
-                    let buttons=[("lock","Khóa PDA",ready),("unlock","Mở khóa PDA",ready),("return","Trả PDA",self.online&&!self.busy&&return_item.is_some()),("message","Thông báo",self.online&&!self.busy&&!self.notice_open),("key","Khôi phục OTP",self.online&&!self.busy),("settings","Bảo trì",self.online&&!self.busy)];
+                    let locked=number(r,"lock_until_ms")>now();
+                    let buttons=[(if locked{"unlock"}else{"lock"},if locked{"Mở khóa PDA"}else{"Khóa PDA"},ready,if locked{1}else{0}),("return","Trả PDA",self.online&&!self.busy&&return_item.is_some(),2),("message","Thông báo",self.online&&!self.busy&&!self.notice_open,3),("key","Khôi phục OTP",self.online&&!self.busy,4),("settings","Bảo trì",self.online&&!self.busy,5)];
                     let mut action=None;
                     if row_pending{
                         let res=ui.interact(actions,ui.id().with((&id,"approve")),Sense::click());
                         ui.painter().with_clip_rect(actions.shrink(1.0)).text(actions.center(),egui::Align2::CENTER_CENTER,if number(r,"recovery")==1{"Khôi phục"}else{"Duyệt"},egui::FontId::proportional(12.0),AMBER);
                         if res.clicked(){action=Some(6);}
                     }else{
-                        let width=actions.width()/6.0;
-                        for (i,(kind,label,enabled)) in buttons.iter().enumerate(){
+                        let width=actions.width()/buttons.len() as f32;
+                        for (i,(kind,label,enabled,action_id)) in buttons.iter().enumerate(){
                             let cell=egui::Rect::from_min_size(egui::pos2(actions.left()+i as f32*width,actions.top()),egui::vec2(width,actions.height()));
                             let res=ui.interact(cell,ui.id().with((&id,i)),if *enabled{Sense::click()}else{Sense::hover()});
                             let hovered=res.hovered();
                             let p=ui.painter().with_clip_rect(cell.shrink(1.0));
                             if hovered&&*enabled{p.rect_filled(cell.shrink(2.0),4.0,HEADER);}
                             draw_icon(&p,cell.center(),kind,if *enabled{WHITE}else{MUTED.gamma_multiply(0.6)});
-                            if res.on_hover_text(*label).clicked()&&*enabled{action=Some(i);}
+                            if res.on_hover_text(*label).clicked()&&*enabled{action=Some(*action_id);}
                         }
                     }
                     let row_clicked=response.clicked()&&!self.busy&&!response.interact_pointer_pos().is_some_and(|p|actions.contains(p));
