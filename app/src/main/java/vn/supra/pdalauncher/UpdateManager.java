@@ -34,6 +34,8 @@ final class UpdateManager {
     // the old six-hour delay before a mandatory update is noticed.
     private static final long AUTO_CHECK_INTERVAL_MS = 60L * 60L * 1000L;
     private static final long REQUIRED_RECHECK_INTERVAL_MS = 5L * 60L * 1000L;
+    private static final long OPTIONAL_NOTICE_INTERVAL_MS=24L*60L*60L*1000L;
+    private static WeakReference<AlertDialog> activeOptionalDialog=new WeakReference<>(null);
 
     private static final AtomicBoolean CHECK_IN_FLIGHT = new AtomicBoolean(false);
     private static final AtomicBoolean DOWNLOAD_IN_FLIGHT = new AtomicBoolean(false);
@@ -124,6 +126,7 @@ final class UpdateManager {
 
                 if (latestVersion.length() == 0
                         || latestVersionCode <= 0
+                        || releaseVersionCode(latestVersion)!=latestVersionCode
                         || !sha256.matches("[0-9a-f]{64}")
                         || !apkPath.startsWith("/downloads/launcher/")) {
                     throw new IllegalStateException("Manifest cập nhật không hợp lệ");
@@ -152,10 +155,10 @@ final class UpdateManager {
                         if (required) {
                             showRequiredUpdateDialog(
                                     activity, versionToShow, urlToDownload, expectedSha256);
-                        } else if (showUpToDate) {
+                        } else {
                             dismissRequiredDialog();
                             showOptionalUpdateDialog(activity, versionToShow,
-                                    urlToDownload, expectedSha256);
+                                    urlToDownload, expectedSha256,showUpToDate);
                         }
                     });
                 } else {
@@ -193,15 +196,23 @@ final class UpdateManager {
     }
 
     private static void showOptionalUpdateDialog(
-            Activity activity, String version, String url, String expectedSha256) {
-        if (activity.isFinishing()) return;
-        new AlertDialog.Builder(activity)
+            Activity activity, String version, String url, String expectedSha256,boolean manual) {
+        if (activity.isFinishing()||activity.isDestroyed()||(!manual&&!activity.hasWindowFocus())) return;
+        AlertDialog previous=activeOptionalDialog.get();
+        if(previous!=null&&previous.isShowing())return;
+        android.content.SharedPreferences prefs=Prefs.preferences(activity);
+        long now=System.currentTimeMillis(),last=prefs.getLong("ota_optional_notice_at",0L);
+        if(!manual&&version.equals(prefs.getString("ota_optional_notice_version",""))&&now>=last&&now-last<OPTIONAL_NOTICE_INTERVAL_MS)return;
+        AlertDialog dialog=new AlertDialog.Builder(activity)
                 .setTitle("Có bản Launcher mới " + version)
                 .setMessage("Có thể cập nhật bây giờ hoặc tiếp tục sử dụng phiên bản hiện tại.")
                 .setPositiveButton("Cập nhật", (d, which) ->
                         startDownload(activity, version, url, expectedSha256))
                 .setNegativeButton("Để sau", null)
-                .show();
+                .create();
+        activeOptionalDialog=new WeakReference<>(dialog);
+        dialog.show();
+        prefs.edit().putString("ota_optional_notice_version",version).putLong("ota_optional_notice_at",now).apply();
     }
 
     private static void showCachedRequiredDialog(Activity activity) {
@@ -354,6 +365,16 @@ final class UpdateManager {
                             "SHA-256 không khớp, đã hủy file cập nhật");
                 }
 
+                // Refuse wrong package, unexpected version or signer before opening installer.
+                try{
+                    android.content.pm.PackageManager pm=activity.getPackageManager();
+                    int flags=Build.VERSION.SDK_INT>=28?android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES:android.content.pm.PackageManager.GET_SIGNATURES;
+                    android.content.pm.PackageInfo candidate=pm.getPackageArchiveInfo(apk.getAbsolutePath(),flags);
+                    android.content.pm.PackageInfo current=pm.getPackageInfo(activity.getPackageName(),flags);
+                    long candidateCode=candidate==null?0:Build.VERSION.SDK_INT>=28?candidate.getLongVersionCode():candidate.versionCode;
+                    if(candidate==null||!activity.getPackageName().equals(candidate.packageName)||candidateCode!=releaseVersionCode(version)||candidateCode<=BuildConfig.VERSION_CODE||!ManagedApps.cert(candidate).equals(ManagedApps.cert(current)))
+                        throw new IllegalStateException("APK cập nhật sai package, phiên bản hoặc chữ ký");
+                }catch(Exception invalid){apk.delete();throw invalid;}
                 DOWNLOAD_IN_FLIGHT.set(false);
                 LauncherDiagnostics.recordUpdateEvent(
                         activity, "update_download_verified", version);
@@ -414,8 +435,15 @@ final class UpdateManager {
         if (version == null) return "";
         String v = version.trim();
         if (v.startsWith("v") || v.startsWith("V")) v = v.substring(1);
-        int dash = v.indexOf('-');
-        if (dash >= 0) v = v.substring(0, dash);
         return v.matches("\\d+\\.\\d+\\.\\d+") ? v : "";
+    }
+    private static int releaseVersionCode(String v){
+        try{
+            String[] p=v.split("\\.");
+            if(p.length!=3)return -1;
+            int major=Integer.parseInt(p[0]),minor=Integer.parseInt(p[1]),patch=Integer.parseInt(p[2]);
+            if(major<0||minor<0||minor>99||patch<0||patch>99)return -1;
+            return Math.addExact(Math.multiplyExact(major,10000),minor*100+patch);
+        }catch(RuntimeException e){return -1;}
     }
 }
