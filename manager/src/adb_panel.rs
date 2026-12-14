@@ -1,4 +1,4 @@
-//! Independent, on-demand local setup. The supplied Unified R7 is the
+//! Integrated Unified R8 local setup. The supplied Unified R7 is the
 //! business reference; no Inventory ticket or remote APK transport here.
 use eframe::egui;
 use supra_pda_manager_core::adb_engine::{Engine,Device,TargetIdentity,ApkInfo,InstallResult,valid_debug_address,valid_pair_code,connect_address,discover_adb};
@@ -273,7 +273,7 @@ impl Panel{
             let name=format!("PDA-{}{}",uuid::Uuid::new_v4(),if self.operation==Operation::Audit{".packages.txt"}else{".log"});
             let path=root.join(name);
             let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(|e|e.to_string())?;
-            writeln!(file,"SUPRA PDA Setup 1291 | Unified R7 | {}",self.operation.label()).map_err(|e|e.to_string())?;
+            writeln!(file,"SUPRA PDA Setup 1291 | Unified R8 | {}",self.operation.label()).map_err(|e|e.to_string())?;
             writeln!(file,"\nLIVE COMMAND LOG").map_err(|e|e.to_string())?;
             for (serial,state) in &self.progress{writeln!(file,"{serial} | {state}").map_err(|e|e.to_string())?;}
             writeln!(file,"\nFINAL RESULTS").map_err(|e|e.to_string())?;
@@ -296,12 +296,12 @@ impl Panel{
         let available=ctx.screen_rect();
         let width=if self.fullscreen{(available.width()-64.0).max(160.0)}else{1120.0};
         let height=if self.fullscreen{(available.height()-88.0).max(120.0)}else{720.0};
-        super::centered_window(ctx,"SUPRA PDA Setup 1291 • Unified R7",width).open(&mut open).min_width(if self.fullscreen{width}else{680.0_f32.min((available.width()-48.0).max(160.0))}).default_height(height.min((available.height()-72.0).max(120.0))).vscroll(true).show(ctx,|ui|{
+        super::centered_window(ctx,"SUPRA PDA Setup 1291 • Unified R8",width).open(&mut open).min_width(if self.fullscreen{width}else{680.0_f32.min((available.width()-48.0).max(160.0))}).default_height(height.min((available.height()-72.0).max(120.0))).vscroll(true).show(ctx,|ui|{
             let ready=allowed&&!self.review&&!self.busy();
             ui.spacing_mut().item_spacing=egui::vec2(8.0,8.0);
             ui.vertical_centered(|ui|{
                 ui.heading("SETUP PDA");
-                ui.label("Unified R7 • ADB trực tiếp • Chỉ thiết bị được phép quản lý");
+                ui.label("Unified R8 • ADB trực tiếp • Chỉ thiết bị được phép quản lý");
                 if ui.button(if self.fullscreen{"Thoát toàn màn hình"}else{"Toàn màn hình"}).clicked(){self.fullscreen=!self.fullscreen;ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));}
             });
             ui.separator();
@@ -329,7 +329,7 @@ impl Panel{
                 ui.group(|ui|{
                     ui.strong("BẢO TRÌ ĐƯỢC XÁC THỰC");
                     ui.label("Quay về danh sách Manager, chọn Bảo trì trên đúng PDA đã trả và xác thực theo luồng hiện hành.");
-                    ui.label("Không gỡ Launcher hoặc thu hồi Owner bằng ADB khi chưa có xác nhận backend/Android. Giữ fallback CMD được duyệt; chưa xác nhận CLI tự động tương thích R7.");
+                    ui.label("Không gỡ Launcher hoặc thu hồi Owner bằng ADB khi chưa có xác nhận backend/Android. CMD độc lập chỉ dùng dự phòng; bảo trì Owner vẫn qua luồng xác thực Manager.");
                 });
                 return
             }
@@ -356,7 +356,7 @@ impl Panel{
                             ui.label("Tự chọn versionCode cao nhất mỗi package; Launcher cài cuối.");
                         }
                         ui.collapsing("AAPT (không bắt buộc)",|ui|{
-                            changed|=ui.add(egui::TextEdit::singleline(&mut self.aapt).hint_text("Trống = đọc AXML theo R7").desired_width(f32::INFINITY)).changed();
+                            changed|=ui.add(egui::TextEdit::singleline(&mut self.aapt).hint_text("Trống = đọc AXML tích hợp").desired_width(f32::INFINITY)).changed();
                         });
                         if self.operation.needs_backup()||self.operation==Operation::Audit{
                             ui.label("File sao lưu / thư mục nhật ký");
