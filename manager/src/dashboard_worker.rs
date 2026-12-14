@@ -15,6 +15,7 @@ fn err(e:RelayError)->String{match e{
         "PRIVILEGED_CODE_EMAIL_FAILED"=>"Service không gửi được email OTP".into(),
         "PRIVILEGED_AUTH_RATE_LIMITED"|"PRIVILEGED_CODE_COOLDOWN"=>format!("Giới hạn xác thực / gửi mã; thử lại sau {retry} giây"),
         "MANAGER_ID_CONFLICT"=>"Manager ID đã thuộc tài khoản khác".into(),
+        "PDA_MANAGER_PASSWORD_REQUIRED"=>"Tài khoản này dùng mật khẩu Inventory, không cần OTP Email".into(),
         _=>format!("Xác thực chưa thành công ({code})"),
     },
     RelayError::Http(n)=>format!("Service từ chối (HTTP {n})"),
@@ -70,7 +71,7 @@ impl Worker{
     }
     fn client_id_for(&self,username:&str)->Result<String,String>{
         let login=username.trim().to_ascii_lowercase();
-        if !matches!(login.as_str(),"tamnv2"|"admin"|"vps"){return Err("Tài khoản không được cấp quyền Manager".into());}
+        if login.is_empty()||login.len()>64||!login.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'.'|b'_'|b'-')){return Err("Tên tài khoản không hợp lệ".into());}
         let key=format!("manager_id_v2:{login}");
         if let Some(raw)=self.store.setting(&key).map_err(|_|"Lỗi SQLite")?{
             return String::from_utf8(raw).map_err(|_|"Manager ID lỗi".into());
@@ -403,6 +404,6 @@ mod account_id_tests{
         let store=Store::open(":memory:").unwrap();
         let worker=Worker{store,legacy_client_id:uuid::Uuid::new_v4().to_string(),relay:None,policy_rev:0,fleet:Arc::new(Mutex::new(None)),pending:Vec::new(),discovery_available:false,maintenance_session:None,apk_session:None};
         let owner=worker.client_id_for("tamnv2").unwrap();let admin=worker.client_id_for("admin").unwrap();
-        assert_eq!(owner,worker.legacy_client_id);assert_ne!(owner,admin);assert_eq!(admin,worker.client_id_for(" ADMIN ").unwrap());assert_ne!(admin,worker.client_id_for("vps").unwrap());assert!(worker.client_id_for("other").is_err());
+        assert_eq!(owner,worker.legacy_client_id);assert_ne!(owner,admin);assert_eq!(admin,worker.client_id_for(" ADMIN ").unwrap());assert_ne!(admin,worker.client_id_for("vps").unwrap());assert_ne!(admin,worker.client_id_for("dienhx").unwrap());assert_eq!(worker.client_id_for("dienhx").unwrap(),worker.client_id_for("DIENHX").unwrap());assert!(worker.client_id_for("invalid user").is_err());
     }
 }
