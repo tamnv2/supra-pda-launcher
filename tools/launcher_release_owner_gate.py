@@ -42,6 +42,18 @@ def version_code(version: str) -> int:
     return code
 
 
+def publication_status(version: str, update_mode: str, confirmation: str) -> str:
+    # The Owner may explicitly publish OPTIONAL builds before real-device
+    # acceptance. Never translate approval to a fictitious FIELD PASS.
+    if confirmation == f"FIELD TEST {version}" and update_mode == "OPTIONAL":
+        return "MANUAL_FIELD_TEST"
+    if confirmation == f"FIELD PASS {version}" and update_mode in ("OPTIONAL", "REQUIRED"):
+        return "FIELD_PASS"
+    if confirmation == f"OFFICIAL OPTIONAL {version}" and update_mode == "OPTIONAL":
+        return "FIELD_PENDING"
+    raise ValueError("EXPLICIT_PUBLICATION_STATUS_REQUIRED")
+
+
 def target_list(value: str) -> list[str]:
     return [s.strip() for s in re.split(r"[,\n;]+", value or "") if s.strip()]
 
@@ -125,6 +137,8 @@ def main() -> None:
         approval = json.loads(args.finalize.read_text())
         if approval.get("schema") != "supra.launcher.owner_approval.v1":
             raise SystemExit("RELEASE_APPROVAL_SCHEMA_INVALID")
+        if approval.get("field_status") not in ("FIELD_PASS", "FIELD_PENDING") or (approval["field_status"]=="FIELD_PENDING" and approval.get("required") is not False):
+            raise SystemExit("OFFICIAL_RECEIPT_REQUIRES_EXPLICIT_PUBLICATION_STATUS")
         approval["sha256"] = hashlib.sha256(args.apk.read_bytes()).hexdigest()
         if not SHA256.fullmatch(approval["sha256"]):
             raise SystemExit("SIGNATURE_APK_SHA_INVALID")
@@ -145,6 +159,7 @@ def main() -> None:
             "approved_at": approval["approved_at"],
             "approval_run": approval["approval_run"],
             "rollout_enabled": False,
+            "field_status": approval["field_status"],
         }
         args.receipt.write_text(json.dumps(public, indent=2) + "\n")
         print("OWNER_APPROVED_SCOPED_APK_DIGEST=PASS")
@@ -165,6 +180,7 @@ def main() -> None:
         run_id=os.environ.get("GITHUB_RUN_ID", ""),
         update_mode=os.environ.get("ROLLOUT_UPDATE_MODE", ""),
     )
+    approval["field_status"] = publication_status(approval["version"], "REQUIRED" if approval["required"] else "OPTIONAL", os.environ.get("FIELD_CONFIRMATION", ""))
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(approval, indent=2, ensure_ascii=False) + "\n")
     print(
