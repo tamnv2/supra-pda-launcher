@@ -21,6 +21,7 @@ impl Operation{
     fn needs_plan(self)->bool{matches!(self,Self::Setup|Self::Install|Self::Apps|Self::Test)}
     fn needs_backup(self)->bool{matches!(self,Self::Setup|Self::Configure|Self::Apps|Self::Battery|Self::RestoreApps|Self::RestoreBattery)}
     fn is_profile(self)->bool{matches!(self,Self::QuickProfile|Self::Profile|Self::DeepProfile)}
+    fn has_report(self)->bool{self.is_profile()||self==Self::Setup}
     fn needs_device(self)->bool{!matches!(self,Self::Adb|Self::Test|Self::Maintenance)}
     fn mutates(self)->bool{matches!(self,Self::Setup|Self::Install|Self::Configure|Self::Apps|Self::Battery|Self::RestoreApps|Self::RestoreBattery)}
 }
@@ -241,10 +242,13 @@ impl Panel{
                         Operation::Install=>installation(e,&serial,&p,&cancel),
                         Operation::Setup=>{
                             e.emit_progress(&serial,"PRECHECK • thu thập thông tin thiết bị");
-                            let before=e.device_profile(&serial,false)?;
+                            let before=e.device_profile(&serial,true)?;
+                            if cancel.load(Ordering::Relaxed){return Err("Đã dừng trước khi cài APK".into())}
+                            require_preview_target(e,&serial,&p)?;
                             e.emit_progress(&serial,"STAGE 1 • cài / cập nhật APK");
                             let mut lines=vec!["=== BEFORE SETUP ===".into()];
                             lines.extend(before);
+                            lines.push("=== SETUP RESULT ===".into());
                             lines.extend(installation(e,&serial,&p,&cancel)?);
                             if cancel.load(Ordering::Relaxed)||lines.iter().any(|l|l.starts_with("FAIL ")||l.starts_with("CONFIGURATION_SKIPPED")||l.starts_with("Đã dừng")){return Ok(lines)}
                             require_preview_target(e,&serial,&p)?;
@@ -252,7 +256,7 @@ impl Panel{
                             lines.extend(e.configure_existing_launcher(&serial,ime,false,&restore,&protected)?);
                             require_preview_target(e,&serial,&p)?;
                             lines.push("=== AFTER SETUP ===".into());
-                            lines.extend(e.device_profile(&serial,false)?);
+                            lines.extend(e.device_profile(&serial,true)?);
                             Ok(lines)
                         }
                         Operation::Configure=>e.configure_existing_launcher(&serial,ime,false,&restore,&protected),
@@ -282,24 +286,41 @@ impl Panel{
         let result=(||->Result<PathBuf,String>{
             ensure_backup(&backup)?;
             let root=backup.parent().ok_or("Thiếu thư mục log")?;
-            let name=format!("PDA-{}{}",uuid::Uuid::new_v4(),if self.operation.is_profile(){".zip"}else if self.operation==Operation::Audit{".packages.txt"}else{".log"});
+            let name=format!("PDA-{}{}",uuid::Uuid::new_v4(),if self.operation.has_report(){".zip"}else if self.operation==Operation::Audit{".packages.txt"}else{".log"});
             let path=root.join(name);
-            if self.operation.is_profile(){
+            if self.operation.has_report(){
                 // Export only the allowlisted inspector output; omit raw failure strings.
                 let entries=self.rows.iter().map(|(serial,state)|{
-                    let fields=profile_fields(state);
+                    let fields=if self.operation==Operation::Setup{setup_snapshots(state).1}else{profile_fields(state)};
                     serde_json::json!({"adb_transport":serial,"status":if fields.is_empty(){"UNCONFIRMED"}else{"COLLECTED"},"fields":fields})
                 }).collect::<Vec<_>>();
                 let report=serde_json::json!({"schema":"supra-pda-profile-v1","operation":self.operation.label(),"captured_at_unix_s":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs(),"devices":entries});
                 let json=serde_json::to_vec_pretty(&report).map_err(|e|e.to_string())?;
                 let mut csv=String::from("\u{feff}adb_transport,field,value\r\n");
                 for (serial,state) in &self.rows{
-                    for (field,value) in profile_fields(state){
+                    for (field,value) in if self.operation==Operation::Setup{setup_snapshots(state).1}else{profile_fields(state)}{
                         csv.push_str(&format!("{},{},{}\r\n",csv_cell(serial),csv_cell(&field),csv_cell(&value)));
                     }
                 }
                 let summary=format!("SUPRA PDA Inspector\n{}\n{} thiết bị; xem trường UNAVAILABLE để biết giới hạn.\nBáo cáo chỉ đọc, không chứa raw logcat, OTP hoặc tài khoản.\nDữ liệu kỹ thuật có thể chứa định danh PDA; chỉ chia sẻ trong phạm vi quản trị.\n",self.operation.label(),self.rows.len());
-                let bytes=stored_zip(&[("DEVICE_PROFILE.json",json.as_slice()),("PROFILE_FIELDS.csv",csv.as_bytes()),("SUMMARY.txt",summary.as_bytes())])?;
+                let mut before=Vec::new();let mut after=Vec::new();let mut changes=Vec::new();
+                let mut evidence=Vec::new();
+                for (serial,state) in &self.rows{
+                    let (b,a)=if self.operation==Operation::Setup{setup_snapshots(state)}else{(BTreeMap::new(),profile_fields(state))};
+                    if self.operation==Operation::Setup{
+                        before.push(serde_json::json!({"adb_transport":serial,"fields":b}));
+                        after.push(serde_json::json!({"adb_transport":serial,"fields":a}));
+                        changes.push(serde_json::json!({"adb_transport":serial,"comparison":profile_changes(&b,&a)}));
+                    }
+                    if !a.is_empty(){evidence.push(compatibility_evidence(&a));}
+                }
+                let compatibility=serde_json::to_vec_pretty(&serde_json::json!({"schema":"supra-pda-capability-evidence-v1","note":"Observed only; not certification of silent install, scanner or all units of this firmware","observations":evidence})).map_err(|e|e.to_string())?;
+                let before_json=serde_json::to_vec_pretty(&before).map_err(|e|e.to_string())?;
+                let after_json=serde_json::to_vec_pretty(&after).map_err(|e|e.to_string())?;
+                let changes_json=serde_json::to_vec_pretty(&changes).map_err(|e|e.to_string())?;
+                let mut members=vec![("DEVICE_PROFILE.json",json.as_slice()),("PROFILE_FIELDS.csv",csv.as_bytes()),("SUMMARY.txt",summary.as_bytes()),("COMPATIBILITY.json",compatibility.as_slice())];
+                if self.operation==Operation::Setup{members.extend([("BEFORE_SETUP.json",before_json.as_slice()),("AFTER_SETUP.json",after_json.as_slice()),("CHANGES.json",changes_json.as_slice())]);}
+                let bytes=stored_zip(&members)?;
                 let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(|e|e.to_string())?;
                 file.write_all(&bytes).map_err(|e|e.to_string())?;
                 file.sync_all().map_err(|e|e.to_string())?;
@@ -481,7 +502,7 @@ impl Panel{
                     if self.busy(){ui.spinner();if ui.button("Dừng sau thao tác hiện tại").clicked(){self.stop();}}
                     if !self.rows.is_empty()||!self.progress.is_empty(){
                         if ui.button("Sao chép").clicked(){ctx.copy_text(self.progress.iter().chain(self.rows.iter()).map(|(s,v)|format!("{s}: {v}")).collect::<Vec<_>>().join("\n"));}
-                        if ui.add_enabled(ready,egui::Button::new(if self.operation.is_profile(){"Xuất ZIP báo cáo"}else{"Lưu nhật ký"})).clicked(){self.save_report();}
+                        if ui.add_enabled(ready,egui::Button::new(if self.operation.has_report(){"Xuất ZIP báo cáo"}else{"Lưu nhật ký"})).clicked(){self.save_report();}
                     }
                 });
                 ui.label(if self.status.is_empty(){"Đang chờ thao tác".to_owned()}else{self.status.clone()});
@@ -533,7 +554,7 @@ fn csv_cell(value:&str)->String{
 // Only explicitly supported fields are allowed in structured profile exports.
 fn profile_fields(state:&str)->BTreeMap<String,String>{
     if state.starts_with("CHƯA HOÀN TẤT:"){return BTreeMap::new()}
-    const FIELDS:&[&str]=&["model","sdk","fingerprint","manufacturer","android","abi","security_patch","screen_size","screen_density","storage","battery","home","board","product","ram","uptime","timezone","locale","power_saver","user_id","package_versions","third_party_packages","hardware","build","kernel","auto_time","auto_time_zone","developer_options","adb_enabled","wireless_debugging","default_ime","packages","disabled_packages","system_packages","owner_preflight","android_users","launcher_version_code","launcher_memory","launcher_pid","raw_logcat"];
+    const FIELDS:&[&str]=&["model","sdk","fingerprint","physical_serial","manufacturer","android","abi","security_patch","screen_size","screen_density","storage","battery","home","board","product","ram","uptime","timezone","locale","power_saver","user_id","package_versions","third_party_packages","hardware","build","kernel","auto_time","auto_time_zone","developer_options","adb_enabled","wireless_debugging","default_ime","verifier_adb","verifier_packages","wifi_enabled","packages","disabled_packages","system_packages","owner_preflight","android_users","launcher_version_code","launcher_memory","launcher_pid","launcher_exit_counts","raw_logcat"];
     let mut out=BTreeMap::<String,String>::new();
     let mut previous=String::new();
     for line in state.lines(){
@@ -545,6 +566,34 @@ fn profile_fields(state:&str)->BTreeMap<String,String>{
         }
     }
     out
+}
+fn setup_snapshots(state:&str)->(BTreeMap<String,String>,BTreeMap<String,String>){
+    let before=state.split_once("=== BEFORE SETUP ===\n").and_then(|(_,tail)|tail.split_once("\n=== SETUP RESULT ===").map(|(b,_)|profile_fields(b))).unwrap_or_default();
+    let after=state.split_once("\n=== AFTER SETUP ===\n").map(|(_,a)|profile_fields(a)).unwrap_or_default();
+    (before,after)
+}
+fn profile_changes(before:&BTreeMap<String,String>,after:&BTreeMap<String,String>)->Vec<serde_json::Value>{
+    let keys:BTreeSet<_>=before.keys().chain(after.keys()).collect();
+    keys.into_iter().map(|key|{
+        let b=before.get(key);let a=after.get(key);
+        let observed=|v:Option<&String>|v.is_some_and(|x|!x.starts_with("UNAVAILABLE"));
+        serde_json::json!({"field":key,"before":b,"after":a,"state":if !observed(b)||!observed(a){"UNCONFIRMED"}else if a==b{"UNCHANGED"}else{"CHANGED"}})
+    }).collect()
+}
+fn compatibility_evidence(fields:&BTreeMap<String,String>)->serde_json::Value{
+    let mut observed=BTreeMap::new();
+    for key in ["sdk","abi","owner_preflight","home","launcher_version_code","adb_enabled","wireless_debugging","developer_options","battery","verifier_adb","verifier_packages"]{
+        if let Some(v)=fields.get(key){observed.insert(key,v);}
+    }
+    serde_json::json!({"model":fields.get("model"),"firmware":fields.get("fingerprint"),"observed":observed,"silent_install":"NOT_VERIFIED","scanner_api":"NOT_VERIFIED","owner_revoke":"NOT_VERIFIED"})
+}
+#[cfg(test)]
+#[test]
+fn snapshots_are_separate_and_missing_after_is_not_pass(){
+    let (b,a)=setup_snapshots("=== BEFORE SETUP ===\nmodel: MT90\nlauncher_version_code: 405\n=== SETUP RESULT ===\nFAIL: x\n=== AFTER SETUP ===\nmodel: MT90\nlauncher_version_code: 406");
+    assert_eq!(b.get("launcher_version_code").unwrap(),"405");assert_eq!(a.get("launcher_version_code").unwrap(),"406");
+    assert!(profile_changes(&b,&a).iter().any(|x|x["field"]=="launcher_version_code"&&x["state"]=="CHANGED"));
+    assert!(profile_changes(&b,&BTreeMap::new()).iter().all(|x|x["state"]=="UNCONFIRMED"));
 }
 #[cfg(test)]
 #[test]
