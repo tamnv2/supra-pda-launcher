@@ -636,11 +636,19 @@ fn setup_report_status(state:&str)->&'static str{
             "SETUP_STATUS: APK_FAILED"=>return "APK_FAILED",
             "SETUP_STATUS: EXECUTION_FAILED"=>return "EXECUTION_FAILED",
             "SETUP_STATUS: CONFIGURATION_UNCONFIRMED"=>return "CONFIGURATION_UNCONFIRMED",
-            "SETUP_STATUS: CONFIGURATION_VERIFIED"=>return if setup_snapshots(state).1.is_empty(){"READBACK_UNCONFIRMED"}else{"CONFIGURATION_VERIFIED_ENROLLMENT_SEPARATE"},
+            "SETUP_STATUS: CONFIGURATION_VERIFIED"=>return if setup_readback_verified(&setup_snapshots(state).1){"CONFIGURATION_VERIFIED_ENROLLMENT_SEPARATE"}else{"READBACK_UNCONFIRMED"},
             _=>{}
         }
     }
     "UNCONFIRMED"
+}
+// A nonempty report is not evidence that setup survived the final readback.
+// Owner/enrollment remain separate outcomes; Standard fallback is not Owner PASS.
+fn setup_readback_verified(after:&BTreeMap<String,String>)->bool{
+    let home=after.get("home").is_some_and(|v|matches!(v.as_str(),"vn.supra.pdalauncher/.MainActivity"|"vn.supra.pdalauncher/vn.supra.pdalauncher.MainActivity"));
+    let launcher=after.get("launcher_version_code").and_then(|v|v.parse::<u64>().ok()).is_some_and(|v|v>0);
+    let enabled=|key:&str|after.get(key).is_some_and(|v|v=="1");
+    home&&launcher&&enabled("auto_time")&&enabled("auto_time_zone")
 }
 fn setup_snapshots(state:&str)->(BTreeMap<String,String>,BTreeMap<String,String>){
     let before=state.split_once("=== BEFORE SETUP ===\n").and_then(|(_,tail)|tail.split_once("\n=== SETUP RESULT ===").map(|(b,_)|profile_fields(b))).unwrap_or_default();
@@ -672,6 +680,19 @@ fn snapshots_are_separate_and_missing_after_is_not_pass(){
     assert_eq!(b.get("launcher_version_code").unwrap(),"405");assert_eq!(a.get("launcher_version_code").unwrap(),"406");
     assert!(profile_changes(&b,&a).iter().any(|x|x["field"]=="launcher_version_code"&&x["state"]=="CHANGED"));
     assert!(profile_changes(&b,&BTreeMap::new()).iter().all(|x|x["state"]=="UNCONFIRMED"));
+}
+#[cfg(test)]
+#[test]
+fn setup_readback_requires_home_launcher_and_time_settings(){
+    let start="=== SETUP RESULT ===\nSETUP_STATUS: CONFIGURATION_VERIFIED\n=== AFTER SETUP ===\n";
+    let good="home: vn.supra.pdalauncher/.MainActivity\nlauncher_version_code: 406\nauto_time: 1\nauto_time_zone: 1";
+    assert_eq!(setup_report_status(&format!("{start}{good}")),"CONFIGURATION_VERIFIED_ENROLLMENT_SEPARATE");
+    for bad in ["model: MT90","home: UNAVAILABLE","launcher_version_code: 0","auto_time: 0","auto_time_zone: UNAVAILABLE"]{
+        let key=bad.split_once(": ").unwrap().0;
+        let rest=good.lines().filter(|l|!l.starts_with(&format!("{key}: "))).collect::<Vec<_>>().join("\n");
+        let report=if key=="model"{format!("{start}{bad}")}else{format!("{start}{rest}\n{bad}")};
+        assert_eq!(setup_report_status(&report),"READBACK_UNCONFIRMED");
+    }
 }
 #[cfg(test)]
 #[test]
