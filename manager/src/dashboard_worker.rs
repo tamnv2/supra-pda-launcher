@@ -37,7 +37,7 @@ enum Cmd{
     Otp(String,String),TimedLock(Vec<String>,u32),Return(Vec<(String,String,i64)>),Save(Vec<Edit>,i64),History(u32),
     NoticeSend(String,Vec<String>,String,u32),NoticeStatus(String),
     ApkInspect(PathBuf,PathBuf,PathBuf,PathBuf),ApkSend(String,Vec<String>,u32,supra_pda_manager_core::remote_apk::Manifest,PathBuf,Zeroizing<String>),ApkStatus(String,bool,Zeroizing<String>),
-    Approve(String,String,bool,i64),ResetDeviceApproval(String,i64),ResetDeviceApprovalBatch(Vec<(String,i64)>),ResolveConflict(String,String,i64),MaintenanceRequest(String,String,String,Zeroizing<String>),MaintenanceStatus(String),Exit,
+    Approve(String,String,bool,i64),ResetDeviceApproval(String,i64),ResetDeviceApprovalBatch(Vec<(String,i64)>),DeleteDevice(String,String,i64,Zeroizing<String>),ResolveConflict(String,String,i64),MaintenanceRequest(String,String,String,Zeroizing<String>),MaintenanceStatus(String),Exit,
 }
 struct Update{
     operator:Option<String>,status:String, rows:Option<Vec<Value>>,
@@ -188,6 +188,18 @@ impl Worker{
                 let result=self.relay()?.reset_device_approval(&device,rev).map_err(err)?;
                 if result.get("pending").and_then(Value::as_bool)!=Some(true){return Err("Chưa xác nhận yêu cầu chuyển chờ duyệt".into())}
                 self.sync()?;out.rows=Some(self.devices()?);Ok("Đã chuyển PDA sang chờ duyệt; chờ PDA xác nhận".into())
+            }
+            Cmd::DeleteDevice(device,serial,revision,proof)=>{
+                self.relay()?;
+                let saved=crate::vault::remembered_session(&self.store)?.ok_or("Cần phiên OWNER")?;
+                if !string(&saved,"username").eq_ignore_ascii_case("tamnv2"){return Err("Chỉ OWNER có quyền xóa PDA".into())}
+                let client=RelayClient::login_privileged("tamnv2",&proof,self.client_id_for("tamnv2")?).map_err(err)?;
+                if let Err(e)=client.register(&self.store){client.logout();return Err(err(e));}
+                let result=client.delete_device(&device,&serial,revision);client.logout();
+                let response=result.map_err(err)?;
+                if response.get("pending").and_then(Value::as_bool)!=Some(true)||number(&response,"revision")<=0{return Err("Chưa xác nhận yêu cầu xóa".into())}
+                self.sync()?;out.rows=Some(self.devices()?);
+                Ok("Đã gửi yêu cầu xóa; chưa xóa cho đến khi PDA xác nhận an toàn".into())
             }
             Cmd::ResetDeviceApprovalBatch(targets)=>{
                 if targets.is_empty()||targets.len()>500||targets.iter().map(|(k,_)|k).collect::<BTreeSet<_>>().len()!=targets.len(){return Err("Danh sách PDA không hợp lệ".into())}
