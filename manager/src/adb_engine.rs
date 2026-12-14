@@ -677,6 +677,61 @@ impl Engine {
         }
         Ok(lines)
     }
+    /// Read-only technical profile. Explicit allowlist; never collects accounts,
+    /// pairing secrets, logs, Wi-Fi credentials or unrestricted system dumps.
+    pub fn device_profile(&self,serial:&str,full:bool)->Result<Vec<String>,String>{
+        let identity=self.target_identity(serial)?;
+        let mut rows=vec![format!("model: {}",identity.model),format!("sdk: {}",identity.sdk),
+            format!("fingerprint: {}",identity.fingerprint)];
+        let quick:&[(&str,&[&str])]=&[
+            ("manufacturer",&["getprop","ro.product.manufacturer"]),
+            ("android",&["getprop","ro.build.version.release"]),
+            ("abi",&["getprop","ro.product.cpu.abilist"]),
+            ("security_patch",&["getprop","ro.build.version.security_patch"]),
+            ("screen_size",&["wm","size"]),("screen_density",&["wm","density"]),
+            ("storage",&["df","-k","/data"]),
+            ("battery",&["dumpsys","battery"]),
+            ("home",&["cmd","package","resolve-activity","--brief","--user","0","-a","android.intent.action.MAIN","-c","android.intent.category.HOME"]),
+        ];
+        let more:&[(&str,&[&str])]=&[
+            ("board",&["getprop","ro.product.board"]),
+            ("hardware",&["getprop","ro.hardware"]),
+            ("build",&["getprop","ro.build.display.id"]),
+            ("kernel",&["uname","-r"]),
+            ("auto_time",&["settings","get","global","auto_time"]),
+            ("auto_time_zone",&["settings","get","global","auto_time_zone"]),
+            ("developer_options",&["settings","get","global","development_settings_enabled"]),
+            ("adb_enabled",&["settings","get","global","adb_enabled"]),
+            ("wireless_debugging",&["settings","get","global","adb_wifi_enabled"]),
+            ("default_ime",&["settings","get","secure","default_input_method"]),
+            ("packages",&["pm","list","packages","--user","0"]),
+            ("disabled_packages",&["pm","list","packages","-d","--user","0"]),
+            ("system_packages",&["pm","list","packages","-s","--user","0"]),
+        ];
+        for (key,args) in quick.iter().chain(if full{more.iter()}else{more[..0].iter()}){
+            // Revalidate the same identity throughout the read-only scan.
+            if self.target_identity(serial)?!=identity{return Err("ADB target identity changed during profile".into())}
+            match self.shell(serial,args){
+                Ok(raw)=>{
+                    let safe=if *key=="battery"{
+                        raw.lines().filter(|line|{
+                            let k=line.trim().split(':').next().unwrap_or("");
+                            matches!(k,"AC powered"|"USB powered"|"Wireless powered"|"Dock powered"|"status"|"health"|"present"|"level"|"scale"|"voltage"|"temperature"|"Charge counter")
+                        }).map(str::trim).collect::<Vec<_>>().join("; ")
+                    }else{raw.chars().take(100_000).collect::<String>()};
+                    rows.push(format!("{key}: {}",if safe.trim().is_empty()||safe.trim()=="null"{"UNAVAILABLE".into()}else{safe}));
+                }
+                Err(_)=>rows.push(format!("{key}: UNAVAILABLE (query failed or unsupported)")),
+            }
+        }
+        match self.installed(serial,"vn.supra.pdalauncher"){
+            Ok(Some(v))=>rows.push(format!("launcher_version_code: {v}")),
+            Ok(None)=>rows.push("launcher_version_code: NOT_INSTALLED".into()),
+            Err(_)=>rows.push("launcher_version_code: UNAVAILABLE".into()),
+        }
+        if self.target_identity(serial)?!=identity{return Err("ADB target identity changed during profile".into())}
+        Ok(rows)
+    }
     pub fn verification_status(&self,serial:&str)->Result<Vec<String>,String>{
         let mut lines=Vec::new();
         for key in ["verifier_verify_adb_installs","package_verifier_enable"]{
