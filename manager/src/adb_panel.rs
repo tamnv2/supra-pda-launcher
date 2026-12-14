@@ -29,7 +29,7 @@ struct PlannedApk{path:PathBuf,info:ApkInfo,digest:[u8;32]}
 struct Input{adb:PathBuf,aapt:PathBuf,apk_root:PathBuf,operation:Operation}
 #[derive(Clone)]
 struct Preview{input:Input,plan:Vec<PlannedApk>,devices:Vec<Device>,verified:BTreeMap<String,TargetIdentity>}
-enum Event{Scanned(Result<Preview,String>),Connection(Result<String,String>),Row(String,String),Done}
+enum Event{Scanned(Result<Preview,String>),Connection(Result<String,String>),Progress(String,String),Row(String,String),Done}
 fn digest(path:&Path)->Result<[u8;32],String>{
     let mut f=std::fs::File::open(path).map_err(|e|e.to_string())?;
     let mut h=Sha256::new();let mut b=[0u8;65536];
@@ -98,6 +98,7 @@ fn installation(engine:&Engine,serial:&str,p:&Preview,cancel:&AtomicBool)->Resul
         if full&&failed&&apk.info.package==LAUNCHER{lines.push("SKIP Launcher: APK nghiệp vụ lỗi".into());break}
         if digest(&apk.path)?!=apk.digest{lines.push(format!("FAIL {}: APK đã thay đổi",apk.info.package));failed=true;continue}
         require_preview_target(engine,serial,p)?;
+        engine.emit_progress(serial,&format!("APK {} • versionCode {}",apk.info.package,apk.info.version));
         let result=engine.install_report(serial,&apk.path);
         require_preview_target(engine,serial,p)?;
         match result{
@@ -110,6 +111,7 @@ fn installation(engine:&Engine,serial:&str,p:&Preview,cancel:&AtomicBool)->Resul
                 lines.push(format!("FAIL {}: {reason}",apk.info.package));failed=true;
             }
         }
+        if let Some(last)=lines.last(){engine.emit_progress(serial,last);}
     }
     if full&&failed{lines.push("CONFIGURATION_SKIPPED • APK chưa hoàn tất".into());}
     Ok(lines)
@@ -119,6 +121,7 @@ pub(super) struct Panel{
     pub open:bool,
     adb:String,aapt:String,apk:String,pair_addr:String,pair_code:String,connect_addr:String,preview:Option<Preview>,selected:BTreeSet<String>,
     operation:Operation,keyboard:String,restore:String,
+    fullscreen:bool,progress:Vec<(String,String)>,
     rx:Option<mpsc::Receiver<Event>>,cancel:Option<Arc<AtomicBool>>,rows:Vec<(String,String)>,status:String,confirm:bool,initialized:bool,review:bool,
 }
 impl Drop for Panel{fn drop(&mut self){self.stop();self.pair_code.zeroize();}}
@@ -157,6 +160,7 @@ impl Panel{
             Event::Scanned(Ok(p))=>{self.preview=Some(p);self.status="Đã kiểm tra; chọn đúng PDA trước khi thực thi".into();finished=true;}
             Event::Scanned(Err(e))=>{self.status=e;finished=true;}
             Event::Connection(result)=>{self.status=result.unwrap_or_else(|e|e);finished=true;}
+            Event::Progress(serial,state)=>{self.status=format!("{serial} • {state}");self.progress.push((serial,state));},
             Event::Row(serial,state)=>self.rows.push((serial,state)),
             Event::Done=>{self.status="Đã kết thúc lượt thao tác; xem kết quả từng PDA".into();finished=true;}
         }}
@@ -179,7 +183,7 @@ impl Panel{
     }
     fn scan(&mut self,ctx:egui::Context){
         if self.busy()||self.operation==Operation::Maintenance{return}
-        self.invalidate();self.rows.clear();self.status="Đang kiểm tra...".into();
+        self.invalidate();self.rows.clear();self.progress.clear();self.status="Đang kiểm tra...".into();
         let input=Input{adb:self.adb_path(),aapt:self.aapt.trim().into(),apk_root:self.apk.trim().into(),operation:self.operation};
         let (tx,rx)=mpsc::channel();self.rx=Some(rx);
         thread::spawn(move||{
@@ -212,25 +216,34 @@ impl Panel{
         let ids=targets(&p,&self.selected);
         if ids.is_empty()||self.busy()||!self.operation.needs_device(){return}
         let keyboard=self.keyboard.trim().to_owned();let restore=PathBuf::from(self.restore.trim());
-        self.rows.clear();self.confirm=false;self.status="Đang thực thi trên các PDA đã chọn...".into();
+        self.rows.clear();self.progress.clear();self.confirm=false;self.status="Chuẩn bị xác minh thiết bị…".into();
         let (tx,rx)=mpsc::channel();self.rx=Some(rx);
         let cancel=Arc::new(AtomicBool::new(false));self.cancel=Some(cancel.clone());
         thread::spawn(move||{
-            let engine=Engine::new(p.input.adb.clone(),p.input.aapt.clone());
+            let started=std::time::Instant::now();
+            let progress_tx=tx.clone();let progress_ctx=ctx.clone();
+            let engine=Engine::new(p.input.adb.clone(),p.input.aapt.clone()).map(|e|e.with_progress(move|serial,message|{
+                let seconds=started.elapsed().as_secs();
+                let _=progress_tx.send(Event::Progress(serial.to_owned(),format!("[{:02}:{:02}] {message}",seconds/60,seconds%60)));
+                progress_ctx.request_repaint();
+            }));
             let protected:BTreeSet<_>=p.plan.iter().map(|a|a.info.package.clone()).collect();
             for serial in ids{
                 let run=(||->Result<Vec<String>,String>{
                     if cancel.load(Ordering::Relaxed){return Err("Đã dừng trước khi thực thi".into())}
                     let e=engine.as_ref().map_err(|e|e.clone())?;
+                    e.emit_progress(&serial,"START • xác minh đúng PDA và phiên bản Android");
                     require_preview_target(e,&serial,&p)?;
                     if p.input.operation.needs_backup(){ensure_backup(&restore)?;}
                     let ime=if keyboard.is_empty(){None}else{Some(keyboard.as_str())};
                     match p.input.operation{
                         Operation::Install=>installation(e,&serial,&p,&cancel),
                         Operation::Setup=>{
+                            e.emit_progress(&serial,"STAGE 1 • cài / cập nhật APK");
                             let mut lines=installation(e,&serial,&p,&cancel)?;
                             if cancel.load(Ordering::Relaxed)||lines.iter().any(|l|l.starts_with("FAIL ")||l.starts_with("CONFIGURATION_SKIPPED")||l.starts_with("Đã dừng")){return Ok(lines)}
                             require_preview_target(e,&serial,&p)?;
+                            e.emit_progress(&serial,"STAGE 2 • Device Owner, Home, quyền, giờ, bàn phím và tối ưu app phụ");
                             lines.extend(e.configure_existing_launcher(&serial,ime,true,&restore,&protected)?);Ok(lines)
                         }
                         Operation::Configure=>e.configure_existing_launcher(&serial,ime,false,&restore,&protected),
@@ -261,6 +274,9 @@ impl Panel{
             let path=root.join(name);
             let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(|e|e.to_string())?;
             writeln!(file,"SUPRA PDA Setup 1291 | Unified R7 | {}",self.operation.label()).map_err(|e|e.to_string())?;
+            writeln!(file,"\nLIVE COMMAND LOG").map_err(|e|e.to_string())?;
+            for (serial,state) in &self.progress{writeln!(file,"{serial} | {state}").map_err(|e|e.to_string())?;}
+            writeln!(file,"\nFINAL RESULTS").map_err(|e|e.to_string())?;
             for (serial,state) in &self.rows{writeln!(file,"\n{serial}\n{state}").map_err(|e|e.to_string())?;}
             file.sync_all().map_err(|e|e.to_string())?;Ok(path)
         })();
@@ -269,7 +285,7 @@ impl Panel{
     pub fn show(&mut self,ctx:&egui::Context,allowed:bool){
         self.poll();
         if !allowed&&!self.review{self.stop();self.confirm=false;self.selected.clear();self.preview=None;self.pair_code.zeroize();}
-        if !self.open{return}
+        if !self.open{if self.fullscreen{self.fullscreen=false;ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));}return}
         if !self.initialized{
             self.initialized=true;
             self.adb=discover_adb().map(|p|p.to_string_lossy().into_owned()).unwrap_or_default();
@@ -277,12 +293,16 @@ impl Panel{
             self.restore=default_backup().to_string_lossy().into_owned();
         }
         let mut open=self.open;
-        super::centered_window(ctx,"SUPRA PDA Setup 1291 • Unified R7",1120.0).open(&mut open).min_width(680.0_f32.min((ctx.screen_rect().width()-48.0).max(160.0))).default_height(720.0_f32.min((ctx.screen_rect().height()-72.0).max(120.0))).vscroll(true).show(ctx,|ui|{
+        let available=ctx.screen_rect();
+        let width=if self.fullscreen{(available.width()-64.0).max(160.0)}else{1120.0};
+        let height=if self.fullscreen{(available.height()-88.0).max(120.0)}else{720.0};
+        super::centered_window(ctx,"SUPRA PDA Setup 1291 • Unified R7",width).open(&mut open).min_width(if self.fullscreen{width}else{680.0_f32.min((available.width()-48.0).max(160.0))}).default_height(height.min((available.height()-72.0).max(120.0))).vscroll(true).show(ctx,|ui|{
             let ready=allowed&&!self.review&&!self.busy();
             ui.spacing_mut().item_spacing=egui::vec2(8.0,8.0);
             ui.vertical_centered(|ui|{
                 ui.heading("SETUP PDA");
                 ui.label("Unified R7 • ADB trực tiếp • Chỉ thiết bị được phép quản lý");
+                if ui.button(if self.fullscreen{"Thoát toàn màn hình"}else{"Toàn màn hình"}).clicked(){self.fullscreen=!self.fullscreen;ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));}
             });
             ui.separator();
             ui.group(|ui|{
@@ -303,7 +323,7 @@ impl Panel{
                         }
                     });
                 });
-                if before!=self.operation{self.invalidate();self.rows.clear();self.status="".into();}
+                if before!=self.operation{self.invalidate();self.rows.clear();self.progress.clear();self.status="".into();}
             });
             if self.operation==Operation::Maintenance{
                 ui.group(|ui|{
@@ -427,19 +447,26 @@ impl Panel{
                 ui.horizontal_wrapped(|ui|{
                     ui.strong("05   TIẾN TRÌNH & KẾT QUẢ");
                     if self.busy(){ui.spinner();if ui.button("Dừng sau thao tác hiện tại").clicked(){self.stop();}}
-                    if !self.rows.is_empty(){
-                        if ui.button("Sao chép").clicked(){ctx.copy_text(self.rows.iter().map(|(s,v)|format!("{s}: {v}")).collect::<Vec<_>>().join("\n"));}
+                    if !self.rows.is_empty()||!self.progress.is_empty(){
+                        if ui.button("Sao chép").clicked(){ctx.copy_text(self.progress.iter().chain(self.rows.iter()).map(|(s,v)|format!("{s}: {v}")).collect::<Vec<_>>().join("\n"));}
                         if ui.add_enabled(ready,egui::Button::new("Lưu nhật ký")).clicked(){self.save_report();}
                     }
                 });
                 ui.label(if self.status.is_empty(){"Đang chờ thao tác".to_owned()}else{self.status.clone()});
+                if !self.progress.is_empty(){
+                    ui.strong("NHẬT KÝ LỆNH TRỰC TIẾP");
+                    egui::ScrollArea::vertical().id_salt("adb-live").max_height(if self.fullscreen{(available.height()*0.42).max(180.0)}else{240.0}).stick_to_bottom(true).show(ui,|ui|{
+                        for (serial,state) in &self.progress{ui.monospace(format!("{serial} | {state}"));}
+                    });
+                }
+                ui.strong("KẾT QUẢ XÁC MINH TỪNG PDA");
                 egui::ScrollArea::vertical().id_salt("adb-results").max_height(180.0).show(ui,|ui|{
                     for (serial,state) in &self.rows{ui.strong(serial);ui.label(state);ui.separator();}
                 });
             });
         });
         self.open=open;
-        if !open{self.stop();self.confirm=false;self.pair_code.zeroize();}
+        if !open{self.stop();self.confirm=false;self.pair_code.zeroize();if self.fullscreen{self.fullscreen=false;ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));}}
     }
 }
 fn input_is_test(result:&Result<Preview,String>)->bool{result.as_ref().is_ok_and(|p|p.input.operation==Operation::Test)}
