@@ -264,8 +264,17 @@ jobs:
               --notes "Owner-authorized manual field test. No production acceptance, no rollout receipt, no fleet activation." --prerelease --latest=false
             exit 0
           fi
+          # OTA discovery uses the exact official release, not GitHub /latest.
+          MANAGER_NAME="$(basename "$MANAGER")"
+          [[ "$MANAGER_NAME" =~ ^SUPRA-PDA-Manager-v([0-9]+\.[0-9]+\.[0-9]+)\.exe$ ]]
+          MANAGER_VERSION="${BASH_REMATCH[1]}"
+          MANAGER_SHA="$(sha256sum "$MANAGER" | cut -d' ' -f1)"
+          MANAGER_SIZE="$(stat -c %s "$MANAGER")"
+          jq -n --arg tag "$TAG" --arg version "$MANAGER_VERSION" --arg asset "$MANAGER_NAME" \
+            --arg sha "$MANAGER_SHA" --argjson size "$MANAGER_SIZE" \
+            '{schema:"supra.manager.ota.v1",release_tag:$tag,version:$version,asset:$asset,sha256:$sha,size:$size}' > dist/manager-ota.json
           gh release create "$TAG" "$APK" "$APK.sha256" \
-            "dist/launcher-rollout-receipt.json" "$MANAGER" "$MANAGER.sha256" \
+            "dist/launcher-rollout-receipt.json" "$MANAGER" "$MANAGER.sha256" "dist/manager-ota.json" \
             --target "${{ github.sha }}" \
             --title "SUPRA PDA Launcher $TAG (scope: ${{ inputs.rollout_scope }})" \
             --notes "Owner tamnv2 approved scope ${{ inputs.rollout_scope }} and update mode ${{ inputs.rollout_update_mode }} for $TAG. Signed APK and native Manager EXE published; PDA rollout requires a separate matching authenticated Inventory ROOT policy. The global launcher-channel remains pinned to foundation v0.3.25." \
