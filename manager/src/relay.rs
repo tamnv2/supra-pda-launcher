@@ -154,6 +154,9 @@ impl RelayClient{
     pub fn approve_device_revision(&self,key:&str,credential:&str,recover:bool,revision:i64)->Result<Value,RelayError>{
         self.call("approve-device",json!({"device_key":key,"credential_hash":credential,"recover":recover,"reapproval_revision":revision}))
     }
+    pub fn delete_device(&self,key:&str,serial:&str,revision:i64)->Result<Value,RelayError>{
+        self.call("delete-device",json!({"device_key":key,"serial":serial,"expected_revision":revision}))
+    }
     pub fn reset_device_approval(&self,key:&str,revision:i64)->Result<Value,RelayError>{
         self.call("reset-device-approval",json!({"device_key":key,"expected_revision":revision}))
     }
