@@ -28,6 +28,7 @@ fn decode(r:reqwest::blocking::Response)->Result<Value,RelayError>{
                     "PRIVILEGED_AUTH_RATE_LIMITED"=>Some("PRIVILEGED_AUTH_RATE_LIMITED"),
                     "ISSUE_COOLDOWN"|"PRIVILEGED_CODE_COOLDOWN"=>Some("PRIVILEGED_CODE_COOLDOWN"),
                     "MANAGER_ID_CONFLICT"=>Some("MANAGER_ID_CONFLICT"),
+                    "PDA_MANAGER_PASSWORD_REQUIRED"=>Some("PDA_MANAGER_PASSWORD_REQUIRED"),
                     "PRIVILEGED_AUTH_UNAVAILABLE"=>Some("PRIVILEGED_AUTH_UNAVAILABLE"),
                     _=>None,
                 };
