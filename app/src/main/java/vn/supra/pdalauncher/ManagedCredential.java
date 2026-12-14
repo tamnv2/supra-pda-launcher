@@ -31,6 +31,10 @@ final class ManagedCredential {
         if(k==null)throw new IllegalStateException("Missing credential key");
         return k;
     }
+    static synchronized void clearForDeletion(Context c)throws Exception{
+        if(!prefs(c).edit().clear().commit())throw new IllegalStateException("Credential cleanup failed");
+        KeyStore ks=KeyStore.getInstance("AndroidKeyStore");ks.load(null);ks.deleteEntry(ALIAS);
+    }
     static synchronized void store(Context c,String device,String token) throws Exception {
         if(!device.matches("[0-9a-f]{64}")||!token.matches("[0-9a-f]{64}"))throw new IllegalArgumentException();
         Cipher cipher=Cipher.getInstance("AES/GCM/NoPadding");
