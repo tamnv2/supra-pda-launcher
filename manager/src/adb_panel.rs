@@ -123,7 +123,7 @@ pub(super) struct Panel{
     pub open:bool,
     adb:String,aapt:String,apk:String,pair_addr:String,pair_code:String,connect_addr:String,preview:Option<Preview>,selected:BTreeSet<String>,
     operation:Operation,keyboard:String,restore:String,export_package:String,
-    rescan_pending:bool,progress:Vec<(String,String)>,
+    rescan_pending:bool,discard_worker_output:bool,progress:Vec<(String,String)>,
     discovery:Vec<(String,String)>,
     rx:Option<mpsc::Receiver<Event>>,cancel:Option<Arc<AtomicBool>>,rows:Vec<(String,String)>,status:String,confirm:bool,initialized:bool,review:bool,
 }
@@ -160,7 +160,15 @@ impl Panel{
         let mut messages=Vec::new();let mut disconnected=false;
         if let Some(rx)=&self.rx{loop{match rx.try_recv(){Ok(e)=>messages.push(e),Err(mpsc::TryRecvError::Empty)=>break,Err(mpsc::TryRecvError::Disconnected)=>{disconnected=true;break}}}}
         let mut finished=false;
-        for event in messages{match event{
+        for event in messages{
+            // A worker started under an expired authorization must never publish
+            // its queued results into a newly authorized session. Keep the receiver
+            // until completion so another ADB operation cannot overlap it.
+            if self.discard_worker_output{
+                if matches!(&event,Event::Scanned(_)|Event::Discovered(_)|Event::Connection(_)|Event::Done){finished=true;}
+                continue;
+            }
+            match event{
             Event::Scanned(Ok(p))=>{self.preview=Some(p);self.status="Đã kiểm tra; chọn đúng PDA trước khi thực thi".into();finished=true;}
             Event::Scanned(Err(e))=>{self.status=e;finished=true;}
             Event::Discovered(result)=>{match result{Ok(endpoints)=>{self.discovery=endpoints;self.status=format!("mDNS: {} điểm kết nối phát hiện; chưa xác minh quyền",self.discovery.len());},Err(e)=>{self.discovery.clear();self.status=format!("mDNS chưa xác nhận: {e}");}}finished=true;}
@@ -170,7 +178,9 @@ impl Panel{
             Event::Done=>{self.status="Đã kết thúc lượt thao tác; xem kết quả từng PDA".into();finished=true;}
         }}
         if disconnected&&!finished{self.status="Luồng ADB kết thúc bất thường; kết quả chưa xác nhận".into();}
-        if finished||disconnected{self.rx=None;self.cancel=None;self.confirm=false;}
+        if finished||disconnected{self.rx=None;self.cancel=None;self.confirm=false;
+            if self.discard_worker_output{self.discard_worker_output=false;self.status="Lượt thao tác cũ đã kết thúc; kiểm tra lại PDA trước khi thực thi".into();}
+        }
     }
     fn adb_path(&self)->PathBuf{if self.adb.trim().is_empty(){discover_adb().unwrap_or_default()}else{PathBuf::from(self.adb.trim())}}
     fn wireless(&mut self,ctx:egui::Context,pair:bool){
@@ -366,8 +376,12 @@ impl Panel{
         self.status=result.map(|p|format!("Đã lưu: {} • Kiểm tra nội dung trước khi chia sẻ",p.display())).unwrap_or_else(|e|format!("Chưa lưu log: {e}"));
     }
     pub fn poll_and_authorize(&mut self,allowed:bool){
+        if !allowed&&!self.review{
+            self.stop();self.discard_worker_output|=self.rx.is_some();self.rescan_pending=false;
+            self.confirm=false;self.selected.clear();self.preview=None;self.discovery.clear();self.rows.clear();self.progress.clear();self.pair_code.zeroize();
+            self.status="Chưa có quyền thao tác ADB; cần xác minh lại".into();
+        }
         self.poll();
-        if !allowed&&!self.review{self.stop();self.confirm=false;self.selected.clear();self.preview=None;self.discovery.clear();self.rows.clear();self.progress.clear();self.pair_code.zeroize();}
     }
     pub fn show_embedded(&mut self,ui:&mut egui::Ui,ctx:&egui::Context,allowed:bool){
         if !self.initialized{
@@ -637,7 +651,7 @@ fn profile_changes(before:&BTreeMap<String,String>,after:&BTreeMap<String,String
     let keys:BTreeSet<_>=before.keys().chain(after.keys()).collect();
     keys.into_iter().map(|key|{
         let b=before.get(key);let a=after.get(key);
-        let observed=|v:Option<&String>|v.is_some_and(|x|!x.starts_with("UNAVAILABLE"));
+        let observed=|v:Option<&String>|v.is_some_and(|x|!x.trim().is_empty()&&!x.starts_with("UNAVAILABLE")&&!x.starts_with("NOT_VERIFIED")&&!x.starts_with("NOT_COLLECTED"));
         serde_json::json!({"field":key,"before":b,"after":a,"state":if !observed(b)||!observed(a){"UNCONFIRMED"}else if a==b{"UNCHANGED"}else{"CHANGED"}})
     }).collect()
 }
@@ -658,6 +672,28 @@ fn snapshots_are_separate_and_missing_after_is_not_pass(){
     assert_eq!(b.get("launcher_version_code").unwrap(),"405");assert_eq!(a.get("launcher_version_code").unwrap(),"406");
     assert!(profile_changes(&b,&a).iter().any(|x|x["field"]=="launcher_version_code"&&x["state"]=="CHANGED"));
     assert!(profile_changes(&b,&BTreeMap::new()).iter().all(|x|x["state"]=="UNCONFIRMED"));
+}
+#[cfg(test)]
+#[test]
+fn expired_authorization_discards_late_worker_output_after_reauthorization(){
+    let mut panel=Panel::default();let (tx,rx)=mpsc::channel();panel.rx=Some(rx);
+    let cancel=Arc::new(AtomicBool::new(false));panel.cancel=Some(cancel.clone());
+    assert!(tx.send(Event::Row("old".into(),"old profile".into())).is_ok());
+    panel.poll_and_authorize(false);
+    assert!(cancel.load(Ordering::Relaxed));assert!(panel.busy());assert!(panel.rows.is_empty());
+    assert!(tx.send(Event::Progress("old".into(),"old progress".into())).is_ok());
+    assert!(tx.send(Event::Row("old".into(),"late profile".into())).is_ok());
+    panel.poll_and_authorize(true);
+    assert!(panel.busy());assert!(panel.rows.is_empty());assert!(panel.progress.is_empty());
+    assert!(tx.send(Event::Done).is_ok());panel.poll_and_authorize(true);
+    assert!(!panel.busy());assert!(!panel.discard_worker_output);assert!(panel.rows.is_empty());
+}
+#[cfg(test)]
+#[test]
+fn unsupported_profile_values_are_never_reported_as_verified_changes(){
+    let before=profile_fields("scanner_config: NOT_VERIFIED (vendor API required)\nraw_logcat: NOT_COLLECTED (privacy)");
+    let after=before.clone();
+    assert!(profile_changes(&before,&after).iter().all(|x|x["state"]=="UNCONFIRMED"));
 }
 #[cfg(test)]
 #[test]
