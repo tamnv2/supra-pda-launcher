@@ -52,6 +52,7 @@ final class ManagedRelay {
         long now=SystemClock.elapsedRealtime();
         boolean refresh=now-directoryUpdated<0||now-directoryUpdated>=DIRECTORY_PERIOD;
         JSONObject request=new JSONObject().put("policy_rev",local.optLong("policy_rev",-1))
+            .put("reapproval_v1",true).put("reapproval_local_idle",OfflineSessionJournal.reapprovalLocalIdle(c))
             .put("employee_directory",refresh).put("fleet_version",AdminOtp.version(c)).put("notice_v1",true).put("timed_lock_v1",true).put("lock_received_revision",TimedLock.revision(c));
         if(android.os.Build.VERSION.SDK_INT>=29)request.put("apk_v1",true);
         long locallyReleased=TimedLock.localUnlockRevision(c);
@@ -59,6 +60,18 @@ final class ManagedRelay {
         if(OwnerMaintenance.eligible(c))request.put("maintenance_v1",true).put("owner_present",EnterprisePolicy.ownerPresentVerified(c));
         JSONObject value=call(c,"sync",request);
         if(!local.getString("device").equals(value.getString("device_key")))throw new IllegalStateException("Wrong PDA");
+        if(value.optBoolean("reapproval_pending")){
+            long revision=value.getLong("reapproval_revision");
+            if(revision<=0)throw new IllegalStateException("Invalid reapproval revision");
+            OfflineSessionJournal.setReapproval(c,revision);
+            if(EnterprisePolicy.isOwner(c))EnterprisePolicy.sync(c);
+            if(OfflineSessionJournal.reapprovalLocalIdle(c)&&ManagedAccess.enforcementReady(c)){
+                JSONObject ack=call(c,"sync",new JSONObject().put("reapproval_v1",true).put("reapproval_local_idle",true).put("reapproval_ack",revision));
+                if(!local.getString("device").equals(ack.getString("device_key")))throw new IllegalStateException("Wrong reapproval ACK");
+                // Reapproval may race with an earlier ACK. Reconcile full state next sync.
+            }
+            throw new ReapprovalPending();
+        }
         TimedLock.accept(c,value.optJSONObject("timed_lock"));
         try{NoticeInbox.accept(c,value.optJSONArray("notices"));}catch(Exception ignored){LauncherDiagnostics.recordOperationalEvent(c,"managed_notice","snapshot_invalid");}
         AdminOtp.observe(c,value);
@@ -183,7 +196,11 @@ final class ManagedRelay {
             }
         }finally{java.util.Arrays.fill(key,(byte)0);}
     }
+    private static final class ReapprovalPending extends Exception {}
     static synchronized void sync(Context c)throws Exception{
+        try{syncApproved(c);}catch(ReapprovalPending pending){/* durable local gate; normal sync retries */}
+    }
+    private static void syncApproved(Context c)throws Exception{
         if(!OfflineSessionJournal.enrolled(c)||OwnerMaintenance.receiptConfirmed(c))return;
         JSONObject server=remote(c);
         if(OwnerMaintenance.process(c,server,(op,body)->call(c,op,body)))return;
@@ -243,6 +260,7 @@ final class ManagedRelay {
             if(!hash.equals(answer.getString("app_hash")))throw new IllegalStateException("Snapshot mismatch");
             if(!p.edit().putString("app_hash",hash).commit())throw new IllegalStateException("Snapshot cursor failed");
         }
+        if(OfflineSessionJournal.reapprovalPending(c))OfflineSessionJournal.setReapproval(c,0);
         reportPolicyReceipt(c,server);
         reportLockReceipt(c,server);
         if(android.os.Build.VERSION.SDK_INT>=29){
@@ -307,7 +325,7 @@ final class ManagedRelay {
      * Return true when the accepted loan is provisional/offline.
      */
     static synchronized boolean borrow(Context c,String code)throws Exception{
-        if(OfflineSessionJournal.maintenanceLocked(c)||!ManagedAccess.enforcementReady(c))throw new IllegalStateException("Managed Home/guard not active");
+        if(OfflineSessionJournal.reapprovalPending(c)||OfflineSessionJournal.maintenanceLocked(c)||!ManagedAccess.enforcementReady(c))throw new IllegalStateException("Managed Home/guard not active");
         if(!code.matches("[A-Za-z0-9_-]{1,64}"))throw new IllegalArgumentException("Invalid employee");
         android.net.ConnectivityManager cm=(android.net.ConnectivityManager)c.getSystemService(Context.CONNECTIVITY_SERVICE);
         if(cm!=null&&cm.getActiveNetwork()==null){
@@ -318,6 +336,7 @@ final class ManagedRelay {
             if(!ManagedAccess.enforcementReady(c))throw new IllegalStateException("Managed guard unavailable");
             OfflineSessionJournal.borrowLocal(c,code);return true;
         }
+        if(OfflineSessionJournal.reapprovalPending(c))throw new IllegalStateException("PDA waiting for approval");
         JSONObject local=OfflineSessionJournal.syncState(c);
         if(OfflineSessionJournal.current(c).active()||local.has("return_ack")||local.optBoolean("conflict"))
             throw new IllegalStateException("Already borrowed or pending");
