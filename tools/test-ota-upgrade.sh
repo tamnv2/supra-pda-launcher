@@ -26,7 +26,13 @@ run_phase() {
   grep -Fq 'OK (1 test)' <<<"$result"
   ! grep -Eq 'FAILURES!!!|INSTRUMENTATION_FAILED' <<<"$result"
 }
-for baseline in "043:81111778bc80f5befea94fc59947e6a49b259fa4" "045:870520fbcc645f326fcf91e6d922b65dcdf4fff5"; do
+case "${OTA_BASELINE:?Set OTA_BASELINE to 403 or 405}" in
+  403) baseline="403:81111778bc80f5befea94fc59947e6a49b259fa4" ;;
+  405) baseline="405:870520fbcc645f326fcf91e6d922b65dcdf4fff5" ;;
+  *) echo "Unsupported OTA baseline" >&2; exit 1 ;;
+esac
+# Each baseline runs in a fresh emulator job; never downgrade a Device Owner.
+for baseline in "$baseline"; do
   label="${baseline%%:*}"
   BASE="${baseline#*:}"
   git fetch --no-tags --depth=1 origin "$BASE"
@@ -44,6 +50,14 @@ for baseline in "043:81111778bc80f5befea94fc59947e6a49b259fa4" "045:870520fbcc64
   adb shell am force-stop vn.supra.pdalauncher
   run_phase before verifyBeforeUpgrade
   adb install -t -r app/build/outputs/apk/debug/app-debug.apk
+  # No manual launch: check HOME resolution after the replacement broadcast.
+  home=""
+  for attempt in {1..30}; do
+    home="$(adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME | tr -d '\r')"
+    if grep -Fq 'vn.supra.pdalauncher/.MainActivity' <<<"$home"; then break; fi
+    sleep 1
+  done
+  grep -Fq 'vn.supra.pdalauncher/.MainActivity' <<<"$home"
   run_phase verify verifyUpgrade
   echo "OTA_DEBUG_BASE_${label}_TO_CANDIDATE_OWNER_AND_SESSION_PASS"
   git worktree remove --force "$old"

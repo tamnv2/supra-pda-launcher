@@ -46,9 +46,25 @@ public class OtaUpgradeInstrumentedTest {
     }
     @Test public void verifyUpgrade()throws Exception{
         phase("verify");Context c=context();assertTrue(version(c)>baselineVersion());assertPreserved(c);
+        assertTrue("HOME not restored after package replacement",EnterprisePolicy.isDefaultHome(c));
     }
     @Test public void verifyBeforeUpgrade()throws Exception{
         phase("before");Context c=context();assertEquals(baselineVersion(),version(c));assertPreserved(c);
+        // Simulate the OEM installer leaving the device at Android HOME.
+        android.content.Intent home=new android.content.Intent(android.content.Intent.ACTION_MAIN).addCategory(android.content.Intent.CATEGORY_HOME);
+        android.content.IntentFilter filter=new android.content.IntentFilter(android.content.Intent.ACTION_MAIN);
+        filter.addCategory(android.content.Intent.CATEGORY_HOME);filter.addCategory(android.content.Intent.CATEGORY_DEFAULT);
+        DevicePolicyManager policy=(DevicePolicyManager)c.getSystemService(Context.DEVICE_POLICY_SERVICE);
+        android.content.ComponentName admin=new android.content.ComponentName(c,LauncherAdminReceiver.class);
+        boolean switched=false;
+        for(android.content.pm.ResolveInfo r:c.getPackageManager().queryIntentActivities(home,0)){
+            if(r.activityInfo==null||c.getPackageName().equals(r.activityInfo.packageName)||
+                (r.activityInfo.applicationInfo.flags&android.content.pm.ApplicationInfo.FLAG_SYSTEM)==0)continue;
+            policy.addPersistentPreferredActivity(admin,filter,new android.content.ComponentName(r.activityInfo.packageName,r.activityInfo.name));
+            switched=true;break;
+        }
+        assertTrue("System HOME fixture missing",switched);
+        assertFalse("Baseline must resolve to system HOME",EnterprisePolicy.isDefaultHome(c));
     }
     /** Actual PackageInstaller session on an isolated Device Owner emulator.
      * Synthetic relay supplies bytes; no live backend or production credentials. */
