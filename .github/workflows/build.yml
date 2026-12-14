@@ -122,6 +122,18 @@ jobs:
             Get-ChildItem dist -Filter '*.txt' | ForEach-Object { Write-Host $_.Name; Get-Content $_.FullName -Tail 100 }
             throw "Compact EXE screenshot failed: exit=$($ui.ExitCode)"
           }
+          foreach ($resolution in @('1600x900','1280x800')) {
+            $setup = Join-Path (Resolve-Path dist) "SUPRA-PDA-Setup-UI-review-$resolution.png"
+            $arguments = @('--ui-review', ('"' + $setup + '"'), '--ui-review-setup')
+            if ($resolution -eq '1280x800') { $arguments += '--ui-review-compact' }
+            $ui = Start-Process -FilePath $exe -ArgumentList $arguments -RedirectStandardOutput dist/setup-stdout.txt -RedirectStandardError dist/setup-stderr.txt -PassThru
+            if (-not $ui.WaitForExit(60000)) { $ui.Kill(); throw "Setup UI screenshot timed out: $resolution" }
+            if ($ui.ExitCode -ne 0 -or -not (Test-Path $setup)) {
+              Get-ChildItem dist -Filter '*.txt' | ForEach-Object { Write-Host $_.Name; Get-Content $_.FullName -Tail 100 }
+              throw "Setup UI screenshot failed: $resolution exit=$($ui.ExitCode)"
+            }
+          }
+          Remove-Item dist/setup-stdout.txt,dist/setup-stderr.txt -ErrorAction SilentlyContinue
           Remove-Item dist/ui-stdout.txt,dist/ui-stderr.txt,dist/ui-compact-stdout.txt,dist/ui-compact-stderr.txt -ErrorAction SilentlyContinue
           Copy-Item $exe dist/SUPRA-PDA-Manager-CANDIDATE.exe
           $hash = (Get-FileHash dist/SUPRA-PDA-Manager-CANDIDATE.exe -Algorithm SHA256).Hash.ToLower()
