@@ -39,6 +39,20 @@ fn panel_left_width(available:f32,fraction:f32)->f32{
     (available*fraction).clamp(360.0,max_left)
 }
 fn card(fill:C)->egui::Frame{egui::Frame::default().fill(fill).stroke(Stroke::new(1.0_f32,BORDER)).corner_radius(8).inner_margin(12)}
+// One geometry policy for every application dialog, including when the
+// native window is resized. Anchor to the full client viewport, not to
+// a table cell, the previous position, or an individual dashboard column.
+fn centered_window<'a>(ctx:&egui::Context,caption:impl Into<egui::WidgetText>,width:f32)->egui::Window<'a>{
+    let bounds=ctx.screen_rect();
+    let max_width=(bounds.width()-48.0).max(160.0);
+    let max_height=(bounds.height()-72.0).max(120.0);
+    egui::Window::new(caption)
+        .anchor(egui::Align2::CENTER_CENTER,Vec2::ZERO)
+        .movable(false).collapsible(false)
+        .constrain_to(bounds)
+        .default_width(width.min(max_width))
+        .max_width(max_width).max_height(max_height)
+}
 fn title(ui:&mut egui::Ui,s:&str){ui.label(T::new(s).size(15.0).strong().color(WHITE));}
 fn muted(ui:&mut egui::Ui,s:impl Into<String>){ui.label(T::new(s.into()).size(13.0).color(MUTED));}
 fn button(ui:&mut egui::Ui,s:&str,enabled:bool,primary:bool)->bool{
@@ -603,7 +617,7 @@ impl Dashboard{
         let Some(r)=self.rows.iter().find(|r|identity(r)==id&&pending(r)&&string(r,"credential_hash")==credential).cloned()else{self.approval_target=None;return;};
         let recover=number(&r,"recovery")==1;
         let mut open=true;let mut close=false;
-        egui::Window::new(if recover{"Khôi phục PDA"}else{"Duyệt PDA"}).id(egui::Id::new("device-approval")).open(&mut open).collapsible(false).resizable(false).default_width(420.0).show(ctx,|ui|{
+        centered_window(ctx,if recover{"Khôi phục PDA"}else{"Duyệt PDA"},420.0).id(egui::Id::new("device-approval")).open(&mut open).resizable(false).show(ctx,|ui|{
             let clip=ui.clip_rect();
             let actions=ui.vertical(|ui|{
                 title(ui,string(&r,"serial"));
@@ -645,7 +659,7 @@ impl Dashboard{
             if let Some(r)=row{
                 let mut open=true;
                 let key=string(&r,"device_key").to_owned();
-                egui::Window::new(format!("Khôi phục OTP • {}",string(&r,"serial"))).id(egui::Id::new("device-otp")).open(&mut open).collapsible(false).resizable(false).show(ctx,|ui|{
+                centered_window(ctx,format!("Khôi phục OTP • {}",string(&r,"serial")),420.0).id(egui::Id::new("device-otp")).open(&mut open).resizable(false).show(ctx,|ui|{
                     ui.horizontal(|ui|{
                         ui.add_sized([180.0,32.0],egui::TextEdit::singleline(&mut self.challenge).hint_text("Mã yêu cầu trên PDA"));
                         if button(ui,"Tạo mã",self.online&&!self.busy&&!pending(&r)&&matches!(self.challenge.trim().len(),4|16),true){self.send(Cmd::Otp(key.clone(),self.challenge.trim().into()));}
@@ -657,7 +671,7 @@ impl Dashboard{
         }
         if self.notice_open{
             let mut close=false;
-            egui::Window::new("Gửi thông báo PDA").id(egui::Id::new("notice-dialog")).collapsible(false).default_width(520.0).show(ctx,|ui|{
+            centered_window(ctx,"Gửi thông báo PDA",520.0).id(egui::Id::new("notice-dialog")).vscroll(true).show(ctx,|ui|{
                 ui.label(format!("{} PDA đã chọn",self.notice_targets.len()));
                 let ready=self.online&&!self.busy&&!self.notice_sent;
                 ui.add_enabled(ready&&!self.notice_attempted,egui::TextEdit::multiline(&mut self.notice_text).desired_rows(4).hint_text("Nội dung thông báo, tối đa 500 ký tự"));
@@ -683,7 +697,7 @@ impl Dashboard{
         }
         if !self.return_targets.is_empty(){
             let mut close=false;
-            egui::Window::new("Xác nhận trả PDA").collapsible(false).resizable(false).show(ctx,|ui|{
+            centered_window(ctx,"Xác nhận trả PDA",420.0).resizable(false).show(ctx,|ui|{
                 ui.label(format!("Yêu cầu kết thúc phiên mượn của {} PDA?",self.return_targets.len()));
                 muted(ui,"Chỉ kết thúc phiên đã chọn. PDA ngoại tuyến sẽ chờ xác nhận.");
                 ui.horizontal(|ui|{
@@ -695,7 +709,7 @@ impl Dashboard{
         }
         if !self.lock_targets.is_empty(){
             let mut close=false;
-            egui::Window::new("Khóa toàn bộ APP").collapsible(false).resizable(false).show(ctx,|ui|{
+            centered_window(ctx,"Khóa toàn bộ APP",420.0).resizable(false).show(ctx,|ui|{
                 ui.label(format!("{} PDA đã chọn",self.lock_targets.len()));
                 let response=ui.add_sized([140.0,48.0],egui::Button::new(T::new(format!("{:02} phút",self.lock_minutes)).size(22.0)));
                 if response.hovered(){let scroll=ui.input(|i|i.smooth_scroll_delta.y);if scroll.abs()>1.0{self.lock_minutes=(self.lock_minutes as i32+if scroll>0.0{1}else{-1}).clamp(1,60) as u32;}}
@@ -709,7 +723,7 @@ impl Dashboard{
         }
         if self.page==Page::Settings||self.page==Page::History{
             let page=self.page;let mut open=true;
-            egui::Window::new(if page==Page::Settings{"Cài đặt / bảo trì"}else{"Nhật ký"}).open(&mut open).default_width(680.0).vscroll(true).show(ctx,|ui|{if page==Page::Settings{self.settings_page(ui,ctx);}else{self.history_page(ui);}});
+            centered_window(ctx,if page==Page::Settings{"Cài đặt / bảo trì"}else{"Nhật ký"},680.0).open(&mut open).vscroll(true).show(ctx,|ui|{if page==Page::Settings{self.settings_page(ui,ctx);}else{self.history_page(ui);}});
             if !open{self.page=Page::Pda;}
         }
     }
@@ -795,7 +809,7 @@ pub fn run()->Result<(),String>{
     let size=if compact&&capture.is_some(){[1280.0,800.0]}else{[1600.0,900.0]};
     let start_hidden=capture.is_none()&&std::env::args_os().any(|a|a=="--background");
     let viewport=egui::ViewportBuilder::default().with_visible(true).with_inner_size(size).with_min_inner_size([960.0,640.0]).with_clamp_size_to_monitor_size(capture.is_none()).with_icon(egui::IconData{rgba:crate::brand_icon::rgba(64),width:64,height:64});
-    let options=eframe::NativeOptions{viewport,renderer:eframe::Renderer::Wgpu,..Default::default()};
+    let options=eframe::NativeOptions{viewport,centered:capture.is_none(),renderer:eframe::Renderer::Wgpu,..Default::default()};
     eframe::run_native("SUPRA PDA Manager | Pick Pack 1291",options,Box::new(move|cc|{
         configure(&cc.egui_ctx);
         let mut d=if let Some(path)=path{Dashboard::production(&cc.egui_ctx,path)}else{Dashboard::fixture()};
@@ -839,6 +853,25 @@ pub fn self_test()->Result<(),String>{
 #[cfg(test)]
 mod dashboard_tests{
     use super::*;
+    #[test]fn shared_dialog_geometry_centers_after_resize(){
+        let ctx=egui::Context::default();configure(&ctx);
+        for (w,h) in [(1600.0,900.0),(1280.0,800.0),(960.0,640.0),(1600.0,900.0)]{
+            let viewport=egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(w,h));
+            for width in [420.0,520.0,680.0,1120.0]{
+                let mut rect=None;
+                for _ in 0..5{
+                    let _=ctx.run(egui::RawInput{screen_rect:Some(viewport),..Default::default()},|ctx|{
+                        rect=centered_window(ctx,format!("Dialog geometry {width}"),width).vscroll(true).show(ctx,|ui|{
+                            ui.label("Synthetic dialog");ui.add_space(48.0);
+                        }).map(|r|r.response.rect);
+                    });
+                }
+                let rect=rect.expect("dialog rendered");
+                assert!((rect.center()-viewport.center()).length()<=3.0,"center drift at {w}x{h}, width={width}: {rect:?}");
+                assert!(viewport.expand(1.0).contains(rect.min)&&viewport.expand(1.0).contains(rect.max),"dialog clipped: {rect:?}");
+            }
+        }
+    }
     #[test]fn pending_approval_and_confirmation_are_inside_visible_clip(){
         for (w,h) in [(1600.0,900.0),(1280.0,800.0),(1200.0,720.0)]{
             for recover in [false,true]{
@@ -936,7 +969,7 @@ impl RemotePanel{
         if !self.open{return None}
         if self.id.is_empty(){self.id=uuid::Uuid::new_v4().to_string();self.ttl=1440;}
         let mut open=self.open;let mut cmd=None;
-        egui::Window::new("Phân phối APK từ xa • OWNER").open(&mut open).default_width(650.0).vscroll(true).show(ctx,|ui|{
+        centered_window(ctx,"Phân phối APK từ xa • OWNER",650.0).open(&mut open).vscroll(true).show(ctx,|ui|{
             let mut changed=false;
             ui.add_enabled_ui(ready&&!self.attempted,|ui|{
                 for (label,v) in [("aapt.exe",&mut self.aapt),("java.exe",&mut self.java),("apksigner.jar",&mut self.jar),("APK",&mut self.path)]{

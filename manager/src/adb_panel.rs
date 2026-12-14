@@ -277,11 +277,13 @@ impl Panel{
             self.restore=default_backup().to_string_lossy().into_owned();
         }
         let mut open=self.open;
-        egui::Window::new("SUPRA PDA Setup 1291 • Unified R7").open(&mut open).default_width(900.0).min_width(680.0).default_height(680.0).max_height((ctx.screen_rect().height()-72.0).max(240.0)).vscroll(true).show(ctx,|ui|{
+        super::centered_window(ctx,"SUPRA PDA Setup 1291 • Unified R7",1120.0).open(&mut open).min_width(680.0_f32.min((ctx.screen_rect().width()-48.0).max(160.0))).default_height(720.0_f32.min((ctx.screen_rect().height()-72.0).max(120.0))).vscroll(true).show(ctx,|ui|{
             let ready=allowed&&!self.review&&!self.busy();
             ui.spacing_mut().item_spacing=egui::vec2(8.0,8.0);
-            ui.heading("SETUP PDA");
-            ui.label("Unified R7 • ADB trực tiếp • Chỉ thiết bị được phép quản lý");
+            ui.vertical_centered(|ui|{
+                ui.heading("SETUP PDA");
+                ui.label("Unified R7 • ADB trực tiếp • Chỉ thiết bị được phép quản lý");
+            });
             ui.separator();
             ui.group(|ui|{
                 ui.strong("01   CHỌN NGHIỆP VỤ");
@@ -293,7 +295,7 @@ impl Panel{
                             ("Tối ưu & khôi phục",vec![Operation::Apps,Operation::Battery,Operation::RestoreApps,Operation::RestoreBattery]),
                             ("Bảo trì & kiểm tra",vec![Operation::Maintenance,Operation::Audit,Operation::Test,Operation::Verification])
                         ].into_iter().enumerate(){
-                            cols[column].strong(heading);
+                            cols[column].vertical_centered(|ui|{ui.strong(heading);});
                             for op in ops{
                                 let selected=self.operation==op;
                                 if cols[column].add_sized([cols[column].available_width(),28.0],egui::Button::new(op.label()).selected(selected)).clicked(){self.operation=op;}
@@ -311,8 +313,13 @@ impl Panel{
                 });
                 return
             }
-            ui.columns(2,|cols|{
-                cols[0].group(|ui|{
+            // Both sections share one measured frame. A full-height divider
+            // keeps their top and bottom edges aligned even when fields wrap.
+            ui.group(|ui|{
+                let top=ui.cursor().top();
+                let split=ui.columns(2,|cols|{
+                    let split=(cols[0].max_rect().right()+cols[1].max_rect().left())/2.0;
+                cols[0].scope(|ui|{
                     ui.strong("02   CÔNG CỤ & FILE");
                     let mut changed=false;
                     ui.add_enabled_ui(ready,|ui|{
@@ -342,7 +349,7 @@ impl Panel{
                     });
                     if changed{self.invalidate();}
                 });
-                cols[1].group(|ui|{
+                cols[1].scope(|ui|{
                     ui.strong("03   KẾT NỐI THIẾT BỊ");
                     ui.label("USB / emulator: dùng thiết bị ADB online đã cấp phép.");
                     ui.separator();
@@ -360,6 +367,10 @@ impl Panel{
                     if ui.add_enabled(ready&&connect_address(&self.pair_addr,&self.connect_addr).is_some(),egui::Button::new("Kết nối")).clicked(){self.wireless(ctx.clone(),false);}
                     ui.label("Không tự chuyển sang PDA khác nếu endpoint thất bại.");
                 });
+                    split
+                });
+                let bottom=ui.min_rect().bottom();
+                ui.painter().line_segment([egui::pos2(split,top),egui::pos2(split,bottom)],egui::Stroke::new(1.0,super::BORDER));
             });
             ui.group(|ui|{
                 ui.horizontal_wrapped(|ui|{
