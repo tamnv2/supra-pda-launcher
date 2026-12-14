@@ -97,19 +97,34 @@ pub fn download(v:&Candidate)->Result<PathBuf,String>{
 pub fn start_apply(staged:&Path,v:&Candidate)->Result<(),String>{
     let target=std::env::current_exe().map_err(|e|e.to_string())?;
     if staged!=target.with_extension("ota-stage.exe")||hash_file(staged)?!=v.sha256{return Err("Staged OTA identity mismatch".into())}
-    std::process::Command::new(staged).arg("--apply-manager-ota").arg(&target).arg(std::process::id().to_string()).arg(&v.sha256).spawn().map_err(|e|e.to_string())?;
+    use windows_sys::Win32::{Foundation::CloseHandle,System::Threading::{CreateEventW,WaitForSingleObject}};
+    let name=format!("Local\\SUPRA_MANAGER_OTA_{}",uuid::Uuid::new_v4().simple());
+    let wide:Vec<u16>=name.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe{
+        let event=CreateEventW(std::ptr::null(),1,0,wide.as_ptr());
+        if event.is_null(){return Err("Cannot prepare OTA handoff".into())}
+        let child=std::process::Command::new(staged).arg("--apply-manager-ota").arg(&target).arg(std::process::id().to_string()).arg(&v.sha256).arg(&name).spawn();
+        let mut child=match child{Ok(c)=>c,Err(e)=>{CloseHandle(event);return Err(e.to_string())}};
+        let result=WaitForSingleObject(event,5000);CloseHandle(event);
+        if result!=0{let _=child.kill();let _=child.wait();return Err("OTA helper did not acknowledge; Manager remains open".into())}
+    }
     Ok(())
 }
 #[cfg(windows)]
 pub fn apply(args:&[std::ffi::OsString])->Result<(),String>{
-    use windows_sys::Win32::{Foundation::CloseHandle,System::Threading::{OpenProcess,WaitForSingleObject}};
-    if args.len()!=5{return Err("Invalid OTA helper arguments".into())}
+    use windows_sys::Win32::{Foundation::CloseHandle,System::Threading::{OpenProcess,WaitForSingleObject,OpenEventW,SetEvent}};
+    if args.len()!=6{return Err("Invalid OTA helper arguments".into())}
     let target=PathBuf::from(&args[2]);let pid=args[3].to_str().and_then(|s|s.parse::<u32>().ok()).filter(|p|*p>0).ok_or("Invalid old process")?;
     let expected=args[4].to_str().filter(|s|valid_hash(s)).ok_or("Invalid OTA hash")?;
     let staged=std::env::current_exe().map_err(|e|e.to_string())?;
     if !target.is_absolute()||target.extension().and_then(|s|s.to_str()).map(|s|s.to_ascii_lowercase()).as_deref()!=Some("exe")||staged!=target.with_extension("ota-stage.exe")||hash_file(&staged)?!=expected{return Err("OTA helper target rejected".into())}
     // Wait for the exact original process; never kill Manager or bypass its mutex.
+    let handoff=args[5].to_str().filter(|s|s.strip_prefix("Local\\SUPRA_MANAGER_OTA_").is_some_and(|x|x.len()==32&&x.bytes().all(|b|b.is_ascii_hexdigit()))).ok_or("Invalid OTA handoff")?;
+    let wide:Vec<u16>=handoff.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe{let h=OpenProcess(0x00100000,0,pid);if h.is_null(){return Err("Cannot confirm old Manager process".into())}
+        let event=OpenEventW(0x0002,0,wide.as_ptr());
+        if event.is_null(){CloseHandle(h);return Err("OTA handoff unavailable".into())}
+        let ready=SetEvent(event);CloseHandle(event);if ready==0{CloseHandle(h);return Err("OTA handoff failed".into())}
         let result=WaitForSingleObject(h,60_000);CloseHandle(h);if result!=0{return Err("Old Manager did not exit; update cancelled".into())}}
     let backup=target.with_extension(format!("ota-backup-{pid}.exe"));
     let next=target.with_extension("ota-next.exe");
