@@ -17,6 +17,29 @@ pub struct ApkInfo { pub package:String, pub version:u64 }
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub enum InstallResult { Skipped{installed:u64}, Installed{version:u64}, Blocked{reason:String}, Failed{reason:String} }
 
+fn parse_apk_paths(raw:&str)->Result<Vec<String>,String>{
+    let mut paths=Vec::new();
+    for line in raw.lines().map(str::trim).filter(|l|!l.is_empty()){
+        let p=line.strip_prefix("package:").ok_or("Unexpected package path response")?;
+        if p.len()>1024||!p.starts_with('/')||!p.ends_with(".apk")||
+            p.split('/').skip(1).any(|v|v.is_empty()||v=="."||v=="..")||
+            !p.bytes().all(|b|b.is_ascii_alphanumeric()||b"/._-+=~".contains(&b))||
+            !["/data/app/","/system/","/system_ext/","/product/","/vendor/","/odm/","/oem/","/apex/"].iter().any(|root|p.starts_with(root)){
+            return Err("APK code path not verified".into())
+        }
+        if paths.iter().any(|v|v==p){return Err("Duplicate APK code path".into())}
+        paths.push(p.to_owned());
+    }
+    if paths.is_empty()||paths.len()>32{return Err("APK paths unavailable or ambiguous".into())}
+    paths.sort();Ok(paths)
+}
+fn file_sha256(path:&Path)->Result<String,String>{
+    use sha2::{Sha256,Digest};
+    let mut f=std::fs::File::open(path).map_err(|e|e.to_string())?;
+    let mut h=Sha256::new();let mut b=[0u8;65536];
+    loop{let n=f.read(&mut b).map_err(|e|e.to_string())?;if n==0{break}h.update(&b[..n]);}
+    Ok(format!("{:x}",h.finalize()))
+}
 fn valid_serial(s:&str)->bool {
     !s.is_empty() && !s.starts_with('-') && s.bytes().all(|b|b.is_ascii_alphanumeric() || b"._:-[]".contains(&b))
 }
@@ -938,6 +961,45 @@ impl Engine {
         if !ok||text.lines().any(|l|l.trim_start().starts_with("Error:")||l.contains("Unknown option")){return Err(text)}
         parse_installed(&text,package)
     }
+    fn installed_apk_paths(&self,serial:&str,package:&str)->Result<Vec<String>,String>{
+        self.require_user_zero(serial)?;
+        if !valid_package(package){return Err("Invalid package name".into())}
+        parse_apk_paths(&self.shell(serial,&["pm","path","--user","0",package])?)
+    }
+    fn installed_file_sha256(&self,serial:&str,path:&str)->Result<String,String>{
+        let raw=self.shell(serial,&["sha256sum",path])?;
+        let mut rows=raw.lines();let line=rows.next().ok_or("APK digest unavailable")?;
+        if rows.next().is_some(){return Err("Ambiguous APK digest".into())}
+        let digest=line.split_whitespace().next().ok_or("APK digest unavailable")?;
+        if digest.len()!=64||!digest.bytes().all(|b|b.is_ascii_hexdigit()){return Err("APK digest unavailable".into())}
+        Ok(digest.to_ascii_lowercase())
+    }
+    /// Export code APKs only, not app data. Explicit package and fresh local destination.
+    pub fn export_apk(&self,serial:&str,package:&str,dir:&Path)->Result<Vec<String>,String>{
+        if !dir.is_absolute()||dir.exists(){return Err("Export requires a new absolute directory".into())}
+        let identity=self.target_identity(serial)?;
+        let version=self.installed(serial,package)?.ok_or("Package not installed")?;
+        let paths=self.installed_apk_paths(serial,package)?;
+        std::fs::create_dir(dir).map_err(|e|e.to_string())?;
+        let work=(||->Result<Vec<String>,String>{
+            let mut lines=vec![format!("Package: {package} | versionCode: {version}")];
+            for (idx,p) in paths.iter().enumerate(){
+                if self.target_identity(serial)?!=identity{return Err("PDA identity changed".into())}
+                let filename=format!("{:02}-{}",idx+1,p.rsplit('/').next().ok_or("Invalid APK path")?);
+                let file=dir.join(&filename);
+                let expected=self.installed_file_sha256(serial,p)?;
+                let (ok,_)=Self::output(&self.adb,&["-s".into(),serial.into(),"pull".into(),p.as_str().into(),file.as_os_str().to_owned()])?;
+                if !ok||!file.is_file()||file_sha256(&file)?!=expected{return Err("APK export digest not confirmed".into())}
+                if self.installed_file_sha256(serial,p)?!=expected{return Err("APK changed during export".into())}
+                lines.push(format!("PASS {filename} | SHA256 {expected}"));
+            }
+            if self.target_identity(serial)?!=identity||self.installed(serial,package)?!=Some(version)||self.installed_apk_paths(serial,package)?!=paths{return Err("Package or target changed during export".into())}
+            std::fs::write(dir.join("MANIFEST.txt"),lines.join("\n")).map_err(|e|e.to_string())?;
+            lines.push(format!("Exported: {}",dir.display()));Ok(lines)
+        })();
+        if work.is_err(){let _=std::fs::remove_dir_all(dir);}
+        work
+    }
     // Standard ADB install only. No downgrade, uninstall, verification bypass,
     // security-setting changes or generic success when the device refuses.
     pub fn install(&self,serial:&str,path:&Path)->Result<InstallResult,String>{
@@ -948,7 +1010,16 @@ impl Engine {
         self.require_user_zero(serial)?;
         let info=self.inspect_apk(path)?;
         if let Some(installed)=self.installed(serial,&info.package)?{
-            if installed>=info.version{return Ok((InstallResult::Skipped{installed},None))}
+            if installed>info.version{return Ok((InstallResult::Skipped{installed},Some("NEWER_VERSION_NO_DOWNGRADE")))}
+            if installed==info.version{
+                let paths=self.installed_apk_paths(serial,&info.package)?;
+                if paths.len()!=1{return Ok((InstallResult::Blocked{reason:"Same version but split APK content cannot be verified against a single APK".into()},None))}
+                let identity=self.target_identity(serial)?;
+                let current=self.installed_file_sha256(serial,&paths[0])?;
+                if self.target_identity(serial)?!=identity||self.installed_apk_paths(serial,&info.package)?!=paths{return Err("Package/target changed during comparison".into())}
+                if current==file_sha256(path)?{return Ok((InstallResult::Skipped{installed},Some("IDENTICAL_APK_SHA256")))}
+                return Ok((InstallResult::Blocked{reason:"Same versionCode, different APK SHA256. Refuse silent skip or overwrite; provide a new verified version.".into()},None))
+            }
         }
         self.require_device(serial)?;
         self.emit_progress(serial,&format!("RUN install {} versionCode {}",info.package,info.version));
@@ -1059,6 +1130,17 @@ mod tests{
         for good in ["192.168.1.20:37001","127.0.0.1:45002","[fe80::1234]:4567"]{assert!(valid_debug_address(good));}
         for bad in ["192.168.1.20","192.168.1.20:0","192.168.1.20:65536","-s","1.2.3.4:55;cmd","0.0.0.0:123","224.0.0.1:123"]{assert!(!valid_debug_address(bad));}
         assert!(valid_pair_code("001234"));assert!(!valid_pair_code("12345"));assert!(!valid_pair_code("12a456"));
+    }
+    #[test]fn apk_code_paths_are_explicit_and_safe(){
+        assert_eq!(parse_apk_paths("package:/data/app/~~abc==/com.example-xyz==/base.apk").unwrap().len(),1);
+        assert_eq!(parse_apk_paths("package:/product/app/IME/IME.apk").unwrap().len(),1);
+        for invalid in ["package:/data/user/0/com.example/private.apk","package:/data/app/a/../b.apk","package:/data/app/a;id.apk","package:/data/app/a.apk\npackage:/data/app/a.apk","Error: no package",""]{assert!(parse_apk_paths(invalid).is_err());}
+    }
+    #[test]fn profile_details_do_not_export_wifi_secrets(){
+        let raw="SSID: PRIVATE, BSSID: 01:02:03:04:05:06, RSSI: -61, Link speed: 144Mbps, Frequency: 5180MHz, password=SECRET";
+        let safe=profile_detail("wifi_link",raw);
+        assert!(safe.contains("rssi_dbm=-61"));assert!(safe.contains("frequency_mhz=5180"));
+        assert!(!safe.contains("PRIVATE"));assert!(!safe.contains("SECRET"));assert!(!safe.contains("01:02"));
     }
     #[test]fn discovery_only_accepts_typed_valid_endpoints(){
         let raw="abc _adb-tls-pairing._tcp. 192.168.8.97:34591\nabc _adb-tls-connect._tcp. 192.168.8.97:45000\nabc _adb-tls-connect._tcp. 192.168.8.97:45000\nwrong _other._tcp 192.168.8.97:12345\nwrong _adb-tls-connect._tcp invalid";
