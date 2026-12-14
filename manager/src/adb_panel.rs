@@ -110,10 +110,29 @@ pub(super) struct Panel{
     pub open:bool,
     adb:String,aapt:String,apk:String,pair_addr:String,pair_code:String,connect_addr:String,preview:Option<Preview>,selected:BTreeSet<String>,
     operation:Operation,keyboard:String,restore:String,
-    rx:Option<mpsc::Receiver<Event>>,cancel:Option<Arc<AtomicBool>>,rows:Vec<(String,String)>,status:String,confirm:bool,initialized:bool,
+    rx:Option<mpsc::Receiver<Event>>,cancel:Option<Arc<AtomicBool>>,rows:Vec<(String,String)>,status:String,confirm:bool,initialized:bool,review:bool,
 }
 impl Drop for Panel{fn drop(&mut self){self.stop();self.pair_code.zeroize();}}
 impl Panel{
+    // Screenshot-only fixture: no ADB discovery, worker, real APK, credentials
+    // or writable report path. Production uses the same layout.
+    pub(super) fn prepare_review(&mut self){
+        self.review=true;self.open=true;self.initialized=true;
+        self.adb="C:\\ADB\\platform-tools\\adb.exe".into();
+        self.apk="C:\\SUPRA\\setup-apk".into();
+        self.restore="C:\\SUPRA\\setup-logs\\optimizer.tsv".into();
+        self.status="Dữ liệu minh họa • Không kết nối PDA".into();
+        self.preview=Some(Preview{
+            input:Input{adb:PathBuf::new(),aapt:PathBuf::new(),apk_root:PathBuf::new(),operation:Operation::Setup},
+            plan:vec![
+                PlannedApk{path:"PickPack.apk".into(),info:ApkInfo{package:"vn.supra.pickpack".into(),version:1},digest:[0;32]},
+                PlannedApk{path:"Launcher.apk".into(),info:ApkInfo{package:LAUNCHER.into(),version:404},digest:[0;32]}
+            ],
+            devices:vec![Device{serial:"PDA-MT90-DEMO".into(),state:"device".into()},Device{serial:"PDA-DT50-DEMO".into(),state:"device".into()}],
+        });
+        self.selected.insert("PDA-MT90-DEMO".into());
+        self.rows=vec![("PDA-MT90-DEMO".into(),"Nhật ký minh họa • Chờ xác nhận".into())];
+    }
     pub fn busy(&self)->bool{self.rx.is_some()}
     pub fn stop(&self){if let Some(flag)=&self.cancel{flag.store(true,Ordering::Relaxed);}}
     fn invalidate(&mut self){self.preview=None;self.selected.clear();self.confirm=false;}
@@ -189,6 +208,7 @@ impl Panel{
                 let run=(||->Result<Vec<String>,String>{
                     if cancel.load(Ordering::Relaxed){return Err("Đã dừng trước khi thực thi".into())}
                     let e=engine.as_ref().map_err(|e|e.clone())?;
+                    e.require_user_zero(&serial)?;
                     if p.input.operation.needs_backup(){ensure_backup(&restore)?;}
                     let ime=if keyboard.is_empty(){None}else{Some(keyboard.as_str())};
                     match p.input.operation{
@@ -233,7 +253,7 @@ impl Panel{
     }
     pub fn show(&mut self,ctx:&egui::Context,allowed:bool){
         self.poll();
-        if !allowed{self.stop();self.confirm=false;self.selected.clear();self.preview=None;self.pair_code.zeroize();}
+        if !allowed&&!self.review{self.stop();self.confirm=false;self.selected.clear();self.preview=None;self.pair_code.zeroize();}
         if !self.open{return}
         if !self.initialized{
             self.initialized=true;
@@ -242,8 +262,8 @@ impl Panel{
             self.restore=default_backup().to_string_lossy().into_owned();
         }
         let mut open=self.open;
-        egui::Window::new("SUPRA PDA Setup 1291 • Unified R7").open(&mut open).default_width(900.0).min_width(680.0).default_height(680.0).vscroll(true).show(ctx,|ui|{
-            let ready=allowed&&!self.busy();
+        egui::Window::new("SUPRA PDA Setup 1291 • Unified R7").open(&mut open).default_width(900.0).min_width(680.0).default_height(680.0).max_height((ctx.screen_rect().height()-72.0).max(240.0)).vscroll(true).show(ctx,|ui|{
+            let ready=allowed&&!self.review&&!self.busy();
             ui.spacing_mut().item_spacing=egui::vec2(8.0,8.0);
             ui.heading("SETUP PDA");
             ui.label("Unified R7 • ADB trực tiếp • Chỉ thiết bị được phép quản lý");
@@ -254,9 +274,9 @@ impl Panel{
                 ui.add_enabled_ui(ready,|ui|{
                     ui.columns(3,|cols|{
                         for (column,(heading,ops)) in [
-                            ("Cài đặt & cấu hình",vec![Operation::Setup,Operation::Install,Operation::Configure]),
+                            ("Cài đặt & kết nối",vec![Operation::Setup,Operation::Install,Operation::Configure,Operation::Adb]),
                             ("Tối ưu & khôi phục",vec![Operation::Apps,Operation::Battery,Operation::RestoreApps,Operation::RestoreBattery]),
-                            ("Bảo trì & kiểm tra",vec![Operation::Maintenance,Operation::Audit,Operation::Adb,Operation::Test,Operation::Verification])
+                            ("Bảo trì & kiểm tra",vec![Operation::Maintenance,Operation::Audit,Operation::Test,Operation::Verification])
                         ].into_iter().enumerate(){
                             cols[column].strong(heading);
                             for op in ops{
@@ -380,7 +400,7 @@ impl Panel{
                     if self.busy(){ui.spinner();if ui.button("Dừng sau thao tác hiện tại").clicked(){self.stop();}}
                     if !self.rows.is_empty(){
                         if ui.button("Sao chép").clicked(){ctx.copy_text(self.rows.iter().map(|(s,v)|format!("{s}: {v}")).collect::<Vec<_>>().join("\n"));}
-                        if ui.add_enabled(!self.busy(),egui::Button::new("Lưu nhật ký")).clicked(){self.save_report();}
+                        if ui.add_enabled(ready,egui::Button::new("Lưu nhật ký")).clicked(){self.save_report();}
                     }
                 });
                 ui.label(if self.status.is_empty(){"Đang chờ thao tác".to_owned()}else{self.status.clone()});
