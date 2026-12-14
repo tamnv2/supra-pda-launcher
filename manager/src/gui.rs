@@ -141,6 +141,7 @@ fn sort_label(s:&str,col:usize,sort:(usize,bool))->String{if col==sort.0{format!
 fn header_partial(ui:&egui::Ui,r:&egui::Response,partial:bool){if partial{let c=egui::pos2(r.rect.left()+18.0,r.rect.center().y);ui.painter().line_segment([c-egui::vec2(5.0,0.0),c+egui::vec2(5.0,0.0)],Stroke::new(2.0,ACCENT));}}
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum Page{Overview,Pda,Sessions,History,Settings}
+enum OtaEvent{Checked(Result<Option<supra_pda_manager_core::manager_ota::Candidate>,String>),Downloaded(Result<PathBuf,String>)}
 struct Dashboard{
     tx:Option<mpsc::Sender<Cmd>>,rx:Option<mpsc::Receiver<Update>>,fleet:FleetState,
     rows:Vec<Value>,history:Vec<Value>,history_offset:u32,selected:BTreeSet<String>,app_selected:BTreeSet<model::AppKey>,
@@ -149,13 +150,14 @@ struct Dashboard{
     user:String,proof:String,search:String,status:String,latency:Option<u128>,last_sync:Option<Instant>,
     challenge:String,recovery:String,confirm:Option<(String,String)>,global_scope:bool,review:bool,maintenance_proof:String,maintenance_results:BTreeMap<String,Value>,
     apk_panel:RemotePanel,
+    ota_rx:Option<mpsc::Receiver<OtaEvent>>,ota_candidate:Option<supra_pda_manager_core::manager_ota::Candidate>,ota_staged:Option<PathBuf>,ota_status:String,ota_checked:Option<Instant>,
     lock_targets:Vec<String>,lock_minutes:u32,row_action:Option<String>,approval_target:Option<(String,String)>,return_targets:Vec<(String,String,i64)>,panel_fraction:f32,adb_panel:adb_panel::Panel,notice_targets:Vec<String>,notice_text:String,notice_id:String,notice_ttl:u32,notice_result:Option<Value>,notice_open:bool,notice_sent:bool,notice_attempted:bool,
     tray:Option<crate::desktop::Tray>,hidden:bool,initial_hide:bool,exiting:bool,startup:bool,
     capture:Option<PathBuf>,capture_requested:bool,capture_start:Instant,lifecycle_marker:Option<PathBuf>,lifecycle_frames:u64,
     #[cfg(test)] approval_bounds:Option<(egui::Rect,egui::Rect)>,
 }
 impl Dashboard{
-    fn empty()->Self{Self{apk_panel:RemotePanel::default(),tx:None,rx:None,fleet:Arc::new(Mutex::new(None)),rows:Vec::new(),history:Vec::new(),history_offset:0,selected:BTreeSet::new(),app_selected:BTreeSet::new(),focused_device:None,focused_app:None,device_sort:(0,true),app_sort:(0,true),apps:Vec::new(),drafts:BTreeMap::new(),draft_rev:None,revision:-1,online:false,busy:false,common_only:true,active_only:false,filter_status:0,page:Page::Pda,user:String::new(),proof:String::new(),search:String::new(),status:"Chưa đăng nhập".into(),latency:None,last_sync:None,challenge:String::new(),recovery:String::new(),confirm:None,global_scope:false,review:false,maintenance_proof:String::new(),maintenance_results:BTreeMap::new(),lock_targets:Vec::new(),lock_minutes:15,row_action:None,approval_target:None,return_targets:Vec::new(),panel_fraction:0.60,adb_panel:adb_panel::Panel::default(),notice_targets:Vec::new(),notice_text:String::new(),notice_id:String::new(),notice_ttl:60,notice_result:None,notice_open:false,notice_sent:false,notice_attempted:false,tray:None,hidden:false,initial_hide:false,exiting:false,startup:false,capture:None,capture_requested:false,capture_start:Instant::now(),lifecycle_marker:None,lifecycle_frames:0,#[cfg(test)] approval_bounds:None}}
+    fn empty()->Self{Self{apk_panel:RemotePanel::default(),ota_rx:None,ota_candidate:None,ota_staged:None,ota_status:String::new(),ota_checked:None,tx:None,rx:None,fleet:Arc::new(Mutex::new(None)),rows:Vec::new(),history:Vec::new(),history_offset:0,selected:BTreeSet::new(),app_selected:BTreeSet::new(),focused_device:None,focused_app:None,device_sort:(0,true),app_sort:(0,true),apps:Vec::new(),drafts:BTreeMap::new(),draft_rev:None,revision:-1,online:false,busy:false,common_only:true,active_only:false,filter_status:0,page:Page::Pda,user:String::new(),proof:String::new(),search:String::new(),status:"Chưa đăng nhập".into(),latency:None,last_sync:None,challenge:String::new(),recovery:String::new(),confirm:None,global_scope:false,review:false,maintenance_proof:String::new(),maintenance_results:BTreeMap::new(),lock_targets:Vec::new(),lock_minutes:15,row_action:None,approval_target:None,return_targets:Vec::new(),panel_fraction:0.60,adb_panel:adb_panel::Panel::default(),notice_targets:Vec::new(),notice_text:String::new(),notice_id:String::new(),notice_ttl:60,notice_result:None,notice_open:false,notice_sent:false,notice_attempted:false,tray:None,hidden:false,initial_hide:false,exiting:false,startup:false,capture:None,capture_requested:false,capture_start:Instant::now(),lifecycle_marker:None,lifecycle_frames:0,#[cfg(test)] approval_bounds:None}}
     fn production(ctx:&egui::Context,path:PathBuf)->Self{
         let mut d=Self::empty();let (tx,rx)=mpsc::channel();let (out,updates)=mpsc::channel();let fleet=d.fleet.clone();let ctx=ctx.clone();
         let wake=tx.clone();thread::spawn(move||worker(path,rx,out,ctx,fleet,wake));d.tx=Some(tx);d.rx=Some(updates);d
@@ -287,6 +289,9 @@ impl Dashboard{
             if icon_button(ui,"history","Nhật ký",self.online&&!self.busy){self.page=Page::History;self.history_offset=0;self.send(Cmd::History(0));}
             if icon_button(ui,"settings","Cài đặt",true){self.page=Page::Settings;}
         });
+        if !self.review&&self.ota_candidate.is_some()&&self.page!=Page::Settings{
+            ui.horizontal(|ui|{ui.label(T::new(format!("Có Manager v{} mới",self.ota_candidate.as_ref().unwrap().version)).color(AMBER));if ui.button("Cập nhật").clicked(){self.page=Page::Settings;}});
+        }
         ui.add_space(8.0);
         let at=now();
         let available=self.rows.iter().filter(|r|device_status(r,at).0==2).count();
@@ -555,9 +560,48 @@ impl Dashboard{
             egui::ScrollArea::vertical().show(ui,|ui|{for r in &self.history{ui.horizontal_wrapped(|ui|{ui.label(string(r,"serial"));ui.label(string(r,"employee"));ui.label(string(r,"name"));ui.label(string(r,"contractor"));ui.label(if r.get("returned_at").and_then(Value::as_i64).is_some(){"Đã trả"}else{"Đang mượn"});});ui.separator();}});
         });
     }
+    fn ota_check(&mut self,ctx:&egui::Context){
+        if self.review||self.ota_rx.is_some()||self.ota_staged.is_some(){return}
+        self.ota_checked=Some(Instant::now());self.ota_status="Đang kiểm tra bản phát hành chính thức…".into();
+        let (tx,rx)=mpsc::channel();self.ota_rx=Some(rx);let ctx=ctx.clone();
+        thread::spawn(move||{let _=tx.send(OtaEvent::Checked(supra_pda_manager_core::manager_ota::check()));ctx.request_repaint();});
+    }
+    fn ota_poll(&mut self){
+        let event=self.ota_rx.as_ref().map(|rx|rx.try_recv());
+        match event{
+            Some(Ok(OtaEvent::Checked(Ok(v))))=>{self.ota_candidate=v;self.ota_status=if self.ota_candidate.is_some(){"Có bản cập nhật chính thức".into()}else{"Đang dùng phiên bản mới nhất".into()};self.ota_rx=None;}
+            Some(Ok(OtaEvent::Downloaded(Ok(p))))=>{self.ota_staged=Some(p);self.ota_status="Đã xác minh SHA-256 và self-test; sẵn sàng cập nhật".into();self.ota_rx=None;}
+            Some(Ok(OtaEvent::Checked(Err(e))|OtaEvent::Downloaded(Err(e))))=>{self.ota_status=format!("OTA chưa hoàn tất: {e}");self.ota_rx=None;}
+            Some(Err(mpsc::TryRecvError::Disconnected))=>{self.ota_status="Luồng OTA kết thúc bất thường".into();self.ota_rx=None;}
+            _=>{}
+        }
+    }
+    fn ota_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
+        if self.review{return}
+        ui.label(format!("Manager v{} • {}",env!("CARGO_PKG_VERSION"),self.ota_status));
+        let ready=self.ota_rx.is_none()&&!self.busy&&!self.adb_panel.busy()&&self.drafts.is_empty()&&!self.apk_panel.open;
+        ui.horizontal_wrapped(|ui|{
+            if ui.add_enabled(self.ota_rx.is_none()&&self.ota_staged.is_none(),egui::Button::new("Kiểm tra cập nhật")).clicked(){self.ota_check(ctx);}
+            if let Some(v)=self.ota_candidate.clone(){
+                if self.ota_staged.is_none(){
+                    if ui.add_enabled(ready,egui::Button::new(format!("Tải v{}",v.version))).clicked(){
+                        let (tx,rx)=mpsc::channel();self.ota_rx=Some(rx);self.ota_status=format!("Đang tải và xác minh v{}…",v.version);
+                        let ctx=ctx.clone();thread::spawn(move||{let _=tx.send(OtaEvent::Downloaded(supra_pda_manager_core::manager_ota::download(&v)));ctx.request_repaint();});
+                    }
+                }else if ui.add_enabled(ready,egui::Button::new("Cập nhật và khởi động lại")).clicked(){
+                    if let Some(p)=&self.ota_staged{match supra_pda_manager_core::manager_ota::start_apply(p,&v){
+                        Ok(())=>{self.exiting=true;if let Some(tx)=&self.tx{let _=tx.send(Cmd::Exit);}ctx.send_viewport_cmd(egui::ViewportCommand::Close);}
+                        Err(e)=>self.ota_status=e,
+                    }}
+                }
+            }
+        });
+        if self.ota_rx.is_some(){ui.spinner();}
+    }
     fn settings_page(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
         card(PANEL).show(ui,|ui|{
             title(ui,"CÀI ĐẶT / BẢO TRÌ");
+            self.ota_ui(ui,ctx);
             if ui.checkbox(&mut self.startup,"Khởi chạy cùng Windows (chạy nền)").changed(){if let Err(e)=crate::desktop::set_startup(self.startup){self.startup=!self.startup;self.status=e;}}
             ui.add_enabled(self.drafts.is_empty()&&!self.busy,egui::Checkbox::new(&mut self.global_scope,"Chỉnh sửa chính sách APP chung trên toàn bộ PDA"));
             muted(ui,"Mặc định chỉ áp dụng cho PDA đã chọn. Chính sách riêng từng PDA luôn ưu tiên. Thay đổi vẫn phải bấm Lưu ở bảng APP.");
@@ -736,7 +780,7 @@ impl Drop for Dashboard{fn drop(&mut self){if let Some(tx)=&self.tx{let _=tx.sen
 use zeroize::Zeroize;
 impl eframe::App for Dashboard{
     fn update(&mut self,ctx:&egui::Context,_frame:&mut eframe::Frame){
-        self.updates();
+        self.updates();self.ota_poll();
         if self.tray.is_some(){
             let actions=self.tray.as_ref().unwrap().actions();
             for action in actions{match action{
@@ -750,6 +794,7 @@ impl eframe::App for Dashboard{
             // asking egui to repaint. No redraw polling while hidden.
             if self.hidden||self.exiting{return;}
         }
+        if !self.review&&self.ota_candidate.is_none()&&self.ota_rx.is_none()&&self.ota_checked.map_or(true,|t|t.elapsed()>=Duration::from_secs(6*60*60)){self.ota_check(ctx);}
         self.render(ctx);
         if let Some(marker)=&self.lifecycle_marker{self.lifecycle_frames+=1;let _=std::fs::write(marker.with_extension("paint"),self.lifecycle_frames.to_string());}
         if self.initial_hide{
