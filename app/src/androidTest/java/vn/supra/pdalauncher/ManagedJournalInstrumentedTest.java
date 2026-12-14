@@ -116,5 +116,48 @@ public class ManagedJournalInstrumentedTest {
         RemoteApkInstall.run(c,wire,transport);assertEquals(2,receipts.get());
         wire.put("apk_jobs",new JSONArray());
         RemoteApkInstall.run(c,wire,transport);assertEquals("receipt not repeated after ack",2,receipts.get());
+        // The deletion ACK must be bound to an idle, durable reapproval gate.
+        OfflineSessionState challenge=OfflineSessionJournal.request(c,"NV001");
+        OfflineSessionJournal.setReapproval(c,91);
+        assertTrue(OfflineSessionJournal.reapprovalLocalIdle(c));
+        assertFalse(ManagedAccess.sessionAllows(c));
+        try{OfflineSessionJournal.verify(c,OfflineUnlockCode.response(key,device,challenge.challenge,"NV001"));fail("old challenge bypassed deletion gate");}catch(IllegalStateException expected){}
+        try{OfflineSessionJournal.request(c,"NV001");fail("new challenge bypassed deletion gate");}catch(IllegalStateException expected){}
+        try{OfflineSessionJournal.queueLocalPolicy(c,"vn.supra.pkgstatefixture",true);fail("policy edit bypassed deletion gate");}catch(IllegalStateException expected){}
+        try{OfflineSessionJournal.prepareMaintenance(c,maintenanceId);fail("maintenance bypassed deletion gate");}catch(IllegalStateException expected){}
+        try{OfflineSessionJournal.beginDeletionReset(c,90);fail("wrong deletion receipt accepted");}catch(IllegalStateException expected){}
+        assertEquals(0L,OfflineSessionJournal.deletionResetRevision(c));
+        OfflineSessionJournal.beginDeletionReset(c,91);
+        assertEquals(91L,OfflineSessionJournal.deletionResetRevision(c));
+        ManagedCredential.clearForDeletion(c);AdminOtp.clearForDeletion(c);
+        Prefs.resetRegistryForDeletion(c);
+        // Simulate idempotent cleanup after interruption, before journal reset.
+        ManagedCredential.clearForDeletion(c);AdminOtp.clearForDeletion(c);
+        assertEquals(91L,OfflineSessionJournal.deletionResetRevision(c));
+        OfflineSessionJournal.finishDeletionReset(c);
+        assertFalse(OfflineSessionJournal.enrolled(c));
+        assertTrue(OfflineSessionJournal.reapprovalPending(c));
+        assertFalse(ManagedAccess.sessionAllows(c));
+        assertFalse(AdminOtp.available(c));assertFalse(Prefs.isRegistryRegistered(c));
+        try{ManagedCredential.load(c,device);fail("revoked credential survived");}catch(Exception expected){}
+        // Only a new credential and authenticated enrollment can unlock the gate.
+        String newToken="dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+        Prefs.markRegistrySuccess(c,device,"synthetic-new",1,2L);
+        ManagedCredential.store(c,device,newToken);
+        assertEquals(newToken,ManagedCredential.load(c,device));
+        OfflineSessionJournal.provisionVerified(c,device,key.clone(),remote(device,"",2,false),new JSONArray());
+        OfflineSessionJournal.applyServerSession(c,remote(device,"",2,false));
+        assertEquals(2L,OfflineSessionJournal.syncState(c).getLong("loan_rev"));
+        assertFalse(ManagedAccess.sessionAllows(c));
+        OfflineSessionJournal.setReapproval(c,0);
+        OfflineSessionState fresh=OfflineSessionJournal.request(c,"NV001");
+        OfflineSessionJournal.verify(c,OfflineUnlockCode.response(key,device,fresh.challenge,"NV001"));
+        assertEquals(2L,OfflineSessionJournal.pending(c).getJSONObject(0).getLong("expected_revision"));
+        assertTrue(OfflineSessionJournal.active(c));
+        OfflineSessionJournal.acknowledgeVerified(c,OfflineSessionJournal.current(c).session,3);
+        OfflineSessionJournal.applyServerSession(c,remote(device,OfflineSessionJournal.current(c).session,3,true));
+        OfflineSessionJournal.acknowledgeReturn(c,OfflineSessionJournal.syncState(c).getJSONObject("return_ack").getString("session"),4);
+        assertFalse(OfflineSessionJournal.active(c));
+
     }
 }
