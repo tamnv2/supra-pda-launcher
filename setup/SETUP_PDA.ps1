@@ -15,6 +15,7 @@ function Write-Setup([string]$line){
     Add-Content -LiteralPath $log -Value $record -Encoding UTF8
 }
 function Invoke-Adb([string[]]$Arguments,[string]$Label,[switch]$Quiet){
+    Write-Setup "$Label START"
     $prior=$ErrorActionPreference
     try {
         $ErrorActionPreference='Continue'
@@ -59,6 +60,7 @@ try {
         Write-Setup 'APK_CHECKSUM PASS'
     }elseif($Silent){throw 'Silent setup requires release SHA256SUMS.txt'}
     else{Write-Setup 'APK_CHECKSUM manifest unavailable; use official release bundle.'}
+    Write-Setup 'PHASE 1/5 ADB CONNECTION'
     [void](Invoke-Adb -Arguments @('version') -Label 'ADB_VERSION')
     if($Connect){
         if($Connect -notmatch '^[a-zA-Z0-9.:\[\]-]+:\d{1,5}$'){throw 'Invalid debug address'}
@@ -99,6 +101,7 @@ try {
     foreach($property in @('ro.product.model','ro.build.version.release','ro.build.display.id','ro.build.version.sdk')){
         [void](Device-Adb -Arguments @('shell','getprop',$property) -Label $property)
     }
+    Write-Setup 'PHASE 2/5 APK INSTALLATION'
     $install=Device-Adb -Arguments @('install','-r',$Apk) -Label 'INSTALL_APK'
     if($install.Code -ne 0 -or $install.Text -notmatch 'Success'){
         if($install.Text -match 'VERIFICATION|BLOCKED|USER_RESTRICTED|INSTALL_FAILED_ABORTED'){
@@ -106,6 +109,7 @@ try {
         }
         throw 'INSTALL_FAILED; preserve current app and signature. No uninstall attempted.'
     }
+    Write-Setup 'PHASE 3/5 DEVICE OWNER AND POLICY'
     $before=Device-Adb -Arguments @('shell','dumpsys','device_policy') -Label 'DEVICE_POLICY_BEFORE'
     if(!(Has-Owner $before.Text)){
         [void](Device-Adb -Arguments @('shell','pm','list','users') -Label 'OWNER_USER_PREFLIGHT')
@@ -140,16 +144,19 @@ try {
     $clockOk=[long]::TryParse($clock,[ref]$epoch) -and [Math]::Abs($epoch-[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()) -le 60
     if($clockOk){Write-Setup 'DEVICE_CLOCK_WITHIN_PC_60S PASS'}
     else{Write-Setup 'DEVICE_CLOCK_NOT_CONFIRMED; verify network time and PC clock. Auto sync remains enabled.'}
+    Write-Setup 'PHASE 4/5 OPTIONAL APPS AND DEFAULT HOME'
     if(!$SkipDebloat){
         # Exact allowlist only. Include user-installed optional Google apps as well as system apps.
         $optional=@('com.google.android.youtube','com.google.android.music','com.google.android.videos','com.google.android.play.games','com.google.android.apps.youtube.music')
         $disabledResult=Device-Adb -Arguments @('shell','pm','list','packages','-d','--user','0') -Label 'DISABLED_BEFORE'
         $installedResult=Device-Adb -Arguments @('shell','pm','list','packages','--user','0') -Label 'INSTALLED_PACKAGES'
-        if($disabledResult.Code -ne 0 -or $installedResult.Code -ne 0){
+        $enabledResult=Device-Adb -Arguments @('shell','pm','list','packages','-e','--user','0') -Label 'ENABLED_BEFORE'
+        if($disabledResult.Code -ne 0 -or $installedResult.Code -ne 0 -or $enabledResult.Code -ne 0){
             Write-Setup 'OPTIMIZER_NOT_CONFIRMED; package inventory failed, no changes.'
         }else{
             $disabled=@($disabledResult.Text -split '\r?\n' | ForEach-Object {$_.Trim()} | Where-Object {$_ -match '^package:[A-Za-z0-9_.]+$'})
             $installed=@($installedResult.Text -split '\r?\n' | ForEach-Object {$_.Trim()} | Where-Object {$_ -match '^package:[A-Za-z0-9_.]+$'})
+            $enabled=@($enabledResult.Text -split '\r?\n' | ForEach-Object {$_.Trim()} | Where-Object {$_ -match '^package:[A-Za-z0-9_.]+$'})
             $restore=Join-Path $logDir (([IO.Path]::GetFileNameWithoutExtension($log))+'-restore.txt')
             $candidateCount=0
             $verifiedCount=0
@@ -158,7 +165,9 @@ try {
             else{
                 foreach($p in $optional){
                     if($installed -notcontains "package:$p"){Write-Setup "OPTIMIZER_SKIP $p NOT_INSTALLED";continue}
+                    if(($disabled -contains "package:$p") -and ($enabled -contains "package:$p")){Write-Setup "OPTIMIZER_SKIP $p AMBIGUOUS_USER0_STATE";continue}
                     if($disabled -contains "package:$p"){Write-Setup "OPTIMIZER_SKIP $p ALREADY_DISABLED";continue}
+                    if($enabled -notcontains "package:$p"){Write-Setup "OPTIMIZER_SKIP $p NOT_CONFIRMED_ENABLED";continue}
                     $candidateCount++
                     # Persist recovery instructions before attempting any mutation.
                     Add-Content -LiteralPath $restore -Value "adb -s $script:device shell pm enable --user 0 $p" -Encoding ASCII
@@ -182,17 +191,22 @@ try {
     $homeCheck=Device-Adb -Arguments @('shell','cmd','package','resolve-activity','--brief','-a','android.intent.action.MAIN','-c','android.intent.category.HOME') -Label 'VERIFY_DEFAULT_HOME'
     if($homeCheck.Text -notmatch 'vn\.supra\.pdalauncher/'){Write-Setup 'HOME NOT_CONFIRMED; select Launcher PDA in Android Home settings.'}
     [void](Device-Adb -Arguments @('shell','am','start','-n',$component) -Label 'START_LAUNCHER')
+    Write-Setup 'PHASE 5/5 ENROLLMENT AND FINAL VERIFICATION'
     $enrolled=$false
     if($Silent -and !$SkipEnrollment){
         Write-Setup 'ENROLL_REQUIRES_AUTHENTICATED_MANAGER; run interactive enrollment once.'
     }elseif(!$SkipEnrollment){
         if(!$serial -or $serial -eq 'unknown'){throw 'Hardware serial unavailable; cannot securely bind enrollment.'}
-        $username=Read-Host 'Inventory PDA Manager account (tamnv2/admin/vps)'
+        $username=Read-Host 'Active Inventory ADMIN / PICKPACK_ADMIN / ROOT account'
         if((Read-Host 'Request OTP Email now? (y/N)') -eq 'y'){
-            [void](Invoke-RestMethod -Uri "$api/api/pda-manager/auth/code" -Method Post -ContentType 'application/json' -Body (@{username=$username}|ConvertTo-Json -Compress))
-            Write-Setup 'OTP_EMAIL requested'
+            try{
+                [void](Invoke-RestMethod -Uri "$api/api/pda-manager/auth/code" -Method Post -ContentType 'application/json' -Body (@{username=$username}|ConvertTo-Json -Compress))
+                Write-Setup 'OTP_EMAIL requested'
+            }catch{
+                Write-Setup 'OTP_EMAIL not issued; password-based accounts use their existing Inventory password.'
+            }
         }
-        $proof=Read-Host 'HHmm / OTP Email' -AsSecureString
+        $proof=Read-Host 'Inventory password / HHmm / OTP Email' -AsSecureString
         $plain=[System.Net.NetworkCredential]::new('', $proof).Password
         $session=$null
         try{
