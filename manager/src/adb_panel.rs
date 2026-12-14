@@ -9,17 +9,18 @@ use sha2::{Sha256,Digest};
 const LAUNCHER:&str="vn.supra.pdalauncher";
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 enum Operation{
-    #[default] Setup,Install,Configure,Apps,Battery,RestoreApps,RestoreBattery,Maintenance,Audit,Adb,Test,Verification,Profile
+    #[default] Setup,Install,Configure,Apps,Battery,RestoreApps,RestoreBattery,Maintenance,Audit,Adb,Test,Verification,QuickProfile,Profile,DeepProfile
 }
 impl Operation{
     fn label(self)->&'static str{match self{
         Self::Setup=>"01  Setup đầy đủ",Self::Install=>"02  Cài / cập nhật APK",Self::Configure=>"03  Cấu hình Launcher",
         Self::Apps=>"04  Tắt app thừa",Self::Battery=>"05  Tối ưu pin",Self::RestoreApps=>"06  Khôi phục ứng dụng",
         Self::RestoreBattery=>"06  Khôi phục pin",Self::Maintenance=>"07  Bảo trì Launcher",Self::Audit=>"08  Kiểm tra / xuất APK",
-        Self::Adb=>"09  Kiểm tra ADB",Self::Test=>"10  Self-test bộ setup",Self::Verification=>"11  Kiểm tra xác minh APK",Self::Profile=>"Quét thông tin PDA"
+        Self::Adb=>"09  Kiểm tra ADB",Self::Test=>"10  Self-test bộ setup",Self::Verification=>"11  Kiểm tra xác minh APK",Self::QuickProfile=>"Quét nhanh PDA",Self::Profile=>"Quét đầy đủ PDA",Self::DeepProfile=>"Chẩn đoán chuyên sâu"
     }}
     fn needs_plan(self)->bool{matches!(self,Self::Setup|Self::Install|Self::Apps|Self::Test)}
     fn needs_backup(self)->bool{matches!(self,Self::Setup|Self::Configure|Self::Apps|Self::Battery|Self::RestoreApps|Self::RestoreBattery)}
+    fn is_profile(self)->bool{matches!(self,Self::QuickProfile|Self::Profile|Self::DeepProfile)}
     fn needs_device(self)->bool{!matches!(self,Self::Adb|Self::Test|Self::Maintenance)}
     fn mutates(self)->bool{matches!(self,Self::Setup|Self::Install|Self::Configure|Self::Apps|Self::Battery|Self::RestoreApps|Self::RestoreBattery)}
 }
@@ -264,7 +265,9 @@ impl Panel{
                         Operation::RestoreBattery=>e.restore_battery(&serial,&restore),
                         Operation::Audit=>e.audit(&serial),
                         Operation::Verification=>e.verification_status(&serial),
+                        Operation::QuickProfile=>e.device_profile(&serial,false),
                         Operation::Profile=>e.device_profile(&serial,true),
+                        Operation::DeepProfile=>e.deep_device_profile(&serial),
                         _=>Err("Không có thao tác thiết bị cho mục này".into())
                     }
                 })();
@@ -279,10 +282,21 @@ impl Panel{
         let result=(||->Result<PathBuf,String>{
             ensure_backup(&backup)?;
             let root=backup.parent().ok_or("Thiếu thư mục log")?;
-            let name=format!("PDA-{}{}",uuid::Uuid::new_v4(),if self.operation==Operation::Audit{".packages.txt"}else{".log"});
+            let name=format!("PDA-{}{}",uuid::Uuid::new_v4(),if self.operation.is_profile(){".json"}else if self.operation==Operation::Audit{".packages.txt"}else{".log"});
             let path=root.join(name);
             let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(|e|e.to_string())?;
-            writeln!(file,"SUPRA PDA Setup 1291 | Unified R8 | {}",self.operation.label()).map_err(|e|e.to_string())?;
+            if self.operation.is_profile(){
+                // Export only the allowlisted inspector output; omit raw failure strings.
+                let entries=self.rows.iter().map(|(serial,state)|{
+                    let fields=profile_fields(state);
+                    serde_json::json!({"adb_transport":serial,"status":if fields.is_empty(){"UNCONFIRMED"}else{"COLLECTED"},"fields":fields})
+                }).collect::<Vec<_>>();
+                let report=serde_json::json!({"schema":"supra-pda-profile-v1","operation":self.operation.label(),"captured_at_unix_s":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs(),"devices":entries});
+                serde_json::to_writer_pretty(&mut file,&report).map_err(|e|e.to_string())?;
+                file.sync_all().map_err(|e|e.to_string())?;
+                return Ok(path)
+            }
+            writeln!(file,"SUPRA PDA Setup 1291 | {}",self.operation.label()).map_err(|e|e.to_string())?;
             writeln!(file,"\nLIVE COMMAND LOG").map_err(|e|e.to_string())?;
             for (serial,state) in &self.progress{writeln!(file,"{serial} | {state}").map_err(|e|e.to_string())?;}
             writeln!(file,"\nFINAL RESULTS").map_err(|e|e.to_string())?;
@@ -317,7 +331,7 @@ impl Panel{
                     ui.columns(3,|cols|{
                         for (column,(heading,ops)) in [
                             ("Cài đặt & kết nối",vec![Operation::Setup,Operation::Install,Operation::Configure,Operation::Adb]),
-                            ("Hồ sơ thiết bị",vec![Operation::Profile]),
+                            ("Hồ sơ thiết bị",vec![Operation::QuickProfile,Operation::Profile,Operation::DeepProfile]),
                             ("Bảo trì & kiểm tra",vec![Operation::Maintenance,Operation::Audit,Operation::Test,Operation::Verification])
                         ].into_iter().enumerate(){
                             cols[column].vertical_centered(|ui|{ui.strong(heading);});
@@ -480,6 +494,22 @@ impl Panel{
         });
 
     }
+}
+// Only explicitly supported fields are allowed in structured profile exports.
+fn profile_fields(state:&str)->BTreeMap<String,String>{
+    if state.starts_with("CHƯA HOÀN TẤT:"){return BTreeMap::new()}
+    const FIELDS:&[&str]=&["model","sdk","fingerprint","manufacturer","android","abi","security_patch","screen_size","screen_density","storage","battery","home","board","product","ram","uptime","timezone","locale","power_saver","user_id","package_versions","third_party_packages","hardware","build","kernel","auto_time","auto_time_zone","developer_options","adb_enabled","wireless_debugging","default_ime","packages","disabled_packages","system_packages","owner_preflight","android_users","launcher_version_code","launcher_memory","launcher_pid","raw_logcat"];
+    let mut out=BTreeMap::<String,String>::new();
+    let mut previous=String::new();
+    for line in state.lines(){
+        if let Some((key,value))=line.split_once(": "){
+            if FIELDS.contains(&key){previous=key.to_owned();out.insert(previous.clone(),value.to_owned());continue;}
+        }
+        if matches!(previous.as_str(),"package_versions"|"third_party_packages"|"packages"|"disabled_packages"|"system_packages")&&line.starts_with("package:")&&line.chars().all(|c|c.is_ascii_alphanumeric()||matches!(c,'.'|'_'|':'|' ')){
+            if let Some(value)=out.get_mut(&previous){value.push('\n');value.push_str(line);}
+        }
+    }
+    out
 }
 fn input_is_test(result:&Result<Preview,String>)->bool{result.as_ref().is_ok_and(|p|p.input.operation==Operation::Test)}
 #[cfg(test)]
