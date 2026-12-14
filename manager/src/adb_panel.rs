@@ -28,7 +28,7 @@ struct PlannedApk{path:PathBuf,info:ApkInfo,digest:[u8;32]}
 #[derive(Clone)]
 struct Input{adb:PathBuf,aapt:PathBuf,apk_root:PathBuf,operation:Operation}
 #[derive(Clone)]
-struct Preview{input:Input,plan:Vec<PlannedApk>,devices:Vec<Device>,verified:BTreeMap<String,TargetIdentity>}
+struct Preview{input:Input,plan:Vec<PlannedApk>,devices:Vec<Device>,verified:BTreeMap<String,TargetIdentity>,plan_error:Option<String>,endpoints:Vec<(String,String)>}
 enum Event{Scanned(Result<Preview,String>),Connection(Result<String,String>),Progress(String,String),Row(String,String),Done}
 fn digest(path:&Path)->Result<[u8;32],String>{
     let mut f=std::fs::File::open(path).map_err(|e|e.to_string())?;
@@ -121,7 +121,7 @@ pub(super) struct Panel{
     pub open:bool,
     adb:String,aapt:String,apk:String,pair_addr:String,pair_code:String,connect_addr:String,preview:Option<Preview>,selected:BTreeSet<String>,
     operation:Operation,keyboard:String,restore:String,
-    fullscreen:bool,progress:Vec<(String,String)>,
+    rescan_pending:bool,progress:Vec<(String,String)>,
     rx:Option<mpsc::Receiver<Event>>,cancel:Option<Arc<AtomicBool>>,rows:Vec<(String,String)>,status:String,confirm:bool,initialized:bool,review:bool,
 }
 impl Drop for Panel{fn drop(&mut self){self.stop();self.pair_code.zeroize();}}
@@ -140,6 +140,7 @@ impl Panel{
                 PlannedApk{path:"PickPack.apk".into(),info:ApkInfo{package:"vn.supra.pickpack".into(),version:1},digest:[0;32]},
                 PlannedApk{path:"Launcher.apk".into(),info:ApkInfo{package:LAUNCHER.into(),version:404},digest:[0;32]}
             ],
+            plan_error:None,endpoints:Vec::new(),
             devices:vec![Device{serial:"PDA-MT90-DEMO".into(),state:"device".into()},Device{serial:"PDA-DT50-DEMO".into(),state:"device".into()}],
             verified:[
                 ("PDA-MT90-DEMO".into(),TargetIdentity{identity:"DEMO-MT90".into(),model:"NLS-MT90".into(),sdk:29,fingerprint:"synthetic".into()}),
@@ -159,7 +160,7 @@ impl Panel{
         for event in messages{match event{
             Event::Scanned(Ok(p))=>{self.preview=Some(p);self.status="Đã kiểm tra; chọn đúng PDA trước khi thực thi".into();finished=true;}
             Event::Scanned(Err(e))=>{self.status=e;finished=true;}
-            Event::Connection(result)=>{self.status=result.unwrap_or_else(|e|e);finished=true;}
+            Event::Connection(result)=>{self.rescan_pending=result.is_ok();self.status=result.unwrap_or_else(|e|e);finished=true;}
             Event::Progress(serial,state)=>{self.status=format!("{serial} • {state}");self.progress.push((serial,state));},
             Event::Row(serial,state)=>self.rows.push((serial,state)),
             Event::Done=>{self.status="Đã kết thúc lượt thao tác; xem kết quả từng PDA".into();finished=true;}
@@ -194,12 +195,11 @@ impl Panel{
             }
             let result=(||{
                 let e=Engine::new(input.adb.clone(),input.aapt.clone())?;
-                let plan=if input.operation.needs_plan(){
-                    build_plan(&e,&input.apk_root,matches!(input.operation,Operation::Apps|Operation::Test))?
-                }else{Vec::new()};
                 let devices=if input.operation.needs_device(){e.devices()?}else{Vec::new()};
+                let endpoints=if input.operation.needs_device(){e.discovery_endpoints().unwrap_or_default()}else{Vec::new()};
+                let (plan,plan_error)=if input.operation.needs_plan(){match build_plan(&e,&input.apk_root,matches!(input.operation,Operation::Apps|Operation::Test)){Ok(p)=>(p,None),Err(e) if input.operation==Operation::Test=>return Err(e),Err(e)=>(Vec::new(),Some(e))}}else{(Vec::new(),None)};
                 let verified=devices.iter().filter(|d|d.state=="device").filter_map(|d|e.target_identity(&d.serial).ok().map(|id|(d.serial.clone(),id))).collect();
-                Ok(Preview{input,plan,devices,verified})
+                Ok(Preview{input,plan,devices,verified,plan_error,endpoints})
             })();
             if input_is_test(&result){
                 if let Ok(p)=&result{
@@ -212,7 +212,7 @@ impl Panel{
     }
     fn start(&mut self,ctx:egui::Context){
         let Some(p)=self.preview.clone()else{return};
-        if p.input.operation!=self.operation{return}
+        if p.input.operation!=self.operation||p.plan_error.is_some(){return}
         let ids=targets(&p,&self.selected);
         if ids.is_empty()||self.busy()||!self.operation.needs_device(){return}
         let keyboard=self.keyboard.trim().to_owned();let restore=PathBuf::from(self.restore.trim());
@@ -303,6 +303,7 @@ impl Panel{
             self.restore=default_backup().to_string_lossy().into_owned();
             if allowed&&!self.adb_path().as_os_str().is_empty(){self.scan(ctx.clone());}
         }
+        if self.rescan_pending&&allowed&&!self.busy(){self.rescan_pending=false;self.scan(ctx.clone());}
         let available=ui.available_rect_before_wrap();
         ui.scope(|ui|{
             let ready=allowed&&!self.review&&!self.busy();
@@ -327,7 +328,7 @@ impl Panel{
                         }
                     });
                 });
-                if before!=self.operation{self.invalidate();self.rows.clear();self.progress.clear();self.status="".into();}
+                if before!=self.operation{self.invalidate();self.rows.clear();self.progress.clear();self.status="".into();if self.operation.needs_device()&&ready{self.scan(ctx.clone());}}
             });
             if self.operation==Operation::Maintenance{
                 ui.group(|ui|{
@@ -402,6 +403,14 @@ impl Panel{
                     if ui.add_enabled(ready&&!self.adb_path().as_os_str().is_empty(),egui::Button::new(if self.operation==Operation::Test{"Self-test"}else if self.operation==Operation::Adb{"Kiểm tra ADB"}else{"Kiểm tra / quét thiết bị"})).clicked(){self.scan(ctx.clone());}
                 });
                 if let Some(p)=self.preview.clone(){
+                    if let Some(err)=&p.plan_error{ui.colored_label(super::AMBER,format!("Gói APK chưa hợp lệ: {err}"));}
+                    if !p.endpoints.is_empty(){
+                        ui.collapsing("PDA phát hiện qua mDNS (chưa xác minh quyền)",|ui|{
+                            egui::ScrollArea::vertical().id_salt("mdns-endpoints").max_height(72.0).show(ui,|ui|{
+                                for (kind,address) in &p.endpoints{ui.horizontal(|ui|{ui.label(format!("{kind} • {address}"));if ui.add_enabled(ready,egui::Button::new("Chọn")).clicked(){if kind=="PAIRING"{self.pair_addr=address.clone();}else{self.connect_addr=address.clone();}}});}
+                            });
+                        });
+                    }
                     if p.input.operation.needs_plan(){
                         ui.label(format!("{} package được chọn • {}",p.plan.len(),if p.plan.is_empty(){"Không có APK"}else{"Không hạ cấp / cài lại cùng version"}));
                         egui::ScrollArea::vertical().id_salt("adb-plan").max_height(100.0).show(ui,|ui|{
@@ -436,9 +445,9 @@ impl Panel{
                         ui.horizontal_wrapped(|ui|{
                             if self.confirm{
                                 ui.label(format!("Xác nhận {} trên {n} PDA?",self.operation.label()));
-                                if ui.add_enabled(ready&&n>0,egui::Button::new("Xác nhận thực thi")).clicked(){self.start(ctx.clone());}
+                                if ui.add_enabled(ready&&n>0&&p.plan_error.is_none(),egui::Button::new("Xác nhận thực thi")).clicked(){self.start(ctx.clone());}
                                 if ui.button("Hủy").clicked(){self.confirm=false;}
-                            }else if ui.add_enabled(ready&&n>0,egui::Button::new(format!("{} ({n} PDA)",if self.operation.mutates(){"Thực thi"}else{"Kiểm tra"}))).clicked(){
+                            }else if ui.add_enabled(ready&&n>0&&p.plan_error.is_none(),egui::Button::new(format!("{} ({n} PDA)",if self.operation.mutates(){"Thực thi"}else{"Kiểm tra"}))).clicked(){
                                 if self.operation.mutates(){self.confirm=true;}else{self.start(ctx.clone());}
                             }
                         });
@@ -478,7 +487,7 @@ mod tests{
     use super::*;
     fn apk(package:&str,version:u64,hash:u8)->PlannedApk{PlannedApk{path:format!("{package}-{version}.apk").into(),info:ApkInfo{package:package.into(),version},digest:[hash;32]}}
     #[test]fn only_explicitly_selected_online_transports(){
-        let p=Preview{input:Input{adb:"a".into(),aapt:"b".into(),apk_root:"c".into(),operation:Operation::Setup},plan:vec![],devices:vec![Device{serial:"A".into(),state:"device".into()},Device{serial:"B".into(),state:"unauthorized".into()},Device{serial:"C".into(),state:"device".into()}],verified:[("A".into(),TargetIdentity{identity:"A".into(),model:"MT90".into(),sdk:29,fingerprint:"test".into()})].into_iter().collect()};
+        let p=Preview{input:Input{adb:"a".into(),aapt:"b".into(),apk_root:"c".into(),operation:Operation::Setup},plan:vec![],plan_error:None,endpoints:Vec::new(),devices:vec![Device{serial:"A".into(),state:"device".into()},Device{serial:"B".into(),state:"unauthorized".into()},Device{serial:"C".into(),state:"device".into()}],verified:[("A".into(),TargetIdentity{identity:"A".into(),model:"MT90".into(),sdk:29,fingerprint:"test".into()})].into_iter().collect()};
         assert_eq!(targets(&p,&["A".into(),"B".into(),"C".into(),"missing".into()].into_iter().collect()),vec!["A".to_owned()]);
     }
     #[test]fn r7_plan_highest_version_launcher_last_and_conflicting_hash(){
