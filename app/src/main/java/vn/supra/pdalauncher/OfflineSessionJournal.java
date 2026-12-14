@@ -103,6 +103,23 @@ final class OfflineSessionJournal {
         JSONObject j=read(c);
         return !state(j).active()&&j.getJSONArray("pending").length()==0&&localPolicyQueue(j).length()==0&&!j.has("return_ack")&&!j.has("discard_ack")&&!j.optBoolean("conflict")&&!maintenanceLocked(c);
     }
+    static long deletionResetRevision(Context c){return prefs(c).getLong("deletion_reset_revision",0L);}
+    static synchronized void beginDeletionReset(Context c,long revision)throws Exception{
+        if(revision<=0||prefs(c).getLong("reapproval_revision",0L)!=revision||!reapprovalLocalIdle(c))
+            throw new IllegalStateException("Deletion receipt does not match idle local gate");
+        if(!prefs(c).edit().putLong("deletion_reset_revision",revision).commit())throw new IllegalStateException("Deletion reset persist failed");
+    }
+    static synchronized void finishDeletionReset(Context c)throws Exception{
+        long revision=deletionResetRevision(c);
+        if(revision<=0)return;
+        // Never erase a live loan or unsent journal. Keep the waiting-approval
+        // gate through the next authenticated enrollment, including across reboot.
+        if(!reapprovalLocalIdle(c))throw new IllegalStateException("Deletion local state changed");
+        keyStore().deleteEntry(ALIAS);
+        if(!prefs(c).edit().clear().putLong("reapproval_revision",revision).commit())
+            throw new IllegalStateException("Deletion local state persist failed");
+        cached=null;cachedApprovals=null;cachedConflict=false;
+    }
     static synchronized void setReapproval(Context c,long revision)throws Exception{
         if(revision<0)throw new IllegalArgumentException("Invalid reapproval revision");
         if(prefs(c).getLong("reapproval_revision",0L)!=revision&&!prefs(c).edit().putLong("reapproval_revision",revision).commit())throw new IllegalStateException("Reapproval persist failed");
