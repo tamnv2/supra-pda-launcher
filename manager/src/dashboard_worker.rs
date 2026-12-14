@@ -36,7 +36,7 @@ enum Cmd{
     Otp(String,String),TimedLock(Vec<String>,u32),Return(Vec<(String,String,i64)>),Save(Vec<Edit>,i64),History(u32),
     NoticeSend(String,Vec<String>,String,u32),NoticeStatus(String),
     ApkInspect(PathBuf,PathBuf,PathBuf,PathBuf),ApkSend(String,Vec<String>,u32,supra_pda_manager_core::remote_apk::Manifest,PathBuf,Zeroizing<String>),ApkStatus(String,bool,Zeroizing<String>),
-    Approve(String,String,bool),ResolveConflict(String,String,i64),MaintenanceRequest(String,String,String,Zeroizing<String>),MaintenanceStatus(String),Exit,
+    Approve(String,String,bool,i64),ResetDeviceApproval(String,i64),ResolveConflict(String,String,i64),MaintenanceRequest(String,String,String,Zeroizing<String>),MaintenanceStatus(String),Exit,
 }
 struct Update{
     operator:Option<String>,status:String, rows:Option<Vec<Value>>,
@@ -100,6 +100,7 @@ impl Worker{
                 }
             }
         }
+        all.retain(|r|r.get("reapproval_pending").and_then(Value::as_bool)!=Some(true)&&!self.pending.iter().any(|p|number(p,"reapproval")==1&&string(p,"device_key")==string(r,"device_key")));
         for item in &self.pending{let mut row=item.clone();row["pending"]=Value::Bool(true);all.push(row);}
         all.sort_by(|a,b|b.get("pending").is_some().cmp(&a.get("pending").is_some()).then_with(||string(a,"session").is_empty().cmp(&string(b,"session").is_empty())).then_with(||string(a,"serial").cmp(string(b,"serial"))));
         Ok(all)
@@ -180,8 +181,13 @@ impl Worker{
             Cmd::Logout=>{if let Some(c)=self.apk_session.take(){c.logout();}let saved=crate::vault::remembered_session(&self.store).ok().flatten();crate::vault::forget_session(&self.store)?;if let Some(saved)=saved{RelayClient::forget_remembered(&saved["session"]);}if let Some((_,relay))=self.maintenance_session.take(){relay.logout();}*self.fleet.lock().map_err(|_|"Lỗi OTP")?=None;self.pending.clear();if let Some(relay)=self.relay.take(){relay.logout();}out.rows=Some(Vec::new());Ok("Đã đăng xuất".into())}
             Cmd::Sync=>{self.sync()?;out.rows=Some(self.devices()?);let relay=self.relay()?;let fleet=relay.fleet_key().map_err(err)?;let next=FleetClock::from_reply(&fleet,relay.session_deadline())?;*self.fleet.lock().map_err(|_|"Lỗi OTP")?=Some(next);Ok("Đã đồng bộ".into())}
             Cmd::RefreshState|Cmd::RealtimeWake=>{self.sync()?;out.rows=Some(self.devices()?);Ok("Đã làm mới trạng thái PDA".into())}
-            Cmd::Approve(device,credential,recover)=>{
-                self.relay()?.approve_device(&device,&credential,recover).map_err(err)?;
+            Cmd::ResetDeviceApproval(device,rev)=>{
+                let result=self.relay()?.reset_device_approval(&device,rev).map_err(err)?;
+                if result.get("pending").and_then(Value::as_bool)!=Some(true){return Err("Chưa xác nhận yêu cầu xóa PDA".into())}
+                self.sync()?;out.rows=Some(self.devices()?);Ok("Đã chuyển PDA sang chờ duyệt; chờ PDA xác nhận".into())
+            }
+            Cmd::Approve(device,credential,recover,revision)=>{
+                self.relay()?.approve_device_revision(&device,&credential,recover,revision).map_err(err)?;
                 self.sync()?;out.rows=Some(self.devices()?);Ok("Đã duyệt thiết bị; PDA tự đồng bộ OTP".into())
             }
             Cmd::Otp(device,challenge)=>{
