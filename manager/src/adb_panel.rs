@@ -554,7 +554,7 @@ fn csv_cell(value:&str)->String{
 // Only explicitly supported fields are allowed in structured profile exports.
 fn profile_fields(state:&str)->BTreeMap<String,String>{
     if state.starts_with("CHƯA HOÀN TẤT:"){return BTreeMap::new()}
-    const FIELDS:&[&str]=&["model","sdk","fingerprint","physical_serial","manufacturer","android","abi","security_patch","screen_size","screen_density","storage","battery","home","board","product","ram","uptime","timezone","locale","power_saver","user_id","package_versions","third_party_packages","hardware","build","kernel","auto_time","auto_time_zone","developer_options","adb_enabled","wireless_debugging","default_ime","verifier_adb","verifier_packages","wifi_enabled","packages","disabled_packages","system_packages","owner_preflight","android_users","launcher_version_code","launcher_memory","launcher_pid","launcher_exit_counts","raw_logcat"];
+    const FIELDS:&[&str]=&["model","sdk","fingerprint","physical_serial","manufacturer","android","abi","security_patch","screen_size","screen_density","storage","battery","home","board","product","ram","uptime","timezone","locale","power_saver","user_id","package_versions","third_party_packages","hardware","build","kernel","auto_time","auto_time_zone","developer_options","adb_enabled","wireless_debugging","default_ime","verifier_adb","verifier_packages","wifi_enabled","network_ipv4","network_default_route","wifi_link","launcher_package","google_services","webview_provider","ime_list","scanner_candidates","scanner_config","packages","disabled_packages","system_packages","owner_preflight","android_users","launcher_version_code","launcher_memory","launcher_pid","launcher_exit_counts","raw_logcat"];
     let mut out=BTreeMap::<String,String>::new();
     let mut previous=String::new();
     for line in state.lines(){
@@ -582,7 +582,7 @@ fn profile_changes(before:&BTreeMap<String,String>,after:&BTreeMap<String,String
 }
 fn compatibility_evidence(fields:&BTreeMap<String,String>)->serde_json::Value{
     let mut observed=BTreeMap::new();
-    for key in ["sdk","abi","owner_preflight","home","launcher_version_code","adb_enabled","wireless_debugging","developer_options","battery","verifier_adb","verifier_packages"]{
+    for key in ["sdk","abi","owner_preflight","home","launcher_version_code","adb_enabled","wireless_debugging","developer_options","battery","verifier_adb","verifier_packages","wifi_link","scanner_candidates","scanner_config","webview_provider","google_services","ime_list"]{
         if let Some(v)=fields.get(key){observed.insert(key,v);}
     }
     serde_json::json!({"model":fields.get("model"),"firmware":fields.get("fingerprint"),"observed":observed,"silent_install":"NOT_VERIFIED","scanner_api":"NOT_VERIFIED","owner_revoke":"NOT_VERIFIED"})
