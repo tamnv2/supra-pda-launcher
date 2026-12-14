@@ -52,19 +52,24 @@ public class OtaUpgradeInstrumentedTest {
         phase("before");Context c=context();assertEquals(baselineVersion(),version(c));assertPreserved(c);
         // Simulate the OEM installer leaving the device at Android HOME.
         android.content.Intent home=new android.content.Intent(android.content.Intent.ACTION_MAIN).addCategory(android.content.Intent.CATEGORY_HOME);
-        android.content.IntentFilter filter=new android.content.IntentFilter(android.content.Intent.ACTION_MAIN);
-        filter.addCategory(android.content.Intent.CATEGORY_HOME);filter.addCategory(android.content.Intent.CATEGORY_DEFAULT);
         DevicePolicyManager policy=(DevicePolicyManager)c.getSystemService(Context.DEVICE_POLICY_SERVICE);
         android.content.ComponentName admin=new android.content.ComponentName(c,LauncherAdminReceiver.class);
-        boolean switched=false;
+        policy.clearPackagePersistentPreferredActivities(admin,c.getPackageName());
+        android.content.ComponentName systemHome=null;
         for(android.content.pm.ResolveInfo r:c.getPackageManager().queryIntentActivities(home,0)){
             if(r.activityInfo==null||c.getPackageName().equals(r.activityInfo.packageName)||
                 (r.activityInfo.applicationInfo.flags&android.content.pm.ApplicationInfo.FLAG_SYSTEM)==0)continue;
-            policy.addPersistentPreferredActivity(admin,filter,new android.content.ComponentName(r.activityInfo.packageName,r.activityInfo.name));
-            switched=true;break;
+            systemHome=new android.content.ComponentName(r.activityInfo.packageName,r.activityInfo.name);break;
         }
-        assertTrue("System HOME fixture missing",switched);
-        assertFalse("Baseline must resolve to system HOME",EnterprisePolicy.isDefaultHome(c));
+        assertNotNull("System HOME fixture missing",systemHome);
+        String command="cmd package set-home-activity --user 0 "+systemHome.flattenToShortString();
+        try(java.io.InputStream in=new android.os.ParcelFileDescriptor.AutoCloseInputStream(
+                InstrumentationRegistry.getInstrumentation().getUiAutomation().executeShellCommand(command))){
+            byte[] buf=new byte[1024];while(in.read(buf)!=-1){}
+        }
+        android.content.pm.ResolveInfo selected=c.getPackageManager().resolveActivity(home,android.content.pm.PackageManager.MATCH_DEFAULT_ONLY);
+        assertNotNull(selected);assertNotNull(selected.activityInfo);
+        assertEquals("Ordinary Android HOME must be selected before replacement",systemHome.getPackageName(),selected.activityInfo.packageName);
     }
     /** Actual PackageInstaller session on an isolated Device Owner emulator.
      * Synthetic relay supplies bytes; no live backend or production credentials. */

@@ -6,8 +6,13 @@ import android.content.Intent;
 
 public class BootReceiver extends BroadcastReceiver {
     @Override public void onReceive(Context context, Intent intent) {
+        if(!Intent.ACTION_BOOT_COMPLETED.equals(intent.getAction()))return;
         try {
             LauncherDiagnostics.onSystemClockOrBoot(context);
+            if(OfflineSessionJournal.maintenanceLocked(context))return;
+            if(EnterprisePolicy.isOwner(context)&&!EnterprisePolicy.isDefaultHome(context))
+                EnterprisePolicy.recoverHomeAfterUpdate(context);
+            if(!EnterprisePolicy.isDefaultHome(context))return;
             Intent home = new Intent(context, MainActivity.class);
             home.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
             context.startActivity(home);

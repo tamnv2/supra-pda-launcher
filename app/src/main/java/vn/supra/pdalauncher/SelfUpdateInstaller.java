@@ -30,6 +30,9 @@ final class SelfUpdateInstaller {
     }
     static synchronized void install(Context c,File apk)throws Exception{
         if(!eligible(c))throw new IllegalStateException("Device Owner không còn hợp lệ");
+        // Verify the existing HOME policy before replacing the active launcher.
+        if(!EnterprisePolicy.recoverHomeAfterUpdate(c))
+            throw new IllegalStateException("Chưa xác minh được SUPRA HOME; liên hệ quản trị");
         PackageInstaller pi=c.getPackageManager().getPackageInstaller();
         int prior=prefs(c).getInt("session",-1);
         if(prior>=0&&pi.getSessionInfo(prior)!=null)throw new IllegalStateException("Đang cài đặt bản cập nhật");

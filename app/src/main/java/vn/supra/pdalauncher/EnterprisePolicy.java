@@ -101,6 +101,7 @@ final class EnterprisePolicy {
     static synchronized boolean recoverHomeAfterUpdate(Context c){
         if(!isOwner(c)||OfflineSessionJournal.maintenanceLocked(c))return false;
         if(!OfflineSessionJournal.enrolled(c)&&!prefs(c).getBoolean("owner_defaults",false))return false;
+        if(isDefaultHome(c)&&prefs(c).getBoolean("owner_defaults",false))return true;
         IntentFilter filter=new IntentFilter(Intent.ACTION_MAIN);
         filter.addCategory(Intent.CATEGORY_HOME);filter.addCategory(Intent.CATEGORY_DEFAULT);
         dpm(c).addPersistentPreferredActivity(admin(c),filter,new ComponentName(c,MainActivity.class));
