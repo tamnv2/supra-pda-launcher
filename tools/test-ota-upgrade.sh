@@ -21,7 +21,7 @@ run_gradle :app:connectedDebugAndroidTest
 run_gradle :app:assembleDebug :app:assembleDebugAndroidTest
 run_phase() {
   local phase="$1" method="$2" result
-  result="$(adb shell am instrument -w -e ota_phase "$phase" -e class "vn.supra.pdalauncher.OtaUpgradeInstrumentedTest#$method" vn.supra.pdalauncher.test/androidx.test.runner.AndroidJUnitRunner)"
+  result="$(adb shell am instrument -w -e ota_phase "$phase" -e ota_baseline "$((10#$label))" -e class "vn.supra.pdalauncher.OtaUpgradeInstrumentedTest#$method" vn.supra.pdalauncher.test/androidx.test.runner.AndroidJUnitRunner)"
   printf '%s\n' "$result"
   grep -Fq 'OK (1 test)' <<<"$result"
   ! grep -Eq 'FAILURES!!!|INSTRUMENTATION_FAILED' <<<"$result"
