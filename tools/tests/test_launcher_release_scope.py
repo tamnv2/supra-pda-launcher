@@ -104,5 +104,14 @@ class ReleaseScopeTests(unittest.TestCase):
         self.assertNotEqual(a["scope_sha256"], b["scope_sha256"])
         self.assertNotIn("MT9055", json.dumps(a))
 
+    def test_field_test_is_optional_only_and_receipt_is_published(self):
+        self.assertEqual(gate.publication_status("0.4.8", "OPTIONAL", "FIELD TEST 0.4.8"), "MANUAL_FIELD_TEST")
+        with self.assertRaises(ValueError):
+            gate.publication_status("0.4.8", "REQUIRED", "FIELD TEST 0.4.8")
+        workflow = (pathlib.Path(__file__).resolve().parents[2] / ".github/workflows/release.yml").read_text()
+        field_branch = workflow.split('if [[ "$TAG" == *-field-test ]]; then', 1)[1].split("exit 0", 1)[0]
+        self.assertIn('"dist/launcher-rollout-receipt.json"', field_branch)
+        self.assertIn("MANUAL_FIELD_TEST", field_branch)
+
 if __name__ == "__main__":
     unittest.main()
