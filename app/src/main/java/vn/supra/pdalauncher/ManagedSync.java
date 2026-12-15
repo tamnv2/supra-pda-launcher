@@ -56,7 +56,7 @@ final class ManagedSync {
         DIRTY.set(false);lastAttempt=now;
         IO.execute(()->{
             boolean ok=false;
-            try{ManagedRelay.sync(c);ok=true;retryInterval=ACTIVE_INTERVAL_MS;}
+            try{if(!NightSyncPolicy.pause(c)){ManagedRelay.sync(c);ok=true;retryInterval=ACTIVE_INTERVAL_MS;}}
             catch(Exception e){retryInterval=Math.min(60_000L,Math.max(ACTIVE_INTERVAL_MS,retryInterval*2));LauncherDiagnostics.recordOperationalEvent(c,"managed_sync","retry_required");}
             finally{
                 try{EnterprisePolicy.sync(c);}catch(RuntimeException ignored){}
