@@ -64,6 +64,6 @@ const pageFresh=await a("sync",{state_cursor:pageDeleted.state_cursor,policy_rev
 assert.equal(pageFresh.devices.length,1);assert.equal(pageFresh.events.at(-1).event.revision,3);
 // Only journal fields; do not persist credentials or fleet secrets.
 const journal=Object.fromEntries(["device_key","session","employee_code","loan_rev","return_pending","policy_rev","policy","conflict_session","conflict_discard"].map(k=>[k,fresh[k]]));
-writeFileSync(process.argv[3],JSON.stringify({backend_sha:"dab6f26302f80e466690a99cf5cbc24cafd80408",pending,receipt,fresh:journal,pages:[pageBefore,pageDeleted,pageFresh]}));
+writeFileSync(process.argv[3],JSON.stringify({backend_sha:"ea19c6371e01a19356ac8d2a86ccb7ea95ff783d",pending,receipt,fresh:journal,pages:[pageBefore,pageDeleted,pageFresh]}));
 db.close();
 console.log("PDAM_REAL_BACKEND_SYNTHETIC_WIRE_PASS");
