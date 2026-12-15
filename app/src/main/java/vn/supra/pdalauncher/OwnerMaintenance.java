@@ -96,6 +96,10 @@ final class OwnerMaintenance {
     private static boolean cleanupPending(Context c,JSONObject m){
         return "REVOKE_PARTIAL".equals(m.optString("phase"))&&m.optBoolean("policy_released")&&!EnterprisePolicy.ownerPresentVerified(c);
     }
+    static boolean handedOver(Context c){
+        if(!OfflineSessionJournal.maintenanceLocked(c))return false;
+        try{JSONObject m=OfflineSessionJournal.maintenance(c);return m!=null&&m.optBoolean("repair_v2")&&"REVOKE_PASS".equals(m.optString("phase"))&&m.optBoolean("receipt_confirmed");}catch(Exception e){return false;}
+    }
     static boolean finishLocalReceipt(Context c)throws Exception{
         if(!OfflineSessionJournal.maintenanceLocked(c))return false;
         JSONObject m=OfflineSessionJournal.maintenance(c);
