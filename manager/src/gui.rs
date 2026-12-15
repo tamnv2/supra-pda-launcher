@@ -47,6 +47,7 @@ fn device_status(r:&Value,at:i64)->(u8,&'static str,C){
     else if number(r,"lock_until_ms")>at{(9,"Đã khóa APP",amber())}
     else if !string(r,"conflict_session").is_empty(){(4,"Xung đột",red())}
     else if number(r,"return_pending")!=0{(5,"Chờ trả",amber())}
+    else if string(r,"session").is_empty()&&repair_blocks_availability(r){(10,"Bàn giao sửa chữa",amber())}
     else if string(r,"session").is_empty(){(2,"Khả dụng",green())}
     else{(1,"Đang dùng",green())}
 }
@@ -423,7 +424,7 @@ impl Dashboard{
             title(ui,"DANH SÁCH PDA");
             let width=(ui.available_width()-156.0-ui.spacing().item_spacing.x).max(36.0);
             ui.add_sized([width,28.0],egui::TextEdit::singleline(&mut self.search).hint_text("Serial, Mã nhân viên, tên nhân viên…"));
-            let labels=["Tất cả","Đang dùng","Khả dụng","Chờ duyệt","Xung đột","Chờ trả","Chờ khôi phục","Chờ PDA nhận","Chờ áp dụng","Đã khóa APP"];
+            let labels=["Tất cả","Đang dùng","Khả dụng","Chờ duyệt","Xung đột","Chờ trả","Chờ khôi phục","Chờ PDA nhận","Chờ áp dụng","Đã khóa APP","Bàn giao sửa chữa"];
             egui::ComboBox::from_id_salt("pda-status").selected_text(labels[self.filter_status as usize]).width(130.0).show_ui(ui,|ui|{
                 for (i,label) in labels.iter().enumerate(){ui.selectable_value(&mut self.filter_status,i as u8,*label);}
             });
@@ -658,6 +659,11 @@ impl Dashboard{
                 ui.horizontal(|ui|{ui.label(T::new(connection).color(c));ui.label(T::new(battery).color(bc));});
                 if age>=0{muted(ui,format!("Liên lạc xác nhận gần nhất: {} phút trước",age/60_000));}
                 ui.label(format!("Số APP ghi nhận: {}",r.get("apps").and_then(Value::as_array).map_or(0,Vec::len)));
+                if let Some(repair)=r.get("repair_v2"){
+                    let phase=string(repair,"phase");let status=string(repair,"status");
+                    let label=match (phase,status){("REQUESTED",_)=>"Chờ PDA nhận lệnh",(_,"REVOKE_PASS")=>"Đã thu hồi Owner / xác minh HOME",(_,"REVOKE_PARTIAL")=>"Bàn giao chưa hoàn tất",("CLAIMED",_)=>"Đang bàn giao",("CANCELLED",_)=>"Đã hủy yêu cầu",_=>"Chưa xác nhận"};
+                    ui.label(format!("Lệnh bàn giao: {label}"));muted(ui,"Đây là trạng thái thực thi lệnh, không phải xác nhận kỹ thuật viên đã sửa máy.");
+                }
                 muted(ui,"Thông tin chưa được thiết bị báo cáo sẽ không được suy đoán.");
                 if button(ui,"Quyền Launcher / Thu hồi",owner,false){self.maintenance_target=Some(key);self.confirm=None;self.maintenance_proof.zeroize();}
             }else{muted(ui,"Chọn một PDA để xem chi tiết.");}
