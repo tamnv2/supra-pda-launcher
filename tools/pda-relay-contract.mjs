@@ -31,7 +31,10 @@ const a=(op,body={},status=200)=>call("admin",op,{client_id:manager,...body},{"x
 const d=(op,body={},token=oldToken,status=200)=>call("device",op,body,{"x-pdam-device":key,"x-pdam-token":token},status);
 const caps={reapproval_v1:true,delete_v1:true,reapproval_local_idle:true,delete_local_idle:true};
 await a("register");await a("enroll",{device_key:key,credential_hash:digest(oldToken)});
-await d("sync",caps);
+await d("sync",{...caps,telemetry_v1:{battery_pct:86,charging:false}});
+const telemetryPage=await a("sync",{state_cursor:0,policy_rev:-1,delete_v1:true});
+assert.equal(telemetryPage.devices[0].telemetry_v1.battery_pct,86);
+assert.equal(telemetryPage.devices[0].telemetry_v1.charging,false);
 const loan=await d("borrow",{employee_code:"NV001",expected_revision:0});
 const request=()=>({device_key:key,serial:"SYNTHETIC-a",expected_revision:db.prepare("SELECT state_rev FROM pdam_device WHERE device_key=?").get(key).state_rev});
 assert.equal((await a("delete-device",request(),409)).error,"PDA_NOT_IDLE");
@@ -61,6 +64,6 @@ const pageFresh=await a("sync",{state_cursor:pageDeleted.state_cursor,policy_rev
 assert.equal(pageFresh.devices.length,1);assert.equal(pageFresh.events.at(-1).event.revision,3);
 // Only journal fields; do not persist credentials or fleet secrets.
 const journal=Object.fromEntries(["device_key","session","employee_code","loan_rev","return_pending","policy_rev","policy","conflict_session","conflict_discard"].map(k=>[k,fresh[k]]));
-writeFileSync(process.argv[3],JSON.stringify({backend_sha:"9bfa0853401fa8070126c1d5ba56dea520486cbe",pending,receipt,fresh:journal,pages:[pageBefore,pageDeleted,pageFresh]}));
+writeFileSync(process.argv[3],JSON.stringify({backend_sha:"af97f519d2c31371d96399709535b40344f3745d",pending,receipt,fresh:journal,pages:[pageBefore,pageDeleted,pageFresh]}));
 db.close();
 console.log("PDAM_REAL_BACKEND_SYNTHETIC_WIRE_PASS");
