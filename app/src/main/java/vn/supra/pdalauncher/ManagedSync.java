@@ -16,7 +16,9 @@ final class ManagedSync {
     private static final ExecutorService IO=Executors.newSingleThreadExecutor(r->{
         Thread t=new Thread(r,"pda-manager-sync");t.setDaemon(true);return t;
     });
-    private static final long ACTIVE_INTERVAL_MS=5000L;
+    // Keep the healthy socket reconciliation at 60s until the relay's
+    // existing 120s timed-lock freshness contract has an approved successor.
+    private static final long ACTIVE_INTERVAL_MS=15000L;
     private static volatile long lastAttempt=-120000;
     private static volatile long retryInterval=ACTIVE_INTERVAL_MS;
     private ManagedSync(){}
@@ -32,9 +34,19 @@ final class ManagedSync {
         scheduler.schedule(job);
     }
     static void invalidate(Context c){DIRTY.set(true);run(c,true,null);}
+    static boolean networkAvailable(Context c){
+        try{
+            android.net.ConnectivityManager m=(android.net.ConnectivityManager)c.getSystemService(Context.CONNECTIVITY_SERVICE);
+            // Do not require VALIDATED: private/captive networks may still reach Relay.
+            return m==null||m.getActiveNetwork()!=null;
+        }catch(RuntimeException ignored){return true;}
+    }
     static boolean run(Context context,boolean manual,Done done){
         Context c=context.getApplicationContext();
         if(!OfflineSessionJournal.enrolled(c)||OwnerMaintenance.receiptConfirmed(c))return false;
+        // Existing ticks observe recovery; no new receiver, wake lock or timer.
+        // Explicit user/command sync still uses the existing error path.
+        if(!manual&&!networkAvailable(c))return false;
         long now=SystemClock.elapsedRealtime();
         long interval=ManagedEvents.connected()?Math.max(retryInterval,60_000L):retryInterval;
         if(!manual&&now-lastAttempt>=0&&now-lastAttempt<interval)return false;
