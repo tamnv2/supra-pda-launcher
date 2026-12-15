@@ -408,7 +408,7 @@ impl Panel{
             ui.spacing_mut().item_spacing=egui::vec2(6.0,4.0);
             ui.horizontal_wrapped(|ui|{super::title(ui,"SETUP PDA");ui.label("ADB trực tiếp • Chỉ thiết bị được phép quản lý");});
             ui.separator();
-            ui.group(|ui|{
+            super::card(super::panel()).show(ui,|ui|{
                 super::title(ui,"01   CHỌN NGHIỆP VỤ");
                 let before=self.operation;
                 ui.add_enabled_ui(ready||self.review,|ui|{
@@ -431,7 +431,7 @@ impl Panel{
                 if before!=self.operation{self.invalidate();self.rows.clear();self.progress.clear();self.status="".into();if self.operation.needs_device()&&ready{self.scan(ctx.clone());}}
             });
             if self.operation==Operation::Maintenance{
-                ui.group(|ui|{
+                super::card(super::panel()).show(ui,|ui|{
                     ui.strong("BẢO TRÌ ĐƯỢC XÁC THỰC");
                     ui.label("Quay về danh sách Manager, chọn Bảo trì trên đúng PDA đã trả và xác thực theo luồng hiện hành.");
                     ui.label("Không gỡ Launcher hoặc thu hồi Owner bằng ADB khi chưa có xác nhận backend/Android. CMD độc lập chỉ dùng dự phòng; bảo trì Owner vẫn qua luồng xác thực Manager.");
@@ -441,8 +441,8 @@ impl Panel{
             // Three equal-width native panels, with a shared top alignment.
             // Only lists and logs scroll; the tab is never a scrolling dialog.
             ui.columns(3,|cols|{
-                cols[0].group(|ui|{
-                ui.set_min_width(ui.available_width());ui.set_min_height(218.0);
+                super::card(super::panel()).show(&mut cols[0],|ui|{
+                ui.set_min_width(ui.available_width());ui.set_min_height(232.0);
                 ui.scope(|ui|{
                     super::title(ui,"02   CÔNG CỤ & FILE");
                     let mut changed=false;
@@ -478,8 +478,8 @@ impl Panel{
                     if changed{self.invalidate();self.discovery.clear();}
                 });
                 });
-                cols[1].group(|ui|{
-                ui.set_min_width(ui.available_width());ui.set_min_height(218.0);
+                super::card(super::panel()).show(&mut cols[1],|ui|{
+                ui.set_min_width(ui.available_width());ui.set_min_height(232.0);
                 ui.scope(|ui|{
                     super::title(ui,"03   KẾT NỐI THIẾT BỊ");
                     ui.label("USB / emulator: chọn thiết bị đã cấp phép.");
@@ -512,8 +512,8 @@ impl Panel{
 
                 });
                 });
-                cols[2].group(|ui|{
-                ui.set_min_width(ui.available_width());ui.set_min_height(218.0);
+                super::card(super::panel()).show(&mut cols[2],|ui|{
+                ui.set_min_width(ui.available_width());ui.set_min_height(232.0);
                 ui.horizontal_wrapped(|ui|{
                     super::title(ui,"04   KIỂM TRA & THỰC THI");
                     if ui.add_enabled(ready&&!self.adb_path().as_os_str().is_empty(),egui::Button::new(if self.operation==Operation::Test{"Self-test"}else if self.operation==Operation::Adb{"Kiểm tra ADB"}else{"Kiểm tra / quét thiết bị"})).clicked(){self.scan(ctx.clone());}
@@ -573,7 +573,7 @@ impl Panel{
                 if self.operation==Operation::Verification{ui.label("Chỉ đọc trạng thái; không thay đổi xác minh APK hoặc Play Protect.");}
                 });
             });
-            ui.group(|ui|{
+            super::card(super::panel()).show(ui,|ui|{
                 ui.horizontal_wrapped(|ui|{
                     super::title(ui,"05   TIẾN TRÌNH & KẾT QUẢ");
                     if self.busy(){ui.spinner();if ui.button("Dừng sau thao tác hiện tại").clicked(){self.stop();}}
@@ -586,15 +586,19 @@ impl Panel{
                 if !self.progress.is_empty(){
                     // Both output panes use the remaining height instead of stacking fixed heights.
                 }
-                let log_h=(ui.available_height()-36.0).max(48.0);
+                let log_h=(ui.available_height()-42.0).max(40.0);
                 ui.columns(2,|cols|{
-                    cols[0].strong("NHẬT KÝ LỆNH TRỰC TIẾP");
-                    egui::ScrollArea::vertical().id_salt("adb-live").max_height(log_h).auto_shrink([false,false]).stick_to_bottom(true).show(&mut cols[0],|ui|{
-                        for (serial,state) in &self.progress{ui.monospace(format!("{serial} | {state}"));}
+                    super::card(super::bg()).show(&mut cols[0],|ui|{
+                        super::title(ui,"NHẬT KÝ LỆNH TRỰC TIẾP");
+                        egui::ScrollArea::both().id_salt("adb-live").max_height(log_h).auto_shrink([false,false]).stick_to_bottom(!self.review).show(ui,|ui|{
+                            for (serial,state) in &self.progress{ui.monospace(format!("{serial} | {state}"));}
+                        });
                     });
-                    cols[1].strong("KẾT QUẢ TỪNG PDA");
-                    egui::ScrollArea::vertical().id_salt("adb-results").max_height(log_h).auto_shrink([false,false]).show(&mut cols[1],|ui|{
-                        for (serial,state) in &self.rows{ui.strong(serial);ui.monospace(state);ui.separator();}
+                    super::card(super::bg()).show(&mut cols[1],|ui|{
+                        super::title(ui,"KẾT QUẢ TỪNG PDA");
+                        egui::ScrollArea::both().id_salt("adb-results").max_height(log_h).auto_shrink([false,false]).show(ui,|ui|{
+                            for (serial,state) in &self.rows{ui.strong(serial);ui.monospace(state);ui.separator();}
+                        });
                     });
                 });
             });
