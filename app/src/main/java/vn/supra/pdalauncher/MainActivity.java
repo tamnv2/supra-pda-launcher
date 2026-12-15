@@ -161,7 +161,7 @@ public class MainActivity extends Activity {
     private void acceptSetupIntent(Intent intent){
         if(intent==null)return;
         String ticket=intent.getStringExtra("pdam_setup_ticket");intent.removeExtra("pdam_setup_ticket");
-        if(ticket!=null&&ticket.matches("[0-9a-f]{64}")&&!OfflineSessionJournal.enrolled(this)){
+        if(ticket!=null&&ticket.matches("[0-9a-f]{64}")&&(!OfflineSessionJournal.enrolled(this)||OwnerMaintenance.handedOver(this)&&EnterprisePolicy.isOwner(this))){
             setupTicket=ticket;setupUntil=android.os.SystemClock.elapsedRealtime()+600_000L;
         }
     }
