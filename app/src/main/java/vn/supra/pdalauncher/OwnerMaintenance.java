@@ -96,9 +96,20 @@ final class OwnerMaintenance {
     private static boolean cleanupPending(Context c,JSONObject m){
         return "REVOKE_PARTIAL".equals(m.optString("phase"))&&m.optBoolean("policy_released")&&!EnterprisePolicy.ownerPresentVerified(c);
     }
+    static boolean finishLocalReceipt(Context c)throws Exception{
+        if(!OfflineSessionJournal.maintenanceLocked(c))return false;
+        JSONObject m=OfflineSessionJournal.maintenance(c);
+        if(m==null||!m.optBoolean("repair_v2")||!m.optBoolean("receipt_confirmed")||!"REVOKE_PASS".equals(m.optString("phase")))return false;
+        if(!m.optBoolean("credentials_cleared")){
+            ManagedEvents.stop();
+            AdminOtp.clearForDeletion(c);ManagedCredential.clearForDeletion(c);
+            OfflineSessionJournal.finishRepairCredentialCleanup(c,m.getString("requestId"));
+        }
+        return true;
+    }
     static boolean receiptConfirmed(Context c){
         if(!OfflineSessionJournal.maintenanceLocked(c))return false;
-        try{JSONObject m=OfflineSessionJournal.maintenance(c);return m!=null&&m.optBoolean("receipt_confirmed")&&!cleanupPending(c,m);}
+        try{JSONObject m=OfflineSessionJournal.maintenance(c);return m!=null&&m.optBoolean("receipt_confirmed")&&!cleanupPending(c,m)&&(!m.optBoolean("repair_v2")||!"REVOKE_PASS".equals(m.optString("phase"))||m.optBoolean("credentials_cleared"));}
         catch(Exception e){return false;}
     }
     private static void sendReceipt(Context c,Transport transport,String id,String status,boolean released)throws Exception{
@@ -111,5 +122,6 @@ final class OwnerMaintenance {
             .put("owner_present",owner).put("admin_present",admin).put("policy_released",released).put("guard_released",guard).put("system_home_verified",home));
         if(!id.equals(answer.optString("requestId"))||!status.equals(answer.optString("status")))throw new IllegalStateException("Maintenance receipt mismatch");
         OfflineSessionJournal.maintenanceReceiptConfirmed(c,id);
+        finishLocalReceipt(c);
     }
 }
