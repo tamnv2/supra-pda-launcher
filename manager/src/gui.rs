@@ -494,7 +494,7 @@ impl Dashboard{
                     let expected_revision=number(r,"state_rev");
                     let delete_serial=string(r,"serial").to_owned();
                     let can_delete=can_reapprove&&r.get("delete_supported").and_then(Value::as_bool)==Some(true)&&self.user.trim().eq_ignore_ascii_case("tamnv2");
-                    let buttons=[(if locked{"unlock"}else{"lock"},if locked{"Mở khóa PDA"}else{"Khóa PDA"},ready,if locked{1}else{0}),("return","Trả PDA",self.online&&!self.busy&&return_item.is_some(),2),("message","Thông báo",self.online&&!self.busy&&!self.notice_open,3),("key","Khôi phục OTP",self.online&&!self.busy,4),("shield","Thu hồi quyền Launcher",self.online&&!self.busy&&self.user.trim().eq_ignore_ascii_case("tamnv2"),5),("check","Kiểm tra kết quả thu hồi Launcher",self.online&&!self.busy&&self.user.trim().eq_ignore_ascii_case("tamnv2"),9),("reapprove","Chuyển PDA khả dụng về chờ duyệt",can_reapprove,7),("trash","Xóa thông tin PDA (OWNER)",can_delete,8)];
+                    let buttons=[(if locked{"unlock"}else{"lock"},if locked{"Mở khóa PDA"}else{"Khóa PDA"},ready,if locked{1}else{0}),("return","Trả PDA",self.online&&!self.busy&&return_item.is_some(),2),("message","Thông báo",self.online&&!self.busy&&!self.notice_open,3),("key","Khôi phục OTP",self.online&&!self.busy,4),("reapprove","Chuyển PDA khả dụng về chờ duyệt",can_reapprove,7),("trash","Xóa thông tin PDA (OWNER)",can_delete,8)];
                     let mut action=None;
                     if row_pending{
                         let deleting=number(r,"delete_pending")==1;
@@ -619,7 +619,14 @@ impl Dashboard{
             ui.horizontal_wrapped(|ui|{
                 let targets=self.selected_rows().iter().filter(|r|!pending(r)).count();
                 muted(ui,format!("Đã chọn {targets} PDA"));
-                if button(ui,"Cài / cập nhật APK",owner&&targets>0&&targets==self.selected.len()&&self.drafts.is_empty(),false){self.apk_panel.open=true;}
+                if button(ui,"Cài / cập nhật APK",owner&&targets>0&&targets==self.selected.len()&&self.drafts.is_empty(),false){
+                    if !self.apk_panel.attempted{
+                        let chosen:Vec<(String,String)>=self.selected_rows().iter().filter(|r|!pending(r)).map(|r|(string(r,"device_key").to_owned(),string(r,"serial").to_owned())).collect();
+                        self.apk_panel.targets=chosen.iter().map(|(key,_)|key.clone()).collect();
+                        self.apk_panel.target_labels=chosen.into_iter().map(|(_,serial)|serial).collect();
+                    }
+                    self.apk_panel.open=true;
+                }
                 if button(ui,"Bỏ chọn",!self.selected.is_empty(),false){self.selected.clear();self.focused_device=None;self.rebuild_apps();}
             });
             let rows:Vec<Value>=self.visible().iter().map(|i|self.rows[*i].clone()).collect();
@@ -840,9 +847,8 @@ impl Dashboard{
         }
         // Existing signed-package pipeline remains OWNER-only; no new auth path.
         if self.apk_panel.open{
-            let targets:Vec<String>=self.selected_rows().into_iter().filter(|r|!pending(r)).map(|r|string(r,"device_key").to_owned()).collect();
             let ready=self.online&&!self.busy&&!self.review&&self.user.trim().eq_ignore_ascii_case("tamnv2")&&self.drafts.is_empty();
-            if let Some(cmd)=self.apk_panel.show(ctx,ready,&targets){self.send(cmd);}
+            if let Some(cmd)=self.apk_panel.show(ctx,ready){self.send(cmd);}
         }
         self.approval_dialog(ctx);
         if let Some((key,serial,revision))=self.delete_target.clone(){
@@ -1236,14 +1242,14 @@ mod dashboard_tests{
 #[derive(Default)]
 struct RemotePanel{
     open:bool,aapt:String,java:String,jar:String,path:String,proof:String,id:String,lookup_id:String,ttl:u32,
-    manifest:Option<supra_pda_manager_core::remote_apk::Manifest>,result:Option<Value>,targets:Vec<String>,attempted:bool,
+    manifest:Option<supra_pda_manager_core::remote_apk::Manifest>,result:Option<Value>,targets:Vec<String>,target_labels:Vec<String>,attempted:bool,
 }
 impl Drop for RemotePanel{fn drop(&mut self){self.proof.zeroize();}}
 impl RemotePanel{
-    fn show(&mut self,ctx:&egui::Context,ready:bool,selected:&[String])->Option<Cmd>{
+    fn show(&mut self,ctx:&egui::Context,ready:bool)->Option<Cmd>{
         if !self.open{return None}
         if self.id.is_empty(){self.id=uuid::Uuid::new_v4().to_string();self.ttl=1440;}
-        let mut open=self.open;let mut cmd=None;
+        let mut open=self.open;let mut cmd=None;let mut new_job=false;
         centered_window(ctx,"Phân phối APK từ xa • OWNER",650.0).open(&mut open).vscroll(true).show(ctx,|ui|{
             let mut changed=false;
             ui.add_enabled_ui(ready&&!self.attempted,|ui|{
@@ -1261,12 +1267,13 @@ impl RemotePanel{
                 ui.label(format!("{} • versionCode {} • {} byte",m.package,m.version,m.bytes));
                 ui.label(format!("SHA-256: {}",m.hash));ui.label(format!("Signer: {}",m.cert));
             }
-            if !self.attempted{self.targets=selected.to_vec();}
+            // Freeze the target list at dialog open; background selection changes cannot retarget a job.
             ui.label(format!("{} PDA đã chọn • Job {}",self.targets.len(),self.id));
+            if !self.target_labels.is_empty(){ui.label(self.target_labels.join(", "));}
             ui.horizontal(|ui|{
                 ui.add_enabled(ready,egui::TextEdit::singleline(&mut self.lookup_id).hint_text("Mã job cũ"));
                 if ui.add_enabled(ready&&valid_apk_job_id(self.lookup_id.trim()),egui::Button::new("Mở job cũ")).clicked(){
-                    self.id=self.lookup_id.trim().to_owned();self.attempted=true;self.manifest=None;self.targets.clear();self.result=None;
+                    self.id=self.lookup_id.trim().to_owned();self.attempted=true;self.manifest=None;self.targets.clear();self.target_labels.clear();self.result=None;
                     cmd=Some(Cmd::ApkStatus(self.id.clone(),false,Zeroizing::new(std::mem::take(&mut self.proof))));
                 }
             });
@@ -1283,9 +1290,9 @@ impl RemotePanel{
                 ui.label(format!("{} • versionCode {}",string(v,"package_name"),v["version_code"]));
                 if let Some(rows)=v["targets"].as_array(){for row in rows{ui.label(format!("{} • {} • {}",string(row,"device_key"),string(row,"status"),string(row,"error_code")));}}
             }
-            if ui.add_enabled(ready,egui::Button::new("Job mới")).clicked(){self.id=uuid::Uuid::new_v4().to_string();self.attempted=false;self.result=None;self.manifest=None;}
+            if ui.add_enabled(ready,egui::Button::new("Job mới")).clicked(){self.id=uuid::Uuid::new_v4().to_string();self.attempted=false;self.result=None;self.manifest=None;self.targets.clear();self.target_labels.clear();new_job=true;}
         });
-        self.open=open;if !open{self.proof.zeroize();}cmd
+        self.open=open&&!new_job;if !self.open{self.proof.zeroize();}cmd
     }
 }
 
