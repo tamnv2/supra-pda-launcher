@@ -153,6 +153,13 @@ final class OfflineSessionJournal {
             throw new IllegalStateException("Receipt not final");
         m.put("receipt_confirmed",true);save(c,j,state(j));
     }
+    static synchronized void finishRepairCredentialCleanup(Context c,String id)throws Exception{
+        JSONObject j=read(c),m=j.getJSONObject("owner_maintenance");
+        if(!id.equals(m.getString("requestId"))||!m.optBoolean("repair_v2")||!m.optBoolean("receipt_confirmed")||!"REVOKE_PASS".equals(m.getString("phase")))
+            throw new IllegalStateException("Repair cleanup not authorized");
+        keyStore().deleteEntry(ALIAS);
+        m.put("credentials_cleared",true);save(c,j,state(j));
+    }
     static synchronized void cancelPreparedMaintenance(Context c,String id)throws Exception{
         JSONObject j=read(c),m=j.getJSONObject("owner_maintenance");
         if(!id.equals(m.getString("requestId"))||!"PREPARED".equals(m.getString("phase")))
