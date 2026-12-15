@@ -174,7 +174,12 @@ final class ManagedRelay {
         return true;
     }
     static synchronized void enrollFromSetup(Context c,String ticket)throws Exception{
-        if(OfflineSessionJournal.enrolled(c)){
+        boolean repair=OwnerMaintenance.handedOver(c);
+        if(repair){
+            if(!EnterprisePolicy.isOwner(c))throw new IllegalStateException("Physical Owner setup required");
+            OwnerMaintenance.finishLocalReceipt(c);
+        }
+        if(OfflineSessionJournal.enrolled(c)&&!repair){
             if(EnterprisePolicy.isOwner(c))EnterprisePolicy.ensureOwnerDefaults(c);
             if(!ManagedAccess.enforcementReady(c))throw new IllegalStateException("Managed guard not ready");
             return;
@@ -193,7 +198,7 @@ final class ManagedRelay {
             ManagedCredential.store(c,device,token);
         }
         JSONObject payload=new JSONObject().put("ticket",ticket).put("device_key",device)
-            .put("credential_hash",ManagedApps.hash(token.getBytes(StandardCharsets.US_ASCII)));
+            .put("credential_hash",ManagedApps.hash(token.getBytes(StandardCharsets.US_ASCII))).put("repair_reenroll",repair);
         byte[] bytes=payload.toString().getBytes(StandardCharsets.UTF_8);
         HttpsURLConnection conn=(HttpsURLConnection)new URL("https://inventory.supra.cc.cd/api/pda-manager/setup/redeem").openConnection();
         try{
@@ -203,6 +208,12 @@ final class ManagedRelay {
             try(OutputStream out=conn.getOutputStream()){out.write(bytes);}
             if(conn.getResponseCode()!=200)throw new Rejected(conn.getResponseCode());
         }finally{conn.disconnect();}
+        if(repair){
+            // Only the successful, device-bound server ticket authorizes replacing
+            // the locally retired journal. No automatic recovery on reboot.
+            OfflineSessionJournal.resetRetiredJournalForSetup(c);
+            EnterprisePolicy.ensureOwnerDefaults(c);
+        }
         completeEnrollment(c,device,token);
     }
     private static void completeEnrollment(Context c,String device,String token)throws Exception{
