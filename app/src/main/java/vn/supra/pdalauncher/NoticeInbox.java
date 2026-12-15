@@ -72,6 +72,7 @@ final class NoticeInbox {
         JSONArray rows=read(c,key);JSONObject r=find(rows,id);if(r==null)return;
         r.put("ack",Math.max(stage,r.optInt("ack")));save(c,key,rows);
     }
+    static boolean hasPendingReceipts(Context c){String key=device(c);return !key.isEmpty()&&!pending(c,key).isEmpty();}
     static void flush(Context c,Transport transport)throws Exception{
         String key=device(c);if(key.isEmpty())return;
         for(JSONObject r:pending(c,key)){
