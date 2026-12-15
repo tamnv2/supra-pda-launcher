@@ -391,6 +391,7 @@ final class ManagedRelay {
      * Return true when the accepted loan is provisional/offline.
      */
     static synchronized boolean borrow(Context c,String code)throws Exception{
+        if(RemoteApkInstall.removalInProgress(c))throw new IllegalStateException("APK removal in progress");
         if(OfflineSessionJournal.reapprovalPending(c)||OfflineSessionJournal.maintenanceLocked(c)||!ManagedAccess.enforcementReady(c))throw new IllegalStateException("Managed Home/guard not active");
         if(!code.matches("[A-Za-z0-9_-]{1,64}"))throw new IllegalArgumentException("Invalid employee");
         android.net.ConnectivityManager cm=(android.net.ConnectivityManager)c.getSystemService(Context.CONNECTIVITY_SERVICE);
