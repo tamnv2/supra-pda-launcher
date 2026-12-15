@@ -428,8 +428,8 @@ fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,ctx:egui::
                 if night_hours(now())&&known_idle&&worker.state_ready&&socket_live&&worker.relay.as_ref().is_some_and(|r|r.session_valid()){
                     night_paused=true;delay=Duration::from_secs(60);continue;
                 }
-                if night_paused{night_paused=false;last_sync=Instant::now()-Duration::from_secs(120);}
-                if !worker.relay.as_ref().is_some_and(|r|r.session_valid()){if worker.store.setting("remembered_session_v1").ok().flatten().is_some_and(|v|!v.is_empty()){(Cmd::Resume,false)}else if worker.relay.is_some(){(Cmd::Logout,false)}else{continue;}}else if last_sync.elapsed()<delay{continue;}else{
+                let resume_night=night_paused;night_paused=false;
+                if !worker.relay.as_ref().is_some_and(|r|r.session_valid()){if worker.store.setting("remembered_session_v1").ok().flatten().is_some_and(|v|!v.is_empty()){(Cmd::Resume,false)}else if worker.relay.is_some(){(Cmd::Logout,false)}else{continue;}}else if !resume_night&&last_sync.elapsed()<delay{continue;}else{
                 last_sync=Instant::now();
                 (if last_key.elapsed()>=Duration::from_secs(120){last_key=Instant::now();Cmd::Sync}else{Cmd::RefreshState},false)}
             }
@@ -441,7 +441,7 @@ fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,ctx:egui::
         if login||logout{known_idle=false;night_paused=false;}
         u.status=match worker.action(cmd,&mut u){
             Ok(s)=>{if net{u.latency=Some(started.elapsed().as_millis());delay=Duration::from_secs(if events.as_ref().is_some_and(|e|e.connected.load(Ordering::Acquire)){60}else{15});last_sync=Instant::now();}s},
-            Err(e)=>{if net{delay=(delay*2).min(Duration::from_secs(60));last_sync=Instant::now();}e}
+            Err(e)=>{if net{known_idle=false;delay=(delay*2).min(Duration::from_secs(60));last_sync=Instant::now();}e}
         };
         if login{if let Some(token)=worker.relay.as_ref().and_then(|r|r.realtime_token()){events=Some(EventWatch::start(token,wake.clone()));}}
         u.authenticated=worker.relay.as_ref().is_some_and(|r|r.session_valid());u.online=u.authenticated&&worker.state_ready;u.policy_rev=worker.policy_rev;
