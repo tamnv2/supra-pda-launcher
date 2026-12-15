@@ -46,7 +46,7 @@ final class ManagedEvents{
         if(OfflineSessionJournal.enrolled(c))ManagedSync.invalidate(c);
         else{Runnable run;synchronized(ManagedEvents.class){run=discovery;}if(run!=null)run.run();}
     }
-    private static synchronized void failed(WebSocket ws){if(socket!=ws)return;socket=null;live=false;next=SystemClock.elapsedRealtime()+retry;retry=Math.min(60_000L,retry*2);}
+    private static synchronized void failed(WebSocket ws){if(socket!=ws)return;socket=null;live=false;next=SystemClock.elapsedRealtime()+retry+ManagedSync.failureJitter(retry);retry=Math.min(60_000L,retry*2);}
     static synchronized void clearDiscovery(){discovery=null;}
     static synchronized void stop(){WebSocket old=socket;socket=null;live=false;if(old!=null)old.cancel();next=0;discovery=null;}
 }
