@@ -146,7 +146,7 @@ jobs:
           }
           foreach ($resolution in @('1600x900','1280x800')) {
             $setup = Join-Path (Resolve-Path dist) "SUPRA-PDA-Setup-UI-review-$resolution.png"
-            $arguments = @('--ui-review', ('"' + $setup + '"'), '--ui-review-setup')
+            $arguments = @('--ui-review', ('"' + $setup + '"'), '--ui-review-setup', '--ui-review-diagnostic')
             if ($resolution -eq '1280x800') { $arguments += '--ui-review-compact' }
             $ui = Start-Process -FilePath $exe -ArgumentList $arguments -RedirectStandardOutput dist/setup-stdout.txt -RedirectStandardError dist/setup-stderr.txt -PassThru
             if (-not $ui.WaitForExit(60000)) { $ui.Kill(); throw "Setup UI screenshot timed out: $resolution" }
@@ -158,7 +158,7 @@ jobs:
           foreach ($tab in @('Manager','Setup')) {
             $light = Join-Path (Resolve-Path dist) "SUPRA-PDA-$tab-UI-review-light-1600x900.png"
             $arguments = @('--ui-review', ('"' + $light + '"'), '--ui-review-light')
-            if ($tab -eq 'Setup') { $arguments += '--ui-review-setup' }
+            if ($tab -eq 'Setup') { $arguments += @('--ui-review-setup','--ui-review-diagnostic') }
             $ui = Start-Process -FilePath $exe -ArgumentList $arguments -PassThru
             if (-not $ui.WaitForExit(60000)) { $ui.Kill(); throw "Light UI screenshot timed out: $tab" }
             if ($ui.ExitCode -ne 0 -or -not (Test-Path $light)) { throw "Light UI screenshot failed: $tab" }

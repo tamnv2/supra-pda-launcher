@@ -19,7 +19,7 @@ fn select()->C{if is_light(){C::from_rgb(226,219,252)}else{C::from_rgb(52,45,104
 fn purple()->C{if is_light(){C::from_rgb(89,62,215)}else{C::from_rgb(89,62,215)}}
 fn accent()->C{if is_light(){C::from_rgb(83,54,187)}else{C::from_rgb(170,145,255)}}
 fn white()->C{if is_light(){C::from_rgb(25,35,51)}else{C::from_rgb(231,235,248)}}
-fn muted()->C{if is_light(){C::from_rgb(77,91,112)}else{C::from_rgb(157,171,195)}}
+fn ui_muted()->C{if is_light(){C::from_rgb(77,91,112)}else{C::from_rgb(157,171,195)}}
 fn green()->C{if is_light(){C::from_rgb(8,112,69)}else{C::from_rgb(91,226,158)}}
 fn amber()->C{if is_light(){C::from_rgb(139,87,0)}else{C::from_rgb(255,204,100)}}
 fn red()->C{if is_light(){C::from_rgb(177,39,65)}else{C::from_rgb(255,124,143)}}
@@ -71,15 +71,15 @@ fn centered_window<'a>(ctx:&egui::Context,caption:impl Into<egui::WidgetText>,wi
         .max_width(max_width).max_height(max_height)
 }
 fn title(ui:&mut egui::Ui,s:&str){ui.label(T::new(s).size(15.0).strong().color(white()));}
-fn muted(ui:&mut egui::Ui,s:impl Into<String>){ui.label(T::new(s.into()).size(13.0).color(muted()));}
+fn muted(ui:&mut egui::Ui,s:impl Into<String>){ui.label(T::new(s.into()).size(13.0).color(ui_muted()));}
 fn button(ui:&mut egui::Ui,s:&str,enabled:bool,primary:bool)->bool{
-    let b=egui::Button::new(T::new(s).color(if primary&&enabled{C::WHITE}else if enabled{white()}else{muted()})).min_size(egui::vec2(0.0,28.0))
+    let b=egui::Button::new(T::new(s).color(if primary&&enabled{C::WHITE}else if enabled{white()}else{ui_muted()})).min_size(egui::vec2(0.0,28.0))
         .fill(if primary&&enabled{purple()}else{panel()}).stroke(Stroke::new(1.0_f32,if primary&&enabled{purple()}else{border()})).corner_radius(5);
     ui.add_enabled(enabled,b).clicked()
 }
 fn icon_button(ui:&mut egui::Ui,kind:&str,label:&str,enabled:bool)->bool{
     let (rect,response)=ui.allocate_exact_size(egui::vec2(29.0,28.0),if enabled{Sense::click()}else{Sense::hover()});
-    let p=ui.painter();let color=if enabled{white()}else{muted().gamma_multiply(0.6)};
+    let p=ui.painter();let color=if enabled{white()}else{ui_muted().gamma_multiply(0.6)};
     p.rect_filled(rect,5.0,if enabled&&response.hovered(){header()}else{panel()});
     draw_icon(p,rect.center(),kind,color);
     response.on_hover_text(label).clicked()&&enabled
@@ -108,7 +108,7 @@ fn draw_icon(p:&egui::Painter,c:egui::Pos2,kind:&str,color:C){
         _=>{p.circle_stroke(c,8.0,s);line((-4.0,0.0),(4.0,0.0));if kind=="on"{line((0.0,-4.0),(0.0,4.0));}}
     }
 }
-fn state_text(s:AppState)->(&'static str,C){match s{AppState::On=>("Bật",green()),AppState::Off=>("Tắt",red()),AppState::Mixed=>("Không đồng nhất",amber()),AppState::Missing=>("Thiếu APP",amber()),AppState::Unknown=>("Chờ đồng bộ",muted())}}
+fn state_text(s:AppState)->(&'static str,C){match s{AppState::On=>("Bật",green()),AppState::Off=>("Tắt",red()),AppState::Mixed=>("Không đồng nhất",amber()),AppState::Missing=>("Thiếu APP",amber()),AppState::Unknown=>("Chờ đồng bộ",ui_muted())}}
 // Keep compact table cells readable without cutting glyphs; full row values remain in hover details.
 fn fit_cell_text(p:&egui::Painter,text:&str,color:C,mut font:egui::FontId,max:f32)->(String,egui::FontId){
     let width=|s:&str,f:&egui::FontId|p.layout_no_wrap(s.to_owned(),f.clone(),color).size().x;
@@ -149,7 +149,7 @@ fn table_line(ui:&mut egui::Ui,cols:&[(f32,&str,C)],selected:bool,head:bool,chec
     if let Some(check)=checked{
         let box_rect=egui::Rect::from_center_size(egui::pos2(x+18.0,rect.center().y),egui::vec2(17.0,17.0));
         ui.painter().rect_filled(box_rect,3.0,if check{purple()}else{bg()});
-        ui.painter().rect_stroke(box_rect,3.0,Stroke::new(1.0_f32,if check{accent()}else{muted()}),egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(box_rect,3.0,Stroke::new(1.0_f32,if check{accent()}else{ui_muted()}),egui::StrokeKind::Inside);
         if check{ui.painter().line_segment([box_rect.left_center()+egui::vec2(3.0,0.0),box_rect.center()+egui::vec2(-1.0,4.0)],Stroke::new(2.0_f32,C::WHITE));ui.painter().line_segment([box_rect.center()+egui::vec2(-1.0,4.0),box_rect.right_center()+egui::vec2(-3.0,-4.0)],Stroke::new(2.0_f32,C::WHITE));}
         x+=36.0;
     }
@@ -190,7 +190,7 @@ impl Dashboard{
     }
     fn fixture()->Self{
         use serde_json::json;
-        let mut d=Self::empty();d.review=true;d.ui_mode=UiMode::Dark;d.online=true;d.user="tamnv2".into();d.revision=7;d.latency=Some(23);d.last_sync=Some(Instant::now());d.status="DỮ LIỆU KIỂM THỬ • Không kết nối service".into();
+        let mut d=Self::empty();d.review=true;d.ui_mode=UiMode::Dark;d.online=true;d.user="tamnv2".into();d.revision=7;d.latency=Some(23);d.last_sync=Some(Instant::now());d.status="Dữ liệu kiểm thử".into();
         for i in 0..7{
             let mut apps=Vec::new();
             for (j,(label,pkg)) in [("PickPack","vn.supra.pickpack"),("ScanService","vn.supra.scan"),("PrintService","vn.supra.print"),("UpdateAgent","vn.supra.update"),("DeviceConfig","vn.supra.config"),("LogCollector","vn.supra.log")].iter().enumerate(){
@@ -270,7 +270,7 @@ impl Dashboard{
                 let c=r.center();let p=ui.painter();let pts=[c+egui::vec2(0.0,-16.0),c+egui::vec2(14.0,-8.0),c+egui::vec2(14.0,9.0),c+egui::vec2(0.0,17.0),c+egui::vec2(-14.0,9.0),c+egui::vec2(-14.0,-8.0)];
                 p.add(egui::Shape::convex_polygon(pts.to_vec(),purple(),Stroke::new(1.5_f32,white())));
                 p.line_segment([pts[0],c],Stroke::new(1.0_f32,white()));p.line_segment([pts[1],c],Stroke::new(1.0_f32,white()));p.line_segment([pts[4],c],Stroke::new(1.0_f32,white()));p.line_segment([pts[3],c],Stroke::new(1.0_f32,white()));
-                ui.vertical(|ui|{ui.label(T::new("SUPRA").size(19.0).strong().color(white()));ui.label(T::new("PDA Manager").size(13.0).color(muted()));});
+                ui.vertical(|ui|{ui.label(T::new("SUPRA").size(19.0).strong().color(white()));ui.label(T::new("PDA Manager").size(13.0).color(ui_muted()));});
             });
             ui.add_space(25.0);
             for (page,label) in [(Page::Overview,"Tổng quan"),(Page::Pda,"PDA"),(Page::Sessions,"Phiên nhân viên"),(Page::History,"Nhật ký")]{
@@ -292,14 +292,14 @@ impl Dashboard{
         let pending_count=self.rows.iter().filter(|r|pending(r)).count();
         ui.horizontal(|ui|{
             ui.label(T::new("SUPRA PDA Manager").size(23.0).strong().color(white()));
-            ui.label(T::new("Phát triển hệ thống bởi tamnv2 - Pick Pack 1291").size(12.0).color(muted()));
+            ui.label(T::new("Phát triển hệ thống bởi tamnv2 - Pick Pack 1291").size(12.0).color(ui_muted()));
             if ui.selectable_label(!self.adb_panel.open,"Quản lý PDA").clicked(){self.adb_panel.open=false;}
             if ui.add_enabled(self.online||self.review,egui::Button::new("Setup CMD").selected(self.adb_panel.open)).clicked(){self.adb_panel.open=true;}
             ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
-                ui.label(T::new(self.latency.map_or("—".into(),|n|format!("{n} ms"))).size(12.0).color(if self.online{green()}else{muted()}));
+                ui.label(T::new(self.latency.map_or("—".into(),|n|format!("{n} ms"))).size(12.0).color(if self.online{green()}else{ui_muted()}));
                 let status=format!("{} | {}{}",if self.online{"Đã đăng nhập"}else{"Chưa đăng nhập"},self.status,if self.drafts.is_empty(){String::new()}else{format!(" | {} chưa lưu",self.drafts.len())});
                 let width=ui.available_width().max(1.0);
-                ui.add_sized([width,22.0],egui::Label::new(T::new(&status).size(12.0).color(if self.online{green()}else{muted()})).truncate()).on_hover_text(status);
+                ui.add_sized([width,22.0],egui::Label::new(T::new(&status).size(12.0).color(if self.online{green()}else{ui_muted()})).truncate()).on_hover_text(status);
             });
         });
         if self.adb_panel.open{return;}
@@ -311,8 +311,8 @@ impl Dashboard{
         ui.columns(3,|cols|{
             let w=cols[0].available_width();
             card(panel()).show(&mut cols[0],|ui|{
-                ui.set_min_size(egui::vec2((w-16.0).max(10.0),108.0));
-                ui.horizontal_wrapped(|ui|{title(ui,"ĐĂNG NHẬP QUẢN TRỊ");ui.label(T::new(if self.online{"Đã xác thực"}else if self.authenticated{"Chờ đồng bộ"}else{"Chưa xác thực"}).size(12.0).color(if self.online{green()}else{muted()}));});
+                ui.set_min_size(egui::vec2((w-16.0).max(10.0),122.0));
+                ui.horizontal_wrapped(|ui|{title(ui,"ĐĂNG NHẬP QUẢN TRỊ");ui.label(T::new(if self.online{"Đã xác thực"}else if self.authenticated{"Chờ đồng bộ"}else{"Chưa xác thực"}).size(12.0).color(if self.online{green()}else{ui_muted()}));});
                 if self.online||self.authenticated{
                     ui.horizontal(|ui|{ui.label(T::new(&self.user).size(23.0).strong().color(white()));});
                 }else{
@@ -340,20 +340,20 @@ impl Dashboard{
             });
             let w=cols[1].available_width();
             card(panel()).show(&mut cols[1],|ui|{
-                ui.set_min_size(egui::vec2((w-16.0).max(10.0),108.0));
+                ui.set_min_size(egui::vec2((w-16.0).max(10.0),122.0));
                 title(ui,"THỐNG KÊ PDA");
                 let (rect,_)=ui.allocate_exact_size(egui::vec2(ui.available_width(),80.0),Sense::hover());
                 let cw=rect.width()/3.0;let ch=rect.height()/2.0;
                 for (idx,(label,value,color)) in entries.iter().enumerate(){
                     let cell=egui::Rect::from_min_size(egui::pos2(rect.left()+(idx%3) as f32*cw,rect.top()+(idx/3) as f32*ch),egui::vec2(cw,ch));
                     let p=ui.painter().with_clip_rect(cell.shrink(1.0));
-                    p.text(cell.center_top()+egui::vec2(0.0,8.0),egui::Align2::CENTER_CENTER,*label,egui::FontId::proportional(12.0),muted());
+                    p.text(cell.center_top()+egui::vec2(0.0,8.0),egui::Align2::CENTER_CENTER,*label,egui::FontId::proportional(12.0),ui_muted());
                     p.text(cell.center_top()+egui::vec2(0.0,27.0),egui::Align2::CENTER_CENTER,value,egui::FontId::proportional(20.0),*color);
                 }
             });
             let w=cols[2].available_width();
             card(panel()).show(&mut cols[2],|ui|{
-                ui.set_min_size(egui::vec2((w-16.0).max(10.0),108.0));
+                ui.set_min_size(egui::vec2((w-16.0).max(10.0),122.0));
                 title(ui,"OTP MỞ KHÓA PDA");
                 let display=if self.review{Some("847192    |    23s".to_owned())}else if self.online{self.fleet.lock().ok().and_then(|f|f.as_ref().and_then(FleetClock::display))}else{None};
                 let (digits,left)=display.as_deref().and_then(|d|d.split_once('|')).map(|(a,b)|(a.trim(),b.trim())).unwrap_or(("------","—"));
@@ -394,7 +394,7 @@ impl Dashboard{
     fn devices_panel(&mut self,ui:&mut egui::Ui,h:f32){
         card(panel()).show(ui,|ui|{
             ui.spacing_mut().item_spacing.x=8.0;
-            ui.set_min_height(h+72.0);
+            ui.set_min_height(h+80.0);
             self.filter(ui);
             ui.horizontal_wrapped(|ui|{
                 // Header checkbox is the sole select-all control.
@@ -415,10 +415,10 @@ impl Dashboard{
                 if icon_button(ui,"reapprove","Chuyển các PDA khả dụng đã chọn về chờ duyệt",self.online&&!self.busy&&!self.adb_panel.busy()&&self.drafts.is_empty()&&!batch.is_empty()&&batch.len()<=500){self.reapproval_batch=batch;}
                 if icon_button(ui,"sync","Làm mới trạng thái từ Backend",self.online&&!self.busy){self.send(Cmd::RefreshState);}
             });
-            ui.add_space(4.0);
+            ui.add_space(2.0);
             let names=["Serial / ID","Mã nhân viên","Nhân viên","NCC","Trạng thái","Thao tác"].map(|v|v.to_owned());let labels:Vec<_>=names.iter().enumerate().map(|(i,v)|sort_label(v,i,self.device_sort)).collect();let action_fraction=(215.0/(ui.available_width()-36.0).max(215.0)).clamp(0.26,0.58);
             let scale=(1.0-action_fraction)/0.74;
-            let widths=[0.19*scale,0.15*scale,0.17*scale,0.08*scale,0.15*scale,action_fraction];let cols:Vec<_>=widths.iter().zip(&labels).map(|(w,l)|(*w,l.as_str(),muted())).collect();
+            let widths=[0.19*scale,0.15*scale,0.17*scale,0.08*scale,0.15*scale,action_fraction];let cols:Vec<_>=widths.iter().zip(&labels).map(|(w,l)|(*w,l.as_str(),ui_muted())).collect();
             ui.spacing_mut().item_spacing.y=0.0;
             let visible=self.visible();let count=visible.iter().filter(|i|self.selected.contains(&identity(&self.rows[**i]))).count();let all=!visible.is_empty()&&count==visible.len();
             let header=table_line(ui,&cols,false,true,Some(all));header_partial(ui,&header,count>0&&!all);
@@ -428,7 +428,7 @@ impl Dashboard{
                 for ix in range{
                     let r=&self.rows[visible[ix]];let id=identity(r);let checked=self.selected.contains(&id);
                     let (_,status,c)=device_status(r,now());
-                    let cols=[(widths[0],string(r,"serial"),white()),(widths[1],string(r,"employee"),white()),(widths[2],string(r,"full_name"),white()),(widths[3],string(r,"contractor"),muted()),(widths[4],status,c),(widths[5],"",white())];
+                    let cols=[(widths[0],string(r,"serial"),white()),(widths[1],string(r,"employee"),white()),(widths[2],string(r,"full_name"),white()),(widths[3],string(r,"contractor"),ui_muted()),(widths[4],status,c),(widths[5],"",white())];
                     let detail=format!("{}\n{} • {} • {}\n{}",string(r,"serial"),string(r,"employee"),string(r,"full_name"),string(r,"contractor"),status);
                     let row_pending=pending(r);
                     let key=string(r,"device_key").to_owned();
@@ -457,7 +457,7 @@ impl Dashboard{
                             let hovered=res.hovered();
                             let p=ui.painter().with_clip_rect(cell.shrink(1.0));
                             if hovered&&*enabled{p.rect_filled(cell.shrink(2.0),4.0,header());}
-                            draw_icon(&p,cell.center(),kind,if *enabled{white()}else{muted().gamma_multiply(0.6)});
+                            draw_icon(&p,cell.center(),kind,if *enabled{white()}else{ui_muted().gamma_multiply(0.6)});
                             if res.on_hover_text(*label).clicked()&&*enabled{action=Some(*action_id);}
                         }
                     }
@@ -491,7 +491,7 @@ impl Dashboard{
     fn apps_panel(&mut self,ui:&mut egui::Ui,h:f32){
         card(panel()).show(ui,|ui|{
             ui.spacing_mut().item_spacing.x=8.0;
-            ui.set_min_height(h+72.0);
+            ui.set_min_height(h+80.0);
             ui.horizontal(|ui|{title(ui,"ỨNG DỤNG TRÊN PDA");let width=ui.available_width().max(40.0);ui.add_sized([width,28.0],egui::TextEdit::singleline(&mut self.app_search).hint_text("Tìm ứng dụng / package"));});
             ui.horizontal(|ui|{
                 if ui.checkbox(&mut self.common_only,"Chỉ APP chung").on_hover_text("Chỉ hiển thị ứng dụng có chung trên các PDA đang xem").changed(){self.rebuild_apps();}
@@ -521,8 +521,8 @@ impl Dashboard{
                     });
                 });
             }
-            ui.add_space(6.0);ui.spacing_mut().item_spacing.y=0.0;
-            let names=["Tên ứng dụng","Package","Trạng thái","Đồng nhất"];let labels:Vec<_>=names.iter().enumerate().map(|(i,v)|sort_label(v,i,self.app_sort)).collect();let widths=[0.25,0.25,0.29,0.21];let cols:Vec<_>=widths.iter().zip(&labels).map(|(w,l)|(*w,l.as_str(),muted())).collect();
+            ui.add_space(2.0);ui.spacing_mut().item_spacing.y=0.0;
+            let names=["Tên ứng dụng","Package","Trạng thái","Đồng nhất"];let labels:Vec<_>=names.iter().enumerate().map(|(i,v)|sort_label(v,i,self.app_sort)).collect();let widths=[0.25,0.25,0.29,0.21];let cols:Vec<_>=widths.iter().zip(&labels).map(|(w,l)|(*w,l.as_str(),ui_muted())).collect();
             let query=self.app_search.trim().to_lowercase();
             let visible:Vec<usize>=(0..self.apps.len()).filter(|i|query.is_empty()||self.apps[*i].label.to_lowercase().contains(&query)||self.apps[*i].key.0.to_lowercase().contains(&query)).collect();
             let count=visible.iter().filter(|i|self.app_selected.contains(&self.apps[**i].key)).count();let all=!visible.is_empty()&&count==visible.len();
@@ -534,8 +534,8 @@ impl Dashboard{
                     let a=self.apps[indices[i]].clone();let selected=self.app_selected.contains(&a.key);
                     let (s,c)=self.draft_state(&a);
                     let actual=a.state(&BTreeMap::new());
-                    let (same,sc)=if a.devices.len()!=a.total{(format!("{}/{} PDA",a.devices.len(),a.total),amber())}else if actual==AppState::Mixed{("Khác quyền".into(),amber())}else if actual==AppState::Unknown{("Chưa rõ".into(),muted())}else{("Đồng nhất".into(),green())};
-                    let cols=[(widths[0],a.label.as_str(),white()),(widths[1],a.key.0.as_str(),muted()),(widths[2],s.as_str(),c),(widths[3],same.as_str(),sc)];
+                    let (same,sc)=if a.devices.len()!=a.total{(format!("{}/{} PDA",a.devices.len(),a.total),amber())}else if actual==AppState::Mixed{("Khác quyền".into(),amber())}else if actual==AppState::Unknown{("Chưa rõ".into(),ui_muted())}else{("Đồng nhất".into(),green())};
+                    let cols=[(widths[0],a.label.as_str(),white()),(widths[1],a.key.0.as_str(),ui_muted()),(widths[2],s.as_str(),c),(widths[3],same.as_str(),sc)];
                     let response=table_line(ui,&cols,self.focused_app.as_ref()==Some(&a.key),false,Some(selected)).on_hover_text(format!("{}\n{}\nChữ ký: {}\n{}\n{}",a.label,a.key.0,a.key.1,s,if a.editable(){"Nhấp đúp để đổi trạng thái (chưa lưu)"}else{"Không đủ APP hoặc chưa có quyền xác nhận; chỉ xem"}));
                     if response.double_clicked()&&!checkbox_hit(&response)&&a.editable()&&self.can_stage(){
                         let allow=a.state(&self.drafts)!=AppState::On;
@@ -545,7 +545,7 @@ impl Dashboard{
                     }
                 }
             });
-            ui.add_space(12.0);
+            ui.add_space(4.0);
             let selected:Vec<_>=self.apps.iter().filter(|a|self.app_selected.contains(&a.key)&&a.editable()).cloned().collect();
             let can=self.can_stage()&&!selected.is_empty();
             ui.horizontal_wrapped(|ui|{
@@ -562,16 +562,16 @@ impl Dashboard{
         // A zero-height child leaves ScrollArea with only its minimum viewport.
         // Reserve the remaining dashboard height before constructing the tables.
         let panel_h=ui.available_height().min(ui.ctx().screen_rect().height()).max(100.0);
-        let height=(panel_h-100.0).max(72.0);
+        let height=(panel_h-92.0).max(72.0);
         if width<950.0{
             self.devices_panel(ui,220.0);ui.add_space(8.0);self.apps_panel(ui,250.0);
         }else{
             ui.horizontal_top(|ui|{
                 ui.spacing_mut().item_spacing.x=0.0;
-                let available=(ui.available_width()-10.0).max(660.0);
+                let available=(ui.available_width()-6.0).max(660.0);
                 let left=panel_left_width(available,self.panel_fraction);
                 ui.allocate_ui_with_layout(Vec2::new(left,panel_h),Layout::top_down(Align::Min),|ui|{ui.set_width(left);self.devices_panel(ui,height);});
-                let (rect,split)=ui.allocate_exact_size(Vec2::new(10.0,panel_h),Sense::click_and_drag());
+                let (rect,split)=ui.allocate_exact_size(Vec2::new(6.0,panel_h),Sense::click_and_drag());
                 let split=split.on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
                 if split.double_clicked(){self.panel_fraction=0.60;}
                 else if split.dragged(){let dx=ui.input(|i|i.pointer.delta().x);self.panel_fraction=panel_left_width(available,(left+dx)/available)/available;}

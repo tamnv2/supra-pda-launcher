@@ -133,12 +133,13 @@ impl Panel{
     // or writable report path. Production uses the same layout.
     pub(super) fn prepare_review(&mut self){
         self.review=true;self.open=true;self.initialized=true;
+        if std::env::args_os().any(|a|a=="--ui-review-diagnostic"){self.operation=Operation::DeepProfile;}
         self.adb="C:\\ADB\\platform-tools\\adb.exe".into();
         self.apk="C:\\SUPRA\\setup-apk".into();
         self.restore="C:\\SUPRA\\setup-logs\\optimizer.tsv".into();
         self.status="Dữ liệu minh họa • Không kết nối PDA".into();
         self.preview=Some(Preview{
-            input:Input{adb:PathBuf::new(),aapt:PathBuf::new(),apk_root:PathBuf::new(),operation:Operation::Setup},
+            input:Input{adb:PathBuf::new(),aapt:PathBuf::new(),apk_root:PathBuf::new(),operation:self.operation},
             plan:vec![
                 PlannedApk{path:"PickPack.apk".into(),info:ApkInfo{package:"vn.supra.pickpack".into(),version:1},digest:[0;32]},
                 PlannedApk{path:"Launcher.apk".into(),info:ApkInfo{package:LAUNCHER.into(),version:404},digest:[0;32]}
