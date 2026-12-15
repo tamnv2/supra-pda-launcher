@@ -153,6 +153,12 @@ final class OfflineSessionJournal {
             throw new IllegalStateException("Receipt not final");
         m.put("receipt_confirmed",true);save(c,j,state(j));
     }
+    static synchronized void resetRetiredJournalForSetup(Context c)throws Exception{
+        JSONObject j=read(c),m=j.getJSONObject("owner_maintenance");
+        if(!m.optBoolean("repair_v2")||!m.optBoolean("receipt_confirmed")||!m.optBoolean("credentials_cleared")||!"REVOKE_PASS".equals(m.getString("phase"))||state(j).active()||!EnterprisePolicy.isOwner(c))throw new IllegalStateException("Repair setup not authorized");
+        if(!prefs(c).edit().remove(RECORD).remove("maintenance_lock").commit())throw new IllegalStateException("Repair setup journal reset failed");
+        cached=null;cachedApprovals=null;cachedConflict=false;
+    }
     static synchronized void finishRepairCredentialCleanup(Context c,String id)throws Exception{
         JSONObject j=read(c),m=j.getJSONObject("owner_maintenance");
         if(!id.equals(m.getString("requestId"))||!m.optBoolean("repair_v2")||!m.optBoolean("receipt_confirmed")||!"REVOKE_PASS".equals(m.getString("phase")))
