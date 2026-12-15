@@ -154,6 +154,27 @@ fn backup_fingerprint(raw:&str)->Result<&str,String>{
 fn package_list(raw:&str)->std::collections::BTreeSet<&str>{
     raw.lines().filter_map(|l|l.trim().strip_prefix("package:")).filter(|p|valid_package(p)).collect()
 }
+// Package metadata is evidence only; never invoke scanner services or collect barcode data.
+fn scanner_candidates(raw:&str)->Vec<String>{
+    package_list(raw).into_iter().filter(|p|{
+        let name=p.to_ascii_lowercase();
+        ["scanner","barcode","scandecode","newland","urovo"].iter().any(|n|name.contains(n))
+    }).take(100).map(str::to_owned).collect()
+}
+fn scanner_package_evidence(candidates:&[String],versions:Option<&str>,enabled:Option<&str>,disabled:Option<&str>)->String{
+    let enabled=enabled.map(package_list);
+    let disabled=disabled.map(package_list);
+    candidates.iter().filter(|p|valid_package(p)).map(|p|{
+        let version=versions.and_then(|raw|parse_installed(raw,p).ok().flatten()).map(|v|v.to_string()).unwrap_or_else(||"UNAVAILABLE".into());
+        let state=match (enabled.as_ref(),disabled.as_ref()){
+            (Some(e),Some(d))=>match(e.contains(p.as_str()),d.contains(p.as_str())){
+                (true,false)=>"ENABLED",(false,true)=>"DISABLED",_=>"UNCONFIRMED"
+            },
+            _=>"UNCONFIRMED",
+        };
+        format!("{p} versionCode={version} state={state}")
+    }).collect::<Vec<_>>().join("; ")
+}
 fn optional_reason(pkg:&str,all:&std::collections::BTreeSet<&str>,disabled:&std::collections::BTreeSet<&str>,protected:&std::collections::BTreeSet<String>)->&'static str{
     if protected.contains(pkg){"PROTECTED"}
     else if !all.contains(pkg){"NOT_INSTALLED"}
@@ -856,16 +877,27 @@ impl Engine {
             }
         }
         if full{
-            // Package names are candidates, not proof of scanner functionality.
+            // Read-only candidate evidence. Names do not establish vendor API support.
+            if self.target_identity(serial)?!=identity{return Err("ADB target identity changed before scanner inventory".into())}
             match self.shell(serial,&["pm","list","packages","--user","0"]){
                 Ok(raw)=>{
-                    let candidates=raw.lines().filter_map(|l|l.trim().strip_prefix("package:")).filter(|p|valid_package(p)).filter(|p|{
-                        let p=p.to_ascii_lowercase();
-                        ["scanner","barcode","scandecode","newland","urovo"].iter().any(|n|p.contains(n))
-                    }).take(100).collect::<Vec<_>>();
+                    let candidates=scanner_candidates(&raw);
                     rows.push(if candidates.is_empty(){"scanner_candidates: UNAVAILABLE (no recognizable package names)".into()}else{format!("scanner_candidates: {}",candidates.join("; "))});
+                    if !candidates.is_empty(){
+                        let mut inventory=Vec::new();
+                        for args in [
+                            &["pm","list","packages","--show-versioncode","--user","0"][..],
+                            &["pm","list","packages","-e","--user","0"][..],
+                            &["pm","list","packages","-d","--user","0"][..],
+                        ]{
+                            if self.target_identity(serial)?!=identity{return Err("ADB target identity changed during scanner inventory".into())}
+                            inventory.push(self.shell(serial,args).ok());
+                        }
+                        let details=scanner_package_evidence(&candidates,inventory[0].as_deref(),inventory[1].as_deref(),inventory[2].as_deref());
+                        rows.push(format!("scanner_package_evidence: {details}"));
+                    }else{rows.push("scanner_package_evidence: UNAVAILABLE".into());}
                 }
-                Err(_)=>rows.push("scanner_candidates: UNAVAILABLE".into()),
+                Err(_)=>{rows.push("scanner_candidates: UNAVAILABLE".into());rows.push("scanner_package_evidence: UNAVAILABLE".into());}
             }
             rows.push("scanner_config: NOT_VERIFIED (vendor API required; no scan data collected)".into());
             // Only the count and numeric Android user IDs, never profile names.
@@ -1147,6 +1179,18 @@ mod tests{
         assert_eq!(resolved_home("priority=0 preferredOrder=0 match=0x108000\nvn.supra.pdalauncher/.MainActivity\n"),Some("vn.supra.pdalauncher/.MainActivity"));
         assert_eq!(resolved_home("No activity found"),None);
         assert_eq!(resolved_home("vn.supra.pdalauncher/.MainActivity\ncom.android.launcher3/.Launcher"),None);
+    }
+    #[test]fn scanner_inventory_is_bounded_exact_and_read_only_evidence(){
+        let candidates=scanner_candidates("package:com.newland.scanner\npackage:com.urovo.barcode\npackage:com.newland.scanner\npackage:other.app\npackage:com.scanner;bad");
+        assert_eq!(candidates,vec!["com.newland.scanner".to_owned(),"com.urovo.barcode".to_owned()]);
+        let v="package:com.newland.scanner versionCode:42\npackage:com.newland.scanner.extra versionCode:99";
+        let e="package:com.newland.scanner";
+        let d="package:com.urovo.barcode";
+        let report=scanner_package_evidence(&candidates,Some(v),Some(e),Some(d));
+        assert!(report.contains("com.newland.scanner versionCode=42 state=ENABLED"));
+        assert!(report.contains("com.urovo.barcode versionCode=UNAVAILABLE state=DISABLED"));
+        assert!(scanner_package_evidence(&candidates,Some(v),Some(e),None).contains("state=UNCONFIRMED"));
+        assert!(scanner_package_evidence(&candidates,Some(v),Some(e),Some(e)).contains("state=UNCONFIRMED"));
     }
     #[test]fn profile_details_do_not_export_wifi_secrets(){
         let raw="SSID: PRIVATE, BSSID: 01:02:03:04:05:06, RSSI: -61, Link speed: 144Mbps, Frequency: 5180MHz, password=SECRET";
