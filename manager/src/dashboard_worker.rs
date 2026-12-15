@@ -33,6 +33,9 @@ fn string<'a>(v:&'a Value,key:&str)->&'a str{v.get(key).and_then(Value::as_str).
 fn number(v:&Value,key:&str)->i64{v.get(key).and_then(Value::as_i64).unwrap_or(0)}
 // Site 1291 uses fixed UTC+07:00, independent of the Windows time zone.
 fn night_hours(at:i64)->bool{at.saturating_add(7*60*60_000).rem_euclid(24*60*60_000)<5*60*60_000}
+fn repair_blocks_availability(r:&Value)->bool{
+    r.get("repair_v2").is_some_and(|m|matches!(string(m,"status"),"IN_PROGRESS"|"REVOKE_PARTIAL"|"REVOKE_PASS"))
+}
 fn night_fleet_idle(rows:&[Value],at:i64)->bool{
     // Unknown/ambiguous states cannot be treated as proof that a loan ended.
     !rows.is_empty()&&rows.iter().all(|r|
@@ -42,6 +45,7 @@ fn night_fleet_idle(rows:&[Value],at:i64)->bool{
         &&number(r,"return_pending")==0
         &&r.get("reapproval_pending").and_then(Value::as_bool)!=Some(true)
         &&r.get("delete_pending").and_then(Value::as_bool)!=Some(true)
+        &&!repair_blocks_availability(r)
         &&number(r,"lock_until_ms")<=at
         &&number(r,"lock_received_revision")>=number(r,"lock_revision")
         &&number(r,"lock_applied_revision")>=number(r,"lock_revision")
