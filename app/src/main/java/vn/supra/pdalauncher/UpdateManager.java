@@ -294,7 +294,7 @@ final class UpdateManager {
             final String expectedSha256) {
         LauncherDiagnostics.recordUpdateEvent(
                 activity, "update_download_requested", version);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+        if (!SelfUpdateInstaller.eligible(activity) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
                 && !activity.getPackageManager().canRequestPackageInstalls()) {
             try {
                 Prefs.beginUpdateSession(activity);
@@ -378,7 +378,11 @@ final class UpdateManager {
                 DOWNLOAD_IN_FLIGHT.set(false);
                 LauncherDiagnostics.recordUpdateEvent(
                         activity, "update_download_verified", version);
-                activity.runOnUiThread(() -> launchInstaller(activity, apk));
+                if(SelfUpdateInstaller.eligible(activity)){
+                    // The verified bytes go through Android's ordinary PackageInstaller.
+                    // Do not retry via a second installer after an ambiguous commit.
+                    SelfUpdateInstaller.install(activity.getApplicationContext(),apk);
+                }else activity.runOnUiThread(() -> launchInstaller(activity, apk));
             } catch (Exception e) {
                 DOWNLOAD_IN_FLIGHT.set(false);
                 LauncherDiagnostics.recordUpdateEvent(

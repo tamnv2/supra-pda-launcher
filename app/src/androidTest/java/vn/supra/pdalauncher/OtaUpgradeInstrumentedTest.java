@@ -14,19 +14,25 @@ import static org.junit.Assert.*;
 import static org.junit.Assume.assumeTrue;
 
 /** Run in two explicit instrumentation invocations around a same-signature
- * installation of the actual 0.4.3 baseline and the current candidate. */
+ * installation of the actual 0.4.3 or 0.4.5 baseline and the current candidate. */
 @RunWith(AndroidJUnit4.class)
 public class OtaUpgradeInstrumentedTest {
     private static final String DEVICE="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",TOKEN="cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
     private static Context context(){return InstrumentationRegistry.getInstrumentation().getTargetContext();}
     private static void phase(String expected){assumeTrue(expected.equals(InstrumentationRegistry.getArguments().getString("ota_phase")));}
+    private static long baselineVersion(){
+        String raw=InstrumentationRegistry.getArguments().getString("ota_baseline","403");
+        long v=Long.parseLong(raw);
+        assertTrue("unexpected test baseline",v==403||v==405);
+        return v;
+    }
     private static long version(Context c)throws Exception{
         android.content.pm.PackageInfo info=c.getPackageManager().getPackageInfo(c.getPackageName(),0);
         return Build.VERSION.SDK_INT>=28?info.getLongVersionCode():info.versionCode;
     }
     private static boolean owner(Context c){return ((DevicePolicyManager)c.getSystemService(Context.DEVICE_POLICY_SERVICE)).isDeviceOwnerApp(c.getPackageName());}
     @Test public void prepare()throws Exception{
-        phase("prepare");Context c=context();assertEquals(403,version(c));assertTrue(owner(c));
+        phase("prepare");Context c=context();assertEquals(baselineVersion(),version(c));assertTrue(owner(c));
         Prefs.markRegistrySuccess(c,DEVICE,"ota-fixture",1,1L);
         // Explicit disk barrier before killing the baseline process for an OTA.
         assertTrue(Prefs.preferences(c).edit().putString("registry_device_key",DEVICE).commit());
@@ -39,10 +45,31 @@ public class OtaUpgradeInstrumentedTest {
         assertTrue(loan.active());assertTrue(c.getSharedPreferences("ota_fixture",0).edit().putString("session",loan.session).commit());
     }
     @Test public void verifyUpgrade()throws Exception{
-        phase("verify");Context c=context();assertTrue(version(c)>=404);assertPreserved(c);
+        phase("verify");Context c=context();assertTrue(version(c)>baselineVersion());assertPreserved(c);
+        assertTrue("HOME not restored after package replacement",EnterprisePolicy.isDefaultHome(c));
     }
     @Test public void verifyBeforeUpgrade()throws Exception{
-        phase("before");Context c=context();assertEquals(403,version(c));assertPreserved(c);
+        phase("before");Context c=context();assertEquals(baselineVersion(),version(c));assertPreserved(c);
+        // Simulate the OEM installer leaving the device at Android HOME.
+        android.content.Intent home=new android.content.Intent(android.content.Intent.ACTION_MAIN).addCategory(android.content.Intent.CATEGORY_HOME);
+        DevicePolicyManager policy=(DevicePolicyManager)c.getSystemService(Context.DEVICE_POLICY_SERVICE);
+        android.content.ComponentName admin=new android.content.ComponentName(c,LauncherAdminReceiver.class);
+        policy.clearPackagePersistentPreferredActivities(admin,c.getPackageName());
+        android.content.ComponentName systemHome=null;
+        for(android.content.pm.ResolveInfo r:c.getPackageManager().queryIntentActivities(home,0)){
+            if(r.activityInfo==null||c.getPackageName().equals(r.activityInfo.packageName)||
+                (r.activityInfo.applicationInfo.flags&android.content.pm.ApplicationInfo.FLAG_SYSTEM)==0)continue;
+            systemHome=new android.content.ComponentName(r.activityInfo.packageName,r.activityInfo.name);break;
+        }
+        assertNotNull("System HOME fixture missing",systemHome);
+        String command="cmd package set-home-activity --user 0 "+systemHome.flattenToShortString();
+        try(java.io.InputStream in=new android.os.ParcelFileDescriptor.AutoCloseInputStream(
+                InstrumentationRegistry.getInstrumentation().getUiAutomation().executeShellCommand(command))){
+            byte[] buf=new byte[1024];while(in.read(buf)!=-1){}
+        }
+        android.content.pm.ResolveInfo selected=c.getPackageManager().resolveActivity(home,android.content.pm.PackageManager.MATCH_DEFAULT_ONLY);
+        assertNotNull(selected);assertNotNull(selected.activityInfo);
+        assertEquals("Ordinary Android HOME must be selected before replacement",systemHome.getPackageName(),selected.activityInfo.packageName);
     }
     /** Actual PackageInstaller session on an isolated Device Owner emulator.
      * Synthetic relay supplies bytes; no live backend or production credentials. */

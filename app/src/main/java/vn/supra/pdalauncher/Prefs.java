@@ -306,6 +306,13 @@ final class Prefs {
                 .apply();
     }
 
+    static void resetRegistryForDeletion(Context c)throws Exception{
+        clearAdminSession(c);clearGuardPause(c);clearTimeFixSession(c);clearUpdateSession(c);clearUninstallSession(c);
+        if(!preferences(c).edit().remove(KEY_REG_PAYLOAD_HASH).remove(KEY_REG_REGISTERED_AT)
+            .remove(KEY_REG_LAST_VALIDATED_AT).remove(KEY_REG_LAST_ATTEMPT_AT).remove(KEY_REG_SCHEMA_VERSION)
+            .remove(KEY_REG_RETRY_STEP).remove(KEY_REG_NEXT_RETRY_AT).remove(KEY_ALLOWED)
+            .putBoolean(KEY_REG_REGISTERED,false).commit())throw new IllegalStateException("Registry cleanup failed");
+    }
     static void markRegistryMissing(Context c) {
         c.getSharedPreferences(NAME, Context.MODE_PRIVATE).edit()
                 .putBoolean(KEY_REG_REGISTERED, false)

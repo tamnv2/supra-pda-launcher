@@ -30,6 +30,11 @@ final class AdminOtp {
         if(k==null)throw new IllegalStateException("OTP key missing");return k;
     }
     static boolean available(Context c){return version(c)>0;}
+    static synchronized void clearForDeletion(Context c)throws Exception{
+        long old=version(c);
+        if(old>0)ks().deleteEntry(ALIAS+old);
+        if(!prefs(c).edit().clear().commit())throw new IllegalStateException("OTP cleanup failed");
+    }
     static synchronized void observe(Context c,org.json.JSONObject remote)throws Exception{
         SharedPreferences p=prefs(c);long next=remote.optLong("fleet_version",0),old=version(c);
         if(next<old)throw new IllegalStateException("Stale OTP version");

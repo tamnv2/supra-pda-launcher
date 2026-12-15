@@ -232,8 +232,17 @@ impl Store {
             if key.len()!=64||!key.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))||rev<=previous||rev>next||item.get("credential_hash").is_some(){
                 return Err(rusqlite::Error::InvalidQuery);
             }
-            t.execute("INSERT INTO device_snapshot VALUES(?1,?2,?3) ON CONFLICT(device_key) DO UPDATE SET state_rev=excluded.state_rev,payload=excluded.payload WHERE excluded.state_rev>device_snapshot.state_rev",
-                params![key,rev,item.to_string()])?;
+            if item.get("deleted").and_then(serde_json::Value::as_bool)==Some(true){
+                // A revision-bound authenticated deletion marker is not a device.
+                // Retain loan history/inbox and device revision for replay safety.
+                if item.as_object().is_none_or(|obj|obj.keys().any(|k|!matches!(k.as_str(),"device_key"|"state_rev"|"deleted"))){return Err(rusqlite::Error::InvalidQuery);}
+                t.execute("DELETE FROM device_snapshot WHERE device_key=?1 AND state_rev<?2",params![key,rev])?;
+                t.execute("DELETE FROM device_policy WHERE device=?1",[key])?;
+            }else{
+                if item.get("deleted").is_some(){return Err(rusqlite::Error::InvalidQuery);}
+                t.execute("INSERT INTO device_snapshot VALUES(?1,?2,?3) ON CONFLICT(device_key) DO UPDATE SET state_rev=excluded.state_rev,payload=excluded.payload WHERE excluded.state_rev>device_snapshot.state_rev",
+                    params![key,rev,item.to_string()])?;
+            }
             previous=rev;
         }
         t.execute("UPDATE sync_meta SET state_cursor=?1 WHERE id=1",[next])?;
@@ -253,6 +262,20 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn deletion_marker_removes_projection_but_keeps_revision_cursor(){
+        let mut db=super::Store::open(":memory:").unwrap();let key="a".repeat(64);
+        let before=serde_json::json!({"device_key":key,"state_rev":1,"serial":"TEST"});
+        db.save_device_page(0,1,&[before]).unwrap();
+        let marker=serde_json::json!({"device_key":key,"state_rev":2,"deleted":true});
+        db.save_device_page(1,2,&[marker.clone()]).unwrap();
+        assert!(db.device_page(100,0).unwrap().is_empty());assert_eq!(db.state_cursor().unwrap(),2);
+        assert!(db.save_device_page(2,3,&[marker]).is_err());
+        let invalid=serde_json::json!({"device_key":key,"state_rev":3,"deleted":true,"serial":"OLD"});
+        assert!(db.save_device_page(2,3,&[invalid]).is_err());
+        let next=serde_json::json!({"device_key":key,"state_rev":3,"serial":"TEST"});
+        db.save_device_page(2,3,&[next]).unwrap();assert_eq!(db.device_page(100,0).unwrap().len(),1);
+    }
     use super::*;
     #[test]
     fn loan_and_replay() {

@@ -17,6 +17,29 @@ pub struct ApkInfo { pub package:String, pub version:u64 }
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub enum InstallResult { Skipped{installed:u64}, Installed{version:u64}, Blocked{reason:String}, Failed{reason:String} }
 
+fn parse_apk_paths(raw:&str)->Result<Vec<String>,String>{
+    let mut paths=Vec::new();
+    for line in raw.lines().map(str::trim).filter(|l|!l.is_empty()){
+        let p=line.strip_prefix("package:").ok_or("Unexpected package path response")?;
+        if p.len()>1024||!p.starts_with('/')||!p.ends_with(".apk")||
+            p.split('/').skip(1).any(|v|v.is_empty()||v=="."||v=="..")||
+            !p.bytes().all(|b|b.is_ascii_alphanumeric()||b"/._-+=~".contains(&b))||
+            !["/data/app/","/system/","/system_ext/","/product/","/vendor/","/odm/","/oem/","/apex/"].iter().any(|root|p.starts_with(root)){
+            return Err("APK code path not verified".into())
+        }
+        if paths.iter().any(|v|v==p){return Err("Duplicate APK code path".into())}
+        paths.push(p.to_owned());
+    }
+    if paths.is_empty()||paths.len()>32{return Err("APK paths unavailable or ambiguous".into())}
+    paths.sort();Ok(paths)
+}
+fn file_sha256(path:&Path)->Result<String,String>{
+    use sha2::{Sha256,Digest};
+    let mut f=std::fs::File::open(path).map_err(|e|e.to_string())?;
+    let mut h=Sha256::new();let mut b=[0u8;65536];
+    loop{let n=f.read(&mut b).map_err(|e|e.to_string())?;if n==0{break}h.update(&b[..n]);}
+    Ok(format!("{:x}",h.finalize()))
+}
 fn valid_serial(s:&str)->bool {
     !s.is_empty() && !s.starts_with('-') && s.bytes().all(|b|b.is_ascii_alphanumeric() || b"._:-[]".contains(&b))
 }
@@ -131,6 +154,27 @@ fn backup_fingerprint(raw:&str)->Result<&str,String>{
 fn package_list(raw:&str)->std::collections::BTreeSet<&str>{
     raw.lines().filter_map(|l|l.trim().strip_prefix("package:")).filter(|p|valid_package(p)).collect()
 }
+// Package metadata is evidence only; never invoke scanner services or collect barcode data.
+fn scanner_candidates(raw:&str)->Vec<String>{
+    package_list(raw).into_iter().filter(|p|{
+        let name=p.to_ascii_lowercase();
+        ["scanner","barcode","scandecode","newland","urovo"].iter().any(|n|name.contains(n))
+    }).take(100).map(str::to_owned).collect()
+}
+fn scanner_package_evidence(candidates:&[String],versions:Option<&str>,enabled:Option<&str>,disabled:Option<&str>)->String{
+    let enabled=enabled.map(package_list);
+    let disabled=disabled.map(package_list);
+    candidates.iter().filter(|p|valid_package(p)).map(|p|{
+        let version=versions.and_then(|raw|parse_installed(raw,p).ok().flatten()).map(|v|v.to_string()).unwrap_or_else(||"UNAVAILABLE".into());
+        let state=match (enabled.as_ref(),disabled.as_ref()){
+            (Some(e),Some(d))=>match(e.contains(p.as_str()),d.contains(p.as_str())){
+                (true,false)=>"ENABLED",(false,true)=>"DISABLED",_=>"UNCONFIRMED"
+            },
+            _=>"UNCONFIRMED",
+        };
+        format!("{p} versionCode={version} state={state}")
+    }).collect::<Vec<_>>().join("; ")
+}
 fn optional_reason(pkg:&str,all:&std::collections::BTreeSet<&str>,disabled:&std::collections::BTreeSet<&str>,protected:&std::collections::BTreeSet<String>)->&'static str{
     if protected.contains(pkg){"PROTECTED"}
     else if !all.contains(pkg){"NOT_INSTALLED"}
@@ -144,6 +188,73 @@ pub fn discover_adb()->Option<PathBuf>{
     #[cfg(windows)] paths.push(PathBuf::from(r"C:\ADB\platform-tools\adb.exe"));
     if let Some(path)=std::env::var_os("PATH"){paths.extend(std::env::split_paths(&path).map(|p|p.join(if cfg!(windows){"adb.exe"}else{"adb"})));}
     paths.into_iter().find(|p|p.is_absolute()&&p.is_file())
+}
+fn parse_discovery_endpoints(raw:&str)->Vec<(String,String)>{
+    let mut result=std::collections::BTreeSet::new();
+    for line in raw.lines(){
+        let fields:Vec<_>=line.split_whitespace().collect();
+        if fields.len()!=3||!valid_debug_address(fields[2]){continue}
+        let kind=match fields[1].trim_end_matches('.'){
+            "_adb-tls-pairing._tcp"=>"PAIRING",
+            "_adb-tls-connect._tcp"=>"CONNECT",
+            _=>continue,
+        };
+        result.insert((kind.to_owned(),fields[2].to_owned()));
+    }
+    result.into_iter().collect()
+}
+// Collect specific technical fields, never raw Wi-Fi/package dumps or SSID/BSSID/credentials.
+fn profile_detail(key:&str,raw:&str)->String{
+    let mut out=Vec::new();
+    match key{
+        "network_ipv4"=>{
+            for line in raw.lines(){
+                let words:Vec<_>=line.split_whitespace().collect();
+                if words.first()==Some(&"inet"){
+                    if let Some((ip,prefix))=words.get(1).and_then(|v|v.split_once('/')){
+                        if ip.parse::<std::net::Ipv4Addr>().is_ok()&&prefix.parse::<u8>().is_ok_and(|n|n<=32){out.push(format!("{ip}/{prefix}"));}
+                    }
+                }
+            }
+        }
+        "network_default_route"=>{
+            for line in raw.lines(){
+                let words:Vec<_>=line.split_whitespace().collect();
+                if words.first()!=Some(&"default"){continue}
+                for pair in words.windows(2){
+                    if pair[0]=="via"&&pair[1].parse::<std::net::Ipv4Addr>().is_ok(){out.push(format!("gateway={}",pair[1]));}
+                }
+            }
+        }
+        "wifi_link"=>{
+            for (label,field) in [("RSSI:","rssi_dbm"),("Link speed:","link_mbps"),("Frequency:","frequency_mhz") ]{
+                if let Some((_,tail))=raw.split_once(label){
+                    if let Some(value)=tail.trim_start().split(|c:char|c!= '-'&&!c.is_ascii_digit()).next().and_then(|v|v.parse::<i32>().ok()){out.push(format!("{field}={value}"));}
+                }
+            }
+        }
+        "launcher_package"|"google_services"=>{
+            for line in raw.lines(){
+                let t=line.trim();
+                for field in ["versionCode=","versionName=","firstInstallTime=","lastUpdateTime="]{
+                    if let Some(v)=t.strip_prefix(field){
+                        let value=if field=="versionCode="{v.split_whitespace().next().unwrap_or("")}else{v};
+                        if !value.is_empty()&&value.len()<=100&&value.chars().all(|c|c.is_ascii_alphanumeric()||matches!(c,'.'|'_'|'-'|' '|'+'|':')){out.push(format!("{field}{value}"));}
+                    }
+                }
+            }
+        }
+        "webview_provider"=>{
+            for line in raw.lines(){
+                if let Some(t)=line.trim().strip_prefix("Current WebView package"){
+                    if t.len()<=200&&t.chars().all(|c|c.is_ascii_alphanumeric()||matches!(c,'('|')'|'.'|'_'|'-'|' '|':'|',')){out.push(t.trim().to_owned());}
+                }
+            }
+        }
+        "ime_list"=>for line in raw.lines(){let t=line.trim();if t.len()<=200&&t.contains('/')&&t.chars().all(|c|c.is_ascii_alphanumeric()||matches!(c,'.'|'_'|'/'|'$')){out.push(t.to_owned());}},
+        _=>{}
+    }
+    out.sort();out.dedup();out.into_iter().take(100).collect::<Vec<_>>().join("; ")
 }
 fn online_endpoint(address:&str,devices:&[Device],mdns:&str)->Option<String>{
     let endpoint=address.parse::<std::net::SocketAddr>().ok()?;
@@ -316,6 +427,12 @@ impl Engine {
         let (ok,text)=self.adb(&["devices","-l"])?;
         if !ok{return Err(text)}
         Ok(parse_devices(&text))
+    }
+    /// mDNS endpoints are discovery hints only, never authorized ADB targets.
+    pub fn discovery_endpoints(&self)->Result<Vec<(String,String)>,String>{
+        let (ok,raw)=self.adb(&["mdns","services"])?;
+        if !ok{return Err("ADB mDNS discovery unavailable".into())}
+        Ok(parse_discovery_endpoints(&raw))
     }
     fn require_device(&self,serial:&str)->Result<(),String>{
         if !valid_serial(serial)||!self.devices()?.iter().any(|d|d.serial==serial&&d.state=="device"){return Err("Selected ADB device is not authorized and online".into())}
@@ -520,7 +637,7 @@ impl Engine {
         }
         self.shell(serial,&["cmd","package","set-home-activity","--user","0",HOME])?;
         let home=self.shell(serial,&["cmd","package","resolve-activity","--brief","--user","0","-a","android.intent.action.MAIN","-c","android.intent.category.HOME"])?;
-        let home_ok=home.lines().any(|l|l.trim()==HOME||l.trim()=="vn.supra.pdalauncher/vn.supra.pdalauncher.MainActivity");
+        let home_ok=resolved_home(&home).is_some_and(|v|normalized_component(v)==normalized_component(HOME));
         lines.push(if home_ok{"HOME PASS".into()}else{"HOME NOT_CONFIRMED • select default Home".into()});
         if home_ok{self.shell(serial,&["am","start","--user","0","-n",HOME])?;}
         let configuration_ok=verified_setup(home_ok,guard_ok,guard_enabled,permission_ok,time_ok,zone_ok,keyboard_ok);
@@ -677,6 +794,169 @@ impl Engine {
         }
         Ok(lines)
     }
+    /// Read-only technical profile. Explicit allowlist; never collects accounts,
+    /// pairing secrets, logs, Wi-Fi credentials or unrestricted system dumps.
+    pub fn device_profile(&self,serial:&str,full:bool)->Result<Vec<String>,String>{
+        let identity=self.target_identity(serial)?;
+        let mut rows=vec![format!("model: {}",identity.model),format!("sdk: {}",identity.sdk),
+            format!("fingerprint: {}",identity.fingerprint),format!("physical_serial: {}",identity.serial_label())];
+        let quick:&[(&str,&[&str])]=&[
+            ("manufacturer",&["getprop","ro.product.manufacturer"]),
+            ("android",&["getprop","ro.build.version.release"]),
+            ("abi",&["getprop","ro.product.cpu.abilist"]),
+            ("security_patch",&["getprop","ro.build.version.security_patch"]),
+            ("screen_size",&["wm","size"]),("screen_density",&["wm","density"]),
+            ("storage",&["df","-k","/data"]),
+            ("battery",&["dumpsys","battery"]),
+            ("home",&["cmd","package","resolve-activity","--brief","--user","0","-a","android.intent.action.MAIN","-c","android.intent.category.HOME"]),
+        ];
+        let more:&[(&str,&[&str])]=&[
+            ("board",&["getprop","ro.product.board"]),
+            ("product",&["getprop","ro.product.name"]),
+            ("ram",&["cat","/proc/meminfo"]),
+            ("uptime",&["cat","/proc/uptime"]),
+            ("timezone",&["getprop","persist.sys.timezone"]),
+            ("locale",&["getprop","persist.sys.locale"]),
+            ("power_saver",&["settings","get","global","low_power"]),
+            ("user_id",&["am","get-current-user"]),
+            ("package_versions",&["pm","list","packages","--show-versioncode","--user","0"]),
+            ("third_party_packages",&["pm","list","packages","-3","--user","0"]),
+            ("hardware",&["getprop","ro.hardware"]),
+            ("build",&["getprop","ro.build.display.id"]),
+            ("kernel",&["uname","-r"]),
+            ("auto_time",&["settings","get","global","auto_time"]),
+            ("auto_time_zone",&["settings","get","global","auto_time_zone"]),
+            ("developer_options",&["settings","get","global","development_settings_enabled"]),
+            ("adb_enabled",&["settings","get","global","adb_enabled"]),
+            ("wireless_debugging",&["settings","get","global","adb_wifi_enabled"]),
+            ("default_ime",&["settings","get","secure","default_input_method"]),
+            ("verifier_adb",&["settings","get","global","verifier_verify_adb_installs"]),
+            ("verifier_packages",&["settings","get","global","package_verifier_enable"]),
+            ("wifi_enabled",&["settings","get","global","wifi_on"]),
+            ("network_ipv4",&["ip","-4","addr","show","scope","global"]),
+            ("network_default_route",&["ip","-4","route","show","default"]),
+            ("wifi_link",&["cmd","wifi","status"]),
+            ("launcher_package",&["dumpsys","package","vn.supra.pdalauncher"]),
+            ("google_services",&["dumpsys","package","com.google.android.gms"]),
+            ("webview_provider",&["dumpsys","webviewupdate"]),
+            ("ime_list",&["ime","list","-s"]),
+            ("packages",&["pm","list","packages","--user","0"]),
+            ("disabled_packages",&["pm","list","packages","-d","--user","0"]),
+            ("system_packages",&["pm","list","packages","-s","--user","0"]),
+        ];
+        for (key,args) in quick.iter().chain(if full{more.iter()}else{more[..0].iter()}){
+            // Revalidate the same identity throughout the read-only scan.
+            if self.target_identity(serial)?!=identity{return Err("ADB target identity changed during profile".into())}
+            match self.shell(serial,args){
+                Ok(raw)=>{
+                    let safe=if *key=="battery"{
+                        raw.lines().filter(|line|{
+                            let k=line.trim().split(':').next().unwrap_or("");
+                            matches!(k,"AC powered"|"USB powered"|"Wireless powered"|"Dock powered"|"status"|"health"|"present"|"level"|"scale"|"voltage"|"temperature"|"Charge counter"|"UPDATES STOPPED")
+                        }).map(str::trim).collect::<Vec<_>>().join("; ")
+                    }else if *key=="home"{
+                        // resolve-activity --brief can prepend a priority/match line.
+                        // Export the unique resolved component, never the metadata line.
+                        resolved_home(&raw).unwrap_or("").to_owned()
+                    }else if matches!(*key,"network_ipv4"|"network_default_route"|"wifi_link"|"launcher_package"|"google_services"|"webview_provider"|"ime_list"){
+                        profile_detail(key,&raw)
+                    }else if *key=="ram"{
+                        raw.lines().filter(|l|l.starts_with("MemTotal:")||l.starts_with("MemAvailable:")||l.starts_with("MemFree:")).collect::<Vec<_>>().join("; ")
+                    }else if matches!(*key,"packages"|"disabled_packages"|"system_packages"|"third_party_packages"|"package_versions"){
+                        raw.lines().filter(|l|l.starts_with("package:")&&l.chars().all(|c|c.is_ascii_alphanumeric()||matches!(c,'.'|'_'|':'|' '))).take(4000).collect::<Vec<_>>().join("\n")
+                    }else{raw.chars().take(4096).collect::<String>()};
+                    rows.push(format!("{key}: {}",if safe.trim().is_empty()||safe.trim()=="null"{"UNAVAILABLE".into()}else{safe}));
+                }
+                Err(_)=>rows.push(format!("{key}: UNAVAILABLE (query failed or unsupported)")),
+            }
+        }
+        {
+            match (self.shell(serial,&["dumpsys","device_policy"]),self.shell(serial,&["pm","list","users"])){
+                (Ok(policy),Ok(users))=>rows.push(format!("owner_preflight: {}",owner_preflight(&policy,&users))),
+                _=>rows.push("owner_preflight: UNAVAILABLE".into()),
+            }
+        }
+        if full{
+            // Read-only candidate evidence. Names do not establish vendor API support.
+            if self.target_identity(serial)?!=identity{return Err("ADB target identity changed before scanner inventory".into())}
+            match self.shell(serial,&["pm","list","packages","--user","0"]){
+                Ok(raw)=>{
+                    let candidates=scanner_candidates(&raw);
+                    rows.push(if candidates.is_empty(){"scanner_candidates: UNAVAILABLE (no recognizable package names)".into()}else{format!("scanner_candidates: {}",candidates.join("; "))});
+                    if !candidates.is_empty(){
+                        let mut inventory=Vec::new();
+                        for args in [
+                            &["pm","list","packages","--show-versioncode","--user","0"][..],
+                            &["pm","list","packages","-e","--user","0"][..],
+                            &["pm","list","packages","-d","--user","0"][..],
+                        ]{
+                            if self.target_identity(serial)?!=identity{return Err("ADB target identity changed during scanner inventory".into())}
+                            inventory.push(self.shell(serial,args).ok());
+                        }
+                        let details=scanner_package_evidence(&candidates,inventory[0].as_deref(),inventory[1].as_deref(),inventory[2].as_deref());
+                        rows.push(format!("scanner_package_evidence: {details}"));
+                    }else{rows.push("scanner_package_evidence: UNAVAILABLE".into());}
+                }
+                Err(_)=>{rows.push("scanner_candidates: UNAVAILABLE".into());rows.push("scanner_package_evidence: UNAVAILABLE".into());}
+            }
+            rows.push("scanner_config: NOT_VERIFIED (vendor API required; no scan data collected)".into());
+            // Only the count and numeric Android user IDs, never profile names.
+            match self.shell(serial,&["pm","list","users"]){
+                Ok(raw)=>{
+                    let ids=raw.lines().filter_map(|l|l.split("UserInfo{").nth(1)?.split(':').next()?.parse::<u32>().ok()).collect::<Vec<_>>();
+                    rows.push(if ids.is_empty(){"android_users: UNAVAILABLE".into()}else{format!("android_users: {ids:?}")});
+                }
+                Err(_)=>rows.push("android_users: UNAVAILABLE".into()),
+            }
+        }
+        match self.installed(serial,"vn.supra.pdalauncher"){
+            Ok(Some(v))=>rows.push(format!("launcher_version_code: {v}")),
+            Ok(None)=>rows.push("launcher_version_code: NOT_INSTALLED".into()),
+            Err(_)=>rows.push("launcher_version_code: UNAVAILABLE".into()),
+        }
+        if self.target_identity(serial)?!=identity{return Err("ADB target identity changed during profile".into())}
+        Ok(rows)
+    }
+    /// Deep diagnostics: aggregate only, no raw logcat or bugreport content.
+    pub fn deep_device_profile(&self,serial:&str)->Result<Vec<String>,String>{
+        let identity=self.target_identity(serial)?;
+        let mut rows=self.device_profile(serial,true)?;
+        if self.target_identity(serial)?!=identity{return Err("ADB target identity changed before deep diagnostics".into())}
+        for (key,args) in [
+            ("launcher_memory",vec!["dumpsys","meminfo","vn.supra.pdalauncher"]),
+            ("launcher_pid",vec!["pidof","vn.supra.pdalauncher"]),
+        ]{
+            if self.target_identity(serial)?!=identity{return Err("ADB target identity changed during diagnostics".into())}
+            match self.shell(serial,&args){
+                Ok(raw)=>{
+                    let value=if key=="launcher_memory"{raw.lines().filter(|l|l.trim_start().starts_with("TOTAL PSS:")||l.trim_start().starts_with("TOTAL RSS:")||l.trim_start().starts_with("TOTAL ")).take(5).map(str::trim).collect::<Vec<_>>().join("; ")}else if raw.chars().all(|c|c.is_ascii_digit()||c.is_ascii_whitespace()){raw}else{String::new()};
+                    rows.push(format!("{key}: {}",if value.is_empty(){"UNAVAILABLE".into()}else{value}));
+                }
+                Err(_)=>rows.push(format!("{key}: UNAVAILABLE")),
+            }
+        }
+        // Count Launcher-specific exit reasons from the system exit-info service, not raw logs.
+        // Android 10 / vendor firmware may not expose this service.
+        if self.target_identity(serial)?!=identity{return Err("ADB target identity changed before exit diagnostics".into())}
+        match self.shell(serial,&["dumpsys","activity","exit-info","vn.supra.pdalauncher"]){
+            Ok(raw)=>{
+                let mut crash=0usize;let mut anr=0usize;let mut found=false;
+                for line in raw.lines(){
+                    let text=line.trim();
+                    if text.contains("reason="){
+                        found=true;
+                        if text.contains("(CRASH)")||text.contains("(CRASH_NATIVE)"){crash+=1;}
+                        if text.contains("(ANR)"){anr+=1;}
+                    }
+                }
+                rows.push(if found{format!("launcher_exit_counts: crash={crash}; anr={anr} (retained records only)")}else{"launcher_exit_counts: UNAVAILABLE (no recognized records)".into()});
+            }
+            Err(_)=>rows.push("launcher_exit_counts: UNAVAILABLE".into()),
+        }
+        rows.push("raw_logcat: NOT_COLLECTED (privacy; separate authorized field investigation)".into());
+        if self.target_identity(serial)?!=identity{return Err("ADB target identity changed during diagnostics".into())}
+        Ok(rows)
+    }
     pub fn verification_status(&self,serial:&str)->Result<Vec<String>,String>{
         let mut lines=Vec::new();
         for key in ["verifier_verify_adb_installs","package_verifier_enable"]{
@@ -720,6 +1000,45 @@ impl Engine {
         if !ok||text.lines().any(|l|l.trim_start().starts_with("Error:")||l.contains("Unknown option")){return Err(text)}
         parse_installed(&text,package)
     }
+    fn installed_apk_paths(&self,serial:&str,package:&str)->Result<Vec<String>,String>{
+        self.require_user_zero(serial)?;
+        if !valid_package(package){return Err("Invalid package name".into())}
+        parse_apk_paths(&self.shell(serial,&["pm","path","--user","0",package])?)
+    }
+    fn installed_file_sha256(&self,serial:&str,path:&str)->Result<String,String>{
+        let raw=self.shell(serial,&["sha256sum",path])?;
+        let mut rows=raw.lines();let line=rows.next().ok_or("APK digest unavailable")?;
+        if rows.next().is_some(){return Err("Ambiguous APK digest".into())}
+        let digest=line.split_whitespace().next().ok_or("APK digest unavailable")?;
+        if digest.len()!=64||!digest.bytes().all(|b|b.is_ascii_hexdigit()){return Err("APK digest unavailable".into())}
+        Ok(digest.to_ascii_lowercase())
+    }
+    /// Export code APKs only, not app data. Explicit package and fresh local destination.
+    pub fn export_apk(&self,serial:&str,package:&str,dir:&Path)->Result<Vec<String>,String>{
+        if !dir.is_absolute()||dir.exists(){return Err("Export requires a new absolute directory".into())}
+        let identity=self.target_identity(serial)?;
+        let version=self.installed(serial,package)?.ok_or("Package not installed")?;
+        let paths=self.installed_apk_paths(serial,package)?;
+        std::fs::create_dir(dir).map_err(|e|e.to_string())?;
+        let work=(||->Result<Vec<String>,String>{
+            let mut lines=vec![format!("Package: {package} | versionCode: {version}")];
+            for (idx,p) in paths.iter().enumerate(){
+                if self.target_identity(serial)?!=identity{return Err("PDA identity changed".into())}
+                let filename=format!("{:02}-{}",idx+1,p.rsplit('/').next().ok_or("Invalid APK path")?);
+                let file=dir.join(&filename);
+                let expected=self.installed_file_sha256(serial,p)?;
+                let (ok,_)=Self::output(&self.adb,&["-s".into(),serial.into(),"pull".into(),p.as_str().into(),file.as_os_str().to_owned()])?;
+                if !ok||!file.is_file()||file_sha256(&file)?!=expected{return Err("APK export digest not confirmed".into())}
+                if self.installed_file_sha256(serial,p)?!=expected{return Err("APK changed during export".into())}
+                lines.push(format!("PASS {filename} | SHA256 {expected}"));
+            }
+            if self.target_identity(serial)?!=identity||self.installed(serial,package)?!=Some(version)||self.installed_apk_paths(serial,package)?!=paths{return Err("Package or target changed during export".into())}
+            std::fs::write(dir.join("MANIFEST.txt"),lines.join("\n")).map_err(|e|e.to_string())?;
+            lines.push(format!("Exported: {}",dir.display()));Ok(lines)
+        })();
+        if work.is_err(){let _=std::fs::remove_dir_all(dir);}
+        work
+    }
     // Standard ADB install only. No downgrade, uninstall, verification bypass,
     // security-setting changes or generic success when the device refuses.
     pub fn install(&self,serial:&str,path:&Path)->Result<InstallResult,String>{
@@ -730,7 +1049,16 @@ impl Engine {
         self.require_user_zero(serial)?;
         let info=self.inspect_apk(path)?;
         if let Some(installed)=self.installed(serial,&info.package)?{
-            if installed>=info.version{return Ok((InstallResult::Skipped{installed},None))}
+            if installed>info.version{return Ok((InstallResult::Skipped{installed},Some("NEWER_VERSION_NO_DOWNGRADE")))}
+            if installed==info.version{
+                let paths=self.installed_apk_paths(serial,&info.package)?;
+                if paths.len()!=1{return Ok((InstallResult::Blocked{reason:"Same version but split APK content cannot be verified against a single APK".into()},None))}
+                let identity=self.target_identity(serial)?;
+                let current=self.installed_file_sha256(serial,&paths[0])?;
+                if self.target_identity(serial)?!=identity||self.installed_apk_paths(serial,&info.package)?!=paths{return Err("Package/target changed during comparison".into())}
+                if current==file_sha256(path)?{return Ok((InstallResult::Skipped{installed},Some("IDENTICAL_APK_SHA256")))}
+                return Ok((InstallResult::Blocked{reason:"Same versionCode, different APK SHA256. Refuse silent skip or overwrite; provide a new verified version.".into()},None))
+            }
         }
         self.require_device(serial)?;
         self.emit_progress(serial,&format!("RUN install {} versionCode {}",info.package,info.version));
@@ -841,6 +1169,38 @@ mod tests{
         for good in ["192.168.1.20:37001","127.0.0.1:45002","[fe80::1234]:4567"]{assert!(valid_debug_address(good));}
         for bad in ["192.168.1.20","192.168.1.20:0","192.168.1.20:65536","-s","1.2.3.4:55;cmd","0.0.0.0:123","224.0.0.1:123"]{assert!(!valid_debug_address(bad));}
         assert!(valid_pair_code("001234"));assert!(!valid_pair_code("12345"));assert!(!valid_pair_code("12a456"));
+    }
+    #[test]fn apk_code_paths_are_explicit_and_safe(){
+        assert_eq!(parse_apk_paths("package:/data/app/~~abc==/com.example-xyz==/base.apk").unwrap().len(),1);
+        assert_eq!(parse_apk_paths("package:/product/app/IME/IME.apk").unwrap().len(),1);
+        for invalid in ["package:/data/user/0/com.example/private.apk","package:/data/app/a/../b.apk","package:/data/app/a;id.apk","package:/data/app/a.apk\npackage:/data/app/a.apk","Error: no package",""]{assert!(parse_apk_paths(invalid).is_err());}
+    }
+    #[test]fn profile_home_readback_uses_unique_component(){
+        assert_eq!(resolved_home("priority=0 preferredOrder=0 match=0x108000\nvn.supra.pdalauncher/.MainActivity\n"),Some("vn.supra.pdalauncher/.MainActivity"));
+        assert_eq!(resolved_home("No activity found"),None);
+        assert_eq!(resolved_home("vn.supra.pdalauncher/.MainActivity\ncom.android.launcher3/.Launcher"),None);
+    }
+    #[test]fn scanner_inventory_is_bounded_exact_and_read_only_evidence(){
+        let candidates=scanner_candidates("package:com.newland.scanner\npackage:com.urovo.barcode\npackage:com.newland.scanner\npackage:other.app\npackage:com.scanner;bad");
+        assert_eq!(candidates,vec!["com.newland.scanner".to_owned(),"com.urovo.barcode".to_owned()]);
+        let v="package:com.newland.scanner versionCode:42\npackage:com.newland.scanner.extra versionCode:99";
+        let e="package:com.newland.scanner";
+        let d="package:com.urovo.barcode";
+        let report=scanner_package_evidence(&candidates,Some(v),Some(e),Some(d));
+        assert!(report.contains("com.newland.scanner versionCode=42 state=ENABLED"));
+        assert!(report.contains("com.urovo.barcode versionCode=UNAVAILABLE state=DISABLED"));
+        assert!(scanner_package_evidence(&candidates,Some(v),Some(e),None).contains("state=UNCONFIRMED"));
+        assert!(scanner_package_evidence(&candidates,Some(v),Some(e),Some(e)).contains("state=UNCONFIRMED"));
+    }
+    #[test]fn profile_details_do_not_export_wifi_secrets(){
+        let raw="SSID: PRIVATE, BSSID: 01:02:03:04:05:06, RSSI: -61, Link speed: 144Mbps, Frequency: 5180MHz, password=SECRET";
+        let safe=profile_detail("wifi_link",raw);
+        assert!(safe.contains("rssi_dbm=-61"));assert!(safe.contains("frequency_mhz=5180"));
+        assert!(!safe.contains("PRIVATE"));assert!(!safe.contains("SECRET"));assert!(!safe.contains("01:02"));
+    }
+    #[test]fn discovery_only_accepts_typed_valid_endpoints(){
+        let raw="abc _adb-tls-pairing._tcp. 192.168.8.97:34591\nabc _adb-tls-connect._tcp. 192.168.8.97:45000\nabc _adb-tls-connect._tcp. 192.168.8.97:45000\nwrong _other._tcp 192.168.8.97:12345\nwrong _adb-tls-connect._tcp invalid";
+        assert_eq!(parse_discovery_endpoints(raw),vec![("CONNECT".into(),"192.168.8.97:45000".into()),("PAIRING".into(),"192.168.8.97:34591".into())]);
     }
     #[test]fn owner_and_component_validation(){
         assert!(has_launcher_owner("Device Owner:\n admin=ComponentInfo{vn.supra.pdalauncher/.LauncherAdminReceiver}"));

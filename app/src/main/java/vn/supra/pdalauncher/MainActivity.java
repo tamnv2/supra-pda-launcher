@@ -50,12 +50,12 @@ public class MainActivity extends Activity {
     private static final int GRID_COLUMNS = 3;
 
     private LinearLayout appArea;
-    private AlertDialog otherAppsDialog;
     private TextView clock;
     private TextView battery;
     private LinearLayout timeWarningCard;
     private TextView timeWarningText;
     private ImageView guardPauseIcon;
+    private TextView developerIcon;
     private LinearLayout deviceIdentityCard;
     private ImageView deviceBarcode;
     private TextView deviceIdText;
@@ -112,6 +112,7 @@ public class MainActivity extends Activity {
         @Override public void run() {
             updateClock();
             updateGuardPauseUi();
+        updateDeveloperIcon();
             syncEnterprisePolicy();
             ManagedNetworkPolicy.maintain(MainActivity.this,false);
             LauncherDiagnostics.tick(MainActivity.this);
@@ -296,31 +297,9 @@ public class MainActivity extends Activity {
         brandIconLp.setMargins(0, 0, dp(9), 0);
         topRow.addView(brandIcon, brandIconLp);
 
-        LinearLayout titleBlock = new LinearLayout(this);
-        titleBlock.setOrientation(LinearLayout.VERTICAL);
+        topRow.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
 
-        TextView title = new TextView(this);
-        title.setText("Launcher PDA");
-        title.setTextSize(compact ? 19f : 21f);
-        title.setTextColor(0xFF152238);
-        title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        title.setSingleLine(true);
-        title.setEllipsize(TextUtils.TruncateAt.END);
-        titleBlock.addView(title, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
-
-        TextView version = new TextView(this);
-        version.setText("Phiên bản " + BuildConfig.VERSION_NAME);
-        version.setTextSize(compact ? 10.5f : 11f);
-        version.setTextColor(0xFF64748B);
-        version.setSingleLine(true);
-        titleBlock.addView(version, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
-
-        topRow.addView(titleBlock, new LinearLayout.LayoutParams(
-                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-
-        int settingsSize = dp(compact ? 42 : 44);
+        int settingsSize = dp(compact ? 36 : 40);
 
         ImageView update = new ImageView(this);
         update.setImageResource(R.drawable.ic_supra_update);
@@ -339,6 +318,18 @@ public class MainActivity extends Activity {
         ImageView sync=new ImageView(this);sync.setImageResource(R.drawable.ic_supra_sync);sync.setPadding(dp(10),dp(10),dp(10),dp(10));sync.setBackground(roundRect(0xFFFFFFFF,12f,true));sync.setContentDescription("Đồng bộ dữ liệu Launcher");
         sync.setOnClickListener(v->{if(OfflineSessionJournal.enrolled(this))syncManaged(true);else discoverIfNeeded(true);});
         LinearLayout.LayoutParams syncLp=new LinearLayout.LayoutParams(settingsSize,settingsSize);syncLp.setMargins(0,0,dp(7),0);topRow.addView(sync,syncLp);
+
+        developerIcon = new TextView(this);
+        developerIcon.setText("</>");
+        developerIcon.setTextSize(15f);
+        developerIcon.setGravity(Gravity.CENTER);
+        developerIcon.setTypeface(Typeface.DEFAULT,Typeface.BOLD);
+        developerIcon.setBackground(roundRect(0xFFFFFFFF,12f,true));
+        developerIcon.setOnClickListener(v -> showDeveloperControl());
+        LinearLayout.LayoutParams devLp = new LinearLayout.LayoutParams(settingsSize,settingsSize);
+        devLp.setMargins(0,0,dp(5),0);
+        topRow.addView(developerIcon,devLp);
+        updateDeveloperIcon();
 
         guardPauseIcon = new ImageView(this);
         guardPauseIcon.setImageResource(R.drawable.ic_supra_shield);
@@ -554,8 +545,17 @@ public class MainActivity extends Activity {
         footer.setSingleLine(true);
         footer.setEllipsize(TextUtils.TruncateAt.END);
         footer.setPadding(0, dp(4), 0, 0);
-        root.addView(footer, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        LinearLayout footerRow = new LinearLayout(this);
+        footerRow.setOrientation(LinearLayout.HORIZONTAL);
+        footerRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView footerVersion = new TextView(this);
+        footerVersion.setText("v" + BuildConfig.VERSION_NAME);
+        footerVersion.setTextSize(compact ? 9f : 9.5f);
+        footerVersion.setTextColor(0xFF94A3B8);
+        footerVersion.setPadding(0, dp(4), dp(4), 0);
+        footerRow.addView(footerVersion, new LinearLayout.LayoutParams(-2, -2));
+        footerRow.addView(footer, new LinearLayout.LayoutParams(0, -2, 1f));
+        root.addView(footerRow, new LinearLayout.LayoutParams(-1, -2));
 
         setContentView(root);
     }
@@ -622,7 +622,7 @@ public class MainActivity extends Activity {
         if(timedLockPanel.getVisibility()!=View.GONE){timedLockPanel.setVisibility(View.GONE);displayedLockRevision=-1;resetTimedLockInput();}
         if(OfflineSessionJournal.reapprovalPending(this)){
             managedEmployeeRow.setVisibility(View.VISIBLE);managedEmployeeInput.setVisibility(View.GONE);
-            managedSessionButton.setEnabled(false);managedSessionButton.setText("Chờ duyệt PDA • "+ManagedRelay.discoveryFingerprint(this));return;
+            managedSessionButton.setEnabled(false);managedSessionButton.setText(OfflineSessionJournal.deletionResetRevision(this)>0?"Đang đặt lại đăng ký PDA":("Chờ duyệt PDA • "+ManagedRelay.discoveryFingerprint(this)));return;
         }
         if(OfflineSessionJournal.maintenanceLocked(this)){
             managedEmployeeRow.setVisibility(View.VISIBLE);
@@ -773,7 +773,6 @@ public class MainActivity extends Activity {
         boolean awaitingBorrow=!ManagedAccess.sessionAllows(this);
         String allowedKey = (awaitingBorrow?"LOCKED|":"READY|")+TextUtils.join("|", allowedSorted) + "\\n" + TextUtils.join("|", installedKeys);
         if (allowedKey.equals(lastAllowedKey) && appArea.getChildCount() > 0) return;
-        if(otherAppsDialog!=null){otherAppsDialog.dismiss();otherAppsDialog=null;}
         appArea.removeAllViews();
         lastAllowedKey = allowedKey;
         // Visible installed apps remain dimmed until a valid employee session.
@@ -784,7 +783,7 @@ public class MainActivity extends Activity {
             if (r.activityInfo == null) continue;
             String pkg = r.activityInfo.packageName;
             if (pkg.equals(getPackageName())) continue;
-            if (seen.add(pkg)) visible.add(r);
+            if (allowed.contains(pkg) && seen.add(pkg)) visible.add(r);
         }
 
         if (visible.isEmpty()) {
@@ -800,12 +799,7 @@ public class MainActivity extends Activity {
             return;
         }
 
-        List<ResolveInfo> approvedApps=new ArrayList<>(),lockedApps=new ArrayList<>();
-        for(ResolveInfo app:visible){
-            if(allowed.contains(app.activityInfo.packageName))approvedApps.add(app);else lockedApps.add(app);
-        }
-        visible=approvedApps;
-        final int tileCount=visible.size()+(lockedApps.isEmpty()?0:1);
+        final int tileCount=visible.size();
 
         final int tileHeight = calculateTileHeightDp();
         LinearLayout row = null;
@@ -824,7 +818,7 @@ public class MainActivity extends Activity {
             LinearLayout.LayoutParams tileLp =
                     new LinearLayout.LayoutParams(0, dp(tileHeight), 1f);
             tileLp.setMargins(dp(3), 0, dp(3), 0);
-            row.addView(index<visible.size()?createTile(visible.get(index)):createOtherFolder(lockedApps), tileLp);
+            row.addView(createTile(visible.get(index)), tileLp);
         }
 
         int remainder = tileCount % GRID_COLUMNS;
@@ -837,47 +831,6 @@ public class MainActivity extends Activity {
         }
     }
 
-    private View createOtherFolder(List<ResolveInfo> lockedApps){
-        LinearLayout tile=new LinearLayout(this);tile.setOrientation(LinearLayout.VERTICAL);tile.setGravity(Gravity.CENTER);
-        tile.setPadding(dp(5),dp(8),dp(5),dp(7));tile.setBackground(roundRect(0xFFFFFFFF,15f,true));
-        LinearLayout folder=new LinearLayout(this);folder.setOrientation(LinearLayout.VERTICAL);
-        folder.setPadding(dp(4),dp(4),dp(4),dp(4));folder.setBackground(roundRect(0xFFE2E7EC,10f,false));
-        int size=calculateIconSizeDp();
-        for(int y=0;y<2;y++){LinearLayout row=new LinearLayout(this);row.setOrientation(LinearLayout.HORIZONTAL);
-            for(int x=0;x<2;x++){int i=y*2+x;ImageView image=new ImageView(this);
-                image.setScaleType(ImageView.ScaleType.FIT_CENTER);
-                if(i<lockedApps.size())image.setImageDrawable(lockedApps.get(i).loadIcon(getPackageManager()));
-                LinearLayout.LayoutParams cell=new LinearLayout.LayoutParams(0,0,1f);cell.height=LinearLayout.LayoutParams.MATCH_PARENT;
-                cell.setMargins(dp(1),dp(1),dp(1),dp(1));row.addView(image,cell);}
-            folder.addView(row,new LinearLayout.LayoutParams(-1,0,1f));}
-        tile.addView(folder,new LinearLayout.LayoutParams(dp(size),dp(size)));
-        TextView label=new TextView(this);label.setText("Khác");label.setTextSize(isCompactWidth()?11.2f:12f);
-        label.setTypeface(Typeface.DEFAULT,Typeface.BOLD);label.setTextColor(0xFF263445);label.setGravity(Gravity.CENTER);
-        label.setPadding(0,dp(7),0,0);tile.addView(label,new LinearLayout.LayoutParams(-1,-2));
-        tile.setContentDescription("Khác • ứng dụng đang khóa");tile.setFocusable(true);tile.setOnClickListener(v->showOtherFolder());
-        return tile;
-    }
-    private void showOtherFolder(){
-        List<ResolveInfo> locked=new ArrayList<>();Set<String> seen=new HashSet<>();
-        Set<String> allowed=ManagedAccess.policyPackages(this);
-        for(ResolveInfo r:queryLauncherApps()){
-            String pkg=r.activityInfo.packageName;
-            if(!pkg.equals(getPackageName())&&seen.add(pkg)&&!allowed.contains(pkg))locked.add(r);
-        }
-        if(locked.isEmpty()){lastAllowedKey="";loadAllowedApps();return;}
-        ScrollView scroll=new ScrollView(this);LinearLayout grid=new LinearLayout(this);grid.setOrientation(LinearLayout.VERTICAL);
-        grid.setPadding(dp(8),dp(4),dp(8),dp(4));scroll.addView(grid);
-        LinearLayout row=null;
-        for(int i=0;i<locked.size();i++){
-            if(i%GRID_COLUMNS==0){row=new LinearLayout(this);row.setOrientation(LinearLayout.HORIZONTAL);row.setBaselineAligned(false);
-                grid.addView(row,new LinearLayout.LayoutParams(-1,-2));}
-            row.addView(createTile(locked.get(i),true),new LinearLayout.LayoutParams(0,dp(calculateTileHeightDp()),1f));
-        }
-        int rem=locked.size()%GRID_COLUMNS;
-        if(row!=null&&rem!=0)for(int i=rem;i<GRID_COLUMNS;i++)row.addView(new View(this),new LinearLayout.LayoutParams(0,1,1f));
-        otherAppsDialog=new AlertDialog.Builder(this).setTitle("Khác").setView(scroll).setPositiveButton("Đóng",null).create();
-        otherAppsDialog.setOnDismissListener(d->otherAppsDialog=null);otherAppsDialog.show();
-    }
     private View createTile(final ResolveInfo info){return createTile(info,false);}
     private View createTile(final ResolveInfo info,boolean inFolder) {
         final boolean compact = isCompactWidth();
@@ -963,7 +916,46 @@ public class MainActivity extends Activity {
         return result;
     }
 
+    private Boolean debuggingRestricted(){
+        try{
+            android.os.UserManager um=(android.os.UserManager)getSystemService(Context.USER_SERVICE);
+            return um==null?null:um.hasUserRestriction(android.os.UserManager.DISALLOW_DEBUGGING_FEATURES);
+        }catch(RuntimeException e){return null;}
+    }
+    private void updateDeveloperIcon(){
+        if(developerIcon==null)return;
+        Boolean blocked=debuggingRestricted();
+        boolean owner=EnterprisePolicy.isOwner(this);
+        developerIcon.setAlpha(owner?1f:0.45f);
+        developerIcon.setTextColor(Boolean.TRUE.equals(blocked)?0xFFB45309:0xFF334155);
+        developerIcon.setContentDescription(!owner?"Gỡ lỗi: cần Device Owner":blocked==null?"Gỡ lỗi: chưa xác minh":blocked?"Gỡ lỗi đang bị hạn chế":"Gỡ lỗi được phép; không đồng nghĩa ADB đang bật");
+    }
+    private void showDeveloperControl(){
+        if(!EnterprisePolicy.isOwner(this)||!AdminOtp.available(this)||OfflineSessionJournal.maintenanceLocked(this)||OfflineSessionJournal.reapprovalPending(this)){
+            Toast.makeText(this,"Cần Device Owner và OTP quản trị hợp lệ.",Toast.LENGTH_LONG).show();return;
+        }
+        showFleetAdminOtp("Quản lý tùy chọn nhà phát triển",()->{
+            Boolean blocked=debuggingRestricted();
+            if(blocked==null){Toast.makeText(this,"Không xác minh được chính sách Android.",Toast.LENGTH_LONG).show();return;}
+            new AlertDialog.Builder(this).setTitle(blocked?"Cho phép gỡ lỗi":"Chặn gỡ lỗi")
+                .setMessage(blocked?"Bỏ hạn chế do Launcher đặt. Có thể vẫn cần bật tùy chọn trong Android.":"Chặn gỡ lỗi có thể ngắt ADB USB/Wi-Fi đang kết nối.")
+                .setNegativeButton("Hủy",null).setPositiveButton("Xác nhận",(d,w)->{
+                    try{
+                        if(!EnterprisePolicy.isOwner(this)||OfflineSessionJournal.maintenanceLocked(this)||OfflineSessionJournal.reapprovalPending(this))throw new IllegalStateException();
+                        android.app.admin.DevicePolicyManager policy=(android.app.admin.DevicePolicyManager)getSystemService(Context.DEVICE_POLICY_SERVICE);
+                        android.content.ComponentName admin=new android.content.ComponentName(this,LauncherAdminReceiver.class);
+                        String restriction=android.os.UserManager.DISALLOW_DEBUGGING_FEATURES;
+                        if(blocked)policy.clearUserRestriction(admin,restriction);else policy.addUserRestriction(admin,restriction);
+                        Boolean actual=debuggingRestricted();
+                        updateDeveloperIcon();
+                        Toast.makeText(this,actual!=null&&actual!=blocked.booleanValue()?(actual?"Đã chặn gỡ lỗi":"Đã cho phép gỡ lỗi"):"Chưa xác nhận thay đổi; có thể còn chính sách khác.",Toast.LENGTH_LONG).show();
+                    }catch(RuntimeException e){Toast.makeText(this,"Firmware không cho phép thay đổi chính sách.",Toast.LENGTH_LONG).show();}
+                }).show();
+        });
+    }
+
     private void showAdminLogin() {
+        if(OfflineSessionJournal.reapprovalPending(this)){Toast.makeText(this,"PDA đang chờ duyệt hoặc đặt lại đăng ký.",Toast.LENGTH_LONG).show();return;}
         if(AdminOtp.available(this)){
             showFleetAdminOtp("Cài đặt quản trị",()->{
                 Prefs.beginAdminSession(this);
@@ -1011,6 +1003,7 @@ public class MainActivity extends Activity {
     }
 
     private void showGuardPauseLogin() {
+        if(OfflineSessionJournal.reapprovalPending(this))return;
         if(AdminOtp.available(this)){
             showFleetAdminOtp("Tạm hoãn chống lách 5 phút",()->{
                 Prefs.beginGuardPause(this);syncEnterprisePolicy();updateGuardPauseUi();
@@ -1189,9 +1182,8 @@ public class MainActivity extends Activity {
         int status = batteryIntent.getIntExtra(
                 BatteryManager.EXTRA_STATUS, BatteryManager.BATTERY_STATUS_UNKNOWN);
         int plugged = batteryIntent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0);
-        return plugged > 0
-                || status == BatteryManager.BATTERY_STATUS_CHARGING
-                || status == BatteryManager.BATTERY_STATUS_FULL;
+        // A stale CHARGING status without an attached power source is not charging.
+        return plugged > 0 && status == BatteryManager.BATTERY_STATUS_CHARGING;
     }
 
     private void updateBatteryUi(int level, boolean charging) {

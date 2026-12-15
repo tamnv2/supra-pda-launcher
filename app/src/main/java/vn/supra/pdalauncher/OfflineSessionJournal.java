@@ -103,6 +103,23 @@ final class OfflineSessionJournal {
         JSONObject j=read(c);
         return !state(j).active()&&j.getJSONArray("pending").length()==0&&localPolicyQueue(j).length()==0&&!j.has("return_ack")&&!j.has("discard_ack")&&!j.optBoolean("conflict")&&!maintenanceLocked(c);
     }
+    static long deletionResetRevision(Context c){return prefs(c).getLong("deletion_reset_revision",0L);}
+    static synchronized void beginDeletionReset(Context c,long revision)throws Exception{
+        if(revision<=0||prefs(c).getLong("reapproval_revision",0L)!=revision||!reapprovalLocalIdle(c))
+            throw new IllegalStateException("Deletion receipt does not match idle local gate");
+        if(!prefs(c).edit().putLong("deletion_reset_revision",revision).commit())throw new IllegalStateException("Deletion reset persist failed");
+    }
+    static synchronized void finishDeletionReset(Context c)throws Exception{
+        long revision=deletionResetRevision(c);
+        if(revision<=0)return;
+        // Never erase a live loan or unsent journal. Keep the waiting-approval
+        // gate through the next authenticated enrollment, including across reboot.
+        if(!reapprovalLocalIdle(c))throw new IllegalStateException("Deletion local state changed");
+        keyStore().deleteEntry(ALIAS);
+        if(!prefs(c).edit().clear().putLong("reapproval_revision",revision).commit())
+            throw new IllegalStateException("Deletion local state persist failed");
+        cached=null;cachedApprovals=null;cachedConflict=false;
+    }
     static synchronized void setReapproval(Context c,long revision)throws Exception{
         if(revision<0)throw new IllegalArgumentException("Invalid reapproval revision");
         if(prefs(c).getLong("reapproval_revision",0L)!=revision&&!prefs(c).edit().putLong("reapproval_revision",revision).commit())throw new IllegalStateException("Reapproval persist failed");
@@ -113,7 +130,7 @@ final class OfflineSessionJournal {
     }
     static synchronized void prepareMaintenance(Context c,String id)throws Exception{
         JSONObject j=read(c);
-        if(!id.matches("[a-f0-9-]{36}")||state(j).active()||j.getJSONArray("pending").length()!=0||
+        if(reapprovalPending(c)||!id.matches("[a-f0-9-]{36}")||state(j).active()||j.getJSONArray("pending").length()!=0||
             localPolicyQueue(j).length()!=0||j.has("return_ack")||j.has("discard_ack")||j.optBoolean("conflict")||
             (Prefs.isAdminSession(c)||Prefs.isGuardPaused(c)))throw new IllegalStateException("Local session or policy pending");
         JSONObject prior=j.optJSONObject("owner_maintenance");
@@ -162,7 +179,7 @@ final class OfflineSessionJournal {
         return after;
     }
     static synchronized OfflineSessionState request(Context c,String employee) throws Exception {
-        if(maintenanceLocked(c))throw new IllegalStateException("Maintenance locked");
+        if(reapprovalPending(c)||maintenanceLocked(c))throw new IllegalStateException("Maintenance locked");
         JSONObject j=read(c);
         if(j.optBoolean("conflict")||j.has("return_ack")||j.optLong("policy_rev",-1)<0)throw new IllegalStateException("Synchronization required");
         OfflineSessionState s=state(j).request(employee,SystemClock.elapsedRealtime());
@@ -170,7 +187,7 @@ final class OfflineSessionJournal {
         return s;
     }
     static synchronized OfflineSessionState verify(Context c,String response) throws Exception {
-        if(maintenanceLocked(c))throw new IllegalStateException("Maintenance locked");
+        if(reapprovalPending(c)||maintenanceLocked(c))throw new IllegalStateException("Maintenance locked");
         JSONObject j=read(c);
         if(j.optBoolean("conflict")||j.has("return_ack")||j.optLong("policy_rev",-1)<0)throw new IllegalStateException("Synchronization required");
         OfflineSessionState before=state(j);
@@ -223,7 +240,7 @@ final class OfflineSessionJournal {
         return result;
     }
     static synchronized void queueLocalPolicy(Context c,String pkg,boolean allowed)throws Exception{
-        if(maintenanceLocked(c))throw new IllegalStateException("Maintenance locked");
+        if(reapprovalPending(c)||maintenanceLocked(c))throw new IllegalStateException("Maintenance locked");
         if(!Prefs.isAdminSession(c))throw new IllegalStateException("Admin session required");
         JSONObject j=read(c);JSONArray queue=localPolicyQueue(j);
         if(queue.length()>=100)throw new IllegalStateException("Pending policy queue full");

@@ -49,8 +49,9 @@ final class RemoteApkInstall {
         prefs(c).edit().remove("job").commit();file(c).delete();
         confirmation=null;confirmationJob="";confirmationPackage="";confirmationClass="";confirmationUntil=0;confirmationOfferUntil=0;
     }
+    static synchronized boolean idleForDeletion(Context c)throws Exception{return !RUNNING.get()&&read(c)==null;}
     private static boolean idle(Context c){
-        try{return OfflineSessionJournal.enrolled(c)&&!OfflineSessionJournal.maintenanceLocked(c)&&!TimedLock.active(c)&&
+        try{return OfflineSessionJournal.enrolled(c)&&!OfflineSessionJournal.maintenanceLocked(c)&&!OfflineSessionJournal.reapprovalPending(c)&&!TimedLock.active(c)&&
             !OfflineSessionJournal.current(c).active()&&OfflineSessionJournal.pending(c).length()==0&&OfflineSessionJournal.pendingPolicy(c).length()==0;}
         catch(Exception e){return false;}
     }

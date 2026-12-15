@@ -96,6 +96,17 @@ final class EnterprisePolicy {
         }
         if(OfflineSessionJournal.enrolled(c)&&!enabled(c))activateManagedProvisioned(c);
     }
+    /** Restore only an existing managed HOME assignment after our own APK replacement.
+     * Never re-enroll, clear maintenance, suspend packages or change session state here. */
+    static synchronized boolean recoverHomeAfterUpdate(Context c){
+        if(!isOwner(c)||OfflineSessionJournal.maintenanceLocked(c))return false;
+        if(!OfflineSessionJournal.enrolled(c)&&!prefs(c).getBoolean("owner_defaults",false))return false;
+        if(isDefaultHome(c)&&prefs(c).getBoolean("owner_defaults",false))return true;
+        IntentFilter filter=new IntentFilter(Intent.ACTION_MAIN);
+        filter.addCategory(Intent.CATEGORY_HOME);filter.addCategory(Intent.CATEGORY_DEFAULT);
+        dpm(c).addPersistentPreferredActivity(admin(c),filter,new ComponentName(c,MainActivity.class));
+        return isDefaultHome(c);
+    }
     static void activateManagedProvisioned(Context c){
         if(!isOwner(c)||!isDefaultHome(c)||!OfflineSessionJournal.enrolled(c)||OfflineSessionJournal.maintenanceLocked(c))
             throw new IllegalStateException("Managed provisioning not ready");
@@ -141,7 +152,7 @@ final class EnterprisePolicy {
         if(Prefs.isGuardPaused(c)&&!TimedLock.active(c)) { releasePackages(c);return; }
         Set<String> desired=new HashSet<>(prefs(c).getStringSet(APPROVED,Collections.emptySet()));
         desired.retainAll(candidates(c));desired.removeAll(Prefs.getAllowed(c));
-        if(OfflineSessionJournal.enrolled(c)) {
+        if(OfflineSessionJournal.enrolled(c)||OfflineSessionJournal.reapprovalPending(c)) {
             // Enrollment is authenticated opt-in. The managed session policy
             // applies only to eligible user-installed packages; critical
             // Android components remain excluded by candidates().
