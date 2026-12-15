@@ -544,7 +544,15 @@ impl Panel{
                                 ui.label(format!("Đã chọn: {}",targets(&p,&self.selected).len()));
                             });
                             egui::ScrollArea::both().id_salt("adb-targets").auto_shrink([false,true]).max_height(112.0).show(ui,|ui|{
-                                egui::Grid::new("adb-devices-grid").num_columns(4).spacing([12.0,6.0]).striped(true).show(ui,|ui|{
+                                // At compact widths keep all four column headings visible. Long device
+                                // identifiers remain reachable via the existing horizontal scroll.
+                                let compact=ui.available_width()<470.0;
+                                ui.scope(|ui|{
+                                if compact{
+                                    ui.style_mut().text_styles.insert(egui::TextStyle::Body,egui::FontId::proportional(12.0));
+                                    ui.style_mut().text_styles.insert(egui::TextStyle::Button,egui::FontId::proportional(12.0));
+                                }
+                                egui::Grid::new("adb-devices-grid").num_columns(4).spacing([if compact{4.0}else{10.0},6.0]).min_col_width(0.0).striped(true).show(ui,|ui|{
                                     ui.strong("Thiết bị ADB");ui.strong("Serial / ID");ui.strong("Model / SDK");ui.strong("Trạng thái");ui.end_row();
                                     for d in &p.devices{
                                         let mut checked=self.selected.contains(&d.serial);
@@ -554,6 +562,7 @@ impl Panel{
                                         ui.label(identity.map(|i|format!("{} / {}",i.model,i.sdk)).unwrap_or_else(||"—".into()));
                                         ui.label(if d.state=="device"&&identity.is_none(){"Chưa xác minh user 0 / ID"}else{d.state.as_str()});ui.end_row();
                                     }
+                                });
                                 });
                             });
                         });
