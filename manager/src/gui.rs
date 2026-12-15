@@ -57,6 +57,8 @@ fn telemetry_contact(r:&Value,at:i64,manager_online:bool)->(&'static str,C,i64){
     let age=at.saturating_sub(contact).max(0);
     if !manager_online{return ("Chưa rõ",ui_muted(),age);}
     if age<=5*60_000{("Online",green(),age)}
+    // Scheduled rest is not proof that the device is connected or powered off.
+    else if night_hours(at)&&night_fleet_idle(std::slice::from_ref(r),at){("Giờ nghỉ",ui_muted(),age)}
     else if age<30*60_000{("Chờ XN",amber(),age)}
     else{("Offline",ui_muted(),age)}
 }
@@ -477,7 +479,7 @@ impl Dashboard{
                     let (connection,cc,age)=telemetry_contact(r,at,self.online);
                     let (battery,bc)=telemetry_battery(r,connection=="Online");
                     let cols=[(widths[0],string(r,"serial"),white()),(widths[1],string(r,"employee"),white()),(widths[2],string(r,"full_name"),white()),(widths[3],string(r,"contractor"),ui_muted()),(widths[4],status,c),(widths[5],connection,cc),(widths[6],battery.as_str(),bc),(widths[7],"",white())];
-                    let contact=if age<0{"Chưa có mẫu telemetry".into()}else{format!("Liên lạc xác nhận gần nhất: {} phút trước (không xác nhận nguyên nhân mất kết nối)",age/60_000)};
+                    let contact=if age<0{"Chưa có mẫu telemetry".into()}else if connection=="Giờ nghỉ"{format!("Khung nghỉ 00:00–05:00 giờ Việt Nam; liên lạc xác nhận gần nhất {} phút trước. Không xác nhận PDA đang bật hay tắt.",age/60_000)}else{format!("Liên lạc xác nhận gần nhất: {} phút trước (không xác nhận nguyên nhân mất kết nối)",age/60_000)};
                     let detail=format!("{}\n{} • {} • {}\n{}\n{}\nPin ghi nhận: {} (+ đang sạc)",string(r,"serial"),string(r,"employee"),string(r,"full_name"),string(r,"contractor"),status,contact,battery);
                     let row_pending=pending(r);
                     let key=string(r,"device_key").to_owned();
