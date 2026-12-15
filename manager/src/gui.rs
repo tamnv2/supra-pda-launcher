@@ -50,6 +50,22 @@ fn device_status(r:&Value,at:i64)->(u8,&'static str,C){
     else if string(r,"session").is_empty(){(2,"Khả dụng",green())}
     else{(1,"Đang dùng",green())}
 }
+// A recent authenticated HTTP sample is evidence of contact, not proof of a live socket.
+fn telemetry_contact(r:&Value,at:i64,manager_online:bool)->(&'static str,C,i64){
+    let contact=r.get("telemetry_v1").and_then(|t|t.get("contact_at")).and_then(Value::as_i64).unwrap_or(0);
+    if pending(r)||contact<=0||contact>at.saturating_add(60_000){return ("—",ui_muted(),-1);}
+    let age=at.saturating_sub(contact).max(0);
+    if !manager_online{return ("Chưa rõ",ui_muted(),age);}
+    if age<=5*60_000{("Online",green(),age)}
+    else if age<30*60_000{("Chờ XN",amber(),age)}
+    else{("Offline",ui_muted(),age)}
+}
+fn telemetry_battery(r:&Value,fresh:bool)->(String,C){
+    let Some(t)=r.get("telemetry_v1").filter(|_|!pending(r))else{return ("—".into(),ui_muted());};
+    let Some(p)=t.get("battery_pct").and_then(Value::as_i64).filter(|p|(0..=100).contains(p))else{return ("—".into(),ui_muted());};
+    let charging=t.get("charging").and_then(Value::as_bool)==Some(true);
+    (format!("{}%{}",p,if charging{"+"}else{""}),if !fresh{ui_muted()}else if p<=20{red()}else{green()})
+}
 fn panel_left_width(available:f32,fraction:f32)->f32{
     let max_left=(available-300.0).max(360.0);
     (available*fraction).clamp(360.0,max_left)
@@ -445,9 +461,9 @@ impl Dashboard{
                 if icon_button(ui,"sync","Làm mới trạng thái từ Backend",self.online&&!self.busy){self.send(Cmd::RefreshState);}
             });
             ui.add_space(2.0);
-            let names=["Serial / ID","Mã nhân viên","Nhân viên","NCC","Trạng thái","Thao tác"].map(|v|v.to_owned());let labels:Vec<_>=names.iter().enumerate().map(|(i,v)|sort_label(v,i,self.device_sort)).collect();let action_fraction=(215.0/(ui.available_width()-36.0).max(215.0)).clamp(0.26,0.58);
+            let names=["Serial / ID","Mã nhân viên","Nhân viên","NCC","Trạng thái","Kết nối","Pin","Thao tác"].map(|v|v.to_owned());let labels:Vec<_>=names.iter().enumerate().map(|(i,v)|sort_label(v,i,self.device_sort)).collect();let action_fraction=(215.0/(ui.available_width()-36.0).max(215.0)).clamp(0.26,0.58);
             let scale=(1.0-action_fraction)/0.74;
-            let widths=[0.19*scale,0.15*scale,0.17*scale,0.08*scale,0.15*scale,action_fraction];let cols:Vec<_>=widths.iter().zip(&labels).map(|(w,l)|(*w,l.as_str(),ui_muted())).collect();
+            let widths=[0.15*scale,0.10*scale,0.15*scale,0.07*scale,0.11*scale,0.10*scale,0.06*scale,action_fraction];let cols:Vec<_>=widths.iter().zip(&labels).map(|(w,l)|(*w,l.as_str(),ui_muted())).collect();
             ui.spacing_mut().item_spacing.y=0.0;
             let visible=self.visible();let count=visible.iter().filter(|i|self.selected.contains(&identity(&self.rows[**i]))).count();let all=!visible.is_empty()&&count==visible.len();
             let header=table_line(ui,&cols,false,true,Some(all));header_partial(ui,&header,count>0&&!all);
@@ -456,15 +472,19 @@ impl Dashboard{
             egui::ScrollArea::vertical().id_salt("devices-scroll").max_height(h.min((ui.available_height()-16.0).max(72.0))).auto_shrink([false,false]).show_rows(ui,30.0,visible.len(),|ui,range|{
                 for ix in range{
                     let r=&self.rows[visible[ix]];let id=identity(r);let checked=self.selected.contains(&id);
-                    let (_,status,c)=device_status(r,now());
-                    let cols=[(widths[0],string(r,"serial"),white()),(widths[1],string(r,"employee"),white()),(widths[2],string(r,"full_name"),white()),(widths[3],string(r,"contractor"),ui_muted()),(widths[4],status,c),(widths[5],"",white())];
-                    let detail=format!("{}\n{} • {} • {}\n{}",string(r,"serial"),string(r,"employee"),string(r,"full_name"),string(r,"contractor"),status);
+                    let at=now();
+                    let (_,status,c)=device_status(r,at);
+                    let (connection,cc,age)=telemetry_contact(r,at,self.online);
+                    let (battery,bc)=telemetry_battery(r,connection=="Online");
+                    let cols=[(widths[0],string(r,"serial"),white()),(widths[1],string(r,"employee"),white()),(widths[2],string(r,"full_name"),white()),(widths[3],string(r,"contractor"),ui_muted()),(widths[4],status,c),(widths[5],connection,cc),(widths[6],battery.as_str(),bc),(widths[7],"",white())];
+                    let contact=if age<0{"Chưa có mẫu telemetry".into()}else{format!("Liên lạc xác nhận gần nhất: {} phút trước (không xác nhận nguyên nhân mất kết nối)",age/60_000)};
+                    let detail=format!("{}\n{} • {} • {}\n{}\n{}\nPin ghi nhận: {} (+ đang sạc)",string(r,"serial"),string(r,"employee"),string(r,"full_name"),string(r,"contractor"),status,contact,battery);
                     let row_pending=pending(r);
                     let key=string(r,"device_key").to_owned();
                     let ready=self.online&&!self.busy&&r.get("timed_lock_supported").and_then(Value::as_bool)==Some(true);
                     let return_item=Self::return_item(r);
                     let response=table_line(ui,&cols,self.focused_device.as_ref()==Some(&id),false,Some(checked));
-                    let actions_width=(response.rect.width()-36.0)*widths[5];
+                    let actions_width=(response.rect.width()-36.0)*widths[7];
                     let actions=egui::Rect::from_min_max(egui::pos2(response.rect.right()-actions_width,response.rect.top()),response.rect.max);
                     let locked=number(r,"lock_until_ms")>now();
                     let can_reapprove=self.online&&!self.busy&&!self.adb_panel.busy()&&self.drafts.is_empty()&&!locked&&string(r,"session").is_empty()&&number(r,"return_pending")==0&&string(r,"conflict_session").is_empty()&&r.get("reapproval_supported").and_then(Value::as_bool)==Some(true);
@@ -1211,5 +1231,21 @@ impl RemotePanel{
             if ui.add_enabled(ready,egui::Button::new("Job mới")).clicked(){self.id=uuid::Uuid::new_v4().to_string();self.attempted=false;self.result=None;self.manifest=None;}
         });
         self.open=open;if !open{self.proof.zeroize();}cmd
+    }
+}
+
+#[cfg(test)]
+mod telemetry_tests {
+    use super::*;
+    #[test]
+    fn contact_age_and_unknown_are_not_live_proof(){
+        let r=serde_json::json!({"telemetry_v1":{"battery_pct":86,"charging":true,"contact_at":1_000_000}});
+        assert_eq!(telemetry_contact(&r,1_100_000,true).0,"Online");
+        assert_eq!(telemetry_contact(&r,1_400_000,true).0,"Chờ XN");
+        assert_eq!(telemetry_contact(&r,2_900_000,true).0,"Offline");
+        assert_eq!(telemetry_contact(&r,1_100_000,false).0,"Chưa rõ");
+        assert_eq!(telemetry_contact(&serde_json::json!({}),1_100_000,true).0,"—");
+        assert_eq!(telemetry_battery(&r,true).0,"86%+");
+        assert_eq!(telemetry_battery(&serde_json::json!({"telemetry_v1":{"battery_pct":101}}),true).0,"—");
     }
 }
