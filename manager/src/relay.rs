@@ -308,7 +308,7 @@ mod session_tests{
     fn backend_wire_deletion_contract(){
         let path=std::env::var("PDAM_CONTRACT_FIXTURE").expect("exact backend fixture required");
         let value:Value=serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        assert_eq!(value["backend_sha"].as_str(),Some("e290e885081395a85d2715c8dce051ebfb8ce729"));
+        assert_eq!(value["backend_sha"].as_str(),Some("bb7de429cb8cc1051bcabf600074bfe1ba068a5e"));
         let pages=value["pages"].as_array().unwrap();assert_eq!(pages.len(),3);
         let mut store=Store::open(":memory:").unwrap();
         for (i,raw) in pages.iter().enumerate(){
