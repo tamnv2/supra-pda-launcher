@@ -31,6 +31,22 @@ fn data_path()->Result<PathBuf,String>{
 }
 fn string<'a>(v:&'a Value,key:&str)->&'a str{v.get(key).and_then(Value::as_str).unwrap_or("")}
 fn number(v:&Value,key:&str)->i64{v.get(key).and_then(Value::as_i64).unwrap_or(0)}
+// Site 1291 uses fixed UTC+07:00, independent of the Windows time zone.
+fn night_hours(at:i64)->bool{at.saturating_add(7*60*60_000).rem_euclid(24*60*60_000)<5*60*60_000}
+fn night_fleet_idle(rows:&[Value],at:i64)->bool{
+    // Unknown/ambiguous states cannot be treated as proof that a loan ended.
+    !rows.is_empty()&&rows.iter().all(|r|
+        r.get("pending").and_then(Value::as_bool)!=Some(true)
+        &&r.get("session").and_then(Value::as_str)==Some("")
+        &&string(r,"conflict_session").is_empty()
+        &&number(r,"return_pending")==0
+        &&r.get("reapproval_pending").and_then(Value::as_bool)!=Some(true)
+        &&r.get("delete_pending").and_then(Value::as_bool)!=Some(true)
+        &&number(r,"lock_until_ms")<=at
+        &&number(r,"lock_received_revision")>=number(r,"lock_revision")
+        &&number(r,"lock_applied_revision")>=number(r,"lock_revision")
+    )
+}
 fn valid_apk_job_id(id:&str)->bool{uuid::Uuid::parse_str(id).is_ok_and(|u|u.to_string()==id)}
 enum Cmd{
     Login(String,Zeroizing<String>),Resume,RequestCode(String),Logout,Sync,RefreshState,RealtimeWake,
@@ -397,12 +413,22 @@ fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,ctx:egui::
     let mut last_sync=Instant::now();let mut last_key=Instant::now();let mut delay=Duration::from_secs(3);let mut events:Option<EventWatch>=None;
     use std::sync::atomic::Ordering;
     let _=wake.send(Cmd::Resume);
+    let mut known_idle=false;
+    let mut night_paused=false;
     loop{
         let (cmd,manual)=match rx.recv_timeout(delay){
             Ok(Cmd::Exit)|Err(mpsc::RecvTimeoutError::Disconnected)=>break,
             Ok(Cmd::RealtimeWake)=>{if let Some(e)=&events{e.queued.store(false,Ordering::Release);}if !worker.relay.as_ref().is_some_and(|r|r.session_valid()){continue;}(Cmd::RealtimeWake,false)},
             Ok(c)=>(c,true),
             Err(mpsc::RecvTimeoutError::Timeout)=>{
+                // No periodic fleet HTTP fetch during quiet hours when the
+                // last verified snapshot is idle and the event stream can
+                // still report a real new loan. Explicit actions are unaffected.
+                let socket_live=events.as_ref().is_some_and(|e|e.connected.load(Ordering::Acquire));
+                if night_hours(now())&&known_idle&&worker.state_ready&&socket_live&&worker.relay.as_ref().is_some_and(|r|r.session_valid()){
+                    night_paused=true;delay=Duration::from_secs(60);continue;
+                }
+                if night_paused{night_paused=false;last_sync=Instant::now()-Duration::from_secs(120);}
                 if !worker.relay.as_ref().is_some_and(|r|r.session_valid()){if worker.store.setting("remembered_session_v1").ok().flatten().is_some_and(|v|!v.is_empty()){(Cmd::Resume,false)}else if worker.relay.is_some(){(Cmd::Logout,false)}else{continue;}}else if last_sync.elapsed()<delay{continue;}else{
                 last_sync=Instant::now();
                 (if last_key.elapsed()>=Duration::from_secs(120){last_key=Instant::now();Cmd::Sync}else{Cmd::RefreshState},false)}
@@ -412,6 +438,7 @@ fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,ctx:egui::
         u.command_done=manual;
         let started=Instant::now();let login=matches!(&cmd,Cmd::Login(..)|Cmd::Resume);let logout=matches!(&cmd,Cmd::Logout);if login||logout{events.take();}
         let net=matches!(&cmd,Cmd::Sync|Cmd::RefreshState|Cmd::RealtimeWake|Cmd::Login(..)|Cmd::Resume);
+        if login||logout{known_idle=false;night_paused=false;}
         u.status=match worker.action(cmd,&mut u){
             Ok(s)=>{if net{u.latency=Some(started.elapsed().as_millis());delay=Duration::from_secs(if events.as_ref().is_some_and(|e|e.connected.load(Ordering::Acquire)){60}else{15});last_sync=Instant::now();}s},
             Err(e)=>{if net{delay=(delay*2).min(Duration::from_secs(60));last_sync=Instant::now();}e}
@@ -421,7 +448,8 @@ fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,ctx:egui::
         if u.authenticated&&!u.online{u.status=format!("Đã xác thực; đang chờ đồng bộ PDA | {}",u.status);}
         if u.online&&net&&worker.store.history_incomplete().unwrap_or(true){u.status.push_str(" | Lịch sử mượn/trả chưa đầy đủ");}
         if u.online&&!worker.discovery_available{u.status.push_str(" | Relay chưa hỗ trợ tự đăng ký.");}
-        if !u.online{u.rows=Some(Vec::new());}if !u.authenticated{if let Ok(mut f)=fleet.lock(){*f=None;}}
+        if let Some(rows)=u.rows.as_ref(){known_idle=u.online&&night_fleet_idle(rows,now());}
+        if !u.online{known_idle=false;u.rows=Some(Vec::new());}if !u.authenticated{if let Ok(mut f)=fleet.lock(){*f=None;}}
         if tx.send(u).is_err(){break;}ctx.request_repaint();
     }
     if let Ok(mut f)=fleet.lock(){*f=None;}
@@ -435,5 +463,25 @@ mod account_id_tests{
         let worker=Worker{store,legacy_client_id:uuid::Uuid::new_v4().to_string(),relay:None,state_ready:false,policy_rev:0,fleet:Arc::new(Mutex::new(None)),pending:Vec::new(),discovery_available:false,maintenance_session:None,apk_session:None};
         let owner=worker.client_id_for("tamnv2").unwrap();let admin=worker.client_id_for("admin").unwrap();
         assert_eq!(owner,worker.legacy_client_id);assert_ne!(owner,admin);assert_eq!(admin,worker.client_id_for(" ADMIN ").unwrap());assert_ne!(admin,worker.client_id_for("vps").unwrap());assert_ne!(admin,worker.client_id_for("dienhx").unwrap());assert_eq!(worker.client_id_for("dienhx").unwrap(),worker.client_id_for("DIENHX").unwrap());assert!(worker.client_id_for("invalid user").is_err());
+    }
+}
+
+#[cfg(test)]
+mod night_sync_tests{
+    use super::*;
+    #[test]fn vietnam_window_and_active_loan(){
+        let day=24*60*60_000i64;
+        let midnight=day-7*60*60_000;
+        assert!(!night_hours(midnight-1));
+        assert!(night_hours(midnight));
+        assert!(night_hours(midnight+5*60*60_000-1));
+        assert!(!night_hours(midnight+5*60*60_000));
+        let available=serde_json::json!({"session":"","return_pending":0});
+        assert!(night_fleet_idle(&[available.clone()],midnight));
+        assert!(!night_fleet_idle(&[],midnight));
+        assert!(!night_fleet_idle(&[available.clone(),serde_json::json!({"session":"loan"})],midnight));
+        assert!(!night_fleet_idle(&[serde_json::json!({"session":"","return_pending":1})],midnight));
+        assert!(!night_fleet_idle(&[serde_json::json!({"pending":true})],midnight));
+        assert!(!night_fleet_idle(&[serde_json::json!({"session":"","conflict_session":"loan"})],midnight));
     }
 }
