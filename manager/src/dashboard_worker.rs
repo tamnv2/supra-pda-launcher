@@ -413,7 +413,7 @@ fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,ctx:egui::
         let started=Instant::now();let login=matches!(&cmd,Cmd::Login(..)|Cmd::Resume);let logout=matches!(&cmd,Cmd::Logout);if login||logout{events.take();}
         let net=matches!(&cmd,Cmd::Sync|Cmd::RefreshState|Cmd::RealtimeWake|Cmd::Login(..)|Cmd::Resume);
         u.status=match worker.action(cmd,&mut u){
-            Ok(s)=>{if net{u.latency=Some(started.elapsed().as_millis());delay=Duration::from_secs(if events.as_ref().is_some_and(|e|e.connected.load(Ordering::Acquire)){60}else{3});last_sync=Instant::now();}s},
+            Ok(s)=>{if net{u.latency=Some(started.elapsed().as_millis());delay=Duration::from_secs(if events.as_ref().is_some_and(|e|e.connected.load(Ordering::Acquire)){60}else{15});last_sync=Instant::now();}s},
             Err(e)=>{if net{delay=(delay*2).min(Duration::from_secs(60));last_sync=Instant::now();}e}
         };
         if login{if let Some(token)=worker.relay.as_ref().and_then(|r|r.realtime_token()){events=Some(EventWatch::start(token,wake.clone()));}}
