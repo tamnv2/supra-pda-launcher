@@ -140,7 +140,7 @@ public class ManagedJournalInstrumentedTest {
                 byte[] buf=new byte[4096];int bytesRead;while((bytesRead=in.read(buf))!=-1){out.write(buf,0,bytesRead);}
                 contract=new JSONObject(new String(out.toByteArray(),java.nio.charset.StandardCharsets.UTF_8));
             }
-            assertEquals("dab6f26302f80e466690a99cf5cbc24cafd80408",contract.getString("backend_sha"));
+            assertEquals("ea19c6371e01a19356ac8d2a86ccb7ea95ff783d",contract.getString("backend_sha"));
             JSONObject pending=contract.getJSONObject("pending"),receipt=contract.getJSONObject("receipt");
             assertTrue(pending.getBoolean("delete_pending"));assertTrue(pending.getBoolean("reapproval_pending"));
             assertTrue(receipt.getBoolean("deleted"));assertEquals(device,receipt.getString("device_key"));
