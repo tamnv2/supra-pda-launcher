@@ -205,9 +205,19 @@ final class EnterprisePolicy {
                 !dpm(c).isDeviceOwnerApp(c.getPackageName())||!hasSystemHome(c))
                 throw new IllegalStateException("Maintenance prerequisites not met");
         }
+        boolean repair=OfflineSessionJournal.maintenance(c).optBoolean("repair_v2");
+        ComponentName systemHome=repair?selectSystemHome(c):null;
+        if(repair&&systemHome==null)throw new IllegalStateException("No unambiguous Android HOME");
         deactivateInternal(c);
         if(!journal(c).isEmpty())throw new IllegalStateException("Suspension journal not empty");
         dpm(c).clearPackagePersistentPreferredActivities(admin(c),c.getPackageName());
+        if(repair){
+            IntentFilter filter=new IntentFilter(Intent.ACTION_MAIN);
+            filter.addCategory(Intent.CATEGORY_HOME);filter.addCategory(Intent.CATEGORY_DEFAULT);
+            dpm(c).setStatusBarDisabled(admin(c),false);
+            dpm(c).addPersistentPreferredActivity(admin(c),filter,systemHome);
+            if(!systemHomeVerified(c))throw new IllegalStateException("Android HOME assignment not verified");
+        }
         if(Build.VERSION.SDK_INT==29)dpm(c).setAutoTimeRequired(admin(c),false);
         if(android.os.SystemClock.elapsedRealtime()>=deadline)throw new IllegalStateException("Maintenance lease expired");
         android.net.ConnectivityManager network=(android.net.ConnectivityManager)c.getSystemService(Context.CONNECTIVITY_SERVICE);
@@ -225,6 +235,29 @@ final class EnterprisePolicy {
             ||(!"EXECUTING".equals(m.optString("phase"))&&!"REVOKE_PARTIAL".equals(m.optString("phase")))
             ||ownerPresentVerified(c))return;
         if(adminPresentVerified(c))dpm(c).removeActiveAdmin(admin(c));
+    }
+    private static boolean systemHomeCandidate(Context c,ResolveInfo r){
+        return r!=null&&r.activityInfo!=null&&r.activityInfo.exported&&r.activityInfo.applicationInfo!=null&&!c.getPackageName().equals(r.activityInfo.packageName)&&
+            (r.activityInfo.applicationInfo.flags&(ApplicationInfo.FLAG_SYSTEM|ApplicationInfo.FLAG_UPDATED_SYSTEM_APP))!=0&&AndroidAppState.activityEnabled(c,r.activityInfo);
+    }
+    static boolean systemHomeVerified(Context c){
+        Intent home=new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME);
+        ResolveInfo resolved=c.getPackageManager().resolveActivity(home,PackageManager.MATCH_DEFAULT_ONLY);
+        if(!systemHomeCandidate(c,resolved))return false;
+        ComponentName actual=new ComponentName(resolved.activityInfo.packageName,resolved.activityInfo.name);
+        for(ResolveInfo r:c.getPackageManager().queryIntentActivities(home,PackageManager.MATCH_DEFAULT_ONLY))
+            if(systemHomeCandidate(c,r)&&actual.equals(new ComponentName(r.activityInfo.packageName,r.activityInfo.name)))return true;
+        return false;
+    }
+    private static ComponentName selectSystemHome(Context c){
+        Intent home=new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME);
+        if(systemHomeVerified(c)){
+            ResolveInfo r=c.getPackageManager().resolveActivity(home,PackageManager.MATCH_DEFAULT_ONLY);
+            return new ComponentName(r.activityInfo.packageName,r.activityInfo.name);
+        }
+        Set<ComponentName> candidates=new HashSet<>();
+        for(ResolveInfo r:c.getPackageManager().queryIntentActivities(home,PackageManager.MATCH_DEFAULT_ONLY))if(systemHomeCandidate(c,r))candidates.add(new ComponentName(r.activityInfo.packageName,r.activityInfo.name));
+        return candidates.size()==1?candidates.iterator().next():null;
     }
     static boolean hasSystemHome(Context c){
         for(ResolveInfo r:c.getPackageManager().queryIntentActivities(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME),0)){
