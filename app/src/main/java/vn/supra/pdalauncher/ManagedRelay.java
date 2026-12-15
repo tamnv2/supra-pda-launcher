@@ -271,7 +271,7 @@ final class ManagedRelay {
         JSONObject server=remote(c);
         if(OwnerMaintenance.process(c,server,(op,body)->call(c,op,body)))return;
         try{NoticeInbox.flush(c,(op,body)->call(c,op,body));}catch(Exception ignored){LauncherDiagnostics.recordOperationalEvent(c,"managed_notice","receipt_pending");}
-        JSONArray apps=ManagedApps.snapshot(c);
+        JSONArray apps=ManagedApps.syncSnapshot(c);
         OfflineSessionJournal.applyPolicy(c,server,apps);
         for(int count=0;count<100;count++){
             JSONArray queue=OfflineSessionJournal.pendingPolicy(c);if(queue.length()==0)break;
