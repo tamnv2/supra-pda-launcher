@@ -16,7 +16,13 @@ run_gradle() {
 }
 run_gradle :package-state-fixture:assembleDebug
 adb install -t -r package-state-fixture/build/outputs/apk/debug/package-state-fixture-debug.apk
-run_gradle :app:connectedDebugAndroidTest
+if [[ "${RELAY_CONTRACT_REQUIRED:-false}" == true ]]; then
+  test -s app/src/androidTest/assets/pda-relay-contract.json
+  run_gradle :app:connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.relay_contract_required=true
+  echo 'PDAM_ANDROID_BACKEND_WIRE_PASS'
+else
+  run_gradle :app:connectedDebugAndroidTest
+fi
 # Separate fixture, never touch production. Test both released source baselines.
 run_gradle :app:assembleDebug :app:assembleDebugAndroidTest
 run_phase() {
