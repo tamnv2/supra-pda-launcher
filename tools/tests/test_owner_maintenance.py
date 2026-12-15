@@ -5,9 +5,12 @@ JAVA=ROOT/"app/src/main/java/vn/supra/pdalauncher"
 class OwnerMaintenanceTests(unittest.TestCase):
     def test_auth_and_local_lock_order(self):
         m=(JAVA/"OwnerMaintenance.java").read_text()
-        self.assertLess(m.index("prepareMaintenance(c,id)"),m.index('transport.call("maintenance-claim"'))
+        self.assertLess(m.index("prepareMaintenance(c,id,repair)"),m.index('transport.call("maintenance-claim"'))
         self.assertLess(m.index('transport.call("maintenance-claim"'),m.index("EnterprisePolicy.releaseVerifiedMaintenance(c,id,start+ttl)"))
         self.assertIn("ttl<=elapsed",m)
+        self.assertIn('grant.optBoolean("repair_v2")!=repair',m)
+        self.assertIn("EnterprisePolicy.systemHomeVerified(c)",m)
+        self.assertIn('put("system_home_verified",home)',m)
         self.assertIn("!EnterprisePolicy.ownerPresentVerified(c)&&!EnterprisePolicy.adminPresentVerified(c)&&guardReleased(c)",m)
         manifest=ROOT/"app/src/main/AndroidManifest.xml"
         self.assertNotIn("OwnerMaintenance",manifest.read_text())
