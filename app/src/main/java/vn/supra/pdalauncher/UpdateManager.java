@@ -60,6 +60,7 @@ final class UpdateManager {
         long interval = required ? REQUIRED_RECHECK_INTERVAL_MS : AUTO_CHECK_INTERVAL_MS;
         if (lastCheck > 0L && now - lastCheck >= 0L && now - lastCheck < interval) return;
 
+        if (!required && NightSyncPolicy.pause(activity)) return;
         checkInternal(activity, false);
     }
 
