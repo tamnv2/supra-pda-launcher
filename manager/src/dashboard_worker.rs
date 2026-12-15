@@ -57,7 +57,7 @@ enum Cmd{
     Otp(String,String),TimedLock(Vec<String>,u32),Return(Vec<(String,String,i64)>),Save(Vec<Edit>,i64),History(u32),
     NoticeSend(String,Vec<String>,String,u32),NoticeStatus(String),
     ApkInspect(PathBuf,PathBuf,PathBuf,PathBuf),ApkSend(String,Vec<String>,u32,supra_pda_manager_core::remote_apk::Manifest,PathBuf,Zeroizing<String>),ApkStatus(String,bool,Zeroizing<String>),
-    Approve(String,String,bool,i64),ResetDeviceApproval(String,i64),ResetDeviceApprovalBatch(Vec<(String,i64)>),DeleteDevice(String,String,i64,Zeroizing<String>),ResolveConflict(String,String,i64),MaintenanceRequest(String,String,String,Zeroizing<String>),MaintenanceStatus(String),Exit,
+    Approve(String,String,bool,i64),ResetDeviceApproval(String,i64),ResetDeviceApprovalBatch(Vec<(String,i64)>),DeleteDevice(String,String,i64,Zeroizing<String>),ResolveConflict(String,String,i64),MaintenanceRequest(String,String,String,Zeroizing<String>),MaintenanceCancel(String,String,Zeroizing<String>),MaintenanceStatus(String),Exit,
 }
 struct Update{
     operator:Option<String>,status:String, rows:Option<Vec<Value>>,
@@ -327,18 +327,28 @@ impl Worker{
             Cmd::ResolveConflict(device,session,rev)=>{self.relay()?.resolve_conflict(&device,&session,rev).map_err(err)?;self.sync()?;out.rows=Some(self.devices()?);Ok("Đã yêu cầu hủy phiên xung đột; chờ PDA xác nhận".into())}
             Cmd::MaintenanceRequest(device,serial,model,proof)=>{
                 self.relay()?;
-                if self.maintenance_session.is_some(){return Err("Còn yêu cầu bảo trì đang theo dõi. Kiểm tra kết quả trước khi tạo yêu cầu mới.".into());}
+                // Repair intent is durable and does not require a live privileged session.
+                if let Some((_,session))=self.maintenance_session.take(){session.logout();}
                 let client=RelayClient::login_privileged("tamnv2",&proof,self.client_id_for("tamnv2")?).map_err(err)?;
                 if let Err(e)=client.register(&self.store){client.logout();return Err(err(e));}
-                let response=match client.request_owner_maintenance(&device,&serial,&model){
+                let response=match client.request_repair(&device,&serial,&model){
                     Ok(v)=>v,
                     Err(e)=>{client.logout();return Err(e);}
                 };
                 let id=string(&response,"requestId");
-                self.maintenance_session=Some((device.clone(),client));
+                client.logout();
                 self.store.save_setting(&format!("owner_maintenance:{device}"),id.as_bytes()).map_err(|_|"Không lưu được mã yêu cầu; tra cứu bằng Manager trước khi tiếp tục")?;
                 out.maintenance=Some((device,response));
-                Ok("IN_PROGRESS • Đã gửi yêu cầu; chưa xác nhận thu hồi".into())
+                self.sync()?;out.rows=Some(self.devices()?);
+                Ok("Đã lưu lệnh bàn giao vô thời hạn; chờ PDA xác nhận".into())
+            }
+            Cmd::MaintenanceCancel(device,id,proof)=>{
+                self.relay()?;
+                let client=RelayClient::login_privileged("tamnv2",&proof,self.client_id_for("tamnv2")?).map_err(err)?;
+                if let Err(e)=client.register(&self.store){client.logout();return Err(err(e));}
+                let result=client.cancel_repair(&device,&id);client.logout();let response=result?;
+                out.maintenance=Some((device,response));self.sync()?;out.rows=Some(self.devices()?);
+                Ok("Đã hủy lệnh bàn giao chưa thực thi".into())
             }
             Cmd::MaintenanceStatus(device)=>{
                 let id=match self.store.setting(&format!("owner_maintenance:{device}")).map_err(|_|"Lỗi SQLite")?{
