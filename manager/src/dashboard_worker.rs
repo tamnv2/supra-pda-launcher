@@ -34,22 +34,31 @@ fn number(v:&Value,key:&str)->i64{v.get(key).and_then(Value::as_i64).unwrap_or(0
 // Site 1291 uses fixed UTC+07:00, independent of the Windows time zone.
 fn night_hours(at:i64)->bool{at.saturating_add(7*60*60_000).rem_euclid(24*60*60_000)<5*60*60_000}
 fn repair_blocks_availability(r:&Value)->bool{
-    r.get("repair_v2").is_some_and(|m|matches!(string(m,"status"),"IN_PROGRESS"|"REVOKE_PARTIAL"|"REVOKE_PASS"))
+    match r.get("repair_v2"){
+        None=>false,
+        Some(m)=>!matches!(m.get("status").and_then(Value::as_str),Some("CANCELLED"|"EXPIRED"|"REENROLLED")),
+    }
 }
 fn night_fleet_idle(rows:&[Value],at:i64)->bool{
-    // Unknown/ambiguous states cannot be treated as proof that a loan ended.
-    !rows.is_empty()&&rows.iter().all(|r|
-        r.get("pending").and_then(Value::as_bool)!=Some(true)
+    // safeDevice() emits these typed fields. Missing, malformed or legacy
+    // fields do not prove that a PDA is available. Keep normal sync in doubt.
+    !rows.is_empty()&&rows.iter().all(|r|{
+        let lock=r.get("lock_revision").and_then(Value::as_i64);
+        let sent=r.get("policy_sent_rev").and_then(Value::as_i64);
+        let lock_acked=matches!((lock,r.get("lock_received_revision").and_then(Value::as_i64),r.get("lock_applied_revision").and_then(Value::as_i64)),
+            (Some(rev),Some(received),Some(applied)) if rev>=0&&received>=rev&&applied>=rev);
+        let policy_acked=matches!((sent,r.get("policy_received_rev").and_then(Value::as_i64),r.get("policy_applied_rev").and_then(Value::as_i64)),
+            (Some(rev),Some(received),Some(applied)) if rev>=-1&&received>=rev&&applied>=rev);
+        matches!(r.get("pending"),None|Some(Value::Bool(false)))
         &&r.get("session").and_then(Value::as_str)==Some("")
-        &&string(r,"conflict_session").is_empty()
-        &&number(r,"return_pending")==0
-        &&r.get("reapproval_pending").and_then(Value::as_bool)!=Some(true)
-        &&r.get("delete_pending").and_then(Value::as_bool)!=Some(true)
+        &&r.get("conflict_session").and_then(Value::as_str)==Some("")
+        &&r.get("return_pending").and_then(Value::as_i64)==Some(0)
+        &&r.get("reapproval_pending").and_then(Value::as_bool)==Some(false)
+        &&r.get("delete_pending").and_then(Value::as_bool)==Some(false)
         &&!repair_blocks_availability(r)
-        &&number(r,"lock_until_ms")<=at
-        &&number(r,"lock_received_revision")>=number(r,"lock_revision")
-        &&number(r,"lock_applied_revision")>=number(r,"lock_revision")
-    )
+        &&r.get("lock_until_ms").and_then(Value::as_i64).is_some_and(|until|until>=0&&until<=at)
+        &&lock_acked&&policy_acked
+    })
 }
 fn valid_apk_job_id(id:&str)->bool{uuid::Uuid::parse_str(id).is_ok_and(|u|u.to_string()==id)}
 enum Cmd{
@@ -485,7 +494,7 @@ fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,ctx:egui::
         if u.authenticated&&!u.online{u.status=format!("Đã xác thực; đang chờ đồng bộ PDA | {}",u.status);}
         if u.online&&net&&worker.store.history_incomplete().unwrap_or(true){u.status.push_str(" | Lịch sử mượn/trả chưa đầy đủ");}
         if u.online&&!worker.discovery_available{u.status.push_str(" | Relay chưa hỗ trợ tự đăng ký.");}
-        if let Some(rows)=u.rows.as_ref(){known_idle=u.online&&night_fleet_idle(rows,now());}
+        if let Some(rows)=u.rows.as_ref(){known_idle=u.online&&worker.discovery_available&&night_fleet_idle(rows,now());}
         if !u.online{known_idle=false;u.rows=Some(Vec::new());}if !u.authenticated{if let Ok(mut f)=fleet.lock(){*f=None;}}
         if tx.send(u).is_err(){break;}ctx.request_repaint();
     }
@@ -513,12 +522,40 @@ mod night_sync_tests{
         assert!(night_hours(midnight));
         assert!(night_hours(midnight+5*60*60_000-1));
         assert!(!night_hours(midnight+5*60*60_000));
-        let available=serde_json::json!({"session":"","return_pending":0});
+        let available=serde_json::json!({"session":"","return_pending":0,"conflict_session":"",
+            "reapproval_pending":false,"delete_pending":false,"lock_revision":0,"lock_until_ms":0,
+            "lock_received_revision":0,"lock_applied_revision":0,
+            "policy_sent_rev":4,"policy_received_rev":4,"policy_applied_rev":4});
         assert!(night_fleet_idle(&[available.clone()],midnight));
         assert!(!night_fleet_idle(&[],midnight));
-        assert!(!night_fleet_idle(&[available.clone(),serde_json::json!({"session":"loan"})],midnight));
-        assert!(!night_fleet_idle(&[serde_json::json!({"session":"","return_pending":1})],midnight));
-        assert!(!night_fleet_idle(&[serde_json::json!({"pending":true})],midnight));
-        assert!(!night_fleet_idle(&[serde_json::json!({"session":"","conflict_session":"loan"})],midnight));
+        for (key,value) in [
+            ("session",serde_json::json!("loan")),
+            ("return_pending",serde_json::json!(1)),
+            ("return_pending",serde_json::json!(true)),
+            ("pending",serde_json::json!(true)),
+            ("pending",serde_json::json!("unknown")),
+            ("conflict_session",serde_json::json!("loan")),
+            ("reapproval_pending",serde_json::json!(true)),
+            ("delete_pending",serde_json::json!(true)),
+            ("lock_until_ms",serde_json::json!(midnight+1)),
+            ("lock_revision",serde_json::json!(1)),
+            ("policy_received_rev",serde_json::json!(3)),
+            ("policy_applied_rev",serde_json::json!(3)),
+            ("repair_v2",serde_json::json!({"status":"IN_PROGRESS"})),
+            ("repair_v2",serde_json::json!({"status":"REVOKE_PARTIAL"})),
+            ("repair_v2",serde_json::json!({"status":"REVOKE_PASS"})),
+            ("repair_v2",serde_json::json!({"status":"UNKNOWN"})),
+        ]{
+            let mut blocked=available.clone();blocked[key]=value;
+            assert!(!night_fleet_idle(&[available.clone(),blocked],midnight),"{key}");
+        }
+        for key in ["session","conflict_session","return_pending","reapproval_pending","delete_pending",
+            "lock_revision","lock_until_ms","lock_received_revision","lock_applied_revision",
+            "policy_sent_rev","policy_received_rev","policy_applied_rev"]{
+            let mut unknown=available.clone();unknown.as_object_mut().unwrap().remove(key);
+            assert!(!night_fleet_idle(&[unknown],midnight),"{key}");
+        }
+        let mut cancelled=available.clone();cancelled["repair_v2"]=serde_json::json!({"status":"CANCELLED"});
+        assert!(night_fleet_idle(&[cancelled],midnight));
     }
 }
