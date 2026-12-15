@@ -39,6 +39,12 @@ final class RemoteApkInstall {
             throw new Invalid("INVALID_APK_MANIFEST");
     }
     private static SharedPreferences prefs(Context c){return c.getSharedPreferences(PREF,Context.MODE_PRIVATE);}
+    // Read-only fence, no remote worker monitor acquisition from the loan journal.
+    static boolean removalInProgress(Context c){
+        try{String raw=prefs(c).getString("job","");if(raw.isEmpty())return false;
+            JSONObject j=new JSONObject(raw);return removal(j)&&j.optString("phase").matches("installing|awaiting_confirmation|verify");
+        }catch(Exception e){return true;}
+    }
     private static synchronized JSONObject read(Context c)throws Exception{
         String v=prefs(c).getString("job","");return v.isEmpty()?null:new JSONObject(v);
     }
@@ -252,6 +258,7 @@ final class RemoteApkInstall {
         report(t,j,"installing");
         j.put("phase","installing").put("install_deadline",deadline).put("install_elapsed_deadline",elapsedDeadline);save(c,j);
         try{
+            synchronized(OfflineSessionJournal.class){
             verifyRemoval(c,j);
             if(SystemClock.elapsedRealtime()>=elapsedDeadline)throw new Invalid("APK_JOB_INACTIVE");
             Intent callback=new Intent(c,RemoteApkResultReceiver.class).setAction("vn.supra.pdalauncher.APK_RESULT")
@@ -259,6 +266,7 @@ final class RemoteApkInstall {
             int pf=PendingIntent.FLAG_UPDATE_CURRENT;if(Build.VERSION.SDK_INT>=31)pf|=PendingIntent.FLAG_MUTABLE;
             PendingIntent pending=PendingIntent.getBroadcast(c,0,callback,pf);
             c.getPackageManager().getPackageInstaller().uninstall(new VersionedPackage(j.getString("package_name"),j.getLong("version_code")),pending.getIntentSender());
+            }
         }catch(Invalid e){finish(c,j,"failed",e.getMessage(),null);}
         catch(Exception e){finish(c,j,"failed","REMOVE_COMMIT_FAILED",null);}
     }
