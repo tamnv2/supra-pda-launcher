@@ -1010,6 +1010,8 @@ final class LauncherDiagnostics {
     }
 
     private static void uploadPendingSync(Context context) {
+        // Keep local diagnostics and retry metadata; skip optional uploads at rest.
+        if (NightSyncPolicy.pause(context)) return;
         if (!UPLOAD_IN_FLIGHT.compareAndSet(false, true)) return;
         try {
             String deviceKey = Prefs.getRegistryDeviceKey(context);
