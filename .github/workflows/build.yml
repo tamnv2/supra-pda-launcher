@@ -83,7 +83,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: tamnv2/supra-inventory
-          ref: dab6f26302f80e466690a99cf5cbc24cafd80408
+          ref: ea19c6371e01a19356ac8d2a86ccb7ea95ff783d
           path: .contract-backend
           sparse-checkout: service/src/pda-manager-relay.ts
           sparse-checkout-cone-mode: false
@@ -95,7 +95,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git -C .contract-backend rev-parse HEAD)" = "dab6f26302f80e466690a99cf5cbc24cafd80408"
+          test "$(git -C .contract-backend rev-parse HEAD)" = "ea19c6371e01a19356ac8d2a86ccb7ea95ff783d"
           node tools/pda-relay-contract.mjs .contract-backend/service/src/pda-manager-relay.ts pda-relay-contract.json
           test -s pda-relay-contract.json
       - name: Parse production CMD setup script using Windows PowerShell
@@ -200,7 +200,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: tamnv2/supra-inventory
-          ref: dab6f26302f80e466690a99cf5cbc24cafd80408
+          ref: ea19c6371e01a19356ac8d2a86ccb7ea95ff783d
           path: .contract-backend
           sparse-checkout: service/src/pda-manager-relay.ts
           sparse-checkout-cone-mode: false
@@ -212,7 +212,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git -C .contract-backend rev-parse HEAD)" = "dab6f26302f80e466690a99cf5cbc24cafd80408"
+          test "$(git -C .contract-backend rev-parse HEAD)" = "ea19c6371e01a19356ac8d2a86ccb7ea95ff783d"
           node tools/pda-relay-contract.mjs .contract-backend/service/src/pda-manager-relay.ts pda-relay-contract.json
           test -s pda-relay-contract.json
       - name: Supply exact backend wire to Android instrumentation
