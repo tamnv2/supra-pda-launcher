@@ -99,8 +99,14 @@ final class ManagedRelay {
                 }
             }
         } catch(Exception ignored){/* Telemetry must not prevent management sync. */}
+        JSONObject maintenance=OfflineSessionJournal.maintenance(c);
+        if(maintenance!=null&&maintenance.optBoolean("repair_v2"))request.put("repair_receipt_id",maintenance.getString("requestId"));
         JSONObject value=call(c,"sync",request);
         if(!local.getString("device").equals(value.getString("device_key")))throw new IllegalStateException("Wrong PDA");
+        if(value.optBoolean("repair_retired")){
+            if(maintenance==null||!maintenance.optBoolean("repair_v2")||!maintenance.getString("requestId").equals(value.optString("request_id")))throw new IllegalStateException("Repair receipt mismatch");
+            return value;
+        }
         if(value.optBoolean("deleted"))acceptDeletionReceipt(c,value);
         if(value.optBoolean("reapproval_pending")){
             long revision=value.getLong("reapproval_revision");
@@ -249,7 +255,8 @@ final class ManagedRelay {
         try{resumeDeletionReset(c);syncApproved(c);}catch(ReapprovalPending pending){/* durable local gate; normal sync retries */}
     }
     private static void syncApproved(Context c)throws Exception{
-        if(!OfflineSessionJournal.enrolled(c)||OwnerMaintenance.receiptConfirmed(c))return;
+        if(!OfflineSessionJournal.enrolled(c))return;
+        if(OwnerMaintenance.finishLocalReceipt(c)||OwnerMaintenance.receiptConfirmed(c))return;
         JSONObject server=remote(c);
         if(OwnerMaintenance.process(c,server,(op,body)->call(c,op,body)))return;
         try{NoticeInbox.flush(c,(op,body)->call(c,op,body));}catch(Exception ignored){LauncherDiagnostics.recordOperationalEvent(c,"managed_notice","receipt_pending");}
