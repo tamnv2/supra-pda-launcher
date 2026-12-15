@@ -6,7 +6,8 @@ import android.content.Context;
 final class NightSyncPolicy {
     private NightSyncPolicy(){}
     static boolean quietHours(long utcMillis){
-        return Math.floorMod(utcMillis+7*60*60_000L,24*60*60_000L)<5*60*60_000L;
+        long day=24*60*60_000L;
+        return ((utcMillis%day+7*60*60_000L+day)%day)<5*60*60_000L;
     }
     static boolean pause(Context c){
         if(!quietHours(System.currentTimeMillis())||!OfflineSessionJournal.enrolled(c))return false;
