@@ -122,7 +122,7 @@ public class ManagedJournalInstrumentedTest {
         if("true".equals(InstrumentationRegistry.getArguments().getString("relay_contract_required"))){
             JSONObject contract;
             try(java.io.InputStream in=InstrumentationRegistry.getInstrumentation().getContext().getAssets().open("pda-relay-contract.json");java.io.ByteArrayOutputStream out=new java.io.ByteArrayOutputStream()){
-                byte[] buf=new byte[4096];int n;while((n=in.read(buf))!=-1){out.write(buf,0,n);}
+                byte[] buf=new byte[4096];int bytesRead;while((bytesRead=in.read(buf))!=-1){out.write(buf,0,bytesRead);}
                 contract=new JSONObject(new String(out.toByteArray(),java.nio.charset.StandardCharsets.UTF_8));
             }
             assertEquals("9bfa0853401fa8070126c1d5ba56dea520486cbe",contract.getString("backend_sha"));
