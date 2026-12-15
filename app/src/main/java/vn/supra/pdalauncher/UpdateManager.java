@@ -46,6 +46,7 @@ final class UpdateManager {
     private UpdateManager() {}
 
     static void checkOnLaunch(final Activity activity) {
+        if(OwnerMaintenance.handedOver(activity))return;
         if (Prefs.getRequiredUpdateCode(activity) > 0
                 && Prefs.getRequiredUpdateCode(activity) <= BuildConfig.VERSION_CODE) {
             Prefs.clearRequiredUpdate(activity);
