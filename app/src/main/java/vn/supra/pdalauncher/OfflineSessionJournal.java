@@ -54,9 +54,13 @@ final class OfflineSessionJournal {
             .put("blocked",s.blockedUntil).put("elapsed",s.lastElapsed);
         if(!prefs(c).edit().putString(RECORD,j.toString()).putBoolean("maintenance_lock",j.has("owner_maintenance")).commit())
             throw new IllegalStateException("Session state could not be persisted");
+        OfflineSessionState prior=cached;boolean priorConflict=cachedConflict;
         cached=s;
         cachedApprovals=approvalSet(j);
         cachedConflict=j.optBoolean("conflict",false);
+        // Queue local logout reconciliation only on a real loan/gate edge.
+        // The Binder call runs outside this journal monitor.
+        if(prior==null||!prior.session.equals(s.session)||priorConflict!=cachedConflict||j.has("owner_maintenance"))SessionLinkQa.localChanged(c);
     }
 
     // Enrollment is intentionally not exposed until the relay verifies device
