@@ -661,7 +661,7 @@ impl Dashboard{
                 ui.label(format!("Số APP ghi nhận: {}",r.get("apps").and_then(Value::as_array).map_or(0,Vec::len)));
                 if let Some(repair)=r.get("repair_v2"){
                     let phase=string(repair,"phase");let status=string(repair,"status");
-                    let label=match (phase,status){("REQUESTED",_)=>"Chờ PDA nhận lệnh",(_,"REVOKE_PASS")=>"Đã thu hồi Owner / xác minh HOME",(_,"REVOKE_PARTIAL")=>"Bàn giao chưa hoàn tất",("CLAIMED",_)=>"Đang bàn giao",("CANCELLED",_)=>"Đã hủy yêu cầu",_=>"Chưa xác nhận"};
+                    let label=match (phase,status){("REQUESTED",_)=>"Chờ PDA nhận lệnh",(_,"REVOKE_PASS")=>"Đã thu hồi Owner / xác minh HOME",(_,"REVOKE_PARTIAL")=>"Bàn giao chưa hoàn tất",("CLAIMED",_)=>"Đang bàn giao",("CANCELLED",_)=>"Đã hủy yêu cầu",("REENROLLED",_)=>"Đã setup lại",_=>"Chưa xác nhận"};
                     ui.label(format!("Lệnh bàn giao: {label}"));muted(ui,"Đây là trạng thái thực thi lệnh, không phải xác nhận kỹ thuật viên đã sửa máy.");
                 }
                 muted(ui,"Thông tin chưa được thiết bị báo cáo sẽ không được suy đoán.");
