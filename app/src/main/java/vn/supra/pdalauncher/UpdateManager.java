@@ -46,6 +46,7 @@ final class UpdateManager {
     private UpdateManager() {}
 
     static void checkOnLaunch(final Activity activity) {
+        if(OwnerMaintenance.handedOver(activity))return;
         if (Prefs.getRequiredUpdateCode(activity) > 0
                 && Prefs.getRequiredUpdateCode(activity) <= BuildConfig.VERSION_CODE) {
             Prefs.clearRequiredUpdate(activity);
@@ -60,6 +61,7 @@ final class UpdateManager {
         long interval = required ? REQUIRED_RECHECK_INTERVAL_MS : AUTO_CHECK_INTERVAL_MS;
         if (lastCheck > 0L && now - lastCheck >= 0L && now - lastCheck < interval) return;
 
+        if (!required && NightSyncPolicy.pause(activity)) return;
         checkInternal(activity, false);
     }
 

@@ -7,6 +7,8 @@ import java.util.Base64
 
 final def candidateVersion = rootProject.file('release/version.txt').text.trim()
 final def versionNameProp = project.findProperty('VERSION_NAME') ?: candidateVersion
+final def qaCert = (System.getenv('SESSION_LINK_QA_CERT') ?: '').trim().toLowerCase(java.util.Locale.ROOT)
+if (!qaCert.isEmpty() && !(qaCert ==~ /[a-f0-9]{64}/)) throw new GradleException('Invalid Session Link QA certificate pin')
 final def candidateParts = candidateVersion.split('\\.').collect { it.toInteger() }
 final def candidateCode = candidateParts[0] * 10000 + candidateParts[1] * 100 + candidateParts[2]
 final def versionCodeProp = (project.findProperty('VERSION_CODE') ?: candidateCode.toString()).toInteger()
@@ -33,6 +35,7 @@ android {
         versionCode versionCodeProp
         versionName versionNameProp
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
+        buildConfigField 'String', 'SESSION_LINK_QA_CERT', '"' + qaCert + '"'
     }
 
     sourceSets {

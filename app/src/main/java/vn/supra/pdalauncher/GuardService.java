@@ -21,7 +21,8 @@ public class GuardService extends AccessibilityService {
         if(!connected)return;
         if(releaseRequested()){disableSelf();return;}
         android.os.PowerManager pm=(android.os.PowerManager)getSystemService(Context.POWER_SERVICE);
-        if(pm!=null&&pm.isInteractive()&&OfflineSessionJournal.enrolled(GuardService.this)&&EnterprisePolicy.isDefaultHome(GuardService.this))
+        if(NightSyncPolicy.pause(GuardService.this))ManagedEvents.stop();
+        else if(pm!=null&&pm.isInteractive()&&OfflineSessionJournal.enrolled(GuardService.this)&&EnterprisePolicy.isDefaultHome(GuardService.this))
             {ManagedEvents.tick(GuardService.this,null);ManagedSync.run(GuardService.this,false,null);}
         TimedLock.reconcile(GuardService.this);
         maintenanceHandler.postDelayed(this,5000L);

@@ -61,6 +61,7 @@ final class DeviceRegistryClient {
 
     static void syncIfNeeded(final Context context) {
         final Context app = context.getApplicationContext();
+        if (OwnerMaintenance.handedOver(app) || NightSyncPolicy.pause(app)) return;
         if (!IN_FLIGHT.compareAndSet(false, true)) return;
 
         new Thread(() -> {

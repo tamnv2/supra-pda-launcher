@@ -87,6 +87,12 @@ public class ManagedJournalInstrumentedTest {
         try{OfflineSessionJournal.borrowLocal(c,"NV001");fail("maintenance allows offline borrow");}catch(IllegalStateException expected){}
         OfflineSessionJournal.cancelPreparedMaintenance(c,maintenanceId);
         assertFalse(OfflineSessionJournal.maintenanceLocked(c));
+        OfflineSessionJournal.prepareMaintenance(c,maintenanceId,true);
+        assertTrue(OfflineSessionJournal.maintenance(c).optBoolean("repair_v2"));
+        try{OfflineSessionJournal.prepareMaintenance(c,maintenanceId,false);fail("repair mode changed");}catch(IllegalStateException expected){}
+        try{OfflineSessionJournal.resetRetiredJournalForSetup(c);fail("unexecuted repair reset");}catch(IllegalStateException expected){}
+        OfflineSessionJournal.cancelPreparedMaintenance(c,maintenanceId);
+        assertFalse(OfflineSessionJournal.maintenanceLocked(c));
         assertFalse("LAB must not authorize live maintenance",OwnerMaintenance.eligible(c));
         // Exercise actual Android package inspection, the idle fence, and durable receipt retry
         // against the same wire manifest used by Manager and the relay (no production calls).
@@ -116,6 +122,15 @@ public class ManagedJournalInstrumentedTest {
         RemoteApkInstall.run(c,wire,transport);assertEquals(2,receipts.get());
         wire.put("apk_jobs",new JSONArray());
         RemoteApkInstall.run(c,wire,transport);assertEquals("receipt not repeated after ack",2,receipts.get());
+        JSONObject remove=new JSONObject(manifest.toString()).put("action","REMOVE").put("package_name","vn.supra.synthetic.absent").put("job_id","87654321-4321-4321-abcd-123456789012").put("byte_size",0).put("chunk_count",0).put("sha256","0000000000000000000000000000000000000000000000000000000000000000");
+        RemoteApkInstall.validateManifest(remove,c.getPackageName());
+        assertTrue(RemoteApkInstall.protectedRemovalName("com.android.settings",c.getPackageName()));
+        assertTrue(RemoteApkInstall.protectedRemovalName("com.newland.scanner",c.getPackageName()));
+        assertFalse(RemoteApkInstall.protectedRemovalName("vn.supra.synthetic.absent",c.getPackageName()));
+        wire.put("apk_jobs",new JSONArray().put(remove));
+        RemoteApkInstall.run(c,wire,(op,body)->{assertEquals("apk-result",op);assertEquals("removed",body.getString("status"));assertTrue(body.getBoolean("absent_verified"));return new JSONObject().put("status","removed");});
+        assertTrue(RemoteApkInstall.idleForDeletion(c));
+        assertTrue(ManagedApps.reportReusable(299999,4,4));assertFalse(ManagedApps.reportReusable(300000,4,4));assertFalse(ManagedApps.reportReusable(1,4,5));
         // The deletion ACK must be bound to an idle, durable reapproval gate.
         long deletionRevision=91;
         JSONObject freshBackend=remote(device,"",2,false);
@@ -125,7 +140,7 @@ public class ManagedJournalInstrumentedTest {
                 byte[] buf=new byte[4096];int bytesRead;while((bytesRead=in.read(buf))!=-1){out.write(buf,0,bytesRead);}
                 contract=new JSONObject(new String(out.toByteArray(),java.nio.charset.StandardCharsets.UTF_8));
             }
-            assertEquals("9bfa0853401fa8070126c1d5ba56dea520486cbe",contract.getString("backend_sha"));
+            assertEquals("ea19c6371e01a19356ac8d2a86ccb7ea95ff783d",contract.getString("backend_sha"));
             JSONObject pending=contract.getJSONObject("pending"),receipt=contract.getJSONObject("receipt");
             assertTrue(pending.getBoolean("delete_pending"));assertTrue(pending.getBoolean("reapproval_pending"));
             assertTrue(receipt.getBoolean("deleted"));assertEquals(device,receipt.getString("device_key"));

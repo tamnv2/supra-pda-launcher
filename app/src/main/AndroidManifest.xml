@@ -69,6 +69,8 @@
                 android:resource="@xml/accessibility_service_config" />
         </service>
 
+        <provider android:name=".SessionLinkStatusProvider" android:authorities="${applicationId}.sessionlink.qa" android:exported="true" android:grantUriPermissions="false" />
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

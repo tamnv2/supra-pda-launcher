@@ -38,7 +38,7 @@ final class OwnerMaintenance {
                 // A lost response could mean the claim was committed. Keep
                 // the device locked and never infer completion or retry mutation.
                 JSONObject status=transport.call("maintenance-device-status",new JSONObject().put("request_id",id));
-                if(("EXPIRED".equals(status.optString("status"))&&"REQUESTED".equals(status.optString("phase")))||"ACTIVE_LOAN".equals(status.optString("phase")))
+                if(("EXPIRED".equals(status.optString("status"))&&"REQUESTED".equals(status.optString("phase")))||"ACTIVE_LOAN".equals(status.optString("phase"))||"CANCELLED".equals(status.optString("phase")))
                     OfflineSessionJournal.cancelPreparedMaintenance(c,id);
                 else if("CLAIMED".equals(status.optString("phase")))finish(c,transport,id,false);
                 return true;
@@ -51,13 +51,15 @@ final class OwnerMaintenance {
             !EnterprisePolicy.hasSystemHome(c))return local!=null;
         String id=command.getString("requestId");
         if(local==null&&(OfflineSessionJournal.current(c).active()||OfflineSessionJournal.pending(c).length()!=0||OfflineSessionJournal.pendingPolicy(c).length()!=0))return false;
-        OfflineSessionJournal.prepareMaintenance(c,id);
+        boolean repair=command.optBoolean("repair_v2");
+        if(repair&&(!RemoteApkInstall.idleForDeletion(c)||TimedLock.active(c)))return local!=null;
+        OfflineSessionJournal.prepareMaintenance(c,id,repair);
         long start=SystemClock.elapsedRealtime();
         JSONObject grant=transport.call("maintenance-claim",new JSONObject().put("request_id",id)
-            .put("local_idle",true).put("owner_present",true));
+            .put("local_idle",true).put("owner_present",true).put("repair_v2",repair));
         long ttl=grant.getLong("ttl_ms"),elapsed=SystemClock.elapsedRealtime()-start;
         if(!id.equals(grant.getString("requestId"))||!Prefs.getRegistryDeviceKey(c).equals(grant.getString("device_key"))||
-            !"REVOKE_LAUNCHER_OWNER".equals(grant.getString("action"))||ttl<=elapsed||ttl>30_000)
+            !"REVOKE_LAUNCHER_OWNER".equals(grant.getString("action"))||grant.optBoolean("repair_v2")!=repair||ttl<=elapsed||ttl>30_000)
             throw new IllegalStateException("Invalid maintenance grant");
         OfflineSessionJournal.maintenancePhase(c,id,"EXECUTING",false);
         try{EnterprisePolicy.releaseVerifiedMaintenance(c,id,start+ttl);}
@@ -77,7 +79,8 @@ final class OwnerMaintenance {
             while(SystemClock.elapsedRealtime()<deadline&&(EnterprisePolicy.adminPresentVerified(c)||!guardReleased(c)))
                 SystemClock.sleep(150);
         }
-        boolean pass=released&&!EnterprisePolicy.ownerPresentVerified(c)&&!EnterprisePolicy.adminPresentVerified(c)&&guardReleased(c);
+        boolean repair=OfflineSessionJournal.maintenance(c).optBoolean("repair_v2");
+        boolean pass=released&&!EnterprisePolicy.ownerPresentVerified(c)&&!EnterprisePolicy.adminPresentVerified(c)&&guardReleased(c)&&(!repair||EnterprisePolicy.systemHomeVerified(c));
         String status=pass?"REVOKE_PASS":"REVOKE_PARTIAL";
         OfflineSessionJournal.maintenancePhase(c,id,status,released);
         sendReceipt(c,transport,id,status,released);
@@ -93,18 +96,37 @@ final class OwnerMaintenance {
     private static boolean cleanupPending(Context c,JSONObject m){
         return "REVOKE_PARTIAL".equals(m.optString("phase"))&&m.optBoolean("policy_released")&&!EnterprisePolicy.ownerPresentVerified(c);
     }
+    static boolean handedOver(Context c){
+        if(!OfflineSessionJournal.maintenanceLocked(c))return false;
+        try{JSONObject m=OfflineSessionJournal.maintenance(c);return m!=null&&m.optBoolean("repair_v2")&&"REVOKE_PASS".equals(m.optString("phase"))&&m.optBoolean("receipt_confirmed");}catch(Exception e){return false;}
+    }
+    static boolean finishLocalReceipt(Context c)throws Exception{
+        if(!OfflineSessionJournal.maintenanceLocked(c))return false;
+        JSONObject m=OfflineSessionJournal.maintenance(c);
+        if(m==null||!m.optBoolean("repair_v2")||!m.optBoolean("receipt_confirmed")||!"REVOKE_PASS".equals(m.optString("phase")))return false;
+        if(!m.optBoolean("credentials_cleared")){
+            ManagedEvents.stop();
+            AdminOtp.clearForDeletion(c);ManagedCredential.clearForDeletion(c);
+            OfflineSessionJournal.finishRepairCredentialCleanup(c,m.getString("requestId"));
+        }
+        ManagedSync.cancelRetired(c);
+        return true;
+    }
     static boolean receiptConfirmed(Context c){
         if(!OfflineSessionJournal.maintenanceLocked(c))return false;
-        try{JSONObject m=OfflineSessionJournal.maintenance(c);return m!=null&&m.optBoolean("receipt_confirmed")&&!cleanupPending(c,m);}
+        try{JSONObject m=OfflineSessionJournal.maintenance(c);return m!=null&&m.optBoolean("receipt_confirmed")&&!cleanupPending(c,m)&&(!m.optBoolean("repair_v2")||!"REVOKE_PASS".equals(m.optString("phase"))||m.optBoolean("credentials_cleared"));}
         catch(Exception e){return false;}
     }
     private static void sendReceipt(Context c,Transport transport,String id,String status,boolean released)throws Exception{
         boolean owner=EnterprisePolicy.ownerPresentVerified(c),admin=EnterprisePolicy.adminPresentVerified(c);
         boolean guard=guardReleased(c);
         if("REVOKE_PASS".equals(status)&&(!released||owner||admin||!guard))throw new IllegalStateException("Owner verification changed");
+        boolean home=EnterprisePolicy.systemHomeVerified(c);
+        if("REVOKE_PASS".equals(status)&&OfflineSessionJournal.maintenance(c).optBoolean("repair_v2")&&!home)throw new IllegalStateException("System HOME not verified");
         JSONObject answer=transport.call("maintenance-result",new JSONObject().put("request_id",id).put("status",status)
-            .put("owner_present",owner).put("admin_present",admin).put("policy_released",released).put("guard_released",guard));
+            .put("owner_present",owner).put("admin_present",admin).put("policy_released",released).put("guard_released",guard).put("system_home_verified",home));
         if(!id.equals(answer.optString("requestId"))||!status.equals(answer.optString("status")))throw new IllegalStateException("Maintenance receipt mismatch");
         OfflineSessionJournal.maintenanceReceiptConfirmed(c,id);
+        finishLocalReceipt(c);
     }
 }

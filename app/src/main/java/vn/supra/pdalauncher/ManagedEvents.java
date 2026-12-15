@@ -15,14 +15,20 @@ final class ManagedEvents{
     private static String device="";
     private ManagedEvents(){}
     static synchronized boolean connected(){return live;}
-    static synchronized void tick(Context context,Runnable onDiscovery){
+    static void tick(Context context,Runnable onDiscovery){
         Context c=context.getApplicationContext();
+        // Inspect the local journal outside the socket monitor.
+        if(NightSyncPolicy.pause(c)){stop();return;}
+        tickOpen(c,onDiscovery);
+    }
+    private static synchronized void tickOpen(Context c,Runnable onDiscovery){
         if(onDiscovery!=null)discovery=onDiscovery;
         String key=Prefs.getRegistryDeviceKey(c);
         if(OwnerMaintenance.receiptConfirmed(c)||!key.matches("[0-9a-f]{64}")){stop();return;}
         long now=SystemClock.elapsedRealtime();
         if(socket!=null&&(!key.equals(device)||now-started>=480_000L))stop();
         if(socket!=null||now<next)return;
+        if(!ManagedSync.networkAvailable(c))return;
         String credential;
         try{credential=ManagedCredential.load(c,key);}catch(Exception e){next=now+5_000;return;}
         device=key;started=now;
@@ -40,7 +46,7 @@ final class ManagedEvents{
         if(OfflineSessionJournal.enrolled(c))ManagedSync.invalidate(c);
         else{Runnable run;synchronized(ManagedEvents.class){run=discovery;}if(run!=null)run.run();}
     }
-    private static synchronized void failed(WebSocket ws){if(socket!=ws)return;socket=null;live=false;next=SystemClock.elapsedRealtime()+retry;retry=Math.min(60_000L,retry*2);}
+    private static synchronized void failed(WebSocket ws){if(socket!=ws)return;socket=null;live=false;next=SystemClock.elapsedRealtime()+retry+ManagedSync.failureJitter(retry);retry=Math.min(60_000L,retry*2);}
     static synchronized void clearDiscovery(){discovery=null;}
     static synchronized void stop(){WebSocket old=socket;socket=null;live=false;if(old!=null)old.cancel();next=0;discovery=null;}
 }

@@ -47,8 +47,27 @@ fn device_status(r:&Value,at:i64)->(u8,&'static str,C){
     else if number(r,"lock_until_ms")>at{(9,"Đã khóa APP",amber())}
     else if !string(r,"conflict_session").is_empty(){(4,"Xung đột",red())}
     else if number(r,"return_pending")!=0{(5,"Chờ trả",amber())}
+    else if string(r,"session").is_empty()&&repair_blocks_availability(r){(10,"Bàn giao sửa chữa",amber())}
     else if string(r,"session").is_empty(){(2,"Khả dụng",green())}
     else{(1,"Đang dùng",green())}
+}
+// A recent authenticated HTTP sample is evidence of contact, not proof of a live socket.
+fn telemetry_contact(r:&Value,at:i64,manager_online:bool)->(&'static str,C,i64){
+    let contact=r.get("telemetry_v1").and_then(|t|t.get("contact_at")).and_then(Value::as_i64).unwrap_or(0);
+    if pending(r)||contact<=0||contact>at.saturating_add(60_000){return ("—",ui_muted(),-1);}
+    let age=at.saturating_sub(contact).max(0);
+    if !manager_online{return ("Chưa rõ",ui_muted(),age);}
+    if age<=5*60_000{("Online",green(),age)}
+    // Scheduled rest is not proof that the device is connected or powered off.
+    else if night_hours(at)&&night_fleet_idle(std::slice::from_ref(r),at){("Giờ nghỉ",ui_muted(),age)}
+    else if age<30*60_000{("Chờ XN",amber(),age)}
+    else{("Offline",ui_muted(),age)}
+}
+fn telemetry_battery(r:&Value,fresh:bool)->(String,C){
+    let Some(t)=r.get("telemetry_v1").filter(|_|!pending(r))else{return ("—".into(),ui_muted());};
+    let Some(p)=t.get("battery_pct").and_then(Value::as_i64).filter(|p|(0..=100).contains(p))else{return ("—".into(),ui_muted());};
+    let charging=t.get("charging").and_then(Value::as_bool)==Some(true);
+    (format!("{}%{}",p,if charging{"+"}else{""}),if !fresh{ui_muted()}else if p<=20{red()}else{green()})
 }
 fn panel_left_width(available:f32,fraction:f32)->f32{
     let max_left=(available-300.0).max(360.0);
@@ -179,7 +198,7 @@ fn header_column(r:&egui::Response,widths:&[f32])->Option<usize>{let p=r.interac
 fn sort_label(s:&str,col:usize,sort:(usize,bool))->String{if col==sort.0{format!("{s} {}",if sort.1{"↑"}else{"↓"})}else{s.into()}}
 fn header_partial(ui:&egui::Ui,r:&egui::Response,partial:bool){if partial{let c=egui::pos2(r.rect.left()+18.0,r.rect.center().y);ui.painter().line_segment([c-egui::vec2(5.0,0.0),c+egui::vec2(5.0,0.0)],Stroke::new(2.0,accent()));}}
 #[derive(Clone,Copy,PartialEq,Eq)]
-enum Page{Overview,Pda,Sessions,History,Settings}
+enum Page{Overview,Pda,Sessions,History,Settings,Administration}
 enum OtaEvent{Checked(Result<Option<supra_pda_manager_core::manager_ota::Candidate>,String>),Downloaded(Result<PathBuf,String>)}
 struct Dashboard{
     tx:Option<mpsc::Sender<Cmd>>,rx:Option<mpsc::Receiver<Update>>,fleet:FleetState,
@@ -307,7 +326,8 @@ impl Dashboard{
         ui.horizontal(|ui|{
             ui.label(bold_text("SUPRA PDA Manager").size(23.0).color(white()));
             ui.label(T::new("Phát triển hệ thống bởi tamnv2 - Pick Pack 1291").size(12.0).color(ui_muted()));
-            if button(ui,"Quản lý PDA",true,!self.adb_panel.open){self.adb_panel.open=false;}
+            if button(ui,"Vận hành PDA",true,!self.adb_panel.open&&self.page!=Page::Administration){self.adb_panel.open=false;self.page=Page::Pda;}
+            if button(ui,"Quản trị PDA",true,!self.adb_panel.open&&self.page==Page::Administration){self.adb_panel.open=false;self.page=Page::Administration;}
             if button(ui,"Setup CMD",self.online||self.review,self.adb_panel.open){self.adb_panel.open=true;}
             ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
                 ui.label(T::new(self.latency.map_or("—".into(),|n|format!("{n} ms"))).size(12.0).color(if self.online{green()}else{ui_muted()}));
@@ -404,7 +424,7 @@ impl Dashboard{
             title(ui,"DANH SÁCH PDA");
             let width=(ui.available_width()-156.0-ui.spacing().item_spacing.x).max(36.0);
             ui.add_sized([width,28.0],egui::TextEdit::singleline(&mut self.search).hint_text("Serial, Mã nhân viên, tên nhân viên…"));
-            let labels=["Tất cả","Đang dùng","Khả dụng","Chờ duyệt","Xung đột","Chờ trả","Chờ khôi phục","Chờ PDA nhận","Chờ áp dụng","Đã khóa APP"];
+            let labels=["Tất cả","Đang dùng","Khả dụng","Chờ duyệt","Xung đột","Chờ trả","Chờ khôi phục","Chờ PDA nhận","Chờ áp dụng","Đã khóa APP","Bàn giao sửa chữa"];
             egui::ComboBox::from_id_salt("pda-status").selected_text(labels[self.filter_status as usize]).width(130.0).show_ui(ui,|ui|{
                 for (i,label) in labels.iter().enumerate(){ui.selectable_value(&mut self.filter_status,i as u8,*label);}
             });
@@ -445,9 +465,9 @@ impl Dashboard{
                 if icon_button(ui,"sync","Làm mới trạng thái từ Backend",self.online&&!self.busy){self.send(Cmd::RefreshState);}
             });
             ui.add_space(2.0);
-            let names=["Serial / ID","Mã nhân viên","Nhân viên","NCC","Trạng thái","Thao tác"].map(|v|v.to_owned());let labels:Vec<_>=names.iter().enumerate().map(|(i,v)|sort_label(v,i,self.device_sort)).collect();let action_fraction=(215.0/(ui.available_width()-36.0).max(215.0)).clamp(0.26,0.58);
+            let names=["Serial / ID","Mã nhân viên","Nhân viên","NCC","Trạng thái","Kết nối","Pin","Thao tác"].map(|v|v.to_owned());let labels:Vec<_>=names.iter().enumerate().map(|(i,v)|sort_label(v,i,self.device_sort)).collect();let action_fraction=(215.0/(ui.available_width()-36.0).max(215.0)).clamp(0.26,0.58);
             let scale=(1.0-action_fraction)/0.74;
-            let widths=[0.19*scale,0.15*scale,0.17*scale,0.08*scale,0.15*scale,action_fraction];let cols:Vec<_>=widths.iter().zip(&labels).map(|(w,l)|(*w,l.as_str(),ui_muted())).collect();
+            let widths=[0.15*scale,0.10*scale,0.15*scale,0.07*scale,0.11*scale,0.10*scale,0.06*scale,action_fraction];let cols:Vec<_>=widths.iter().zip(&labels).map(|(w,l)|(*w,l.as_str(),ui_muted())).collect();
             ui.spacing_mut().item_spacing.y=0.0;
             let visible=self.visible();let count=visible.iter().filter(|i|self.selected.contains(&identity(&self.rows[**i]))).count();let all=!visible.is_empty()&&count==visible.len();
             let header=table_line(ui,&cols,false,true,Some(all));header_partial(ui,&header,count>0&&!all);
@@ -456,22 +476,26 @@ impl Dashboard{
             egui::ScrollArea::vertical().id_salt("devices-scroll").max_height(h.min((ui.available_height()-16.0).max(72.0))).auto_shrink([false,false]).show_rows(ui,30.0,visible.len(),|ui,range|{
                 for ix in range{
                     let r=&self.rows[visible[ix]];let id=identity(r);let checked=self.selected.contains(&id);
-                    let (_,status,c)=device_status(r,now());
-                    let cols=[(widths[0],string(r,"serial"),white()),(widths[1],string(r,"employee"),white()),(widths[2],string(r,"full_name"),white()),(widths[3],string(r,"contractor"),ui_muted()),(widths[4],status,c),(widths[5],"",white())];
-                    let detail=format!("{}\n{} • {} • {}\n{}",string(r,"serial"),string(r,"employee"),string(r,"full_name"),string(r,"contractor"),status);
+                    let at=now();
+                    let (_,status,c)=device_status(r,at);
+                    let (connection,cc,age)=telemetry_contact(r,at,self.online);
+                    let (battery,bc)=telemetry_battery(r,connection=="Online");
+                    let cols=[(widths[0],string(r,"serial"),white()),(widths[1],string(r,"employee"),white()),(widths[2],string(r,"full_name"),white()),(widths[3],string(r,"contractor"),ui_muted()),(widths[4],status,c),(widths[5],connection,cc),(widths[6],battery.as_str(),bc),(widths[7],"",white())];
+                    let contact=if age<0{"Chưa có mẫu telemetry".into()}else if connection=="Giờ nghỉ"{format!("Khung nghỉ 00:00–05:00 giờ Việt Nam; liên lạc xác nhận gần nhất {} phút trước. Không xác nhận PDA đang bật hay tắt.",age/60_000)}else{format!("Liên lạc xác nhận gần nhất: {} phút trước (không xác nhận nguyên nhân mất kết nối)",age/60_000)};
+                    let detail=format!("{}\n{} • {} • {}\n{}\n{}\nPin ghi nhận: {} (+ đang sạc)",string(r,"serial"),string(r,"employee"),string(r,"full_name"),string(r,"contractor"),status,contact,battery);
                     let row_pending=pending(r);
                     let key=string(r,"device_key").to_owned();
                     let ready=self.online&&!self.busy&&r.get("timed_lock_supported").and_then(Value::as_bool)==Some(true);
                     let return_item=Self::return_item(r);
                     let response=table_line(ui,&cols,self.focused_device.as_ref()==Some(&id),false,Some(checked));
-                    let actions_width=(response.rect.width()-36.0)*widths[5];
+                    let actions_width=(response.rect.width()-36.0)*widths[7];
                     let actions=egui::Rect::from_min_max(egui::pos2(response.rect.right()-actions_width,response.rect.top()),response.rect.max);
                     let locked=number(r,"lock_until_ms")>now();
                     let can_reapprove=self.online&&!self.busy&&!self.adb_panel.busy()&&self.drafts.is_empty()&&!locked&&string(r,"session").is_empty()&&number(r,"return_pending")==0&&string(r,"conflict_session").is_empty()&&r.get("reapproval_supported").and_then(Value::as_bool)==Some(true);
                     let expected_revision=number(r,"state_rev");
                     let delete_serial=string(r,"serial").to_owned();
                     let can_delete=can_reapprove&&r.get("delete_supported").and_then(Value::as_bool)==Some(true)&&self.user.trim().eq_ignore_ascii_case("tamnv2");
-                    let buttons=[(if locked{"unlock"}else{"lock"},if locked{"Mở khóa PDA"}else{"Khóa PDA"},ready,if locked{1}else{0}),("return","Trả PDA",self.online&&!self.busy&&return_item.is_some(),2),("message","Thông báo",self.online&&!self.busy&&!self.notice_open,3),("key","Khôi phục OTP",self.online&&!self.busy,4),("shield","Thu hồi quyền Launcher",self.online&&!self.busy&&self.user.trim().eq_ignore_ascii_case("tamnv2"),5),("check","Kiểm tra kết quả thu hồi Launcher",self.online&&!self.busy&&self.user.trim().eq_ignore_ascii_case("tamnv2"),9),("reapprove","Chuyển PDA khả dụng về chờ duyệt",can_reapprove,7),("trash","Xóa thông tin PDA (OWNER)",can_delete,8)];
+                    let buttons=[(if locked{"unlock"}else{"lock"},if locked{"Mở khóa PDA"}else{"Khóa PDA"},ready,if locked{1}else{0}),("return","Trả PDA",self.online&&!self.busy&&return_item.is_some(),2),("message","Thông báo",self.online&&!self.busy&&!self.notice_open,3),("key","Khôi phục OTP",self.online&&!self.busy,4),("reapprove","Chuyển PDA khả dụng về chờ duyệt",can_reapprove,7),("trash","Xóa thông tin PDA (OWNER)",can_delete,8)];
                     let mut action=None;
                     if row_pending{
                         let deleting=number(r,"delete_pending")==1;
@@ -586,7 +610,90 @@ impl Dashboard{
             });
         });
     }
+    fn administration_panel(&mut self,ui:&mut egui::Ui){
+        let at=now();
+        let owner=self.online&&!self.busy&&!self.review&&self.user.trim().eq_ignore_ascii_case("tamnv2");
+        card(panel()).show(ui,|ui|{
+            title(ui,"QUẢN TRỊ PDA");
+            self.filter(ui);
+            muted(ui,"Chọn thiết bị để xem dữ liệu kỹ thuật hoặc gửi tác vụ quản trị.");
+            ui.horizontal_wrapped(|ui|{
+                let targets=self.selected_rows().iter().filter(|r|!pending(r)).count();
+                muted(ui,format!("Đã chọn {targets} PDA"));
+                if button(ui,"Cài / cập nhật APK",owner&&targets>0&&targets==self.selected.len()&&self.drafts.is_empty(),false){
+                    if !self.apk_panel.attempted{
+                        let chosen:Vec<(String,String)>=self.selected_rows().iter().filter(|r|!pending(r)).map(|r|(string(r,"device_key").to_owned(),string(r,"serial").to_owned())).collect();
+                        self.apk_panel.targets=chosen.iter().map(|(key,_)|key.clone()).collect();
+                        self.apk_panel.target_labels=chosen.into_iter().map(|(_,serial)|serial).collect();
+                        self.apk_panel.remove=None;
+                    }
+                    self.apk_panel.open=true;
+                }
+                if button(ui,"Bỏ chọn",!self.selected.is_empty(),false){self.selected.clear();self.focused_device=None;self.rebuild_apps();}
+            });
+            let rows:Vec<Value>=self.visible().iter().map(|i|self.rows[*i].clone()).collect();
+            let mut focus=None;
+            egui::ScrollArea::vertical().id_salt("admin-devices").max_height(230.0).show(ui,|ui|{
+                for r in &rows{
+                    if pending(r){continue;}
+                    let id=identity(r);
+                    let mut checked=self.selected.contains(&id);
+                    let (connection,color,_)=telemetry_contact(r,at,self.online);
+                    let (battery,bc)=telemetry_battery(r,connection=="Online");
+                    ui.horizontal(|ui|{
+                        if ui.checkbox(&mut checked,"").changed(){if checked{self.selected.insert(id.clone());}else{self.selected.remove(&id);}}
+                        if ui.selectable_label(self.focused_device.as_ref()==Some(&id),string(r,"serial")).clicked(){focus=Some(id.clone());}
+                        ui.label(string(r,"model"));
+                        ui.label(T::new(device_status(r,at).1).color(device_status(r,at).2));
+                        ui.label(T::new(connection).color(color));ui.label(T::new(battery).color(bc));
+                    });
+                }
+            });
+            if let Some(id)=focus{self.focused_device=Some(id);}
+            ui.separator();
+            if let Some(r)=self.one().filter(|r|!pending(r)){
+                let key=string(&r,"device_key").to_owned();
+                title(ui,string(&r,"serial"));
+                let (connection,c,age)=telemetry_contact(&r,at,self.online);
+                let (battery,bc)=telemetry_battery(&r,connection=="Online");
+                ui.label(format!("Model: {}  |  MNV: {}",string(&r,"model"),string(&r,"employee")));
+                ui.horizontal(|ui|{ui.label(T::new(connection).color(c));ui.label(T::new(battery).color(bc));});
+                if age>=0{muted(ui,format!("Liên lạc xác nhận gần nhất: {} phút trước",age/60_000));}
+                ui.label(format!("Số APP ghi nhận: {}",r.get("apps").and_then(Value::as_array).map_or(0,Vec::len)));
+                if let Some(apps)=r.get("apps").and_then(Value::as_array){
+                    egui::CollapsingHeader::new("Gỡ APP từ xa • OWNER").id_salt("remove-apps").show(ui,|ui|{
+                        muted(ui,"Chỉ gỡ đúng package, version và chữ ký trên PDA này; dữ liệu của APP có thể mất. PDA phải rảnh khi thực thi.");
+                        egui::ScrollArea::vertical().id_salt("remove-app-list").max_height(180.0).show(ui,|ui|{
+                            for app in apps{
+                                let pkg=string(app,"package_name");
+                                let cert=string(app,"cert_hash");
+                                let version=app["version_code"].as_u64().unwrap_or(0);
+                                let allowed=owner&&!self.apk_panel.attempted&&self.drafts.is_empty()&&!repair_blocks_availability(&r)&&version>0&&cert.len()==64&&pkg!="vn.supra.pdalauncher"&&!pkg.starts_with("com.android.")&&!pkg.starts_with("com.google.android.");
+                                ui.horizontal(|ui|{
+                                    ui.label(format!("{} • v{}",pkg,version));
+                                    if button(ui,"Gỡ",allowed,false){
+                                        self.apk_panel.targets=vec![key.clone()];
+                                        self.apk_panel.target_labels=vec![string(&r,"serial").to_owned()];
+                                        self.apk_panel.remove=Some((pkg.to_owned(),version,cert.to_owned()));
+                                        self.apk_panel.manifest=None;self.apk_panel.result=None;self.apk_panel.proof.zeroize();self.apk_panel.open=true;
+                                    }
+                                });
+                            }
+                        });
+                    });
+                }
+                if let Some(repair)=r.get("repair_v2"){
+                    let phase=string(repair,"phase");let status=string(repair,"status");
+                    let label=match (phase,status){("REQUESTED",_)=>"Chờ PDA nhận lệnh",(_,"REVOKE_PASS")=>"Đã thu hồi Owner / xác minh HOME",(_,"REVOKE_PARTIAL")=>"Bàn giao chưa hoàn tất",("CLAIMED",_)=>"Đang bàn giao",("CANCELLED",_)=>"Đã hủy yêu cầu",("REENROLLED",_)=>"Đã setup lại",_=>"Chưa xác nhận"};
+                    ui.label(format!("Lệnh bàn giao: {label}"));muted(ui,"Đây là trạng thái thực thi lệnh, không phải xác nhận kỹ thuật viên đã sửa máy.");
+                }
+                muted(ui,"Thông tin chưa được thiết bị báo cáo sẽ không được suy đoán.");
+                if button(ui,"Quyền Launcher / Thu hồi",owner,false){self.maintenance_target=Some(key);self.confirm=None;self.maintenance_proof.zeroize();}
+            }else{muted(ui,"Chọn một PDA để xem chi tiết.");}
+        });
+    }
     fn main_panels(&mut self,ui:&mut egui::Ui){
+        if self.page==Page::Administration{self.administration_panel(ui);return;}
         let width=ui.available_width();
         // A zero-height child leaves ScrollArea with only its minimum viewport.
         // Reserve the remaining dashboard height before constructing the tables.
@@ -672,9 +779,20 @@ impl Dashboard{
                 let idle=string(&r,"session").is_empty()&&number(&r,"return_pending")==0&&string(&r,"conflict_session").is_empty();
                 ui.label(format!("Serial: {serial}  •  Model: {model}"));
                 ui.label(T::new(if idle{"Đã trả theo dữ liệu Manager; service sẽ kiểm tra lại"}else{"Còn phiên mượn / trả / xung đột: không được thu hồi"}).color(if idle{green()}else{amber()}));
-                muted(ui,"Chỉ OWNER tamnv2. Không gỡ APK, không reset và không xóa registry. PDA cần online, còn Device Owner và có HOME hệ thống khả dụng.");
+                muted(ui,"Chỉ OWNER tamnv2. Không gỡ APK, không reset và không xóa registry. Lệnh chờ vô thời hạn. PDA sẽ xử lý khi kết nối lại, còn Device Owner và có HOME hệ thống khả dụng.");
                 let can=self.online&&!self.busy&&self.user.trim().eq_ignore_ascii_case("tamnv2")&&idle&&self.drafts.is_empty();
-                title(ui,"THU HỒI QUYỀN LAUNCHER");
+                title(ui,"BÀN GIAO SỬA CHỮA");
+                if let Some(repair)=r.get("repair_v2").filter(|m|string(m,"phase")=="REQUESTED"){
+                    let id=string(repair,"request_id").to_owned();
+                    muted(ui,"Đang chờ nhận lệnh. Có thể thu hồi trước khi PDA bắt đầu thực thi.");
+                    ui.horizontal_wrapped(|ui|{
+                        if button(ui,"Gửi OTP Email",can,false){self.send(Cmd::RequestCode("tamnv2".into()));}
+                        ui.add_sized([180.0,32.0],egui::TextEdit::singleline(&mut self.maintenance_proof).password(true).hint_text("OTP OWNER"));
+                        if button(ui,"Hủy lệnh bàn giao",can&&!self.maintenance_proof.is_empty(),false){
+                            let proof=Zeroizing::new(std::mem::take(&mut self.maintenance_proof));self.send(Cmd::MaintenanceCancel(device.clone(),id,proof));
+                        }
+                    });
+                }
                 if self.confirm.as_ref()==Some(&("owner-maintenance".into(),identity(&r))){
                     ui.label(T::new("Xác nhận chỉ thu hồi quyền của Launcher trên đúng PDA này.").color(amber()));
                     ui.horizontal_wrapped(|ui|{
@@ -686,14 +804,14 @@ impl Dashboard{
                         }
                         if button(ui,"Hủy",!self.busy,false){self.confirm=None;self.maintenance_proof.zeroize();}
                     });
-                }else if button(ui,"Thu hồi quyền Launcher",can,false){
+                }else if button(ui,"Gửi lệnh bàn giao",can&&!repair_blocks_availability(&r),false){
                     self.confirm=Some(("owner-maintenance".into(),identity(&r)));
                 }
                 if button(ui,"Kiểm tra kết quả thu hồi",self.online&&!self.busy&&self.user.trim().eq_ignore_ascii_case("tamnv2"),false){self.send(Cmd::MaintenanceStatus(device.clone()));}
                 if let Some(value)=self.maintenance_results.get(&device){
                     let status=string(value,"status");
                     ui.label(T::new(format!("{}  |  {}",status,string(value,"requestId"))).color(if status=="REVOKE_PASS"{green()}else{amber()}));
-                    if status=="REVOKE_PASS"{muted(ui,"CMD vẫn phải xác minh đúng thiết bị, Device Owner/Admin và HOME trước khi gỡ.");}
+                    if status=="REVOKE_PASS"{muted(ui,"Đã nhận kết quả thu hồi; giữ nguyên APK. Khi nhận lại PDA cần setup lại.");}
                     if button(ui,"Sao chép kết quả JSON",true,false){
                         ctx.copy_text(serde_json::json!({"requestId":value["requestId"],"status":value["status"],"errorCode":value["errorCode"]}).to_string());
                     }
@@ -767,8 +885,11 @@ impl Dashboard{
             centered_window(ctx,"Cập nhật Manager",440.0).open(&mut open).show(ctx,|ui|{self.ota_ui(ui,ctx);});
             self.ota_open=open;
         }
-        // Remote APK distribution is deferred by Owner; keep the implementation dormant.
-        self.apk_panel.open=false;
+        // Existing signed-package pipeline remains OWNER-only; no new auth path.
+        if self.apk_panel.open{
+            let ready=self.online&&!self.busy&&!self.review&&self.user.trim().eq_ignore_ascii_case("tamnv2")&&self.drafts.is_empty();
+            if let Some(cmd)=self.apk_panel.show(ctx,ready){self.send(cmd);}
+        }
         self.approval_dialog(ctx);
         if let Some((key,serial,revision))=self.delete_target.clone(){
             let valid=self.online&&!self.busy&&!self.adb_panel.busy()&&self.drafts.is_empty()&&self.user.trim().eq_ignore_ascii_case("tamnv2")&&self.rows.iter().any(|r|string(r,"device_key")==key&&string(r,"serial")==serial&&number(r,"state_rev")==revision&&!pending(r)&&string(r,"session").is_empty()&&number(r,"return_pending")==0&&string(r,"conflict_session").is_empty()&&number(r,"lock_until_ms")<=now()&&r.get("delete_supported").and_then(Value::as_bool)==Some(true));
@@ -1161,16 +1282,22 @@ mod dashboard_tests{
 #[derive(Default)]
 struct RemotePanel{
     open:bool,aapt:String,java:String,jar:String,path:String,proof:String,id:String,lookup_id:String,ttl:u32,
-    manifest:Option<supra_pda_manager_core::remote_apk::Manifest>,result:Option<Value>,targets:Vec<String>,attempted:bool,
+    manifest:Option<supra_pda_manager_core::remote_apk::Manifest>,result:Option<Value>,targets:Vec<String>,target_labels:Vec<String>,attempted:bool,remove:Option<(String,u64,String)>,
 }
 impl Drop for RemotePanel{fn drop(&mut self){self.proof.zeroize();}}
 impl RemotePanel{
-    fn show(&mut self,ctx:&egui::Context,ready:bool,selected:&[String])->Option<Cmd>{
+    fn show(&mut self,ctx:&egui::Context,ready:bool)->Option<Cmd>{
         if !self.open{return None}
         if self.id.is_empty(){self.id=uuid::Uuid::new_v4().to_string();self.ttl=1440;}
-        let mut open=self.open;let mut cmd=None;
+        let mut open=self.open;let mut cmd=None;let mut new_job=false;
         centered_window(ctx,"Phân phối APK từ xa • OWNER",650.0).open(&mut open).vscroll(true).show(ctx,|ui|{
             let mut changed=false;
+            if let Some((pkg,version,cert))=&self.remove{
+                ui.label(format!("GỠ APP: {pkg} • versionCode {version}"));
+                ui.label(format!("Signer: {cert}"));
+                ui.label(T::new("Thao tác có thể xóa dữ liệu APP. Chỉ thực hiện khi PDA rảnh.").color(amber()));
+                ui.add_enabled_ui(ready&&!self.attempted,|ui|{ui.add(egui::Slider::new(&mut self.ttl,1..=1440).text("Thời hạn phút"));});
+            }else{
             ui.add_enabled_ui(ready&&!self.attempted,|ui|{
                 for (label,v) in [("aapt.exe",&mut self.aapt),("java.exe",&mut self.java),("apksigner.jar",&mut self.jar),("APK",&mut self.path)]{
                     ui.label(label);changed|=ui.text_edit_singleline(v).changed();
@@ -1186,30 +1313,54 @@ impl RemotePanel{
                 ui.label(format!("{} • versionCode {} • {} byte",m.package,m.version,m.bytes));
                 ui.label(format!("SHA-256: {}",m.hash));ui.label(format!("Signer: {}",m.cert));
             }
-            if !self.attempted{self.targets=selected.to_vec();}
+            }
+            // Freeze the target list at dialog open; background selection changes cannot retarget a job.
             ui.label(format!("{} PDA đã chọn • Job {}",self.targets.len(),self.id));
+            if !self.target_labels.is_empty(){ui.label(self.target_labels.join(", "));}
             ui.horizontal(|ui|{
                 ui.add_enabled(ready,egui::TextEdit::singleline(&mut self.lookup_id).hint_text("Mã job cũ"));
                 if ui.add_enabled(ready&&valid_apk_job_id(self.lookup_id.trim()),egui::Button::new("Mở job cũ")).clicked(){
-                    self.id=self.lookup_id.trim().to_owned();self.attempted=true;self.manifest=None;self.targets.clear();self.result=None;
+                    self.id=self.lookup_id.trim().to_owned();self.attempted=true;self.manifest=None;self.remove=None;self.targets.clear();self.target_labels.clear();self.result=None;
                     cmd=Some(Cmd::ApkStatus(self.id.clone(),false,Zeroizing::new(std::mem::take(&mut self.proof))));
                 }
             });
             ui.add_enabled(ready,egui::TextEdit::singleline(&mut self.proof).password(true).hint_text("OTP OWNER (khi cần xác thực mới)"));
             if ui.add_enabled(ready,egui::Button::new("Gửi OTP Email")).clicked(){cmd=Some(Cmd::RequestCode("tamnv2".into()));}
-            if ui.add_enabled(ready&&self.manifest.is_some()&&!self.targets.is_empty()&&(!self.proof.is_empty()||self.attempted),egui::Button::new("Xác nhận đẩy / thử lại cùng mã")).clicked(){
+            if let Some((pkg,version,cert))=self.remove.clone(){
+                if ui.add_enabled(ready&&self.targets.len()==1&&!self.proof.is_empty(),egui::Button::new("Xác nhận gỡ APP / thử lại cùng mã")).clicked(){
+                    self.attempted=true;
+                    cmd=Some(Cmd::ApkRemove(self.id.clone(),self.targets[0].clone(),pkg,version,cert,self.ttl,Zeroizing::new(std::mem::take(&mut self.proof))));
+                }
+            }
+            if ui.add_enabled(ready&&self.remove.is_none()&&self.manifest.is_some()&&!self.targets.is_empty()&&(!self.proof.is_empty()||self.attempted),egui::Button::new("Xác nhận đẩy / thử lại cùng mã")).clicked(){
                 self.attempted=true;
                 cmd=Some(Cmd::ApkSend(self.id.clone(),self.targets.clone(),self.ttl,self.manifest.clone().unwrap(),self.path.trim().into(),Zeroizing::new(std::mem::take(&mut self.proof))));
             }
             if ui.add_enabled(ready&&self.attempted,egui::Button::new("Kiểm tra trạng thái")).clicked(){cmd=Some(Cmd::ApkStatus(self.id.clone(),false,Zeroizing::new(std::mem::take(&mut self.proof))));}
-            if ui.add_enabled(ready&&self.attempted,egui::Button::new("Hủy job chưa cài")).clicked(){cmd=Some(Cmd::ApkStatus(self.id.clone(),true,Zeroizing::new(std::mem::take(&mut self.proof))));}
+            if ui.add_enabled(ready&&self.attempted,egui::Button::new("Hủy tác vụ chưa thực thi")).clicked(){cmd=Some(Cmd::ApkStatus(self.id.clone(),true,Zeroizing::new(std::mem::take(&mut self.proof))));}
             if let Some(v)=&self.result{
                 ui.label(format!("Đã tải {}/{} phần • Dispatch: {}",v["uploaded_chunks"],v["chunk_count"],v["dispatched"]));
                 ui.label(format!("{} • versionCode {}",string(v,"package_name"),v["version_code"]));
                 if let Some(rows)=v["targets"].as_array(){for row in rows{ui.label(format!("{} • {} • {}",string(row,"device_key"),string(row,"status"),string(row,"error_code")));}}
             }
-            if ui.add_enabled(ready,egui::Button::new("Job mới")).clicked(){self.id=uuid::Uuid::new_v4().to_string();self.attempted=false;self.result=None;self.manifest=None;}
+            if ui.add_enabled(ready,egui::Button::new("Job mới")).clicked(){self.id=uuid::Uuid::new_v4().to_string();self.attempted=false;self.result=None;self.manifest=None;self.remove=None;self.targets.clear();self.target_labels.clear();new_job=true;}
         });
-        self.open=open;if !open{self.proof.zeroize();}cmd
+        self.open=open&&!new_job;if !self.open{self.proof.zeroize();}cmd
+    }
+}
+
+#[cfg(test)]
+mod telemetry_tests {
+    use super::*;
+    #[test]
+    fn contact_age_and_unknown_are_not_live_proof(){
+        let r=serde_json::json!({"telemetry_v1":{"battery_pct":86,"charging":true,"contact_at":1_000_000}});
+        assert_eq!(telemetry_contact(&r,1_100_000,true).0,"Online");
+        assert_eq!(telemetry_contact(&r,1_400_000,true).0,"Chờ XN");
+        assert_eq!(telemetry_contact(&r,2_900_000,true).0,"Offline");
+        assert_eq!(telemetry_contact(&r,1_100_000,false).0,"Chưa rõ");
+        assert_eq!(telemetry_contact(&serde_json::json!({}),1_100_000,true).0,"—");
+        assert_eq!(telemetry_battery(&r,true).0,"86%+");
+        assert_eq!(telemetry_battery(&serde_json::json!({"telemetry_v1":{"battery_pct":101}}),true).0,"—");
     }
 }

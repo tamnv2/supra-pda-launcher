@@ -31,13 +31,43 @@ fn data_path()->Result<PathBuf,String>{
 }
 fn string<'a>(v:&'a Value,key:&str)->&'a str{v.get(key).and_then(Value::as_str).unwrap_or("")}
 fn number(v:&Value,key:&str)->i64{v.get(key).and_then(Value::as_i64).unwrap_or(0)}
+// Site 1291 uses fixed UTC+07:00, independent of the Windows time zone.
+fn night_hours(at:i64)->bool{at.saturating_add(7*60*60_000).rem_euclid(24*60*60_000)<5*60*60_000}
+fn repair_blocks_availability(r:&Value)->bool{
+    match r.get("repair_v2"){
+        None=>false,
+        Some(m)=>!matches!(m.get("status").and_then(Value::as_str),Some("CANCELLED"|"EXPIRED"|"REENROLLED")),
+    }
+}
+fn night_fleet_idle(rows:&[Value],at:i64)->bool{
+    // safeDevice() emits these typed fields. Missing, malformed or legacy
+    // fields do not prove that a PDA is available. Keep normal sync in doubt.
+    !rows.is_empty()&&rows.iter().all(|r|{
+        let lock=r.get("lock_revision").and_then(Value::as_i64);
+        let sent=r.get("policy_sent_rev").and_then(Value::as_i64);
+        let lock_acked=matches!((lock,r.get("lock_received_revision").and_then(Value::as_i64),r.get("lock_applied_revision").and_then(Value::as_i64)),
+            (Some(rev),Some(received),Some(applied)) if rev>=0&&received>=rev&&applied>=rev);
+        let policy_acked=matches!((sent,r.get("policy_received_rev").and_then(Value::as_i64),r.get("policy_applied_rev").and_then(Value::as_i64)),
+            (Some(rev),Some(received),Some(applied)) if rev>=-1&&received>=rev&&applied>=rev);
+        matches!(r.get("pending"),None|Some(Value::Bool(false)))
+        &&r.get("session").and_then(Value::as_str)==Some("")
+        &&r.get("conflict_session").and_then(Value::as_str)==Some("")
+        &&r.get("return_pending").and_then(Value::as_i64)==Some(0)
+        &&r.get("reapproval_pending").and_then(Value::as_bool)==Some(false)
+        &&r.get("delete_pending").and_then(Value::as_bool)==Some(false)
+        &&!repair_blocks_availability(r)
+        &&r.get("lock_until_ms").and_then(Value::as_i64).is_some_and(|until|until>=0&&until<=at)
+        &&lock_acked&&policy_acked
+    })
+}
 fn valid_apk_job_id(id:&str)->bool{uuid::Uuid::parse_str(id).is_ok_and(|u|u.to_string()==id)}
 enum Cmd{
     Login(String,Zeroizing<String>),Resume,RequestCode(String),Logout,Sync,RefreshState,RealtimeWake,
     Otp(String,String),TimedLock(Vec<String>,u32),Return(Vec<(String,String,i64)>),Save(Vec<Edit>,i64),History(u32),
     NoticeSend(String,Vec<String>,String,u32),NoticeStatus(String),
+    ApkRemove(String,String,String,u64,String,u32,Zeroizing<String>),
     ApkInspect(PathBuf,PathBuf,PathBuf,PathBuf),ApkSend(String,Vec<String>,u32,supra_pda_manager_core::remote_apk::Manifest,PathBuf,Zeroizing<String>),ApkStatus(String,bool,Zeroizing<String>),
-    Approve(String,String,bool,i64),ResetDeviceApproval(String,i64),ResetDeviceApprovalBatch(Vec<(String,i64)>),DeleteDevice(String,String,i64,Zeroizing<String>),ResolveConflict(String,String,i64),MaintenanceRequest(String,String,String,Zeroizing<String>),MaintenanceStatus(String),Exit,
+    Approve(String,String,bool,i64),ResetDeviceApproval(String,i64),ResetDeviceApprovalBatch(Vec<(String,i64)>),DeleteDevice(String,String,i64,Zeroizing<String>),ResolveConflict(String,String,i64),MaintenanceRequest(String,String,String,Zeroizing<String>),MaintenanceCancel(String,String,Zeroizing<String>),MaintenanceStatus(String),Exit,
 }
 struct Update{
     operator:Option<String>,status:String, rows:Option<Vec<Value>>,
@@ -242,6 +272,28 @@ impl Worker{
                 out.apk=Some(supra_pda_manager_core::remote_apk::upload(client,&id,&keys,ttl,&manifest,&path)?);
                 Ok("Đã chuyển APK tới relay; chờ PDA xác nhận cài".into())
             }
+            Cmd::ApkRemove(id,key,pkg,version,cert,ttl,proof)=>{
+                if !valid_apk_job_id(&id)||proof.is_empty()||key.len()!=64||cert.len()!=64||version==0||!(1..=1440).contains(&ttl){return Err("Cần đúng thiết bị, danh tính APK và OTP OWNER mới".into())}
+                let rows=self.devices()?;
+                let exact=rows.iter().find(|r|string(r,"device_key")==key&&r.get("pending").and_then(Value::as_bool)!=Some(true)).and_then(|r|r.get("apps")).and_then(Value::as_array).is_some_and(|apps|apps.iter().any(|a|string(a,"package_name")==pkg&&string(a,"cert_hash")==cert&&a["version_code"].as_u64()==Some(version)));
+                if !exact{return Err("Danh tính APP đã đổi hoặc không còn trong snapshot PDA".into())}
+                self.apk_client(&proof)?;
+                self.store.save_setting("owner_apk_last_job_v1",id.as_bytes()).map_err(|_|"Không lưu được mã job; chưa gửi")?;
+                out.apk_last_id=Some(id.clone());
+                let client=self.apk_session.as_ref().ok_or("Cần phiên OWNER")?;
+                let body=serde_json::json!({"action":"REMOVE","job_id":id,"device_keys":[key],"ttl_minutes":ttl,"package_name":pkg,"version_code":version,"cert_hash":cert,"byte_size":0,"sha256":"0".repeat(64)});
+                let created=client.apk_create(body).map_err(err)?;
+                let identity_ok=|v:&Value|v["job_id"]==id&&v["action"]=="REMOVE"&&v["package_name"]==pkg&&v["version_code"].as_u64()==Some(version)&&v["cert_hash"]==cert&&v["byte_size"]==0;
+                if !identity_ok(&created){return Err("Relay chưa xác nhận đúng manifest gỡ APP".into())}
+                let status=client.apk_status(&id).map_err(err)?;
+                if !identity_ok(&status)||!status["targets"].as_array().is_some_and(|a|a.len()==1&&a[0]["device_key"]==key){return Err("Relay chưa xác nhận đúng PDA đích".into())}
+                let ack=client.apk_dispatch(&id).map_err(err)?;
+                if ack["job_id"]!=id||ack["dispatched"]!=true{return Err("Chưa xác nhận gửi lệnh".into())}
+                let current=client.apk_status(&id).map_err(err)?;
+                if !identity_ok(&current)||current["dispatched"]!=true||!current["targets"].as_array().is_some_and(|a|a.len()==1&&a[0]["device_key"]==key){return Err("Chưa xác nhận trạng thái gỡ APP".into())}
+                out.apk=Some(current);
+                Ok("Đã gửi yêu cầu gỡ APP; chờ PDA xác minh kết quả".into())
+            }
             Cmd::ApkStatus(id,cancel,proof)=>{
                 if !valid_apk_job_id(&id){return Err("Mã job APK không hợp lệ".into())}
                 let client=self.apk_client(&proof)?;
@@ -307,18 +359,28 @@ impl Worker{
             Cmd::ResolveConflict(device,session,rev)=>{self.relay()?.resolve_conflict(&device,&session,rev).map_err(err)?;self.sync()?;out.rows=Some(self.devices()?);Ok("Đã yêu cầu hủy phiên xung đột; chờ PDA xác nhận".into())}
             Cmd::MaintenanceRequest(device,serial,model,proof)=>{
                 self.relay()?;
-                if self.maintenance_session.is_some(){return Err("Còn yêu cầu bảo trì đang theo dõi. Kiểm tra kết quả trước khi tạo yêu cầu mới.".into());}
+                // Repair intent is durable and does not require a live privileged session.
+                if let Some((_,session))=self.maintenance_session.take(){session.logout();}
                 let client=RelayClient::login_privileged("tamnv2",&proof,self.client_id_for("tamnv2")?).map_err(err)?;
                 if let Err(e)=client.register(&self.store){client.logout();return Err(err(e));}
-                let response=match client.request_owner_maintenance(&device,&serial,&model){
+                let response=match client.request_repair(&device,&serial,&model){
                     Ok(v)=>v,
                     Err(e)=>{client.logout();return Err(e);}
                 };
                 let id=string(&response,"requestId");
-                self.maintenance_session=Some((device.clone(),client));
+                client.logout();
                 self.store.save_setting(&format!("owner_maintenance:{device}"),id.as_bytes()).map_err(|_|"Không lưu được mã yêu cầu; tra cứu bằng Manager trước khi tiếp tục")?;
                 out.maintenance=Some((device,response));
-                Ok("IN_PROGRESS • Đã gửi yêu cầu; chưa xác nhận thu hồi".into())
+                self.sync()?;out.rows=Some(self.devices()?);
+                Ok("Đã lưu lệnh bàn giao vô thời hạn; chờ PDA xác nhận".into())
+            }
+            Cmd::MaintenanceCancel(device,id,proof)=>{
+                self.relay()?;
+                let client=RelayClient::login_privileged("tamnv2",&proof,self.client_id_for("tamnv2")?).map_err(err)?;
+                if let Err(e)=client.register(&self.store){client.logout();return Err(err(e));}
+                let result=client.cancel_repair(&device,&id);client.logout();let response=result?;
+                out.maintenance=Some((device,response));self.sync()?;out.rows=Some(self.devices()?);
+                Ok("Đã hủy lệnh bàn giao chưa thực thi".into())
             }
             Cmd::MaintenanceStatus(device)=>{
                 let id=match self.store.setting(&format!("owner_maintenance:{device}")).map_err(|_|"Lỗi SQLite")?{
@@ -397,13 +459,23 @@ fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,ctx:egui::
     let mut last_sync=Instant::now();let mut last_key=Instant::now();let mut delay=Duration::from_secs(3);let mut events:Option<EventWatch>=None;
     use std::sync::atomic::Ordering;
     let _=wake.send(Cmd::Resume);
+    let mut known_idle=false;
+    let mut night_paused=false;
     loop{
         let (cmd,manual)=match rx.recv_timeout(delay){
             Ok(Cmd::Exit)|Err(mpsc::RecvTimeoutError::Disconnected)=>break,
             Ok(Cmd::RealtimeWake)=>{if let Some(e)=&events{e.queued.store(false,Ordering::Release);}if !worker.relay.as_ref().is_some_and(|r|r.session_valid()){continue;}(Cmd::RealtimeWake,false)},
             Ok(c)=>(c,true),
             Err(mpsc::RecvTimeoutError::Timeout)=>{
-                if !worker.relay.as_ref().is_some_and(|r|r.session_valid()){if worker.store.setting("remembered_session_v1").ok().flatten().is_some_and(|v|!v.is_empty()){(Cmd::Resume,false)}else if worker.relay.is_some(){(Cmd::Logout,false)}else{continue;}}else if last_sync.elapsed()<delay{continue;}else{
+                // No periodic fleet HTTP fetch during quiet hours when the
+                // last verified snapshot is idle and the event stream can
+                // still report a real new loan. Explicit actions are unaffected.
+                let socket_live=events.as_ref().is_some_and(|e|e.connected.load(Ordering::Acquire));
+                if night_hours(now())&&known_idle&&worker.state_ready&&socket_live&&worker.relay.as_ref().is_some_and(|r|r.session_valid()){
+                    night_paused=true;delay=Duration::from_secs(60);continue;
+                }
+                let resume_night=night_paused;night_paused=false;
+                if !worker.relay.as_ref().is_some_and(|r|r.session_valid()){if worker.store.setting("remembered_session_v1").ok().flatten().is_some_and(|v|!v.is_empty()){(Cmd::Resume,false)}else if worker.relay.is_some(){(Cmd::Logout,false)}else{continue;}}else if !resume_night&&last_sync.elapsed()<delay{continue;}else{
                 last_sync=Instant::now();
                 (if last_key.elapsed()>=Duration::from_secs(120){last_key=Instant::now();Cmd::Sync}else{Cmd::RefreshState},false)}
             }
@@ -412,16 +484,18 @@ fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,ctx:egui::
         u.command_done=manual;
         let started=Instant::now();let login=matches!(&cmd,Cmd::Login(..)|Cmd::Resume);let logout=matches!(&cmd,Cmd::Logout);if login||logout{events.take();}
         let net=matches!(&cmd,Cmd::Sync|Cmd::RefreshState|Cmd::RealtimeWake|Cmd::Login(..)|Cmd::Resume);
+        if login||logout{known_idle=false;night_paused=false;}
         u.status=match worker.action(cmd,&mut u){
-            Ok(s)=>{if net{u.latency=Some(started.elapsed().as_millis());delay=Duration::from_secs(if events.as_ref().is_some_and(|e|e.connected.load(Ordering::Acquire)){60}else{3});last_sync=Instant::now();}s},
-            Err(e)=>{if net{delay=(delay*2).min(Duration::from_secs(60));last_sync=Instant::now();}e}
+            Ok(s)=>{if net{u.latency=Some(started.elapsed().as_millis());delay=Duration::from_secs(if events.as_ref().is_some_and(|e|e.connected.load(Ordering::Acquire)){60}else{15});last_sync=Instant::now();}s},
+            Err(e)=>{if net{known_idle=false;delay=(delay*2).min(Duration::from_secs(60));last_sync=Instant::now();}e}
         };
         if login{if let Some(token)=worker.relay.as_ref().and_then(|r|r.realtime_token()){events=Some(EventWatch::start(token,wake.clone()));}}
         u.authenticated=worker.relay.as_ref().is_some_and(|r|r.session_valid());u.online=u.authenticated&&worker.state_ready;u.policy_rev=worker.policy_rev;
         if u.authenticated&&!u.online{u.status=format!("Đã xác thực; đang chờ đồng bộ PDA | {}",u.status);}
         if u.online&&net&&worker.store.history_incomplete().unwrap_or(true){u.status.push_str(" | Lịch sử mượn/trả chưa đầy đủ");}
         if u.online&&!worker.discovery_available{u.status.push_str(" | Relay chưa hỗ trợ tự đăng ký.");}
-        if !u.online{u.rows=Some(Vec::new());}if !u.authenticated{if let Ok(mut f)=fleet.lock(){*f=None;}}
+        if let Some(rows)=u.rows.as_ref(){known_idle=u.online&&worker.discovery_available&&night_fleet_idle(rows,now());}
+        if !u.online{known_idle=false;u.rows=Some(Vec::new());}if !u.authenticated{if let Ok(mut f)=fleet.lock(){*f=None;}}
         if tx.send(u).is_err(){break;}ctx.request_repaint();
     }
     if let Ok(mut f)=fleet.lock(){*f=None;}
@@ -435,5 +509,53 @@ mod account_id_tests{
         let worker=Worker{store,legacy_client_id:uuid::Uuid::new_v4().to_string(),relay:None,state_ready:false,policy_rev:0,fleet:Arc::new(Mutex::new(None)),pending:Vec::new(),discovery_available:false,maintenance_session:None,apk_session:None};
         let owner=worker.client_id_for("tamnv2").unwrap();let admin=worker.client_id_for("admin").unwrap();
         assert_eq!(owner,worker.legacy_client_id);assert_ne!(owner,admin);assert_eq!(admin,worker.client_id_for(" ADMIN ").unwrap());assert_ne!(admin,worker.client_id_for("vps").unwrap());assert_ne!(admin,worker.client_id_for("dienhx").unwrap());assert_eq!(worker.client_id_for("dienhx").unwrap(),worker.client_id_for("DIENHX").unwrap());assert!(worker.client_id_for("invalid user").is_err());
+    }
+}
+
+#[cfg(test)]
+mod night_sync_tests{
+    use super::*;
+    #[test]fn vietnam_window_and_active_loan(){
+        let day=24*60*60_000i64;
+        let midnight=day-7*60*60_000;
+        assert!(!night_hours(midnight-1));
+        assert!(night_hours(midnight));
+        assert!(night_hours(midnight+5*60*60_000-1));
+        assert!(!night_hours(midnight+5*60*60_000));
+        let available=serde_json::json!({"session":"","return_pending":0,"conflict_session":"",
+            "reapproval_pending":false,"delete_pending":false,"lock_revision":0,"lock_until_ms":0,
+            "lock_received_revision":0,"lock_applied_revision":0,
+            "policy_sent_rev":4,"policy_received_rev":4,"policy_applied_rev":4});
+        assert!(night_fleet_idle(&[available.clone()],midnight));
+        assert!(!night_fleet_idle(&[],midnight));
+        for (key,value) in [
+            ("session",serde_json::json!("loan")),
+            ("return_pending",serde_json::json!(1)),
+            ("return_pending",serde_json::json!(true)),
+            ("pending",serde_json::json!(true)),
+            ("pending",serde_json::json!("unknown")),
+            ("conflict_session",serde_json::json!("loan")),
+            ("reapproval_pending",serde_json::json!(true)),
+            ("delete_pending",serde_json::json!(true)),
+            ("lock_until_ms",serde_json::json!(midnight+1)),
+            ("lock_revision",serde_json::json!(1)),
+            ("policy_received_rev",serde_json::json!(3)),
+            ("policy_applied_rev",serde_json::json!(3)),
+            ("repair_v2",serde_json::json!({"status":"IN_PROGRESS"})),
+            ("repair_v2",serde_json::json!({"status":"REVOKE_PARTIAL"})),
+            ("repair_v2",serde_json::json!({"status":"REVOKE_PASS"})),
+            ("repair_v2",serde_json::json!({"status":"UNKNOWN"})),
+        ]{
+            let mut blocked=available.clone();blocked[key]=value;
+            assert!(!night_fleet_idle(&[available.clone(),blocked],midnight),"{key}");
+        }
+        for key in ["session","conflict_session","return_pending","reapproval_pending","delete_pending",
+            "lock_revision","lock_until_ms","lock_received_revision","lock_applied_revision",
+            "policy_sent_rev","policy_received_rev","policy_applied_rev"]{
+            let mut unknown=available.clone();unknown.as_object_mut().unwrap().remove(key);
+            assert!(!night_fleet_idle(&[unknown],midnight),"{key}");
+        }
+        let mut cancelled=available.clone();cancelled["repair_v2"]=serde_json::json!({"status":"CANCELLED"});
+        assert!(night_fleet_idle(&[cancelled],midnight));
     }
 }

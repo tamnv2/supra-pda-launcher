@@ -80,12 +80,34 @@ final class ManagedRelay {
         JSONObject request=new JSONObject().put("policy_rev",local.optLong("policy_rev",-1))
             .put("reapproval_v1",true).put("delete_v1",true).put("delete_local_idle",deletionLocalIdle(c)).put("reapproval_local_idle",OfflineSessionJournal.reapprovalLocalIdle(c))
             .put("employee_directory",refresh).put("fleet_version",AdminOtp.version(c)).put("notice_v1",true).put("timed_lock_v1",true).put("lock_received_revision",TimedLock.revision(c));
-        if(android.os.Build.VERSION.SDK_INT>=29)request.put("apk_v1",true);
+        if(android.os.Build.VERSION.SDK_INT>=29)request.put("apk_v1",true).put("apk_remove_v1",EnterprisePolicy.isOwner(c));
+        if(SessionLinkQa.trustedPackage(c))request.put("session_link_qa_v1",true);
         long locallyReleased=TimedLock.localUnlockRevision(c);
         if(locallyReleased>0)request.put("lock_local_unlock_revision",locallyReleased);
-        if(OwnerMaintenance.eligible(c))request.put("maintenance_v1",true).put("owner_present",EnterprisePolicy.ownerPresentVerified(c));
+        if(OwnerMaintenance.eligible(c))request.put("maintenance_v1",true).put("repair_v2",true).put("owner_present",EnterprisePolicy.ownerPresentVerified(c));
+        // Read Android's existing sticky battery state; no receiver registration,
+        // additional HTTP request, wake lock, polling or background service.
+        try {
+            android.content.Intent battery=c.registerReceiver(null,new android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED));
+            if(battery!=null){
+                int level=battery.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL,-1);
+                int scale=battery.getIntExtra(android.os.BatteryManager.EXTRA_SCALE,-1);
+                int status=battery.getIntExtra(android.os.BatteryManager.EXTRA_STATUS,-1);
+                if(level>=0&&scale>0&&level<=scale&&status>=android.os.BatteryManager.BATTERY_STATUS_CHARGING&&status<=android.os.BatteryManager.BATTERY_STATUS_FULL){
+                    int pct=(int)Math.round(100.0*level/scale);
+                    boolean charging=status==android.os.BatteryManager.BATTERY_STATUS_CHARGING||status==android.os.BatteryManager.BATTERY_STATUS_FULL&&battery.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED,0)!=0;
+                    request.put("telemetry_v1",new JSONObject().put("battery_pct",pct).put("charging",charging));
+                }
+            }
+        } catch(Exception ignored){/* Telemetry must not prevent management sync. */}
+        JSONObject maintenance=OfflineSessionJournal.maintenance(c);
+        if(maintenance!=null&&maintenance.optBoolean("repair_v2"))request.put("repair_receipt_id",maintenance.getString("requestId"));
         JSONObject value=call(c,"sync",request);
         if(!local.getString("device").equals(value.getString("device_key")))throw new IllegalStateException("Wrong PDA");
+        if(value.optBoolean("repair_retired")){
+            if(maintenance==null||!maintenance.optBoolean("repair_v2")||!maintenance.getString("requestId").equals(value.optString("request_id")))throw new IllegalStateException("Repair receipt mismatch");
+            return value;
+        }
         if(value.optBoolean("deleted"))acceptDeletionReceipt(c,value);
         if(value.optBoolean("reapproval_pending")){
             long revision=value.getLong("reapproval_revision");
@@ -153,7 +175,12 @@ final class ManagedRelay {
         return true;
     }
     static synchronized void enrollFromSetup(Context c,String ticket)throws Exception{
-        if(OfflineSessionJournal.enrolled(c)){
+        boolean repair=OwnerMaintenance.handedOver(c);
+        if(repair){
+            if(!EnterprisePolicy.isOwner(c))throw new IllegalStateException("Physical Owner setup required");
+            OwnerMaintenance.finishLocalReceipt(c);
+        }
+        if(OfflineSessionJournal.enrolled(c)&&!repair){
             if(EnterprisePolicy.isOwner(c))EnterprisePolicy.ensureOwnerDefaults(c);
             if(!ManagedAccess.enforcementReady(c))throw new IllegalStateException("Managed guard not ready");
             return;
@@ -172,7 +199,7 @@ final class ManagedRelay {
             ManagedCredential.store(c,device,token);
         }
         JSONObject payload=new JSONObject().put("ticket",ticket).put("device_key",device)
-            .put("credential_hash",ManagedApps.hash(token.getBytes(StandardCharsets.US_ASCII)));
+            .put("credential_hash",ManagedApps.hash(token.getBytes(StandardCharsets.US_ASCII))).put("repair_reenroll",repair);
         byte[] bytes=payload.toString().getBytes(StandardCharsets.UTF_8);
         HttpsURLConnection conn=(HttpsURLConnection)new URL("https://inventory.supra.cc.cd/api/pda-manager/setup/redeem").openConnection();
         try{
@@ -182,6 +209,12 @@ final class ManagedRelay {
             try(OutputStream out=conn.getOutputStream()){out.write(bytes);}
             if(conn.getResponseCode()!=200)throw new Rejected(conn.getResponseCode());
         }finally{conn.disconnect();}
+        if(repair){
+            // Only the successful, device-bound server ticket authorizes replacing
+            // the locally retired journal. No automatic recovery on reboot.
+            OfflineSessionJournal.resetRetiredJournalForSetup(c);
+            EnterprisePolicy.ensureOwnerDefaults(c);
+        }
         completeEnrollment(c,device,token);
     }
     private static void completeEnrollment(Context c,String device,String token)throws Exception{
@@ -234,11 +267,12 @@ final class ManagedRelay {
         try{resumeDeletionReset(c);syncApproved(c);}catch(ReapprovalPending pending){/* durable local gate; normal sync retries */}
     }
     private static void syncApproved(Context c)throws Exception{
-        if(!OfflineSessionJournal.enrolled(c)||OwnerMaintenance.receiptConfirmed(c))return;
+        if(!OfflineSessionJournal.enrolled(c))return;
+        if(OwnerMaintenance.finishLocalReceipt(c)||OwnerMaintenance.receiptConfirmed(c))return;
         JSONObject server=remote(c);
         if(OwnerMaintenance.process(c,server,(op,body)->call(c,op,body)))return;
         try{NoticeInbox.flush(c,(op,body)->call(c,op,body));}catch(Exception ignored){LauncherDiagnostics.recordOperationalEvent(c,"managed_notice","receipt_pending");}
-        JSONArray apps=ManagedApps.snapshot(c);
+        JSONArray apps=ManagedApps.syncSnapshot(c);
         OfflineSessionJournal.applyPolicy(c,server,apps);
         for(int count=0;count<100;count++){
             JSONArray queue=OfflineSessionJournal.pendingPolicy(c);if(queue.length()==0)break;
@@ -299,6 +333,7 @@ final class ManagedRelay {
         if(android.os.Build.VERSION.SDK_INT>=29){
             String device=OfflineSessionJournal.current(c).deviceKey,token=ManagedCredential.load(c,device);
             RemoteApkInstall.accept(c,server,(op,body)->call(c,device,token,op,body));
+            SessionLinkQa.accept(c,server,(op,body)->call(c,device,token,op,body));
         }
     }
     /** Report durable receipt separately from verified local enforcement.
@@ -358,6 +393,7 @@ final class ManagedRelay {
      * Return true when the accepted loan is provisional/offline.
      */
     static synchronized boolean borrow(Context c,String code)throws Exception{
+        if(RemoteApkInstall.removalInProgress(c))throw new IllegalStateException("APK removal in progress");
         if(OfflineSessionJournal.reapprovalPending(c)||OfflineSessionJournal.maintenanceLocked(c)||!ManagedAccess.enforcementReady(c))throw new IllegalStateException("Managed Home/guard not active");
         if(!code.matches("[A-Za-z0-9_-]{1,64}"))throw new IllegalArgumentException("Invalid employee");
         android.net.ConnectivityManager cm=(android.net.ConnectivityManager)c.getSystemService(Context.CONNECTIVITY_SERVICE);
@@ -378,6 +414,10 @@ final class ManagedRelay {
             throw new IllegalStateException("Borrow response mismatch");
         answer.put("return_pending",false);
         OfflineSessionJournal.applyServerSession(c,answer);
+        if(SessionLinkQa.trustedPackage(c)){
+            String device=OfflineSessionJournal.current(c).deviceKey,token=ManagedCredential.load(c,device);
+            SessionLinkQa.accept(c,answer,(op,body)->call(c,device,token,op,body));
+        }
         return false;
     }
 }

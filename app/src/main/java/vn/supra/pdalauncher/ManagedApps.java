@@ -16,6 +16,39 @@ import java.util.*;
 /** Only a policy bound to the currently installed signing identity can grant access. */
 final class ManagedApps {
     private ManagedApps(){}
+    // Process-local reporting cache only. Actual launch, signature verification,
+    // owner policy reconciliation and installer checks still use PackageManager.
+    private static final long REPORT_MAX_AGE_MS=5*60_000L;
+    private static final java.util.concurrent.atomic.AtomicLong PACKAGE_EPOCH=new java.util.concurrent.atomic.AtomicLong();
+    private static boolean observing;
+    private static String reportJson;
+    private static long reportAt,reportEpoch;
+    private static final android.content.BroadcastReceiver PACKAGE_CHANGES=new android.content.BroadcastReceiver(){
+        @Override public void onReceive(Context context,Intent intent){invalidateReport();}
+    };
+    static void invalidateReport(){PACKAGE_EPOCH.incrementAndGet();}
+    static boolean reportReusable(long age,long epoch,long currentEpoch){
+        return age>=0&&age<REPORT_MAX_AGE_MS&&epoch==currentEpoch;
+    }
+    static synchronized JSONArray syncSnapshot(Context context)throws Exception{
+        Context c=context.getApplicationContext();
+        if(!observing){
+            try{
+                if(Build.VERSION.SDK_INT>=33)c.registerReceiver(PACKAGE_CHANGES,AndroidAppState.changes(),Context.RECEIVER_NOT_EXPORTED);
+                else c.registerReceiver(PACKAGE_CHANGES,AndroidAppState.changes());
+                observing=true;
+            }catch(RuntimeException ignored){return snapshot(c);}
+        }
+        long now=android.os.SystemClock.elapsedRealtime(),epoch=PACKAGE_EPOCH.get();
+        if(reportJson!=null&&reportReusable(now-reportAt,reportEpoch,epoch))
+            return new JSONArray(reportJson);
+        JSONArray fresh=snapshot(c);
+        // If package changes raced the scan, do not retain a reusable report.
+        if(PACKAGE_EPOCH.get()==epoch){
+            reportJson=fresh.toString();reportAt=now;reportEpoch=epoch;
+        }else{reportJson=null;}
+        return fresh;
+    }
     static String hex(byte[] bytes){
         char[] out=new char[bytes.length*2], digits="0123456789abcdef".toCharArray();
         for(int i=0;i<bytes.length;i++){int n=bytes[i]&255;out[i*2]=digits[n>>>4];out[i*2+1]=digits[n&15];}
