@@ -84,6 +84,21 @@ final class ManagedRelay {
         long locallyReleased=TimedLock.localUnlockRevision(c);
         if(locallyReleased>0)request.put("lock_local_unlock_revision",locallyReleased);
         if(OwnerMaintenance.eligible(c))request.put("maintenance_v1",true).put("owner_present",EnterprisePolicy.ownerPresentVerified(c));
+        // Read Android's existing sticky battery state; no receiver registration,
+        // additional HTTP request, wake lock, polling or background service.
+        try {
+            android.content.Intent battery=c.registerReceiver(null,new android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED));
+            if(battery!=null){
+                int level=battery.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL,-1);
+                int scale=battery.getIntExtra(android.os.BatteryManager.EXTRA_SCALE,-1);
+                int status=battery.getIntExtra(android.os.BatteryManager.EXTRA_STATUS,-1);
+                if(level>=0&&scale>0&&level<=scale&&status>=android.os.BatteryManager.BATTERY_STATUS_CHARGING&&status<=android.os.BatteryManager.BATTERY_STATUS_FULL){
+                    int pct=(int)Math.round(100.0*level/scale);
+                    boolean charging=status==android.os.BatteryManager.BATTERY_STATUS_CHARGING||status==android.os.BatteryManager.BATTERY_STATUS_FULL&&battery.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED,0)!=0;
+                    request.put("telemetry_v1",new JSONObject().put("battery_pct",pct).put("charging",charging));
+                }
+            }
+        } catch(Exception ignored){/* Telemetry must not prevent management sync. */}
         JSONObject value=call(c,"sync",request);
         if(!local.getString("device").equals(value.getString("device_key")))throw new IllegalStateException("Wrong PDA");
         if(value.optBoolean("deleted"))acceptDeletionReceipt(c,value);
