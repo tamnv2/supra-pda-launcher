@@ -151,7 +151,8 @@ impl Panel{
             ].into_iter().collect(),
         });
         self.selected.insert("PDA-MT90-DEMO".into());
-        self.rows=vec![("PDA-MT90-DEMO".into(),"Nhật ký minh họa • Chờ xác nhận".into())];
+        self.rows=vec![("PDA-MT90-DEMO".into(),"Dữ liệu kiểm thử • Chờ xác nhận".into())];
+        self.progress=vec![("PDA-MT90-DEMO".into(),"[REVIEW] Dữ liệu giả lập, không chạy ADB".into())];
     }
     pub fn busy(&self)->bool{self.rx.is_some()}
     pub fn stop(&self){if let Some(flag)=&self.cancel{flag.store(true,Ordering::Relaxed);}}
@@ -395,7 +396,6 @@ impl Panel{
             if allowed&&!self.adb_path().as_os_str().is_empty(){self.scan(ctx.clone());}
         }
         if self.rescan_pending&&allowed&&!self.busy(){self.rescan_pending=false;self.scan(ctx.clone());}
-        let available=ui.available_rect_before_wrap();
         ui.scope(|ui|{
             let ready=allowed&&!self.review&&!self.busy();
             ui.spacing_mut().item_spacing=egui::vec2(6.0,4.0);
@@ -429,10 +429,11 @@ impl Panel{
                 });
                 return
             }
-            // Desktop split: connection/configuration on the left, device selection on the right.
+            // Three equal-width native panels, with a shared top alignment.
             // Only lists and logs scroll; the tab is never a scrolling dialog.
-            ui.columns(2,|cols|{
+            ui.columns(3,|cols|{
                 cols[0].group(|ui|{
+                ui.set_min_width(ui.available_width());
                 ui.scope(|ui|{
                     ui.strong("02   CÔNG CỤ & FILE");
                     let mut changed=false;
@@ -467,7 +468,9 @@ impl Panel{
                     });
                     if changed{self.invalidate();self.discovery.clear();}
                 });
-                ui.separator();
+                });
+                cols[1].group(|ui|{
+                ui.set_min_width(ui.available_width());
                 ui.scope(|ui|{
                     ui.strong("03   KẾT NỐI THIẾT BỊ");
                     ui.label("USB / emulator: chọn thiết bị đã cấp phép.");
@@ -500,13 +503,14 @@ impl Panel{
 
                 });
                 });
-                cols[1].group(|ui|{
+                cols[2].group(|ui|{
+                ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui|{
                     ui.strong("04   KIỂM TRA & THỰC THI");
                     if ui.add_enabled(ready&&!self.adb_path().as_os_str().is_empty(),egui::Button::new(if self.operation==Operation::Test{"Self-test"}else if self.operation==Operation::Adb{"Kiểm tra ADB"}else{"Kiểm tra / quét thiết bị"})).clicked(){self.scan(ctx.clone());}
                 });
                 if let Some(p)=self.preview.clone(){
-                    if let Some(err)=&p.plan_error{ui.colored_label(super::AMBER,format!("Gói APK chưa hợp lệ: {err}"));}
+                    if let Some(err)=&p.plan_error{ui.colored_label(super::amber(),format!("Gói APK chưa hợp lệ: {err}"));}
                     if !p.endpoints.is_empty(){
                         ui.collapsing("PDA phát hiện qua mDNS (chưa xác minh quyền)",|ui|{
                             egui::ScrollArea::vertical().id_salt("mdns-endpoints").max_height(72.0).show(ui,|ui|{
@@ -573,14 +577,14 @@ impl Panel{
                 if !self.progress.is_empty(){
                     // Both output panes use the remaining height instead of stacking fixed heights.
                 }
-                let log_h=(ui.available_height()-30.0).max(48.0).min(available.height()*0.38);
+                let log_h=(ui.available_height()-30.0).max(48.0);
                 ui.columns(2,|cols|{
                     cols[0].strong("NHẬT KÝ LỆNH TRỰC TIẾP");
-                    egui::ScrollArea::vertical().id_salt("adb-live").max_height(log_h).stick_to_bottom(true).show(&mut cols[0],|ui|{
+                    egui::ScrollArea::vertical().id_salt("adb-live").max_height(log_h).auto_shrink([false,false]).stick_to_bottom(true).show(&mut cols[0],|ui|{
                         for (serial,state) in &self.progress{ui.monospace(format!("{serial} | {state}"));}
                     });
                     cols[1].strong("KẾT QUẢ TỪNG PDA");
-                    egui::ScrollArea::vertical().id_salt("adb-results").max_height(log_h).show(&mut cols[1],|ui|{
+                    egui::ScrollArea::vertical().id_salt("adb-results").max_height(log_h).auto_shrink([false,false]).show(&mut cols[1],|ui|{
                         for (serial,state) in &self.rows{ui.strong(serial);ui.label(state);ui.separator();}
                     });
                 });
