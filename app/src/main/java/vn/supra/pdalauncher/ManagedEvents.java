@@ -23,6 +23,7 @@ final class ManagedEvents{
         long now=SystemClock.elapsedRealtime();
         if(socket!=null&&(!key.equals(device)||now-started>=480_000L))stop();
         if(socket!=null||now<next)return;
+        if(!ManagedSync.networkAvailable(c))return;
         String credential;
         try{credential=ManagedCredential.load(c,key);}catch(Exception e){next=now+5_000;return;}
         device=key;started=now;
