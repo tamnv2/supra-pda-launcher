@@ -175,6 +175,7 @@ final class OfflineSessionJournal {
     /** Employee code identifies a borrower, not an administrator. Offline
      * admission is provisional and reconciled against the central limit later. */
     static synchronized OfflineSessionState borrowLocal(Context c,String employee) throws Exception {
+        if(RemoteApkInstall.removalInProgress(c))throw new IllegalStateException("APK removal in progress");
         if(reapprovalPending(c)||maintenanceLocked(c))throw new IllegalStateException("Maintenance locked");
         JSONObject j=read(c);
         if(j.optBoolean("conflict")||j.has("return_ack")||j.has("discard_ack")||j.optLong("policy_rev",-1)<0)
@@ -193,6 +194,7 @@ final class OfflineSessionJournal {
         return after;
     }
     static synchronized OfflineSessionState request(Context c,String employee) throws Exception {
+        if(RemoteApkInstall.removalInProgress(c))throw new IllegalStateException("APK removal in progress");
         if(reapprovalPending(c)||maintenanceLocked(c))throw new IllegalStateException("Maintenance locked");
         JSONObject j=read(c);
         if(j.optBoolean("conflict")||j.has("return_ack")||j.optLong("policy_rev",-1)<0)throw new IllegalStateException("Synchronization required");
@@ -201,6 +203,7 @@ final class OfflineSessionJournal {
         return s;
     }
     static synchronized OfflineSessionState verify(Context c,String response) throws Exception {
+        if(RemoteApkInstall.removalInProgress(c))throw new IllegalStateException("APK removal in progress");
         if(reapprovalPending(c)||maintenanceLocked(c))throw new IllegalStateException("Maintenance locked");
         JSONObject j=read(c);
         if(j.optBoolean("conflict")||j.has("return_ack")||j.optLong("policy_rev",-1)<0)throw new IllegalStateException("Synchronization required");
