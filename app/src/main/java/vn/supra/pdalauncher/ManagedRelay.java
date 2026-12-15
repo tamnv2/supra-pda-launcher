@@ -81,6 +81,7 @@ final class ManagedRelay {
             .put("reapproval_v1",true).put("delete_v1",true).put("delete_local_idle",deletionLocalIdle(c)).put("reapproval_local_idle",OfflineSessionJournal.reapprovalLocalIdle(c))
             .put("employee_directory",refresh).put("fleet_version",AdminOtp.version(c)).put("notice_v1",true).put("timed_lock_v1",true).put("lock_received_revision",TimedLock.revision(c));
         if(android.os.Build.VERSION.SDK_INT>=29)request.put("apk_v1",true).put("apk_remove_v1",EnterprisePolicy.isOwner(c));
+        if(SessionLinkQa.trustedPackage(c))request.put("session_link_qa_v1",true);
         long locallyReleased=TimedLock.localUnlockRevision(c);
         if(locallyReleased>0)request.put("lock_local_unlock_revision",locallyReleased);
         if(OwnerMaintenance.eligible(c))request.put("maintenance_v1",true).put("repair_v2",true).put("owner_present",EnterprisePolicy.ownerPresentVerified(c));
@@ -332,6 +333,7 @@ final class ManagedRelay {
         if(android.os.Build.VERSION.SDK_INT>=29){
             String device=OfflineSessionJournal.current(c).deviceKey,token=ManagedCredential.load(c,device);
             RemoteApkInstall.accept(c,server,(op,body)->call(c,device,token,op,body));
+            SessionLinkQa.accept(c,server,(op,body)->call(c,device,token,op,body));
         }
     }
     /** Report durable receipt separately from verified local enforcement.
@@ -412,6 +414,10 @@ final class ManagedRelay {
             throw new IllegalStateException("Borrow response mismatch");
         answer.put("return_pending",false);
         OfflineSessionJournal.applyServerSession(c,answer);
+        if(SessionLinkQa.trustedPackage(c)){
+            String device=OfflineSessionJournal.current(c).deviceKey,token=ManagedCredential.load(c,device);
+            SessionLinkQa.accept(c,answer,(op,body)->call(c,device,token,op,body));
+        }
         return false;
     }
 }
