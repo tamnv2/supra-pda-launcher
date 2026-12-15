@@ -87,6 +87,12 @@ public class ManagedJournalInstrumentedTest {
         try{OfflineSessionJournal.borrowLocal(c,"NV001");fail("maintenance allows offline borrow");}catch(IllegalStateException expected){}
         OfflineSessionJournal.cancelPreparedMaintenance(c,maintenanceId);
         assertFalse(OfflineSessionJournal.maintenanceLocked(c));
+        OfflineSessionJournal.prepareMaintenance(c,maintenanceId,true);
+        assertTrue(OfflineSessionJournal.maintenance(c).optBoolean("repair_v2"));
+        try{OfflineSessionJournal.prepareMaintenance(c,maintenanceId,false);fail("repair mode changed");}catch(IllegalStateException expected){}
+        try{OfflineSessionJournal.resetRetiredJournalForSetup(c);fail("unexecuted repair reset");}catch(IllegalStateException expected){}
+        OfflineSessionJournal.cancelPreparedMaintenance(c,maintenanceId);
+        assertFalse(OfflineSessionJournal.maintenanceLocked(c));
         assertFalse("LAB must not authorize live maintenance",OwnerMaintenance.eligible(c));
         // Exercise actual Android package inspection, the idle fence, and durable receipt retry
         // against the same wire manifest used by Manager and the relay (no production calls).
