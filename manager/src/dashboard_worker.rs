@@ -56,6 +56,7 @@ enum Cmd{
     Login(String,Zeroizing<String>),Resume,RequestCode(String),Logout,Sync,RefreshState,RealtimeWake,
     Otp(String,String),TimedLock(Vec<String>,u32),Return(Vec<(String,String,i64)>),Save(Vec<Edit>,i64),History(u32),
     NoticeSend(String,Vec<String>,String,u32),NoticeStatus(String),
+    ApkRemove(String,String,String,u64,String,u32,Zeroizing<String>),
     ApkInspect(PathBuf,PathBuf,PathBuf,PathBuf),ApkSend(String,Vec<String>,u32,supra_pda_manager_core::remote_apk::Manifest,PathBuf,Zeroizing<String>),ApkStatus(String,bool,Zeroizing<String>),
     Approve(String,String,bool,i64),ResetDeviceApproval(String,i64),ResetDeviceApprovalBatch(Vec<(String,i64)>),DeleteDevice(String,String,i64,Zeroizing<String>),ResolveConflict(String,String,i64),MaintenanceRequest(String,String,String,Zeroizing<String>),MaintenanceCancel(String,String,Zeroizing<String>),MaintenanceStatus(String),Exit,
 }
@@ -261,6 +262,28 @@ impl Worker{
                 let client=self.apk_session.as_ref().ok_or("Cần phiên OWNER")?;
                 out.apk=Some(supra_pda_manager_core::remote_apk::upload(client,&id,&keys,ttl,&manifest,&path)?);
                 Ok("Đã chuyển APK tới relay; chờ PDA xác nhận cài".into())
+            }
+            Cmd::ApkRemove(id,key,pkg,version,cert,ttl,proof)=>{
+                if !valid_apk_job_id(&id)||proof.is_empty()||key.len()!=64||cert.len()!=64||version==0||!(1..=1440).contains(&ttl){return Err("Cần đúng thiết bị, danh tính APK và OTP OWNER mới".into())}
+                let rows=self.devices()?;
+                let exact=rows.iter().find(|r|string(r,"device_key")==key&&r.get("pending").and_then(Value::as_bool)!=Some(true)).and_then(|r|r.get("apps")).and_then(Value::as_array).is_some_and(|apps|apps.iter().any(|a|string(a,"package_name")==pkg&&string(a,"cert_hash")==cert&&a["version_code"].as_u64()==Some(version)));
+                if !exact{return Err("Danh tính APP đã đổi hoặc không còn trong snapshot PDA".into())}
+                self.apk_client(&proof)?;
+                self.store.save_setting("owner_apk_last_job_v1",id.as_bytes()).map_err(|_|"Không lưu được mã job; chưa gửi")?;
+                out.apk_last_id=Some(id.clone());
+                let client=self.apk_session.as_ref().ok_or("Cần phiên OWNER")?;
+                let body=serde_json::json!({"action":"REMOVE","job_id":id,"device_keys":[key],"ttl_minutes":ttl,"package_name":pkg,"version_code":version,"cert_hash":cert,"byte_size":0,"sha256":"0".repeat(64)});
+                let created=client.apk_create(body).map_err(err)?;
+                let identity_ok=|v:&Value|v["job_id"]==id&&v["action"]=="REMOVE"&&v["package_name"]==pkg&&v["version_code"].as_u64()==Some(version)&&v["cert_hash"]==cert&&v["byte_size"]==0;
+                if !identity_ok(&created){return Err("Relay chưa xác nhận đúng manifest gỡ APP".into())}
+                let status=client.apk_status(&id).map_err(err)?;
+                if !identity_ok(&status)||!status["targets"].as_array().is_some_and(|a|a.len()==1&&a[0]["device_key"]==key){return Err("Relay chưa xác nhận đúng PDA đích".into())}
+                let ack=client.apk_dispatch(&id).map_err(err)?;
+                if ack["job_id"]!=id||ack["dispatched"]!=true{return Err("Chưa xác nhận gửi lệnh".into())}
+                let current=client.apk_status(&id).map_err(err)?;
+                if !identity_ok(&current)||current["dispatched"]!=true||!current["targets"].as_array().is_some_and(|a|a.len()==1&&a[0]["device_key"]==key){return Err("Chưa xác nhận trạng thái gỡ APP".into())}
+                out.apk=Some(current);
+                Ok("Đã gửi yêu cầu gỡ APP; chờ PDA xác minh kết quả".into())
             }
             Cmd::ApkStatus(id,cancel,proof)=>{
                 if !valid_apk_job_id(&id){return Err("Mã job APK không hợp lệ".into())}
