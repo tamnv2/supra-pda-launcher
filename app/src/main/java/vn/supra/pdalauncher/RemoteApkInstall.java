@@ -26,12 +26,14 @@ final class RemoteApkInstall {
     private RemoteApkInstall(){}
     interface Transport{JSONObject call(String operation,JSONObject body)throws Exception;}
     static final class Invalid extends Exception{Invalid(String code){super(code);}}
+    private static boolean removal(JSONObject m){return "REMOVE".equals(m.optString("action"));}
     static void validateManifest(JSONObject m,String own)throws Exception{
         String id=m.getString("job_id"),pkg=m.getString("package_name");
         long size=m.getLong("byte_size"),version=m.getLong("version_code"),remaining=m.getLong("remaining_ms");
-        if(!id.matches("[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}")||
+        boolean remove=removal(m);
+        if((m.has("action")&&!remove&&!"INSTALL".equals(m.optString("action")))||!id.matches("[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}")||
             !pkg.matches("[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)+")||pkg.length()>200||pkg.equals(own)||version<1||
-            size<1||size>MAX||m.getInt("chunk_bytes")!=CHUNK||m.getInt("chunk_count")!=(size+CHUNK-1)/CHUNK||
+            (remove?(size!=0||!m.getString("sha256").matches("0{64}")||"downloading".equals(m.optString("status"))):(size<1||size>MAX))||m.getInt("chunk_bytes")!=CHUNK||m.getInt("chunk_count")!=(size+CHUNK-1)/CHUNK||
             !m.getString("sha256").matches("[a-f0-9]{64}")||!m.getString("cert_hash").matches("[a-f0-9]{64}")||
             remaining<=0||remaining>86400000L||!m.getString("status").matches("pending|downloading|installing|awaiting_confirmation"))
             throw new Invalid("INVALID_APK_MANIFEST");
@@ -57,9 +59,10 @@ final class RemoteApkInstall {
     }
     private static JSONObject receipt(JSONObject j,String status)throws Exception{
         return new JSONObject().put("job_id",j.getString("job_id")).put("status",status).put("error_code",j.optString("error_code"))
-            .put("installed_version",j.optLong("installed_version",-1)).put("installed_cert",j.optString("installed_cert"));
+            .put("installed_version",j.optLong("installed_version",-1)).put("installed_cert",j.optString("installed_cert"))
+            .put("absent_verified",removal(j)&&"removed".equals(status)&&j.optBoolean("absent_verified"));
     }
-    private static boolean terminal(String status){return status.matches("installed|skipped|failed|declined");}
+    private static boolean terminal(String status){return status.matches("installed|skipped|failed|declined|removed");}
     private static void report(Transport t,JSONObject j,String status)throws Exception{
         JSONObject reply=t.call("apk-result",receipt(j,status));
         if(!status.equals(reply.optString("status")))throw new IOException("APK receipt mismatch");
@@ -85,10 +88,15 @@ final class RemoteApkInstall {
     private static void finish(Context c,JSONObject j,String status,String error,PackageInfo p)throws Exception{
         j.put("phase",status).put("error_code",error);
         if(p!=null)j.put("installed_version",version(p)).put("installed_cert",ManagedApps.cert(p));
+        if("removed".equals(status))j.put("absent_verified",true);
         save(c,j);file(c).delete();
     }
     private static boolean installedMatches(Context c,JSONObject j,boolean atLeast)throws Exception{
         PackageInfo p=installed(c,j.getString("package_name"));
+        if(removal(j)){
+            if(p!=null)return false;
+            finish(c,j,"removed","",null);ManagedApps.invalidateReport();return true;
+        }
         if(p==null||!ManagedApps.cert(p).equals(j.getString("cert_hash")))return false;
         long v=version(p),expected=j.getLong("version_code");
         if(atLeast?v>=expected:v==expected){finish(c,j,atLeast?"skipped":"installed","",p);return true;}
@@ -147,6 +155,7 @@ final class RemoteApkInstall {
             j=new JSONObject(m.toString()).put("device_key",key).put("phase","new");save(c,j);
         }
         // Manifest is immutable across retries; do not trust a changed payload.
+        if(removal(j)!=removal(m))throw new Invalid("APK_MANIFEST_CHANGED");
         for(String field:new String[]{"job_id","package_name","version_code","sha256","cert_hash","byte_size","chunk_count"})
             if(!j.getString(field).equals(m.getString(field)))throw new Invalid("APK_MANIFEST_CHANGED");
         String phase=j.optString("phase");
@@ -166,6 +175,11 @@ final class RemoteApkInstall {
             if(!installedMatches(c,j,false))finish(c,j,"failed","LOCAL_INSTALL_STATE_LOST",null);
         }else{
             try{
+                if(removal(j)){
+                    if(installedMatches(c,j,false)){report(t,j,"removed");clear(c,j);return;}
+                    remove(c,j,t,server.getLong("server_now_ms")+Math.min(m.getLong("remaining_ms"),300000L),SystemClock.elapsedRealtime()+Math.min(m.getLong("remaining_ms"),300000L));
+                    return;
+                }
                 PackageInfo p=installed(c,j.getString("package_name"));
                 if(p!=null){
                     if(p.applicationInfo!=null&&(p.applicationInfo.flags&(ApplicationInfo.FLAG_SYSTEM|ApplicationInfo.FLAG_UPDATED_SYSTEM_APP))!=0)
@@ -201,6 +215,53 @@ final class RemoteApkInstall {
         }
         if(terminal(j.optString("phase"))){report(t,j,j.getString("phase"));clear(c,j);}
     }
+    private static boolean removeIdle(Context c){
+        try{return idle(c)&&OfflineSessionJournal.reapprovalLocalIdle(c)&&EnterprisePolicy.isOwner(c)&&!Prefs.isAdminSession(c)&&!Prefs.isGuardPaused(c);}
+        catch(Exception e){return false;}
+    }
+    static boolean protectedRemovalName(String name,String own){
+        String pkg=name.toLowerCase(java.util.Locale.ROOT);
+        return name.equals(own)||pkg.startsWith("com.android.")||pkg.startsWith("com.google.android.")||
+            pkg.startsWith("com.newland.")||pkg.startsWith("com.urovo.")||pkg.startsWith("com.nlscan.")||
+            pkg.contains("scanner")||pkg.contains("barcode")||pkg.contains("scanservice")||pkg.contains("keyboard")||pkg.contains("inputmethod");
+    }
+    private static void verifyRemoval(Context c,JSONObject j)throws Exception{
+        String pkg=j.getString("package_name");
+        if(!removeIdle(c))throw new Invalid("PDA_NOT_IDLE_OR_OWNER");
+        PackageManager pm=c.getPackageManager();PackageInfo p=installed(c,pkg);
+        if(p==null)throw new Invalid("APK_REMOVE_STATE_CHANGED");
+        if(protectedRemovalName(pkg,c.getPackageName())||p.applicationInfo==null||
+            (p.applicationInfo.flags&(ApplicationInfo.FLAG_SYSTEM|ApplicationInfo.FLAG_UPDATED_SYSTEM_APP))!=0||
+            !AndroidAppState.hasEnabledLauncher(c,pkg))throw new Invalid("PROTECTED_PACKAGE");
+        if(!ManagedApps.cert(p).equals(j.getString("cert_hash"))||version(p)!=j.getLong("version_code"))
+            throw new Invalid("APK_REMOVE_IDENTITY_CHANGED");
+        android.app.admin.DevicePolicyManager d=(android.app.admin.DevicePolicyManager)c.getSystemService(Context.DEVICE_POLICY_SERVICE);
+        if(d==null)throw new Invalid("PDA_OWNER_REQUIRED");
+        java.util.List<ComponentName> admins=d.getActiveAdmins();
+        if(admins!=null)for(ComponentName admin:admins)if(pkg.equals(admin.getPackageName()))throw new Invalid("ADMIN_PACKAGE_DENIED");
+        Intent home=new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME).setPackage(pkg);
+        if(!pm.queryIntentActivities(home,PackageManager.MATCH_DISABLED_COMPONENTS).isEmpty())throw new Invalid("HOME_PACKAGE_DENIED");
+        for(String action:new String[]{"android.view.InputMethod","android.accessibilityservice.AccessibilityService","android.net.VpnService"})
+            if(!pm.queryIntentServices(new Intent(action).setPackage(pkg),PackageManager.MATCH_DISABLED_COMPONENTS).isEmpty())
+                throw new Invalid("PROTECTED_SERVICE_PACKAGE");
+    }
+    private static void remove(Context c,JSONObject j,Transport t,long deadline,long elapsedDeadline)throws Exception{
+        verifyRemoval(c,j);
+        if(SystemClock.elapsedRealtime()>=elapsedDeadline)throw new Invalid("APK_JOB_INACTIVE");
+        // Existing authenticated claim precedes an irreversible uninstall.
+        report(t,j,"installing");
+        j.put("phase","installing").put("install_deadline",deadline).put("install_elapsed_deadline",elapsedDeadline);save(c,j);
+        try{
+            verifyRemoval(c,j);
+            if(SystemClock.elapsedRealtime()>=elapsedDeadline)throw new Invalid("APK_JOB_INACTIVE");
+            Intent callback=new Intent(c,RemoteApkResultReceiver.class).setAction("vn.supra.pdalauncher.APK_RESULT")
+                .setData(Uri.parse("supra-apk-result:"+j.getString("job_id")));
+            int pf=PendingIntent.FLAG_UPDATE_CURRENT;if(Build.VERSION.SDK_INT>=31)pf|=PendingIntent.FLAG_MUTABLE;
+            PendingIntent pending=PendingIntent.getBroadcast(c,0,callback,pf);
+            c.getPackageManager().getPackageInstaller().uninstall(new VersionedPackage(j.getString("package_name"),j.getLong("version_code")),pending.getIntentSender());
+        }catch(Invalid e){finish(c,j,"failed",e.getMessage(),null);}
+        catch(Exception e){finish(c,j,"failed","REMOVE_COMMIT_FAILED",null);}
+    }
     private static void install(Context c,JSONObject j,File f,Transport t,long installDeadline,long elapsedDeadline)throws Exception{
         PackageInstaller pi=c.getPackageManager().getPackageInstaller();
         PackageInstaller.SessionParams params=new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
@@ -234,7 +295,11 @@ final class RemoteApkInstall {
             JSONObject j=read(c);if(j==null||terminal(j.optString("phase"))||
                 !"vn.supra.pdalauncher.APK_RESULT".equals(event.getAction())||event.getData()==null||
                 !j.getString("job_id").equals(event.getData().getSchemeSpecificPart())||
-                j.optInt("session",-1)!=event.getIntExtra(PackageInstaller.EXTRA_SESSION_ID,-2))return;
+                (!removal(j)&&j.optInt("session",-1)!=event.getIntExtra(PackageInstaller.EXTRA_SESSION_ID,-2)))return;
+            if(removal(j)){
+                String pkg=event.getStringExtra(PackageInstaller.EXTRA_PACKAGE_NAME);
+                if(pkg!=null&&!pkg.equals(j.optString("package_name")))return;
+            }
             int status=event.getIntExtra(PackageInstaller.EXTRA_STATUS,PackageInstaller.STATUS_FAILURE);
             if(status==PackageInstaller.STATUS_PENDING_USER_ACTION){
                 Intent next=event.getParcelableExtra(Intent.EXTRA_INTENT);
@@ -263,6 +328,9 @@ final class RemoteApkInstall {
             if(!withinDeadline(now,confirmationOfferUntil)){
                 try{c.getPackageManager().getPackageInstaller().abandonSession(j.optInt("session",-1));}catch(Exception ignored){}
                 confirmation=null;confirmationUntil=0;finish(c,j,"failed","CONFIRMATION_EXPIRED",null);ManagedSync.invalidate(c);return;
+            }
+            if(removal(j)){
+                try{verifyRemoval(c,j);}catch(Exception changed){finish(c,j,"failed","APK_REMOVE_IDENTITY_CHANGED",null);confirmation=null;ManagedSync.invalidate(c);return;}
             }
             Intent next=confirmation;confirmation=null;confirmationUntil=Math.min(confirmationOfferUntil,now+180000L);
             try{c.startActivity(next);}catch(RuntimeException e){finish(c,j,"failed","CONFIRMATION_UNAVAILABLE",null);ManagedSync.invalidate(c);}
