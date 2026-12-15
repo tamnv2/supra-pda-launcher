@@ -625,6 +625,7 @@ impl Dashboard{
                         let chosen:Vec<(String,String)>=self.selected_rows().iter().filter(|r|!pending(r)).map(|r|(string(r,"device_key").to_owned(),string(r,"serial").to_owned())).collect();
                         self.apk_panel.targets=chosen.iter().map(|(key,_)|key.clone()).collect();
                         self.apk_panel.target_labels=chosen.into_iter().map(|(_,serial)|serial).collect();
+                        self.apk_panel.remove=None;
                     }
                     self.apk_panel.open=true;
                 }
@@ -659,6 +660,28 @@ impl Dashboard{
                 ui.horizontal(|ui|{ui.label(T::new(connection).color(c));ui.label(T::new(battery).color(bc));});
                 if age>=0{muted(ui,format!("Liên lạc xác nhận gần nhất: {} phút trước",age/60_000));}
                 ui.label(format!("Số APP ghi nhận: {}",r.get("apps").and_then(Value::as_array).map_or(0,Vec::len)));
+                if let Some(apps)=r.get("apps").and_then(Value::as_array){
+                    egui::CollapsingHeader::new("Gỡ APP từ xa • OWNER").id_salt("remove-apps").show(ui,|ui|{
+                        muted(ui,"Chỉ gỡ đúng package, version và chữ ký trên PDA này; dữ liệu của APP có thể mất. PDA phải rảnh khi thực thi.");
+                        egui::ScrollArea::vertical().id_salt("remove-app-list").max_height(180.0).show(ui,|ui|{
+                            for app in apps{
+                                let pkg=string(app,"package_name");
+                                let cert=string(app,"cert_hash");
+                                let version=app["version_code"].as_u64().unwrap_or(0);
+                                let allowed=owner&&!self.apk_panel.attempted&&self.drafts.is_empty()&&!repair_blocks_availability(&r)&&version>0&&cert.len()==64&&pkg!="vn.supra.pdalauncher"&&!pkg.starts_with("com.android.")&&!pkg.starts_with("com.google.android.");
+                                ui.horizontal(|ui|{
+                                    ui.label(format!("{} • v{}",pkg,version));
+                                    if button(ui,"Gỡ",allowed,false){
+                                        self.apk_panel.targets=vec![key.clone()];
+                                        self.apk_panel.target_labels=vec![string(&r,"serial").to_owned()];
+                                        self.apk_panel.remove=Some((pkg.to_owned(),version,cert.to_owned()));
+                                        self.apk_panel.manifest=None;self.apk_panel.result=None;self.apk_panel.proof.zeroize();self.apk_panel.open=true;
+                                    }
+                                });
+                            }
+                        });
+                    });
+                }
                 if let Some(repair)=r.get("repair_v2"){
                     let phase=string(repair,"phase");let status=string(repair,"status");
                     let label=match (phase,status){("REQUESTED",_)=>"Chờ PDA nhận lệnh",(_,"REVOKE_PASS")=>"Đã thu hồi Owner / xác minh HOME",(_,"REVOKE_PARTIAL")=>"Bàn giao chưa hoàn tất",("CLAIMED",_)=>"Đang bàn giao",("CANCELLED",_)=>"Đã hủy yêu cầu",("REENROLLED",_)=>"Đã setup lại",_=>"Chưa xác nhận"};
@@ -1259,7 +1282,7 @@ mod dashboard_tests{
 #[derive(Default)]
 struct RemotePanel{
     open:bool,aapt:String,java:String,jar:String,path:String,proof:String,id:String,lookup_id:String,ttl:u32,
-    manifest:Option<supra_pda_manager_core::remote_apk::Manifest>,result:Option<Value>,targets:Vec<String>,target_labels:Vec<String>,attempted:bool,
+    manifest:Option<supra_pda_manager_core::remote_apk::Manifest>,result:Option<Value>,targets:Vec<String>,target_labels:Vec<String>,attempted:bool,remove:Option<(String,u64,String)>,
 }
 impl Drop for RemotePanel{fn drop(&mut self){self.proof.zeroize();}}
 impl RemotePanel{
@@ -1269,6 +1292,12 @@ impl RemotePanel{
         let mut open=self.open;let mut cmd=None;let mut new_job=false;
         centered_window(ctx,"Phân phối APK từ xa • OWNER",650.0).open(&mut open).vscroll(true).show(ctx,|ui|{
             let mut changed=false;
+            if let Some((pkg,version,cert))=&self.remove{
+                ui.label(format!("GỠ APP: {pkg} • versionCode {version}"));
+                ui.label(format!("Signer: {cert}"));
+                ui.label(T::new("Thao tác có thể xóa dữ liệu APP. Chỉ thực hiện khi PDA rảnh.").color(amber()));
+                ui.add_enabled_ui(ready&&!self.attempted,|ui|{ui.add(egui::Slider::new(&mut self.ttl,1..=1440).text("Thời hạn phút"));});
+            }else{
             ui.add_enabled_ui(ready&&!self.attempted,|ui|{
                 for (label,v) in [("aapt.exe",&mut self.aapt),("java.exe",&mut self.java),("apksigner.jar",&mut self.jar),("APK",&mut self.path)]{
                     ui.label(label);changed|=ui.text_edit_singleline(v).changed();
@@ -1284,30 +1313,37 @@ impl RemotePanel{
                 ui.label(format!("{} • versionCode {} • {} byte",m.package,m.version,m.bytes));
                 ui.label(format!("SHA-256: {}",m.hash));ui.label(format!("Signer: {}",m.cert));
             }
+            }
             // Freeze the target list at dialog open; background selection changes cannot retarget a job.
             ui.label(format!("{} PDA đã chọn • Job {}",self.targets.len(),self.id));
             if !self.target_labels.is_empty(){ui.label(self.target_labels.join(", "));}
             ui.horizontal(|ui|{
                 ui.add_enabled(ready,egui::TextEdit::singleline(&mut self.lookup_id).hint_text("Mã job cũ"));
                 if ui.add_enabled(ready&&valid_apk_job_id(self.lookup_id.trim()),egui::Button::new("Mở job cũ")).clicked(){
-                    self.id=self.lookup_id.trim().to_owned();self.attempted=true;self.manifest=None;self.targets.clear();self.target_labels.clear();self.result=None;
+                    self.id=self.lookup_id.trim().to_owned();self.attempted=true;self.manifest=None;self.remove=None;self.targets.clear();self.target_labels.clear();self.result=None;
                     cmd=Some(Cmd::ApkStatus(self.id.clone(),false,Zeroizing::new(std::mem::take(&mut self.proof))));
                 }
             });
             ui.add_enabled(ready,egui::TextEdit::singleline(&mut self.proof).password(true).hint_text("OTP OWNER (khi cần xác thực mới)"));
             if ui.add_enabled(ready,egui::Button::new("Gửi OTP Email")).clicked(){cmd=Some(Cmd::RequestCode("tamnv2".into()));}
-            if ui.add_enabled(ready&&self.manifest.is_some()&&!self.targets.is_empty()&&(!self.proof.is_empty()||self.attempted),egui::Button::new("Xác nhận đẩy / thử lại cùng mã")).clicked(){
+            if let Some((pkg,version,cert))=self.remove.clone(){
+                if ui.add_enabled(ready&&self.targets.len()==1&&!self.proof.is_empty(),egui::Button::new("Xác nhận gỡ APP / thử lại cùng mã")).clicked(){
+                    self.attempted=true;
+                    cmd=Some(Cmd::ApkRemove(self.id.clone(),self.targets[0].clone(),pkg,version,cert,self.ttl,Zeroizing::new(std::mem::take(&mut self.proof))));
+                }
+            }
+            if ui.add_enabled(ready&&self.remove.is_none()&&self.manifest.is_some()&&!self.targets.is_empty()&&(!self.proof.is_empty()||self.attempted),egui::Button::new("Xác nhận đẩy / thử lại cùng mã")).clicked(){
                 self.attempted=true;
                 cmd=Some(Cmd::ApkSend(self.id.clone(),self.targets.clone(),self.ttl,self.manifest.clone().unwrap(),self.path.trim().into(),Zeroizing::new(std::mem::take(&mut self.proof))));
             }
             if ui.add_enabled(ready&&self.attempted,egui::Button::new("Kiểm tra trạng thái")).clicked(){cmd=Some(Cmd::ApkStatus(self.id.clone(),false,Zeroizing::new(std::mem::take(&mut self.proof))));}
-            if ui.add_enabled(ready&&self.attempted,egui::Button::new("Hủy job chưa cài")).clicked(){cmd=Some(Cmd::ApkStatus(self.id.clone(),true,Zeroizing::new(std::mem::take(&mut self.proof))));}
+            if ui.add_enabled(ready&&self.attempted,egui::Button::new("Hủy tác vụ chưa thực thi")).clicked(){cmd=Some(Cmd::ApkStatus(self.id.clone(),true,Zeroizing::new(std::mem::take(&mut self.proof))));}
             if let Some(v)=&self.result{
                 ui.label(format!("Đã tải {}/{} phần • Dispatch: {}",v["uploaded_chunks"],v["chunk_count"],v["dispatched"]));
                 ui.label(format!("{} • versionCode {}",string(v,"package_name"),v["version_code"]));
                 if let Some(rows)=v["targets"].as_array(){for row in rows{ui.label(format!("{} • {} • {}",string(row,"device_key"),string(row,"status"),string(row,"error_code")));}}
             }
-            if ui.add_enabled(ready,egui::Button::new("Job mới")).clicked(){self.id=uuid::Uuid::new_v4().to_string();self.attempted=false;self.result=None;self.manifest=None;self.targets.clear();self.target_labels.clear();new_job=true;}
+            if ui.add_enabled(ready,egui::Button::new("Job mới")).clicked(){self.id=uuid::Uuid::new_v4().to_string();self.attempted=false;self.result=None;self.manifest=None;self.remove=None;self.targets.clear();self.target_labels.clear();new_job=true;}
         });
         self.open=open&&!new_job;if !self.open{self.proof.zeroize();}cmd
     }
