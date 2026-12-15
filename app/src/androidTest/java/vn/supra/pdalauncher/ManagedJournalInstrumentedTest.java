@@ -122,7 +122,7 @@ public class ManagedJournalInstrumentedTest {
         RemoteApkInstall.run(c,wire,transport);assertEquals(2,receipts.get());
         wire.put("apk_jobs",new JSONArray());
         RemoteApkInstall.run(c,wire,transport);assertEquals("receipt not repeated after ack",2,receipts.get());
-        JSONObject remove=new JSONObject(manifest.toString()).put("action","REMOVE").put("package_name","vn.supra.synthetic.absent").put("job_id","87654321-4321-4321-abcd-123456789012").put("byte_size",0).put("chunk_count",0).put("sha256","0".repeat(64));
+        JSONObject remove=new JSONObject(manifest.toString()).put("action","REMOVE").put("package_name","vn.supra.synthetic.absent").put("job_id","87654321-4321-4321-abcd-123456789012").put("byte_size",0).put("chunk_count",0).put("sha256","0000000000000000000000000000000000000000000000000000000000000000");
         RemoteApkInstall.validateManifest(remove,c.getPackageName());
         assertTrue(RemoteApkInstall.protectedRemovalName("com.android.settings",c.getPackageName()));
         assertTrue(RemoteApkInstall.protectedRemovalName("com.newland.scanner",c.getPackageName()));
