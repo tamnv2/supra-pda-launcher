@@ -109,6 +109,7 @@ final class OwnerMaintenance {
             AdminOtp.clearForDeletion(c);ManagedCredential.clearForDeletion(c);
             OfflineSessionJournal.finishRepairCredentialCleanup(c,m.getString("requestId"));
         }
+        ManagedSync.cancelRetired(c);
         return true;
     }
     static boolean receiptConfirmed(Context c){
