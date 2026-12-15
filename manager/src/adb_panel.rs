@@ -268,12 +268,15 @@ impl Panel{
                             e.emit_progress(&serial,"PRECHECK • thu thập thông tin thiết bị");
                             let before=e.device_profile(&serial,true)?;
                             let mut lines=vec!["=== BEFORE SETUP ===".into()];
+                            let strategy=setup_strategy(&profile_fields(&before.join("\n")));
                             lines.extend(before);
                             lines.push("=== SETUP RESULT ===".into());
+                            lines.push(format!("SETUP_STRATEGY: {strategy}"));
                             let work=(||->Result<&'static str,String>{
                                 if cancel.load(Ordering::Relaxed){return Ok("CANCELLED")}
                                 require_preview_target(e,&serial,&p)?;
-                                e.emit_progress(&serial,"STAGE 1 • cài / cập nhật APK");
+                                if strategy.starts_with("BLOCKED_"){return Ok("PREFLIGHT_BLOCKED")}
+                                e.emit_progress(&serial,&format!("STAGE 1 • {strategy} • cài / cập nhật APK"));
                                 let installed=installation(e,&serial,&p,&cancel)?;
                                 let failed=installed.iter().any(|l|l.starts_with("FAIL ")||l.starts_with("CONFIGURATION_SKIPPED"));
                                 let stopped=installed.iter().any(|l|l.starts_with("Đã dừng"));
@@ -351,7 +354,7 @@ impl Panel{
                         after.push(serde_json::json!({"adb_transport":serial,"fields":a}));
                         changes.push(serde_json::json!({"adb_transport":serial,"setup_status":setup_report_status(state),"comparison":profile_changes(&b,&a)}));
                     }
-                    if !a.is_empty(){evidence.push(compatibility_evidence(&a));}
+                    if !a.is_empty(){evidence.push(compatibility_evidence(serial,&a));}
                 }
                 let compatibility=serde_json::to_vec_pretty(&serde_json::json!({"schema":"supra-pda-capability-evidence-v1","note":"Observed only; not certification of silent install, scanner or all units of this firmware","observations":evidence})).map_err(|e|e.to_string())?;
                 let before_json=serde_json::to_vec_pretty(&before).map_err(|e|e.to_string())?;
@@ -615,7 +618,7 @@ fn csv_cell(value:&str)->String{
 // Only explicitly supported fields are allowed in structured profile exports.
 fn profile_fields(state:&str)->BTreeMap<String,String>{
     if state.starts_with("CHƯA HOÀN TẤT:"){return BTreeMap::new()}
-    const FIELDS:&[&str]=&["model","sdk","fingerprint","physical_serial","manufacturer","android","abi","security_patch","screen_size","screen_density","storage","battery","home","board","product","ram","uptime","timezone","locale","power_saver","user_id","package_versions","third_party_packages","hardware","build","kernel","auto_time","auto_time_zone","developer_options","adb_enabled","wireless_debugging","default_ime","verifier_adb","verifier_packages","wifi_enabled","network_ipv4","network_default_route","wifi_link","launcher_package","google_services","webview_provider","ime_list","scanner_candidates","scanner_config","packages","disabled_packages","system_packages","owner_preflight","android_users","launcher_version_code","launcher_memory","launcher_pid","launcher_exit_counts","raw_logcat"];
+    const FIELDS:&[&str]=&["model","sdk","fingerprint","physical_serial","manufacturer","android","abi","security_patch","screen_size","screen_density","storage","battery","home","board","product","ram","uptime","timezone","locale","power_saver","user_id","package_versions","third_party_packages","hardware","build","kernel","auto_time","auto_time_zone","developer_options","adb_enabled","wireless_debugging","default_ime","verifier_adb","verifier_packages","wifi_enabled","network_ipv4","network_default_route","wifi_link","launcher_package","google_services","webview_provider","ime_list","scanner_candidates","scanner_package_evidence","scanner_config","packages","disabled_packages","system_packages","owner_preflight","android_users","launcher_version_code","launcher_memory","launcher_pid","launcher_exit_counts","raw_logcat"];
     let mut out=BTreeMap::<String,String>::new();
     let mut previous=String::new();
     for line in state.lines(){
@@ -634,6 +637,7 @@ fn setup_report_status(state:&str)->&'static str{
         match line{
             "SETUP_STATUS: CANCELLED"=>return "CANCELLED",
             "SETUP_STATUS: APK_FAILED"=>return "APK_FAILED",
+            "SETUP_STATUS: PREFLIGHT_BLOCKED"=>return "PREFLIGHT_BLOCKED",
             "SETUP_STATUS: EXECUTION_FAILED"=>return "EXECUTION_FAILED",
             "SETUP_STATUS: CONFIGURATION_UNCONFIRMED"=>return "CONFIGURATION_UNCONFIRMED",
             "SETUP_STATUS: CONFIGURATION_VERIFIED"=>return if setup_readback_verified(&setup_snapshots(state).1){"CONFIGURATION_VERIFIED_ENROLLMENT_SEPARATE"}else{"READBACK_UNCONFIRMED"},
@@ -663,12 +667,39 @@ fn profile_changes(before:&BTreeMap<String,String>,after:&BTreeMap<String,String
         serde_json::json!({"field":key,"before":b,"after":a,"state":if !observed(b)||!observed(a){"UNCONFIRMED"}else if a==b{"UNCHANGED"}else{"CHANGED"}})
     }).collect()
 }
-fn compatibility_evidence(fields:&BTreeMap<String,String>)->serde_json::Value{
+// Select an explicit path from actual SDK and management state, not the model label alone.
+// Unknown or foreign management must stop full Setup before any APK changes.
+fn setup_strategy(fields:&BTreeMap<String,String>)->&'static str{
+    if !fields.get("sdk").and_then(|v|v.parse::<u32>().ok()).is_some_and(|sdk|sdk>=29){return "BLOCKED_ANDROID_VERSION"}
+    match fields.get("owner_preflight").map(String::as_str){
+        Some("OWNER")=>"RETAIN_DEVICE_OWNER",
+        Some("ELIGIBLE_TO_TRY")=>"TRY_DEVICE_OWNER_WITH_STANDARD_FALLBACK",
+        Some("MULTIPLE_USERS")=>"STANDARD_WITHOUT_OWNER_CHANGE",
+        Some("OTHER_OWNER")=>"BLOCKED_OTHER_OWNER",
+        _=>"BLOCKED_UNCONFIRMED_POLICY",
+    }
+}
+fn compatibility_evidence(transport:&str,fields:&BTreeMap<String,String>)->serde_json::Value{
     let mut observed=BTreeMap::new();
-    for key in ["sdk","abi","owner_preflight","home","launcher_version_code","adb_enabled","wireless_debugging","developer_options","battery","verifier_adb","verifier_packages","wifi_link","scanner_candidates","scanner_config","webview_provider","google_services","ime_list"]{
+    for key in ["sdk","abi","owner_preflight","home","launcher_version_code","adb_enabled","wireless_debugging","developer_options","battery","verifier_adb","verifier_packages","wifi_link","scanner_candidates","scanner_package_evidence","scanner_config","webview_provider","google_services","ime_list"]{
         if let Some(v)=fields.get(key){observed.insert(key,v);}
     }
-    serde_json::json!({"model":fields.get("model"),"firmware":fields.get("fingerprint"),"observed":observed,"silent_install":"NOT_VERIFIED","scanner_api":"NOT_VERIFIED","owner_revoke":"NOT_VERIFIED"})
+    serde_json::json!({"adb_transport":transport,"model":fields.get("model"),"firmware":fields.get("fingerprint"),"setup_strategy":setup_strategy(fields),"observed":observed,"silent_install":"NOT_VERIFIED","scanner_api":"NOT_VERIFIED","owner_revoke":"NOT_VERIFIED"})
+}
+#[cfg(test)]
+#[test]
+fn setup_strategy_and_compatibility_follow_observed_device_policy(){
+    for (owner,expected) in [("OWNER","RETAIN_DEVICE_OWNER"),("ELIGIBLE_TO_TRY","TRY_DEVICE_OWNER_WITH_STANDARD_FALLBACK"),("MULTIPLE_USERS","STANDARD_WITHOUT_OWNER_CHANGE"),("OTHER_OWNER","BLOCKED_OTHER_OWNER"),("UNKNOWN_USERS","BLOCKED_UNCONFIRMED_POLICY"),("UNAVAILABLE","BLOCKED_UNCONFIRMED_POLICY")]{
+        let fields=profile_fields(&format!("model: MT90\nsdk: 29\nfingerprint: test\nowner_preflight: {owner}\nscanner_package_evidence: com.newland.scanner versionCode=42 state=ENABLED"));
+        assert_eq!(setup_strategy(&fields),expected);
+        let report=compatibility_evidence("test-transport",&fields);
+        assert_eq!(report["setup_strategy"],expected);
+        assert_eq!(report["adb_transport"],"test-transport");
+        assert_eq!(report["scanner_api"],"NOT_VERIFIED");
+        assert_eq!(report["observed"]["scanner_package_evidence"],"com.newland.scanner versionCode=42 state=ENABLED");
+    }
+    assert_eq!(setup_strategy(&profile_fields("sdk: 28\nowner_preflight: OWNER")),"BLOCKED_ANDROID_VERSION");
+    assert_eq!(setup_report_status("=== SETUP RESULT ===\nSETUP_STATUS: PREFLIGHT_BLOCKED"),"PREFLIGHT_BLOCKED");
 }
 #[cfg(test)]
 #[test]
