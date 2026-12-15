@@ -213,7 +213,7 @@ impl RelayClient{
         let id=reply.get("requestId").and_then(Value::as_str).unwrap_or("");
         let result=reply.get("status").and_then(Value::as_str).unwrap_or("");
         if id.len()!=36||!id.bytes().all(|b|b.is_ascii_hexdigit()||b==b'-')||
-            !matches!(result,"IN_PROGRESS"|"REVOKE_PASS"|"REVOKE_PARTIAL"|"EXPIRED"|"ACTIVE_LOAN"){
+            !matches!(result,"IN_PROGRESS"|"REVOKE_PASS"|"REVOKE_PARTIAL"|"EXPIRED"|"ACTIVE_LOAN"|"CANCELLED"){
             return Err("INVALID_RESPONSE".into());
         }
         let target=reply.get("target").ok_or("DEVICE_MISMATCH")?;
@@ -226,6 +226,12 @@ impl RelayClient{
     }
     pub fn request_owner_maintenance(&self,key:&str,serial:&str,model:&str)->Result<Value,String>{
         self.maintenance_call("maintenance-request",json!({"device_key":key,"serial":serial,"model":model}))
+    }
+    pub fn request_repair(&self,key:&str,serial:&str,model:&str)->Result<Value,String>{
+        self.maintenance_call("maintenance-request",json!({"device_key":key,"serial":serial,"model":model,"repair_v2":true}))
+    }
+    pub fn cancel_repair(&self,key:&str,id:&str)->Result<Value,String>{
+        self.maintenance_call("maintenance-request",json!({"device_key":key,"request_id":id,"cancel_repair":true}))
     }
     pub fn owner_maintenance_status(&self,key:&str,request_id:&str)->Result<Value,String>{
         self.maintenance_call("maintenance-status",json!({"device_key":key,"request_id":request_id}))
