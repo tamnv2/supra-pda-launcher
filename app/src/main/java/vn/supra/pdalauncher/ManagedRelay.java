@@ -83,7 +83,7 @@ final class ManagedRelay {
         if(android.os.Build.VERSION.SDK_INT>=29)request.put("apk_v1",true);
         long locallyReleased=TimedLock.localUnlockRevision(c);
         if(locallyReleased>0)request.put("lock_local_unlock_revision",locallyReleased);
-        if(OwnerMaintenance.eligible(c))request.put("maintenance_v1",true).put("owner_present",EnterprisePolicy.ownerPresentVerified(c));
+        if(OwnerMaintenance.eligible(c))request.put("maintenance_v1",true).put("repair_v2",true).put("owner_present",EnterprisePolicy.ownerPresentVerified(c));
         // Read Android's existing sticky battery state; no receiver registration,
         // additional HTTP request, wake lock, polling or background service.
         try {
