@@ -756,9 +756,20 @@ impl Dashboard{
                 let idle=string(&r,"session").is_empty()&&number(&r,"return_pending")==0&&string(&r,"conflict_session").is_empty();
                 ui.label(format!("Serial: {serial}  •  Model: {model}"));
                 ui.label(T::new(if idle{"Đã trả theo dữ liệu Manager; service sẽ kiểm tra lại"}else{"Còn phiên mượn / trả / xung đột: không được thu hồi"}).color(if idle{green()}else{amber()}));
-                muted(ui,"Chỉ OWNER tamnv2. Không gỡ APK, không reset và không xóa registry. PDA cần online, còn Device Owner và có HOME hệ thống khả dụng.");
+                muted(ui,"Chỉ OWNER tamnv2. Không gỡ APK, không reset và không xóa registry. Lệnh chờ vô thời hạn. PDA sẽ xử lý khi kết nối lại, còn Device Owner và có HOME hệ thống khả dụng.");
                 let can=self.online&&!self.busy&&self.user.trim().eq_ignore_ascii_case("tamnv2")&&idle&&self.drafts.is_empty();
-                title(ui,"THU HỒI QUYỀN LAUNCHER");
+                title(ui,"BÀN GIAO SỬA CHỮA");
+                if let Some(repair)=r.get("repair_v2").filter(|m|string(m,"phase")=="REQUESTED"){
+                    let id=string(repair,"request_id").to_owned();
+                    muted(ui,"Đang chờ nhận lệnh. Có thể thu hồi trước khi PDA bắt đầu thực thi.");
+                    ui.horizontal_wrapped(|ui|{
+                        if button(ui,"Gửi OTP Email",can,false){self.send(Cmd::RequestCode("tamnv2".into()));}
+                        ui.add_sized([180.0,32.0],egui::TextEdit::singleline(&mut self.maintenance_proof).password(true).hint_text("OTP OWNER"));
+                        if button(ui,"Hủy lệnh bàn giao",can&&!self.maintenance_proof.is_empty(),false){
+                            let proof=Zeroizing::new(std::mem::take(&mut self.maintenance_proof));self.send(Cmd::MaintenanceCancel(device.clone(),id,proof));
+                        }
+                    });
+                }
                 if self.confirm.as_ref()==Some(&("owner-maintenance".into(),identity(&r))){
                     ui.label(T::new("Xác nhận chỉ thu hồi quyền của Launcher trên đúng PDA này.").color(amber()));
                     ui.horizontal_wrapped(|ui|{
@@ -770,14 +781,14 @@ impl Dashboard{
                         }
                         if button(ui,"Hủy",!self.busy,false){self.confirm=None;self.maintenance_proof.zeroize();}
                     });
-                }else if button(ui,"Thu hồi quyền Launcher",can,false){
+                }else if button(ui,"Gửi lệnh bàn giao",can&&!repair_blocks_availability(&r),false){
                     self.confirm=Some(("owner-maintenance".into(),identity(&r)));
                 }
                 if button(ui,"Kiểm tra kết quả thu hồi",self.online&&!self.busy&&self.user.trim().eq_ignore_ascii_case("tamnv2"),false){self.send(Cmd::MaintenanceStatus(device.clone()));}
                 if let Some(value)=self.maintenance_results.get(&device){
                     let status=string(value,"status");
                     ui.label(T::new(format!("{}  |  {}",status,string(value,"requestId"))).color(if status=="REVOKE_PASS"{green()}else{amber()}));
-                    if status=="REVOKE_PASS"{muted(ui,"CMD vẫn phải xác minh đúng thiết bị, Device Owner/Admin và HOME trước khi gỡ.");}
+                    if status=="REVOKE_PASS"{muted(ui,"Đã nhận kết quả thu hồi; giữ nguyên APK. Khi nhận lại PDA cần setup lại.");}
                     if button(ui,"Sao chép kết quả JSON",true,false){
                         ctx.copy_text(serde_json::json!({"requestId":value["requestId"],"status":value["status"],"errorCode":value["errorCode"]}).to_string());
                     }
