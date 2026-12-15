@@ -15,8 +15,13 @@ final class ManagedEvents{
     private static String device="";
     private ManagedEvents(){}
     static synchronized boolean connected(){return live;}
-    static synchronized void tick(Context context,Runnable onDiscovery){
+    static void tick(Context context,Runnable onDiscovery){
         Context c=context.getApplicationContext();
+        // Inspect the local journal outside the socket monitor.
+        if(NightSyncPolicy.pause(c)){stop();return;}
+        tickOpen(c,onDiscovery);
+    }
+    private static synchronized void tickOpen(Context c,Runnable onDiscovery){
         if(onDiscovery!=null)discovery=onDiscovery;
         String key=Prefs.getRegistryDeviceKey(c);
         if(OwnerMaintenance.receiptConfirmed(c)||NightSyncPolicy.pause(c)||!key.matches("[0-9a-f]{64}")){stop();return;}
