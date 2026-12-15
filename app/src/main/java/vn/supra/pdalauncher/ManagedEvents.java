@@ -24,7 +24,7 @@ final class ManagedEvents{
     private static synchronized void tickOpen(Context c,Runnable onDiscovery){
         if(onDiscovery!=null)discovery=onDiscovery;
         String key=Prefs.getRegistryDeviceKey(c);
-        if(OwnerMaintenance.receiptConfirmed(c)||NightSyncPolicy.pause(c)||!key.matches("[0-9a-f]{64}")){stop();return;}
+        if(OwnerMaintenance.receiptConfirmed(c)||!key.matches("[0-9a-f]{64}")){stop();return;}
         long now=SystemClock.elapsedRealtime();
         if(socket!=null&&(!key.equals(device)||now-started>=480_000L))stop();
         if(socket!=null||now<next)return;
