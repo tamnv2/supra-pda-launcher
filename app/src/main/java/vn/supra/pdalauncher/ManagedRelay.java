@@ -80,7 +80,7 @@ final class ManagedRelay {
         JSONObject request=new JSONObject().put("policy_rev",local.optLong("policy_rev",-1))
             .put("reapproval_v1",true).put("delete_v1",true).put("delete_local_idle",deletionLocalIdle(c)).put("reapproval_local_idle",OfflineSessionJournal.reapprovalLocalIdle(c))
             .put("employee_directory",refresh).put("fleet_version",AdminOtp.version(c)).put("notice_v1",true).put("timed_lock_v1",true).put("lock_received_revision",TimedLock.revision(c));
-        if(android.os.Build.VERSION.SDK_INT>=29)request.put("apk_v1",true);
+        if(android.os.Build.VERSION.SDK_INT>=29)request.put("apk_v1",true).put("apk_remove_v1",EnterprisePolicy.isOwner(c));
         long locallyReleased=TimedLock.localUnlockRevision(c);
         if(locallyReleased>0)request.put("lock_local_unlock_revision",locallyReleased);
         if(OwnerMaintenance.eligible(c))request.put("maintenance_v1",true).put("repair_v2",true).put("owner_present",EnterprisePolicy.ownerPresentVerified(c));
