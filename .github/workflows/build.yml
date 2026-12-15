@@ -156,12 +156,15 @@ jobs:
             }
           }
           foreach ($tab in @('Manager','Setup')) {
-            $light = Join-Path (Resolve-Path dist) "SUPRA-PDA-$tab-UI-review-light-1600x900.png"
+           foreach ($resolution in @('1600x900','1280x800')) {
+            $light = Join-Path (Resolve-Path dist) "SUPRA-PDA-$tab-UI-review-light-$resolution.png"
             $arguments = @('--ui-review', ('"' + $light + '"'), '--ui-review-light')
+            if ($resolution -eq '1280x800') { $arguments += '--ui-review-compact' }
             if ($tab -eq 'Setup') { $arguments += @('--ui-review-setup','--ui-review-diagnostic') }
             $ui = Start-Process -FilePath $exe -ArgumentList $arguments -PassThru
             if (-not $ui.WaitForExit(60000)) { $ui.Kill(); throw "Light UI screenshot timed out: $tab" }
             if ($ui.ExitCode -ne 0 -or -not (Test-Path $light)) { throw "Light UI screenshot failed: $tab" }
+           }
           }
           Remove-Item dist/setup-stdout.txt,dist/setup-stderr.txt -ErrorAction SilentlyContinue
           Remove-Item dist/ui-stdout.txt,dist/ui-stderr.txt,dist/ui-compact-stdout.txt,dist/ui-compact-stderr.txt -ErrorAction SilentlyContinue

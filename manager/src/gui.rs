@@ -14,7 +14,7 @@ fn bg()->C{if is_light(){C::from_rgb(239,242,247)}else{C::from_rgb(15,22,36)}}
 fn side()->C{if is_light(){C::from_rgb(232,237,244)}else{C::from_rgb(17,25,40)}}
 fn panel()->C{if is_light(){C::from_rgb(255,255,255)}else{C::from_rgb(23,32,49)}}
 fn border()->C{if is_light(){C::from_rgb(195,205,219)}else{C::from_rgb(49,60,81)}}
-fn header()->C{if is_light(){C::from_rgb(225,232,242)}else{C::from_rgb(35,46,67)}}
+fn ui_header()->C{if is_light(){C::from_rgb(225,232,242)}else{C::from_rgb(35,46,67)}}
 fn select()->C{if is_light(){C::from_rgb(226,219,252)}else{C::from_rgb(52,45,104)}}
 fn purple()->C{if is_light(){C::from_rgb(89,62,215)}else{C::from_rgb(89,62,215)}}
 fn accent()->C{if is_light(){C::from_rgb(83,54,187)}else{C::from_rgb(170,145,255)}}
@@ -28,8 +28,7 @@ enum UiMode{Light,Dark,Auto}
 impl UiMode{
     fn name(self)->&'static str{match self{Self::Light=>"light",Self::Dark=>"dark",Self::Auto=>"auto"}}
     fn icon(self)->&'static str{match self{Self::Light=>"sun",Self::Dark=>"moon",Self::Auto=>"auto-theme"}}
-    fn tooltip(self)->&'static str{match self{Self::Light=>"Giao diện sáng — bấm để chuyển tối",Self::Dark=>"Giao diện tối — bấm để chuyển tự động",Self::Auto=>"Tự động 06:00–18:00 sáng — bấm để chuyển sáng"}}
-    fn next(self)->Self{match self{Self::Light=>Self::Dark,Self::Dark=>Self::Auto,Self::Auto=>Self::Light}}
+    fn tooltip(self)->&'static str{match self{Self::Light=>"Giao diện sáng",Self::Dark=>"Giao diện tối",Self::Auto=>"Tự động: sáng 06:00–18:00, tối 18:00–06:00"}}
     fn light(self)->bool{match self{Self::Light=>true,Self::Dark=>false,Self::Auto=>{
         let mut time:windows_sys::Win32::Foundation::SYSTEMTIME=unsafe{std::mem::zeroed()};
         unsafe{windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut time);}
@@ -70,7 +69,9 @@ fn centered_window<'a>(ctx:&egui::Context,caption:impl Into<egui::WidgetText>,wi
         .default_width(width.min(max_width))
         .max_width(max_width).max_height(max_height)
 }
-fn title(ui:&mut egui::Ui,s:&str){ui.label(T::new(s).size(15.0).strong().color(white()));}
+fn bold_family()->egui::FontFamily{egui::FontFamily::Name("UI Bold".into())}
+fn bold_text(s:impl Into<String>)->T{T::new(s.into()).family(bold_family()).strong()}
+fn title(ui:&mut egui::Ui,s:&str){ui.label(bold_text(s).size(15.0).color(white()));}
 fn muted(ui:&mut egui::Ui,s:impl Into<String>){ui.label(T::new(s.into()).size(13.0).color(ui_muted()));}
 fn button(ui:&mut egui::Ui,s:&str,enabled:bool,primary:bool)->bool{
     let b=egui::Button::new(T::new(s).color(if primary&&enabled{C::WHITE}else if enabled{white()}else{ui_muted()})).min_size(egui::vec2(0.0,28.0))
@@ -80,9 +81,22 @@ fn button(ui:&mut egui::Ui,s:&str,enabled:bool,primary:bool)->bool{
 fn icon_button(ui:&mut egui::Ui,kind:&str,label:&str,enabled:bool)->bool{
     let (rect,response)=ui.allocate_exact_size(egui::vec2(29.0,28.0),if enabled{Sense::click()}else{Sense::hover()});
     let p=ui.painter();let color=if enabled{white()}else{ui_muted().gamma_multiply(0.6)};
-    p.rect_filled(rect,5.0,if enabled&&response.hovered(){header()}else{panel()});
+    p.rect_filled(rect,5.0,if enabled&&response.hovered(){ui_header()}else{panel()});
     draw_icon(p,rect.center(),kind,color);
     response.on_hover_text(label).clicked()&&enabled
+}
+fn theme_icon(ui:&mut egui::Ui,mode:UiMode,selected:bool)->bool{
+    let (rect,response)=ui.allocate_exact_size(egui::vec2(26.0,28.0),Sense::click());
+    let p=ui.painter();let fill=if selected{purple()}else if response.hovered(){ui_header()}else{panel()};
+    p.rect_filled(rect,4.0,fill);
+    p.rect_stroke(rect,4.0,Stroke::new(1.0,border()),egui::StrokeKind::Inside);
+    let color=if selected{C::WHITE}else{white()};
+    if mode==UiMode::Dark{
+        let c=rect.center();p.circle_stroke(c,8.0,Stroke::new(1.6,color));p.circle_filled(c+egui::vec2(4.0,-4.0),7.0,fill);
+    }else if mode==UiMode::Auto{
+        p.circle_stroke(rect.center(),8.0,Stroke::new(1.5,color));p.text(rect.center(),egui::Align2::CENTER_CENTER,"A",egui::FontId::proportional(11.0),color);
+    }else{draw_icon(p,rect.center(),mode.icon(),color);}
+    response.on_hover_text(mode.tooltip()).clicked()
 }
 fn draw_icon(p:&egui::Painter,c:egui::Pos2,kind:&str,color:C){
     let s=Stroke::new(1.8,color);
@@ -124,7 +138,7 @@ fn fit_cell_text(p:&egui::Painter,text:&str,color:C,mut font:egui::FontId,max:f3
     ("…".into(),font)
 }
 fn td(ui:&egui::Ui,rect:egui::Rect,text:&str,color:C,strong:bool){
-    let font=egui::FontId::proportional(if strong{13.5}else{13.0});
+    let font=if strong{egui::FontId::new(13.0,bold_family())}else{egui::FontId::proportional(13.0)};
     let p=ui.painter().with_clip_rect(rect.shrink(3.0));
     if !strong&&[green(),red(),amber(),accent()].contains(&color){
         let max=(rect.width()-8.0).max(1.0);
@@ -132,7 +146,7 @@ fn td(ui:&egui::Ui,rect:egui::Rect,text:&str,color:C,strong:bool){
         let galley=p.layout_no_wrap(label.clone(),font.clone(),color);
         let size=egui::vec2((galley.size().x+20.0).min(max),24.0);
         let pill=egui::Rect::from_min_size(egui::pos2(rect.left()+4.0,rect.center().y-12.0),size);
-        p.rect_filled(pill,10.0,if is_light(){C::from_rgb(245,247,250)}else{color.gamma_multiply(0.18)});
+        p.rect_filled(pill,10.0,if is_light(){if color==green(){C::from_rgb(221,247,228)}else if color==red(){C::from_rgb(253,226,233)}else if color==amber(){C::from_rgb(255,239,207)}else{C::from_rgb(234,226,255)}}else{color.gamma_multiply(0.18)});
         p.circle_filled(pill.left_center()+egui::vec2(7.0,0.0),3.0,color);
         p.with_clip_rect(pill.shrink(1.0)).text(pill.left_center()+egui::vec2(13.0,0.0),egui::Align2::LEFT_CENTER,label,font,color);
     }else{
@@ -141,8 +155,8 @@ fn td(ui:&egui::Ui,rect:egui::Rect,text:&str,color:C,strong:bool){
     }
 }
 fn table_line(ui:&mut egui::Ui,cols:&[(f32,&str,C)],selected:bool,head:bool,checked:Option<bool>)->egui::Response{
-    let w=ui.available_width().max(1.0);let (rect,res)=ui.allocate_exact_size(egui::vec2(w,36.0),Sense::click());
-    let fill=if head{header()}else if selected{select()}else if res.hovered(){header()}else{panel()};
+    let w=ui.available_width().max(1.0);let (rect,res)=ui.allocate_exact_size(egui::vec2(w,30.0),Sense::click());
+    let fill=if head{ui_header()}else if selected{select()}else if res.hovered(){ui_header()}else{panel()};
     ui.painter().rect_filled(rect,if head{4.0}else{0.0},fill);
     ui.painter().line_segment([rect.left_bottom(),rect.right_bottom()],Stroke::new(0.7_f32,border()));
     let mut x=rect.left();
@@ -291,15 +305,21 @@ impl Dashboard{
         let active=self.rows.iter().filter(|r|!string(r,"session").is_empty()).count();
         let pending_count=self.rows.iter().filter(|r|pending(r)).count();
         ui.horizontal(|ui|{
-            ui.label(T::new("SUPRA PDA Manager").size(23.0).strong().color(white()));
+            ui.label(bold_text("SUPRA PDA Manager").size(23.0).color(white()));
             ui.label(T::new("Phát triển hệ thống bởi tamnv2 - Pick Pack 1291").size(12.0).color(ui_muted()));
-            if ui.selectable_label(!self.adb_panel.open,"Quản lý PDA").clicked(){self.adb_panel.open=false;}
-            if ui.add_enabled(self.online||self.review,egui::Button::new("Setup CMD").selected(self.adb_panel.open)).clicked(){self.adb_panel.open=true;}
+            if button(ui,"Quản lý PDA",true,!self.adb_panel.open){self.adb_panel.open=false;}
+            if button(ui,"Setup CMD",self.online||self.review,self.adb_panel.open){self.adb_panel.open=true;}
             ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
                 ui.label(T::new(self.latency.map_or("—".into(),|n|format!("{n} ms"))).size(12.0).color(if self.online{green()}else{ui_muted()}));
                 let status=format!("{} | {}{}",if self.online{"Đã đăng nhập"}else{"Chưa đăng nhập"},self.status,if self.drafts.is_empty(){String::new()}else{format!(" | {} chưa lưu",self.drafts.len())});
                 let width=ui.available_width().max(1.0);
-                ui.add_sized([width,22.0],egui::Label::new(T::new(&status).size(12.0).color(if self.online{green()}else{ui_muted()})).truncate()).on_hover_text(status);
+                let (rect,response)=ui.allocate_exact_size(egui::vec2(width,28.0),Sense::hover());
+                let p=ui.painter().with_clip_rect(rect);let color=if self.online{green()}else{ui_muted()};
+                let (label,font)=fit_cell_text(&p,&status,white(),egui::FontId::proportional(12.0),(width-16.0).max(0.0));
+                let tw=p.layout_no_wrap(label.clone(),font.clone(),white()).size().x;
+                p.text(rect.right_center()-egui::vec2(4.0,0.0),egui::Align2::RIGHT_CENTER,label,font,white());
+                if width>tw+16.0{p.circle_filled(rect.right_center()-egui::vec2(tw+12.0,0.0),3.5,color);}
+                response.on_hover_text(status);
             });
         });
         if self.adb_panel.open{return;}
@@ -314,7 +334,13 @@ impl Dashboard{
                 ui.set_min_size(egui::vec2((w-16.0).max(10.0),122.0));
                 ui.horizontal_wrapped(|ui|{title(ui,"ĐĂNG NHẬP QUẢN TRỊ");ui.label(T::new(if self.online{"Đã xác thực"}else if self.authenticated{"Chờ đồng bộ"}else{"Chưa xác thực"}).size(12.0).color(if self.online{green()}else{ui_muted()}));});
                 if self.online||self.authenticated{
-                    ui.horizontal(|ui|{ui.label(T::new(&self.user).size(23.0).strong().color(white()));});
+                    ui.horizontal(|ui|{
+                        ui.label(bold_text(self.user.clone()).size(23.0).color(white()));
+                        ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
+                            if icon_button(ui,"download","Kiểm tra cập nhật Manager",!self.review){self.ota_open=true;if self.ota_candidate.is_none()&&self.ota_rx.is_none(){self.ota_check(ctx);}}
+                            muted(ui,format!("v{}",env!("CARGO_PKG_VERSION")));
+                        });
+                    });
                 }else{
                     ui.horizontal_wrapped(|ui|{
                         ui.add_enabled_ui(!self.online&&!self.busy,|ui|{
@@ -329,14 +355,16 @@ impl Dashboard{
                     if !self.online&&!self.authenticated&&button(ui,"Đăng nhập",!self.busy&&!self.user.trim().is_empty()&&!self.proof.is_empty(),true){self.login();}
                     if (self.online||self.authenticated)&&button(ui,"Đăng xuất",!self.busy&&!self.adb_panel.busy()&&self.drafts.is_empty(),false){self.send(Cmd::Logout);}
                     if icon_button(ui,"sync","Đồng bộ dữ liệu",(self.online||self.authenticated)&&!self.busy){self.send(Cmd::RefreshState);}
-                    if ui.add_enabled(!self.review,egui::Checkbox::new(&mut self.startup,"Khởi động cùng Windows")).changed(){if let Err(e)=crate::desktop::set_startup(self.startup){self.startup=!self.startup;self.status=e;}}
-                });
-                ui.horizontal(|ui|{
-                    muted(ui,format!("v{}",env!("CARGO_PKG_VERSION")));
-                    if icon_button(ui,"download","Kiểm tra cập nhật Manager",!self.review){self.ota_open=true;if self.ota_candidate.is_none()&&self.ota_rx.is_none(){self.ota_check(ctx);}}
                     if icon_button(ui,"history","Nhật ký",self.online&&!self.busy){self.page=Page::History;self.history_offset=0;self.send(Cmd::History(0));}
-                    if icon_button(ui,self.ui_mode.icon(),self.ui_mode.tooltip(),true){self.ui_mode=self.ui_mode.next();if !self.review{if let Err(e)=self.ui_mode.save(){self.status=format!("Không lưu được giao diện: {e}");}}ctx.request_repaint();}
+                    if ui.add_enabled(!self.review,egui::Checkbox::new(&mut self.startup,"Khởi động cùng Windows")).changed(){if let Err(e)=crate::desktop::set_startup(self.startup){self.startup=!self.startup;self.status=e;}}
+                    ui.horizontal(|ui|{
+                        ui.spacing_mut().item_spacing.x=1.0;
+                        for mode in [UiMode::Light,UiMode::Dark,UiMode::Auto]{
+                            if theme_icon(ui,mode,self.ui_mode==mode)&&self.ui_mode!=mode{self.ui_mode=mode;if !self.review{if let Err(e)=self.ui_mode.save(){self.status=format!("Không lưu được giao diện: {e}");}}ctx.request_repaint();}
+                        }
+                    });
                 });
+                if !self.online&&!self.authenticated{ui.horizontal(|ui|{muted(ui,format!("v{}",env!("CARGO_PKG_VERSION")));if icon_button(ui,"download","Kiểm tra cập nhật Manager",!self.review){self.ota_open=true;if self.ota_candidate.is_none()&&self.ota_rx.is_none(){self.ota_check(ctx);}}});}
             });
             let w=cols[1].available_width();
             card(panel()).show(&mut cols[1],|ui|{
@@ -344,6 +372,8 @@ impl Dashboard{
                 title(ui,"THỐNG KÊ PDA");
                 let (rect,_)=ui.allocate_exact_size(egui::vec2(ui.available_width(),80.0),Sense::hover());
                 let cw=rect.width()/3.0;let ch=rect.height()/2.0;
+                let p=ui.painter();p.line_segment([egui::pos2(rect.left(),rect.center().y),egui::pos2(rect.right(),rect.center().y)],Stroke::new(1.0,border()));
+                for i in 1..3{let x=rect.left()+i as f32*cw;p.line_segment([egui::pos2(x,rect.top()+4.0),egui::pos2(x,rect.bottom()-4.0)],Stroke::new(1.0,border()));}
                 for (idx,(label,value,color)) in entries.iter().enumerate(){
                     let cell=egui::Rect::from_min_size(egui::pos2(rect.left()+(idx%3) as f32*cw,rect.top()+(idx/3) as f32*ch),egui::vec2(cw,ch));
                     let p=ui.painter().with_clip_rect(cell.shrink(1.0));
@@ -357,11 +387,9 @@ impl Dashboard{
                 title(ui,"OTP MỞ KHÓA PDA");
                 let display=if self.review{Some("847192    |    23s".to_owned())}else if self.online{self.fleet.lock().ok().and_then(|f|f.as_ref().and_then(FleetClock::display))}else{None};
                 let (digits,left)=display.as_deref().and_then(|d|d.split_once('|')).map(|(a,b)|(a.trim(),b.trim())).unwrap_or(("------","—"));
-                ui.horizontal(|ui|{
-                    ui.label(T::new(digits).monospace().size(39.0).strong().color(white()));
-                    ui.label(T::new(left).size(14.0).color(green()));
-                });
-                ui.horizontal(|ui|{
+                ui.horizontal_wrapped(|ui|{
+                    ui.vertical(|ui|{ui.label(T::new(digits).size(43.0).color(white()));ui.label(bold_text(left).size(14.0).color(green()));});
+                    ui.add_space(8.0);
                     if button(ui,"Tạo OTP",self.online&&!self.busy,true){if display.is_none(){self.send(Cmd::Sync);}else{ctx.request_repaint();}}
                     if icon_button(ui,"copy","Sao chép OTP",display.is_some()&&self.online&&!self.review){ctx.copy_text(digits.to_owned());}
                     if icon_button(ui,"sync","Làm mới OTP",self.online&&!self.busy){self.send(Cmd::Sync);}
@@ -424,7 +452,7 @@ impl Dashboard{
             let header=table_line(ui,&cols,false,true,Some(all));header_partial(ui,&header,count>0&&!all);
             if header.clicked()&&checkbox_hit(&header)&&!self.busy{for i in &visible{let id=identity(&self.rows[*i]);if all{self.selected.remove(&id);}else{self.selected.insert(id);}}self.focused_device=None;self.app_selected.clear();self.rebuild_apps();}else if header.clicked()&&!self.busy{if let Some(col)=header_column(&header,&widths).filter(|c|*c<5){self.device_sort=(col,if self.device_sort.0==col{!self.device_sort.1}else{true});}}
             let visible=self.visible();
-            egui::ScrollArea::vertical().id_salt("devices-scroll").max_height(h.min((ui.available_height()-16.0).max(72.0))).auto_shrink([false,false]).show_rows(ui,36.0,visible.len(),|ui,range|{
+            egui::ScrollArea::vertical().id_salt("devices-scroll").max_height(h.min((ui.available_height()-16.0).max(72.0))).auto_shrink([false,false]).show_rows(ui,30.0,visible.len(),|ui,range|{
                 for ix in range{
                     let r=&self.rows[visible[ix]];let id=identity(r);let checked=self.selected.contains(&id);
                     let (_,status,c)=device_status(r,now());
@@ -456,7 +484,7 @@ impl Dashboard{
                             let res=ui.interact(cell,ui.id().with((&id,i)),if *enabled{Sense::click()}else{Sense::hover()});
                             let hovered=res.hovered();
                             let p=ui.painter().with_clip_rect(cell.shrink(1.0));
-                            if hovered&&*enabled{p.rect_filled(cell.shrink(2.0),4.0,header());}
+                            if hovered&&*enabled{p.rect_filled(cell.shrink(2.0),4.0,ui_header());}
                             draw_icon(&p,cell.center(),kind,if *enabled{white()}else{ui_muted().gamma_multiply(0.6)});
                             if res.on_hover_text(*label).clicked()&&*enabled{action=Some(*action_id);}
                         }
@@ -494,7 +522,7 @@ impl Dashboard{
             ui.set_min_height(h+80.0);
             ui.horizontal(|ui|{title(ui,"ỨNG DỤNG TRÊN PDA");let width=ui.available_width().max(40.0);ui.add_sized([width,28.0],egui::TextEdit::singleline(&mut self.app_search).hint_text("Tìm ứng dụng / package"));});
             ui.horizontal(|ui|{
-                if ui.checkbox(&mut self.common_only,"Chỉ APP chung").on_hover_text("Chỉ hiển thị ứng dụng có chung trên các PDA đang xem").changed(){self.rebuild_apps();}
+                if ui.checkbox(&mut self.common_only,"Chỉ app chung").on_hover_text("Chỉ hiển thị ứng dụng có chung trên các PDA đang xem").changed(){self.rebuild_apps();}
                 ui.add_enabled(self.drafts.is_empty()&&!self.busy&&self.online,egui::Checkbox::new(&mut self.global_scope,"Chính sách toàn bộ PDA")).on_hover_text("Ngoại lệ từng PDA luôn ưu tiên. Thay đổi chỉ áp dụng khi lưu.");
             });
             let count=self.view_rows().iter().filter(|r|!pending(r)).count();
@@ -522,14 +550,14 @@ impl Dashboard{
                 });
             }
             ui.add_space(2.0);ui.spacing_mut().item_spacing.y=0.0;
-            let names=["Tên ứng dụng","Package","Trạng thái","Đồng nhất"];let labels:Vec<_>=names.iter().enumerate().map(|(i,v)|sort_label(v,i,self.app_sort)).collect();let widths=[0.25,0.25,0.29,0.21];let cols:Vec<_>=widths.iter().zip(&labels).map(|(w,l)|(*w,l.as_str(),ui_muted())).collect();
+            let names=["Tên ứng dụng","Package","Trạng thái","Đồng nhất"];let labels:Vec<_>=names.iter().enumerate().map(|(i,v)|sort_label(v,i,self.app_sort)).collect();let widths=[0.25,0.35,0.19,0.21];let cols:Vec<_>=widths.iter().zip(&labels).map(|(w,l)|(*w,l.as_str(),ui_muted())).collect();
             let query=self.app_search.trim().to_lowercase();
             let visible:Vec<usize>=(0..self.apps.len()).filter(|i|query.is_empty()||self.apps[*i].label.to_lowercase().contains(&query)||self.apps[*i].key.0.to_lowercase().contains(&query)).collect();
             let count=visible.iter().filter(|i|self.app_selected.contains(&self.apps[**i].key)).count();let all=!visible.is_empty()&&count==visible.len();
             let header=table_line(ui,&cols,false,true,Some(all));header_partial(ui,&header,count>0&&!all);
             if header.clicked()&&checkbox_hit(&header)&&!self.busy{if all{for i in &visible{self.app_selected.remove(&self.apps[*i].key);}}else{self.app_selected.extend(visible.iter().map(|i|self.apps[*i].key.clone()));}}else if header.clicked()&&!self.busy{if let Some(col)=header_column(&header,&widths){self.app_sort=(col,if self.app_sort.0==col{!self.app_sort.1}else{true});}}
             let mut indices=visible;let key=|a:&AppRow|match self.app_sort.0{0=>a.label.to_lowercase(),1=>a.key.0.to_lowercase(),2=>self.draft_state(a).0,_=>format!("{}:{}",a.devices.len()!=a.total,a.state(&BTreeMap::new())==AppState::Mixed)};indices.sort_by(|i,j|{let ord=key(&self.apps[*i]).cmp(&key(&self.apps[*j])).then_with(||self.apps[*i].key.cmp(&self.apps[*j].key));if self.app_sort.1{ord}else{ord.reverse()}});let len=indices.len();
-            egui::ScrollArea::vertical().id_salt("apps-scroll").max_height(h.min((ui.available_height()-72.0).max(36.0))).auto_shrink([false,false]).show_rows(ui,36.0,len,|ui,range|{
+            egui::ScrollArea::vertical().id_salt("apps-scroll").max_height(h.min((ui.available_height()-72.0).max(36.0))).auto_shrink([false,false]).show_rows(ui,30.0,len,|ui,range|{
                 for i in range{
                     let a=self.apps[indices[i]].clone();let selected=self.app_selected.contains(&a.key);
                     let (s,c)=self.draft_state(&a);
@@ -936,7 +964,7 @@ fn apply_theme(ctx:&egui::Context,light:bool){
     style.visuals.panel_fill=bg();style.visuals.window_fill=panel();style.visuals.extreme_bg_color=bg();
     style.visuals.override_text_color=Some(white());
     style.visuals.widgets.inactive.bg_fill=panel();style.visuals.widgets.inactive.bg_stroke=Stroke::new(1.0_f32,border());
-    style.visuals.widgets.hovered.bg_fill=header();style.visuals.selection.bg_fill=purple();
+    style.visuals.widgets.hovered.bg_fill=ui_header();style.visuals.selection.bg_fill=purple();style.visuals.selection.stroke=Stroke::new(1.0,C::WHITE);
     style.spacing.item_spacing=Vec2::new(6.0,4.0);style.spacing.interact_size=Vec2::new(40.0,28.0);style.spacing.button_padding=Vec2::new(8.0,4.0);
     for (key,size) in [(egui::TextStyle::Body,14.0),(egui::TextStyle::Button,14.0),(egui::TextStyle::Heading,23.0)]{style.text_styles.insert(key,egui::FontId::proportional(size));}
     ctx.set_style(style);
@@ -944,10 +972,16 @@ fn apply_theme(ctx:&egui::Context,light:bool){
 fn configure(ctx:&egui::Context){
     apply_theme(ctx,false);
     let windir=std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(||PathBuf::from("C:\\Windows"));
-    if let Ok(bytes)=std::fs::read(windir.join("Fonts").join("segoeui.ttf")){
-        let mut fonts=egui::FontDefinitions::default();fonts.font_data.insert("Segoe UI".into(),egui::FontData::from_owned(bytes).into());
-        fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0,"Segoe UI".into());ctx.set_fonts(fonts);
-    }
+    let dir=windir.join("Fonts");
+    let mut fonts=egui::FontDefinitions::default();
+    // Use Windows Arial regular and true bold; do not redistribute font files.
+    let mut regular=fonts.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or_default();
+    for file in ["arial.ttf","segoeui.ttf"]{if let Ok(bytes)=std::fs::read(dir.join(file)){fonts.font_data.insert("UI Regular".into(),egui::FontData::from_owned(bytes).into());regular.insert(0,"UI Regular".into());break;}}
+    let mut bold=regular.clone();
+    for file in ["arialbd.ttf","segoeuib.ttf"]{if let Ok(bytes)=std::fs::read(dir.join(file)){fonts.font_data.insert("UI Bold Face".into(),egui::FontData::from_owned(bytes).into());bold.insert(0,"UI Bold Face".into());break;}}
+    fonts.families.insert(egui::FontFamily::Proportional,regular);
+    fonts.families.insert(bold_family(),bold);
+    ctx.set_fonts(fonts);
 }
 pub fn review_path()->Option<PathBuf>{
     let args:Vec<_>=std::env::args_os().collect();
