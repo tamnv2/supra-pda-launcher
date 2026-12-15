@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Fail closed unless the exact main source passed all four client CI jobs."""
+"""Fail closed unless the exact main source passed all six client CI jobs."""
 import json
 import os
 import re
 import subprocess
 
-REQUIRED = {"build", "manager-core", "managed-emulator (29)", "managed-emulator (30)"}
+REQUIRED = {"build", "manager-core",
+            "managed-emulator (29, 403)", "managed-emulator (29, 405)",
+            "managed-emulator (30, 403)", "managed-emulator (30, 405)"}
 
 def verify_run(runs, sha):
     eligible = [r for r in runs if r.get("head_sha") == sha
