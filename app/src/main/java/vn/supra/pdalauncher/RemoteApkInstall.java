@@ -42,7 +42,7 @@ final class RemoteApkInstall {
     // Read-only fence, no remote worker monitor acquisition from the loan journal.
     static boolean removalInProgress(Context c){
         try{String raw=prefs(c).getString("job","");if(raw.isEmpty())return false;
-            JSONObject j=new JSONObject(raw);return removal(j)&&j.optString("phase").matches("installing|awaiting_confirmation|verify");
+            JSONObject j=new JSONObject(raw);return removal(j)&&j.optString("phase").matches("claiming|installing|awaiting_confirmation|verify");
         }catch(Exception e){return true;}
     }
     private static synchronized JSONObject read(Context c)throws Exception{
@@ -149,7 +149,7 @@ final class RemoteApkInstall {
             if((local.equals("installing")||local.equals("awaiting_confirmation"))&&
                 (m==null||!j.optString("job_id").equals(m.optString("job_id"))))return;
             if(m==null){
-                if(server.optLong("server_now_ms")>=j.optLong("expires_at",Long.MAX_VALUE))clear(c,j);
+                if(removal(j)&&"claiming".equals(local)||server.optLong("server_now_ms")>=j.optLong("expires_at",Long.MAX_VALUE))clear(c,j);
                 return;
             }
         }
@@ -182,6 +182,7 @@ final class RemoteApkInstall {
         }else{
             try{
                 if(removal(j)){
+                    if(m.optBoolean("receipt_only")){finish(c,j,"failed","REMOVE_CLAIM_EXPIRED",null);report(t,j,"failed");clear(c,j);return;}
                     if(installedMatches(c,j,false)){report(t,j,"removed");clear(c,j);return;}
                     remove(c,j,t,server.getLong("server_now_ms")+Math.min(m.getLong("remaining_ms"),300000L),SystemClock.elapsedRealtime()+Math.min(m.getLong("remaining_ms"),300000L));
                     return;
@@ -254,7 +255,10 @@ final class RemoteApkInstall {
     private static void remove(Context c,JSONObject j,Transport t,long deadline,long elapsedDeadline)throws Exception{
         verifyRemoval(c,j);
         if(SystemClock.elapsedRealtime()>=elapsedDeadline)throw new Invalid("APK_JOB_INACTIVE");
-        // Existing authenticated claim precedes an irreversible uninstall.
+        // Persist the local loan fence before contacting the server. If the
+        // claim reply is lost, reconciliation verifies the exact wire state;
+        // it never recommits a possibly executed uninstall.
+        j.put("phase","claiming");save(c,j);
         report(t,j,"installing");
         j.put("phase","installing").put("install_deadline",deadline).put("install_elapsed_deadline",elapsedDeadline);save(c,j);
         try{
