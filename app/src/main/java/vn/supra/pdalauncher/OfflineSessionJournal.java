@@ -128,17 +128,18 @@ final class OfflineSessionJournal {
         JSONObject m=read(c).optJSONObject("owner_maintenance");
         return m==null?null:new JSONObject(m.toString());
     }
-    static synchronized void prepareMaintenance(Context c,String id)throws Exception{
+    static synchronized void prepareMaintenance(Context c,String id)throws Exception{prepareMaintenance(c,id,false);}
+    static synchronized void prepareMaintenance(Context c,String id,boolean repair)throws Exception{
         JSONObject j=read(c);
         if(reapprovalPending(c)||!id.matches("[a-f0-9-]{36}")||state(j).active()||j.getJSONArray("pending").length()!=0||
             localPolicyQueue(j).length()!=0||j.has("return_ack")||j.has("discard_ack")||j.optBoolean("conflict")||
             (Prefs.isAdminSession(c)||Prefs.isGuardPaused(c)))throw new IllegalStateException("Local session or policy pending");
         JSONObject prior=j.optJSONObject("owner_maintenance");
         if(prior!=null){
-            if(id.equals(prior.getString("requestId"))&&"PREPARED".equals(prior.getString("phase")))return;
+            if(id.equals(prior.getString("requestId"))&&"PREPARED".equals(prior.getString("phase"))&&prior.optBoolean("repair_v2")==repair)return;
             throw new IllegalStateException("Maintenance already locked");
         }
-        j.put("owner_maintenance",new JSONObject().put("requestId",id).put("phase","PREPARED"));
+        j.put("owner_maintenance",new JSONObject().put("requestId",id).put("phase","PREPARED").put("repair_v2",repair));
         save(c,j,state(j));
     }
     static synchronized void maintenancePhase(Context c,String id,String phase,boolean released)throws Exception{
