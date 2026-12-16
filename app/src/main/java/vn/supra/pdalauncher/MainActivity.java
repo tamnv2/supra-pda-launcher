@@ -751,6 +751,28 @@ public class MainActivity extends Activity {
         managedBusy=true;refreshManagedSession();
         MANAGED_IO.execute(()->{
             try{
+                org.json.JSONObject employee=ManagedRelay.employeePreview(getApplicationContext(),code);
+                String name=employee.optString("display_name","Chưa đồng bộ");
+                String ncc=employee.optString("contractor_name","Chưa đồng bộ");
+                runOnUiThread(()->{
+                    if(isFinishing()||isDestroyed())return;
+                    AlertDialog dialog=new AlertDialog.Builder(this)
+                        .setTitle("Xác nhận thông tin đăng nhập?")
+                        .setMessage("Mã nhân viên: "+code+"\nHọ và tên: "+name+"\nNCC: "+ncc)
+                        .setPositiveButton("Đúng",(d,w)->confirmManagedBorrow(code))
+                        .setNegativeButton("Thoát",(d,w)->{managedBusy=false;refreshManagedSession();})
+                        .setOnCancelListener(d->{managedBusy=false;refreshManagedSession();})
+                        .create();
+                    dialog.show();
+                });
+            }catch(ManagedRelay.Rejected e){
+                runOnUiThread(()->{managedBusy=false;refreshManagedSession();Toast.makeText(this,e.status==404?"Mã nhân viên không hợp lệ hoặc đã ngừng hoạt động":"Không thể tra cứu nhân sự",Toast.LENGTH_LONG).show();});
+            }catch(Exception e){managedError();}
+        });
+    }
+    private void confirmManagedBorrow(final String code){
+        MANAGED_IO.execute(()->{
+            try{
                 boolean offline=ManagedRelay.borrow(getApplicationContext(),code);
                 try{EnterprisePolicy.sync(getApplicationContext());}catch(RuntimeException ignored){}
                 runOnUiThread(()->{
@@ -865,7 +887,8 @@ public class MainActivity extends Activity {
         tile.setFocusable(true);
 
         ImageView icon = new ImageView(this);
-        Drawable drawable = info.loadIcon(getPackageManager());
+        Drawable drawable = "com.android.settings".equals(info.activityInfo.packageName)
+                ? getDrawable(R.drawable.ic_supra_settings) : info.loadIcon(getPackageManager());
         icon.setImageDrawable(drawable);
         icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
         tile.addView(icon, new LinearLayout.LayoutParams(dp(iconDp), dp(iconDp)));
