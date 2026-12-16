@@ -125,6 +125,7 @@ pub(super) struct Panel{
     operation:Operation,keyboard:String,restore:String,export_package:String,
     rescan_pending:bool,discard_worker_output:bool,progress:Vec<(String,String)>,
     discovery:Vec<(String,String)>,
+    qr_texture:Option<egui::TextureHandle>,
     rx:Option<mpsc::Receiver<Event>>,cancel:Option<Arc<AtomicBool>>,rows:Vec<(String,String)>,status:String,confirm:bool,initialized:bool,review:bool,
 }
 impl Drop for Panel{fn drop(&mut self){self.stop();self.pair_code.zeroize();}}
@@ -186,7 +187,7 @@ impl Panel{
             Event::Done=>{self.status="Đã kết thúc lượt thao tác; xem kết quả từng PDA".into();finished=true;}
         }}
         if disconnected&&!finished{self.status="Luồng ADB kết thúc bất thường; kết quả chưa xác nhận".into();}
-        if finished||disconnected{self.rx=None;self.cancel=None;self.confirm=false;
+        if finished||disconnected{self.rx=None;self.cancel=None;self.confirm=false;self.qr_texture=None;
             if self.discard_worker_output{self.discard_worker_output=false;self.status="Lượt thao tác cũ đã kết thúc; kiểm tra lại PDA trước khi thực thi".into();}
         }
     }
@@ -201,6 +202,29 @@ impl Panel{
         thread::spawn(move||{
             let result=if pair{Engine::pair(&adb,&address,&code).map(|_|"Đã ghép nối. Nhập cổng CONNECT trên màn hình Wireless debugging chính.".into())}
                 else{Engine::connect(&adb,&address).map(|_|"Đã xác nhận ADB online. Kiểm tra và chọn đúng thiết bị.".into())};
+            let _=tx.send(Event::Connection(result));ctx.request_repaint();
+        });
+    }
+    fn wireless_qr(&mut self,ctx:egui::Context){
+        if self.busy(){return}
+        use rand::{Rng,distributions::Alphanumeric};
+        let service=format!("studio-{}",rand::thread_rng().sample_iter(&Alphanumeric).take(10).map(char::from).collect::<String>());
+        let secret=Zeroizing::new(rand::thread_rng().sample_iter(&Alphanumeric).take(24).map(char::from).collect::<String>());
+        let payload=Zeroizing::new(format!("WIFI:T:ADB;S:{service};P:{};;",secret.as_str()));
+        let qr=match qrcode::QrCode::new(payload.as_bytes()){Ok(qr)=>qr,Err(_)=>{self.status="Không tạo được mã QR".into();return}};
+        let width=qr.width();let side=(width+8)*5;
+        let mut rgba=vec![255u8;side*side*4];
+        for y in 0..width{for x in 0..width{if qr[(x,y)]==qrcode::Color::Dark{
+            for dy in 0..5{for dx in 0..5{let i=(((y+4)*5+dy)*side+(x+4)*5+dx)*4;rgba[i..i+3].fill(0);}}
+        }}}
+        self.qr_texture=Some(ctx.load_texture("adb-session-qr",egui::ColorImage::from_rgba_unmultiplied([side,side],&rgba),egui::TextureOptions::NEAREST));
+        let adb=self.adb_path();self.invalidate();self.pair_code.zeroize();
+        self.status="Chờ PDA quét QR • tối đa 90 giây".into();
+        let (tx,rx)=mpsc::channel();self.rx=Some(rx);
+        let cancel=Arc::new(AtomicBool::new(false));self.cancel=Some(cancel.clone());
+        thread::spawn(move||{
+            let result=Engine::pair_qr(&adb,&service,secret.as_str(),&cancel)
+                .map(|_|"QR thành công • ADB online. Kiểm tra và chọn đúng PDA trước khi setup.".into());
             let _=tx.send(Event::Connection(result));ctx.request_repaint();
         });
     }
@@ -389,7 +413,7 @@ impl Panel{
     pub fn poll_and_authorize(&mut self,allowed:bool){
         if !allowed&&!self.review{
             self.stop();self.discard_worker_output|=self.rx.is_some();self.rescan_pending=false;
-            self.confirm=false;self.selected.clear();self.preview=None;self.discovery.clear();self.rows.clear();self.progress.clear();self.pair_code.zeroize();
+            self.confirm=false;self.selected.clear();self.preview=None;self.discovery.clear();self.rows.clear();self.progress.clear();self.pair_code.zeroize();self.qr_texture=None;
             self.status="Chưa có quyền thao tác ADB; cần xác minh lại".into();
         }
         self.poll();
@@ -403,6 +427,20 @@ impl Panel{
             if allowed&&!self.adb_path().as_os_str().is_empty(){self.scan(ctx.clone());}
         }
         if self.rescan_pending&&allowed&&!self.busy(){self.rescan_pending=false;self.scan(ctx.clone());}
+        if allowed {
+            if let Some(texture)=self.qr_texture.clone(){
+                let mut open=true;let mut cancel=false;
+                egui::Window::new("Ghép nối PDA bằng QR").collapsible(false).resizable(false).open(&mut open)
+                    .anchor(egui::Align2::CENTER_CENTER,egui::Vec2::ZERO).show(ctx,|ui|{
+                        ui.label("PDA: Wireless debugging → Pair device with QR code");
+                        ui.label("Quét mã một lần. Không cần nhập IP, cổng hoặc PIN.");
+                        ui.vertical_centered(|ui|{ui.image((texture.id(),texture.size_vec2()));});
+                        ui.label(&self.status);
+                        if ui.button("Hủy / dùng thủ công").clicked(){cancel=true;}
+                    });
+                if !open||cancel{self.stop();self.qr_texture=None;}
+            }
+        }
         ui.scope(|ui|{
             let ready=allowed&&!self.review&&!self.busy();
             ui.spacing_mut().item_spacing=egui::vec2(6.0,4.0);
@@ -483,6 +521,9 @@ impl Panel{
                 ui.scope(|ui|{
                     super::title(ui,"03   KẾT NỐI THIẾT BỊ");
                     ui.label("USB / emulator: chọn thiết bị đã cấp phép.");
+                    if ui.add_enabled(ready&&!self.adb_path().as_os_str().is_empty(),egui::Button::new("Kết nối bằng QR (ưu tiên)")).clicked(){self.wireless_qr(ctx.clone());}
+                    ui.label("Android 11+ • QR trong Wireless debugging");
+                    ui.collapsing("Kết nối thủ công (dự phòng)",|ui|{
                     ui.label("Wi-Fi • PAIRING");
                     ui.add_enabled_ui(ready,|ui|{
                         ui.horizontal(|ui|{
@@ -496,6 +537,7 @@ impl Panel{
                     ui.add_enabled_ui(ready,|ui|{ui.add(egui::TextEdit::singleline(&mut self.connect_addr).hint_text("IP:cổng hoặc chỉ số cổng").desired_width(f32::INFINITY));});
                     if ui.add_enabled(ready&&connect_address(&self.pair_addr,&self.connect_addr).is_some(),egui::Button::new("Kết nối")).clicked(){self.wireless(ctx.clone(),false);}
                     if ui.add_enabled(ready&&!self.adb_path().as_os_str().is_empty(),egui::Button::new("Tìm PDA qua mDNS")).clicked(){self.discover_wireless(ctx.clone());}
+                    });
                     if allowed&&!self.discovery.is_empty(){
                         ui.label("Chỉ là địa chỉ gợi ý, chưa cấp quyền ADB.");
                         egui::ScrollArea::vertical().id_salt("independent-mdns").max_height(60.0).show(ui,|ui|{

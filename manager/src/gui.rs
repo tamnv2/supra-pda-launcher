@@ -327,7 +327,7 @@ impl Dashboard{
             ui.label(bold_text("SUPRA PDA Manager").size(23.0).color(white()));
             ui.label(T::new("Phát triển hệ thống bởi tamnv2 - Pick Pack 1291").size(12.0).color(ui_muted()));
             if button(ui,"Vận hành PDA",true,!self.adb_panel.open&&self.page!=Page::Administration){self.adb_panel.open=false;self.page=Page::Pda;}
-            if button(ui,"Quản trị PDA",true,!self.adb_panel.open&&self.page==Page::Administration){self.adb_panel.open=false;self.page=Page::Administration;}
+            // Owner scope: hide the administration tab; retain backend and operational workflows.
             if button(ui,"Setup CMD",self.online||self.review,self.adb_panel.open){self.adb_panel.open=true;}
             ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
                 ui.label(T::new(self.latency.map_or("—".into(),|n|format!("{n} ms"))).size(12.0).color(if self.online{green()}else{ui_muted()}));
