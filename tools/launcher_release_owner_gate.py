@@ -46,7 +46,9 @@ def publication_status(version: str, update_mode: str, confirmation: str) -> str
     # The Owner may explicitly publish OPTIONAL builds before real-device
     # acceptance. Never translate approval to a fictitious FIELD PASS.
     if confirmation == f"FIELD TEST {version}" and update_mode == "OPTIONAL":
-        return "MANUAL_FIELD_TEST"
+        # 0.4.10 is explicitly authorized for optional OTA while field testing.
+        # Older manual-only candidates retain their original semantics.
+        return "FIELD_PENDING" if version == "0.4.10" else "MANUAL_FIELD_TEST"
     if confirmation == f"FIELD PASS {version}" and update_mode in ("OPTIONAL", "REQUIRED"):
         return "FIELD_PASS"
     if confirmation == f"OFFICIAL OPTIONAL {version}" and update_mode == "OPTIONAL":

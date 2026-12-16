@@ -30,7 +30,7 @@ on:
           - OPTIONAL
           - REQUIRED
       field_confirmation:
-        description: "OFFICIAL OPTIONAL 0.4.10 for Owner-approved non-forced release (field pending); FIELD TEST <version> or FIELD PASS <version>"
+        description: "FIELD TEST 0.4.10 or OFFICIAL OPTIONAL 0.4.10: non-forced OTA, field pending; FIELD PASS <version> after acceptance"
         required: true
         type: string
       owner_confirmation:
@@ -145,7 +145,7 @@ jobs:
         run: |
           set -euo pipefail
           TAG="v${VERSION}"
-          if [[ "$FIELD_CONFIRMATION" == "FIELD TEST $VERSION" ]]; then TAG="$TAG-field-test"; fi
+          if [[ "$FIELD_CONFIRMATION" == "FIELD TEST $VERSION" && "$VERSION" != "0.4.10" ]]; then TAG="$TAG-field-test"; fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "::error::Release already exists. New owner approval required for a different version."
             exit 1
@@ -183,7 +183,7 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
           TAG="v$VERSION"
-          if [[ "$FIELD_CONFIRMATION" == "FIELD TEST $VERSION" ]]; then TAG="$TAG-field-test"; fi
+          if [[ "$FIELD_CONFIRMATION" == "FIELD TEST $VERSION" && "$VERSION" != "0.4.10" ]]; then TAG="$TAG-field-test"; fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Restore signing key
@@ -225,7 +225,7 @@ jobs:
           sha256sum "$APK" > "$APK.sha256"
 
       - name: Stamp signed APK SHA and create privacy-safe owner receipt
-        if: ${{ inputs.field_confirmation == format('FIELD PASS {0}', inputs.version) || inputs.field_confirmation == format('OFFICIAL OPTIONAL {0}', inputs.version) }}
+        if: ${{ inputs.field_confirmation == format('FIELD PASS {0}', inputs.version) || inputs.field_confirmation == format('OFFICIAL OPTIONAL {0}', inputs.version) || (inputs.version == '0.4.10' && inputs.field_confirmation == 'FIELD TEST 0.4.10') }}
         shell: bash
         run: |
           set -euo pipefail
