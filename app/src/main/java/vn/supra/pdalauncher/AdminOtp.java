@@ -72,6 +72,18 @@ final class AdminOtp {
         int code=((h[o]&127)<<24)|((h[o+1]&255)<<16)|((h[o+2]&255)<<8)|(h[o+3]&255);
         return String.format(Locale.ROOT,"%06d",code%1_000_000);
     }
+    // Derive a separate SHA1-compatible seed without exporting the Keystore
+    // fleet/recovery key, including on already-enrolled devices.
+    private static String authenticatorTotp(SecretKey fleet,long step)throws Exception{
+        byte[] seed=mac(fleet,"SUPRA-PDA-AUTHENTICATOR-FLEET-V1".getBytes(StandardCharsets.US_ASCII));
+        try{
+            Mac m=Mac.getInstance("HmacSHA1");m.init(new SecretKeySpec(seed,"HmacSHA1"));
+            byte[] h=m.doFinal(ByteBuffer.allocate(8).putLong(step).array());
+            int o=h[h.length-1]&15;
+            int code=((h[o]&127)<<24)|((h[o+1]&255)<<16)|((h[o+2]&255)<<8)|(h[o+3]&255);
+            return String.format(Locale.ROOT,"%06d",code%1_000_000);
+        }finally{java.util.Arrays.fill(seed,(byte)0);}
+    }
     private static String recovery(SecretKey key,String device,String challenge)throws Exception{
         byte[] h=mac(key,("SUPRA-PDA-ADMIN-RECOVERY-V2\n"+device+"\n"+challenge).getBytes(StandardCharsets.US_ASCII));
         long n=0;for(int i=0;i<8;i++)n=(n*256+(h[i]&255))%1_000_000L;
@@ -108,7 +120,7 @@ final class AdminOtp {
         Long now=trusted(c);
         if(!recoveryMode&&now!=null&&supplied.matches("[0-9]{6}")){
             long step=now/STEP,last=p.getLong("last_step",-1);
-            for(long n=step-1;n<=step+1;n++)if(n>last&&same(totp(k,n),supplied)){valid=true;accepted=n;break;}
+            for(long n=step-1;n<=step+1;n++)if(n>last&&(same(totp(k,n),supplied)||same(authenticatorTotp(k,n),supplied))){valid=true;accepted=n;break;}
         }else if(recoveryMode&&supplied.matches("[0-9]{6}")){
             String n=p.getString("challenge","");
             long delta=elapsed-p.getLong("challenge_elapsed",-1);

@@ -602,6 +602,82 @@ impl Engine {
         let fingerprint=backup_fingerprint(&raw)?.to_owned();
         Ok(TargetIdentity{identity,model,sdk,fingerprint})
     }
+    /// Remove Launcher only after a verified server repair receipt for this
+    /// physical serial and a second local readback of stock HOME / no admin.
+    pub fn uninstall_handed_over_launcher(&self,serial:&str,approved_serial:&str)->Result<Vec<String>,String>{
+        self.require_user_zero(serial)?;
+        let identity=self.target_identity(serial)?;
+        if identity.identity.starts_with("local-android-id:")||!identity.identity.eq_ignore_ascii_case(approved_serial){return Err("Serial vật lý không khớp biên nhận bàn giao".into());}
+        let policy=self.shell(serial,&["dumpsys","device_policy"])?;
+        let users=self.shell(serial,&["pm","list","users"])?;
+        if owner_preflight(&policy,&users)!="ELIGIBLE_TO_TRY"||policy.contains("vn.supra.pdalauncher/"){return Err("Launcher hoặc chính sách quản trị chưa được thu hồi xác minh".into());}
+        let services=self.shell(serial,&["settings","--user","0","get","secure","enabled_accessibility_services"])?;
+        if services.split(':').any(|v|v.starts_with("vn.supra.pdalauncher/")){return Err("Guard Launcher vẫn hoạt động".into());}
+        let homes=self.shell(serial,&["cmd","package","query-activities","--brief","--components","--user","0","-a","android.intent.action.MAIN","-c","android.intent.category.HOME"])?;
+        let system=self.shell(serial,&["pm","list","packages","-s","--user","0"])?;
+        let candidates=stock_home_candidates(&homes,&system);
+        let current=self.shell(serial,&["cmd","package","resolve-activity","--brief","--user","0","-a","android.intent.action.MAIN","-c","android.intent.category.HOME"])?;
+        let home=resolved_home(&current).filter(|v|candidates.iter().any(|x|normalized_component(x)==normalized_component(v))).or_else(||if candidates.len()==1{Some(candidates[0])}else{None}).ok_or("Không xác minh được Home Android duy nhất")?;
+        if self.target_identity(serial)?!=identity{return Err("Thiết bị đã thay đổi".into());}
+        self.shell(serial,&["cmd","package","set-home-activity","--user","0",home])?;
+        let readback=self.shell(serial,&["cmd","package","resolve-activity","--brief","--user","0","-a","android.intent.action.MAIN","-c","android.intent.category.HOME"])?;
+        if !resolved_home(&readback).is_some_and(|v|normalized_component(v)==normalized_component(home)){return Err("Khôi phục Home chưa xác minh; chưa gỡ Launcher".into());}
+        if self.target_identity(serial)?!=identity{return Err("Thiết bị đã thay đổi".into());}
+        if self.installed(serial,"vn.supra.pdalauncher")?.is_some(){
+            let out=self.shell(serial,&["pm","uninstall","--user","0","vn.supra.pdalauncher"])?;
+            if !out.lines().any(|l|l.trim()=="Success"){return Err("Android chưa xác nhận gỡ Launcher".into());}
+        }
+        if self.installed(serial,"vn.supra.pdalauncher")?.is_some(){return Err("Launcher vẫn còn cài đặt".into());}
+        let after=self.shell(serial,&["cmd","package","resolve-activity","--brief","--user","0","-a","android.intent.action.MAIN","-c","android.intent.category.HOME"])?;
+        if self.target_identity(serial)?!=identity||!resolved_home(&after).is_some_and(|v|normalized_component(v)==normalized_component(home)){return Err("Chưa xác minh Home sau gỡ".into());}
+        Ok(vec![format!("PASS • Home Android: {home}"),"PASS • Launcher đã gỡ cho user 0".into()])
+    }
+
+    /// Only the pinned production Báo hàng signer can receive these permissions.
+    /// The installed code hash must match the source APK verified by apksigner.
+    pub fn configure_bao_hang(&self,serial:&str,apk:&Path,expected:&str)->Result<Vec<String>,String>{
+        const PKG:&str="cd.cc.supra.inventory.beta";
+        const CERT:&str="cd428e9a816eb5ba2f10d4ef4d1d415a3d04cdc2f88362be7a316290c3a3992b";
+        let identity=self.target_identity(serial)?;
+        if self.inspect_apk(apk)?.package!=PKG||file_sha256(apk)?!=expected{return Err("APK Báo hàng chưa xác minh".into());}
+        let java=std::env::var_os("JAVA_HOME").map(PathBuf::from).map(|p|p.join("bin").join(if cfg!(windows){"java.exe"}else{"java"}))
+            .filter(|p|p.is_file()).ok_or("Cần JAVA_HOME để xác minh chữ ký Báo hàng")?;
+        let sdk=std::env::var_os("ANDROID_SDK_ROOT").or_else(||std::env::var_os("ANDROID_HOME")).map(PathBuf::from)
+            .or_else(||std::env::var_os("LOCALAPPDATA").map(|p|PathBuf::from(p).join("Android").join("Sdk"))).ok_or("Cần Android SDK build-tools")?;
+        let mut jars=std::fs::read_dir(sdk.join("build-tools")).map_err(|_|"Thiếu Android SDK build-tools")?.filter_map(Result::ok)
+            .map(|e|e.path().join("lib").join("apksigner.jar")).filter(|p|p.is_file()).collect::<Vec<_>>();
+        jars.sort();let jar=jars.last().ok_or("Thiếu apksigner.jar")?;
+        if Self::inspect_signer(&java,jar,apk)?!=CERT{return Err("Chữ ký Báo hàng khác chữ ký được phép; không cấp quyền".into());}
+        let paths=self.installed_apk_paths(serial,PKG)?;
+        if paths.len()!=1||self.installed_file_sha256(serial,&paths[0])?!=expected||self.target_identity(serial)?!=identity{return Err("APK Báo hàng đang cài không khớp SHA256".into());}
+        let verify=||->Result<(),String>{
+            if self.target_identity(serial)?!=identity||self.installed_apk_paths(serial,PKG)?!=paths||self.installed_file_sha256(serial,&paths[0])?!=expected{return Err("Thiết bị hoặc APK Báo hàng đã thay đổi".into());}Ok(())
+        };
+        let mut lines=Vec::new();
+        let mut appop=|op:&str,label:&str|->Result<(),String>{
+            verify()?;
+            let pass=self.shell(serial,&["cmd","appops","set","--user","0",PKG,op,"allow"]).is_ok()&&self.shell(serial,&["cmd","appops","get","--user","0",PKG,op]).is_ok_and(|s|s.lines().any(|l|l.trim_start().starts_with(&format!("{op}: allow"))));
+            lines.push(format!("{} Báo hàng: {label}",if pass{"PASS"}else{"CHƯA XÁC NHẬN"}));Ok(())
+        };
+        appop("SYSTEM_ALERT_WINDOW","Hiển thị trên ứng dụng khác")?;
+        appop("POST_NOTIFICATION","Thông báo")?;
+        appop("RUN_IN_BACKGROUND","Chạy nền")?;
+        appop("RUN_ANY_IN_BACKGROUND","Chạy nền không hạn chế")?;
+        drop(appop);
+        verify()?;
+        let dnd=self.shell(serial,&["cmd","notification","allow_dnd",PKG]).is_ok()&&self.shell(serial,&["settings","--user","0","get","secure","enabled_notification_policy_access_packages"]).is_ok_and(|s|s.split(':').any(|p|p==PKG));
+        lines.push(format!("{} Báo hàng: Không làm phiền",if dnd{"PASS"}else{"CHƯA XÁC NHẬN"}));
+        verify()?;
+        let battery=self.shell(serial,&["dumpsys","deviceidle","whitelist","+cd.cc.supra.inventory.beta"]).is_ok()&&self.shell(serial,&["dumpsys","deviceidle","whitelist"]).is_ok_and(|s|s.lines().any(|l|l.split(',').any(|p|p==PKG)));
+        lines.push(format!("{} Báo hàng: Không tối ưu pin",if battery{"PASS"}else{"CHƯA XÁC NHẬN"}));
+        if identity.sdk>=33{
+            verify()?;let perm="android.permission.POST_NOTIFICATIONS";
+            let granted=self.shell(serial,&["pm","grant","--user","0",PKG,perm]).is_ok()&&self.shell(serial,&["dumpsys","package",PKG]).is_ok_and(|s|s.lines().any(|l|l.trim_start().starts_with(&format!("{perm}: granted=true"))));
+            lines.push(format!("{} Báo hàng: Quyền thông báo Android",if granted{"PASS"}else{"CHƯA XÁC NHẬN"}));
+        }
+        Ok(lines)
+    }
+
     pub fn setup_launcher(&self,serial:&str,path:&Path,keyboard:Option<&str>,optimize:bool,battery:bool,restore:&Path,business_packages:&std::collections::BTreeSet<String>)->Result<Vec<String>,String>{
         self.configure_launcher(serial,Some(path),keyboard,optimize,battery,restore,business_packages)
     }

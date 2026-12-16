@@ -32,13 +32,13 @@ fn choose_apk_folder(current:&str)->Result<Option<String>,String>{
 }
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 enum Operation{
-    #[default] Setup,Install,Configure,Apps,Battery,RestoreApps,RestoreBattery,Maintenance,Audit,Export,Adb,Test,Verification,QuickProfile,Profile,DeepProfile
+    #[default] Setup,Install,Configure,Apps,Battery,RestoreApps,RestoreBattery,Maintenance,UninstallLauncher,Audit,Export,Adb,Test,Verification,QuickProfile,Profile,DeepProfile
 }
 impl Operation{
     fn label(self)->&'static str{match self{
         Self::Setup=>"01  Setup đầy đủ",Self::Install=>"02  Cài / cập nhật APK",Self::Configure=>"03  Cấu hình Launcher",
         Self::Apps=>"04  Tắt app thừa",Self::Battery=>"05  Tối ưu pin",Self::RestoreApps=>"06  Khôi phục ứng dụng",
-        Self::RestoreBattery=>"06  Khôi phục pin",Self::Maintenance=>"07  Bảo trì Launcher",Self::Audit=>"08  Kiểm tra ứng dụng",Self::Export=>"Xuất APK từ PDA",
+        Self::RestoreBattery=>"06  Khôi phục pin",Self::Maintenance=>"07  Bảo trì Launcher",Self::UninstallLauncher=>"Gỡ Launcher / khôi phục Home",Self::Audit=>"08  Kiểm tra ứng dụng",Self::Export=>"Xuất APK từ PDA",
         Self::Adb=>"09  Kiểm tra ADB",Self::Test=>"10  Self-test bộ setup",Self::Verification=>"11  Kiểm tra xác minh APK",Self::QuickProfile=>"Quét nhanh PDA",Self::Profile=>"Quét đầy đủ PDA",Self::DeepProfile=>"Chẩn đoán chuyên sâu"
     }}
     fn needs_plan(self)->bool{matches!(self,Self::Setup|Self::Install|Self::Apps|Self::Test)}
@@ -46,7 +46,7 @@ impl Operation{
     fn is_profile(self)->bool{matches!(self,Self::QuickProfile|Self::Profile|Self::DeepProfile)}
     fn has_report(self)->bool{self.is_profile()||self==Self::Setup}
     fn needs_device(self)->bool{!matches!(self,Self::Adb|Self::Test|Self::Maintenance)}
-    fn mutates(self)->bool{matches!(self,Self::Setup|Self::Install|Self::Configure|Self::Apps|Self::Battery|Self::RestoreApps|Self::RestoreBattery)}
+    fn mutates(self)->bool{matches!(self,Self::Setup|Self::Install|Self::Configure|Self::Apps|Self::Battery|Self::RestoreApps|Self::RestoreBattery|Self::UninstallLauncher)}
 }
 #[derive(Clone)]
 struct PlannedApk{path:PathBuf,info:ApkInfo,digest:[u8;32]}
@@ -141,6 +141,7 @@ fn installation(engine:&Engine,serial:&str,p:&Preview,cancel:&AtomicBool)->Resul
         engine.emit_progress(serial,&format!("APK {} • versionCode {}",apk.info.package,apk.info.version));
         let expected=apk.digest.iter().map(|v|format!("{v:02x}")).collect::<Vec<_>>().join("");
         let result=engine.install_prepared_report(serial,&apk.path,&apk.info,&expected);
+        let permissions=apk.info.package=="cd.cc.supra.inventory.beta"&&matches!(&result,Ok((InstallResult::Installed{..},_))|Ok((InstallResult::Skipped{..},Some("IDENTICAL_APK_SHA256"))));
         require_preview_target(engine,serial,p)?;
         match result{
             Ok((InstallResult::Skipped{installed},reason))=>lines.push(format!("SKIP {}: versionCode {installed} | {}",apk.info.package,reason.unwrap_or("VERIFIED"))),
@@ -157,12 +158,20 @@ fn installation(engine:&Engine,serial:&str,p:&Preview,cancel:&AtomicBool)->Resul
             }
         }
         if let Some(last)=lines.last(){engine.emit_progress(serial,last);}
+        if permissions&&!cancel.load(Ordering::Relaxed){
+            require_preview_target(engine,serial,p)?;
+            match engine.configure_bao_hang(serial,&apk.path,&expected){
+                Ok(v)=>for line in v{engine.emit_progress(serial,&line);lines.push(line);},
+                Err(e)=>lines.push(format!("FAIL quyền Báo hàng: {e}")),
+            }
+        }
     }
     Ok(lines)
 }
 #[derive(Default)]
 pub(super) struct Panel{
     pub open:bool,
+    pub handed_over:BTreeSet<String>,uninstall_otp_ok:bool,uninstall_proof:String,uninstall_last_step:u64,uninstall_failures:u8,uninstall_blocked:Option<std::time::Instant>,
     adb:String,aapt:String,apk:String,pair_ip:String,pair_port:String,pair_code:String,connect_ip:String,connect_port:String,preview:Option<Preview>,selected:BTreeSet<String>,
     operation:Operation,keyboard:String,restore:String,export_package:String,
     rescan_pending:bool,discard_worker_output:bool,progress:Vec<(String,String)>,
@@ -170,7 +179,7 @@ pub(super) struct Panel{
     qr_texture:Option<egui::TextureHandle>,
     rx:Option<mpsc::Receiver<Event>>,cancel:Option<Arc<AtomicBool>>,rows:Vec<(String,String)>,status:String,confirm:bool,initialized:bool,review:bool,
 }
-impl Drop for Panel{fn drop(&mut self){self.stop();self.pair_code.zeroize();}}
+impl Drop for Panel{fn drop(&mut self){self.stop();self.pair_code.zeroize();self.uninstall_proof.zeroize();}}
 impl Panel{
     // Screenshot-only fixture: no ADB discovery, worker, real APK, credentials
     // or writable report path. Production uses the same layout.
@@ -317,6 +326,11 @@ impl Panel{
         if p.input.operation!=self.operation||p.plan_error.is_some(){return}
         let ids=targets(&p,&self.selected);
         if ids.is_empty()||self.busy()||!self.operation.needs_device(){return}
+        let approved=self.handed_over.clone();
+        if self.operation==Operation::UninstallLauncher{
+            if !self.uninstall_otp_ok||ids.iter().any(|id|!p.verified.get(id).is_some_and(|v|approved.contains(&v.identity.to_ascii_uppercase()))){self.status="Cần OTP và biên nhận bàn giao đúng serial cho mỗi PDA".into();return;}
+            self.uninstall_otp_ok=false;
+        }
         let keyboard=self.keyboard.trim().to_owned();let restore=PathBuf::from(self.restore.trim());let export_package=self.export_package.trim().to_owned();
         self.rows.clear();self.progress.clear();self.confirm=false;self.status="Chuẩn bị xác minh thiết bị…".into();
         let (tx,rx)=mpsc::channel();self.rx=Some(rx);
@@ -340,6 +354,11 @@ impl Panel{
                     let ime=if keyboard.is_empty(){None}else{Some(keyboard.as_str())};
                     match p.input.operation{
                         Operation::Install=>installation(e,&serial,&p,&cancel),
+                        Operation::UninstallLauncher=>{
+                            let identity=e.target_identity(&serial)?;
+                            if !approved.contains(&identity.identity.to_ascii_uppercase()){return Err("Không có biên nhận bàn giao đúng PDA".into());}
+                            e.uninstall_handed_over_launcher(&serial,&identity.identity)
+                        },
                         Operation::Setup=>{
                             e.emit_progress(&serial,"PRECHECK • thu thập thông tin thiết bị");
                             let before=e.device_profile(&serial,true)?;
@@ -460,12 +479,12 @@ impl Panel{
     pub fn poll_and_authorize(&mut self,allowed:bool){
         if !allowed&&!self.review{
             self.stop();self.discard_worker_output|=self.rx.is_some();self.rescan_pending=false;
-            self.confirm=false;self.selected.clear();self.preview=None;self.discovery.clear();self.rows.clear();self.progress.clear();self.pair_code.zeroize();self.qr_texture=None;
+            self.confirm=false;self.selected.clear();self.preview=None;self.discovery.clear();self.rows.clear();self.progress.clear();self.pair_code.zeroize();self.uninstall_proof.zeroize();self.uninstall_otp_ok=false;self.qr_texture=None;
             self.status="Chưa có quyền thao tác ADB; cần xác minh lại".into();
         }
         self.poll();
     }
-    pub fn show_embedded(&mut self,ui:&mut egui::Ui,ctx:&egui::Context,allowed:bool){
+    pub fn show_embedded(&mut self,ui:&mut egui::Ui,ctx:&egui::Context,allowed:bool,fleet:&super::FleetState){
         if !self.initialized{
             self.initialized=true;
             self.adb=discover_adb().map(|p|p.to_string_lossy().into_owned()).unwrap_or_default();
@@ -501,7 +520,7 @@ impl Panel{
                         for (column,(heading,ops)) in [
                             ("Cài đặt & kết nối",vec![Operation::Setup,Operation::Install,Operation::Configure,Operation::Adb]),
                             ("Hồ sơ thiết bị",vec![Operation::QuickProfile,Operation::Profile,Operation::DeepProfile]),
-                            ("Bảo trì & kiểm tra",vec![Operation::Maintenance,Operation::Audit,Operation::Export,Operation::Test,Operation::Verification])
+                            ("Bảo trì & kiểm tra",vec![Operation::Maintenance,Operation::UninstallLauncher,Operation::Audit,Operation::Export,Operation::Test,Operation::Verification])
                         ].into_iter().enumerate(){
                             cols[column].vertical_centered(|ui|{ui.strong(heading);});
                             for op in ops{
@@ -675,8 +694,21 @@ impl Panel{
                         ui.horizontal_wrapped(|ui|{
                             if self.confirm{
                                 ui.label(format!("Xác nhận {} trên {n} PDA?",self.operation.label()));
-                                if ui.add_enabled(ready&&n>0&&p.plan_error.is_none(),egui::Button::new("Xác nhận thực thi")).clicked(){self.start(ctx.clone());}
-                                if ui.button("Hủy").clicked(){self.confirm=false;}
+                                if self.operation==Operation::UninstallLauncher{
+                                    ui.add_sized([140.0,28.0],egui::TextEdit::singleline(&mut self.uninstall_proof).password(true).hint_text("Supra OTP PDA").vertical_align(egui::Align::Center));
+                                }
+                                if ui.add_enabled(ready&&n>0&&p.plan_error.is_none(),egui::Button::new("Xác nhận thực thi")).clicked(){
+                                    if self.operation==Operation::UninstallLauncher{
+                                        let code=Zeroizing::new(std::mem::take(&mut self.uninstall_proof));
+                                        if self.uninstall_blocked.is_some_and(|t|std::time::Instant::now()<t){self.status="OTP tạm khóa 5 phút".into();}
+                                        else{
+                                            let step=fleet.lock().ok().and_then(|f|f.as_ref().and_then(|f|f.verify_business_code(&code))).filter(|n|*n>self.uninstall_last_step);
+                                            if let Some(step)=step{self.uninstall_last_step=step;self.uninstall_failures=0;self.uninstall_otp_ok=true;self.start(ctx.clone());}
+                                            else{self.uninstall_failures+=1;if self.uninstall_failures>=3{self.uninstall_failures=0;self.uninstall_blocked=Some(std::time::Instant::now()+std::time::Duration::from_secs(300));}self.status="OTP nghiệp vụ không hợp lệ hoặc đã dùng".into();}
+                                        }
+                                    }else{self.start(ctx.clone());}
+                                }
+                                if ui.button("Hủy").clicked(){self.confirm=false;self.uninstall_proof.zeroize();self.uninstall_otp_ok=false;}
                             }else if ui.add_enabled(ready&&n>0&&p.plan_error.is_none()&&(self.operation!=Operation::Export||!self.export_package.trim().is_empty()),egui::Button::new(format!("{} ({n} PDA)",if self.operation==Operation::Export{"Xuất APK"}else if self.operation.mutates(){"Thực thi"}else{"Kiểm tra"}))).clicked(){
                                 if self.operation.mutates(){self.confirm=true;}else{self.start(ctx.clone());}
                             }
@@ -684,6 +716,7 @@ impl Panel{
                     }
                 }else if !matches!(self.operation,Operation::Adb|Operation::Test){ui.label("Chưa quét danh sách thiết bị.");}
                 if self.operation==Operation::Setup{ui.label("Quét trước → ưu tiên cài Launcher → cài từng APK độc lập → cấu hình Launcher nếu hợp lệ → xác minh. Nếu PDA hỏi xác nhận, xem và xử lý trên PDA.");}
+                if self.operation==Operation::UninstallLauncher{ui.label("Chỉ OWNER, thiết bị đã bàn giao xác minh, cần OTP nghiệp vụ; không cưỡng chế thu hồi Device Owner.");}
                 if self.operation==Operation::Verification{ui.label("Chỉ đọc trạng thái; không thay đổi xác minh APK hoặc Play Protect.");}
                 });
             });
@@ -763,7 +796,7 @@ fn profile_fields(state:&str)->BTreeMap<String,String>{
     out
 }
 fn installation_failures(lines:&[String])->(bool,bool){
-    let failed=lines.iter().any(|l|l.starts_with("FAIL ")||l.starts_with("FAIL_INPUT:"));
+    let failed=lines.iter().any(|l|l.starts_with("FAIL ")||l.starts_with("FAIL_INPUT:")||l.contains("CHƯA XÁC NHẬN Báo hàng"));
     let launcher_failed=lines.iter().any(|l|l.starts_with("FAIL vn.supra.pdalauncher:"));
     (failed,launcher_failed)
 }

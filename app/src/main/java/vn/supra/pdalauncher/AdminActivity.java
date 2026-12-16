@@ -552,6 +552,7 @@ public class AdminActivity extends Activity {
             Toast.makeText(this,"Cần đăng ký serial với service trước.",Toast.LENGTH_LONG).show();return;
         }
         EditText input=new EditText(this);
+        input.setGravity(android.view.Gravity.START | android.view.Gravity.CENTER_VERTICAL);
         input.setSingleLine(true);
         input.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
         input.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(129)});

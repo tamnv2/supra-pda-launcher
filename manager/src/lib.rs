@@ -43,6 +43,32 @@ pub fn fleet_totp(key:&[u8;32],step:u64)->String {
     let n=u32::from_be_bytes([h[o]&127,h[o+1],h[o+2],h[o+3]]);
     format!("{:06}",n%1_000_000)
 }
+// The Authenticator seed is deliberately domain-separated from the
+// legacy fleet key and challenge-response recovery mechanism.
+pub fn authenticator_fleet_seed(key:&[u8;32])->[u8;32]{
+    let mut mac=Hmac::<Sha256>::new_from_slice(key).expect("fixed HMAC key");
+    mac.update(b"SUPRA-PDA-AUTHENTICATOR-FLEET-V1");
+    mac.finalize().into_bytes().into()
+}
+pub fn authenticator_totp(key:&[u8],step:u64)->String{
+    let mut mac=Hmac::<sha1::Sha1>::new_from_slice(key).expect("HMAC key");
+    mac.update(&step.to_be_bytes());let h=mac.finalize().into_bytes();let o=(h[19]&15) as usize;
+    format!("{:06}",u32::from_be_bytes([h[o]&127,h[o+1],h[o+2],h[o+3]])%1_000_000)
+}
+pub fn authenticator_step(key:&[u8],code:&str,step:u64)->Option<u64>{
+    if code.len()!=6||!code.bytes().all(|b|b.is_ascii_digit()){return None;}
+    [step.saturating_sub(1),step,step.saturating_add(1)].into_iter().find(|n|{
+        authenticator_totp(key,*n).bytes().zip(code.bytes()).fold(0u8,|d,(a,b)|d|(a^b))==0
+    })
+}
+pub fn authenticator_uri(label:&str,key:&[u8])->String{
+    const ALPHABET:&[u8]=b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let mut out=String::new();let mut acc=0u32;let mut bits=0;
+    for b in key{acc=(acc<<8)|u32::from(*b);bits+=8;while bits>=5{bits-=5;out.push(ALPHABET[((acc>>bits)&31) as usize] as char);}}
+    if bits>0{out.push(ALPHABET[((acc<<(5-bits))&31) as usize] as char);}
+    let label=label.replace(' ',"%20");
+    format!("otpauth://totp/{label}?secret={out}&algorithm=SHA1&digits=6&period=30")
+}
 pub fn admin_recovery(key:&[u8;32],device:&str,challenge:&str)->Result<String,&'static str>{
     if device.len()!=64||!device.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))
         ||!matches!(challenge.len(),4|16)||!challenge.bytes().all(|b|b.is_ascii_digit()){return Err("invalid challenge");}
@@ -63,6 +89,12 @@ pub fn default_business_app(pkg:&str,cert:&str)->bool{
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn authenticator_rfc6238_sha1_vector(){
+        assert_eq!(authenticator_totp(b"12345678901234567890",1),"287082");
+        assert_eq!(authenticator_step(b"12345678901234567890","287082",1),Some(1));
+        assert_ne!(authenticator_fleet_seed(&[7;32]),[7;32]);
+    }
     #[test]
     fn rfc6238_sha256_vector(){assert_eq!(fleet_totp(b"12345678901234567890123456789012",1),"119246");}
     #[test]
