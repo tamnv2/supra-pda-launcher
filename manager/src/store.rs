@@ -45,6 +45,8 @@ impl Store {
             sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
             payload BLOB NOT NULL);
           CREATE TABLE IF NOT EXISTS local_settings(key TEXT PRIMARY KEY, value BLOB NOT NULL);
+          CREATE TABLE IF NOT EXISTS history_archive(session TEXT PRIMARY KEY,device_key TEXT NOT NULL,serial TEXT NOT NULL,employee TEXT NOT NULL,name TEXT NOT NULL,contractor TEXT NOT NULL,borrowed_at INTEGER NOT NULL,returned_at INTEGER,broken INTEGER NOT NULL,revision INTEGER NOT NULL);
+          CREATE INDEX IF NOT EXISTS history_archive_revision ON history_archive(revision,session);
           CREATE TABLE IF NOT EXISTS retained_relay_events(seq INTEGER PRIMARY KEY, payload TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS employee_cache(code TEXT PRIMARY KEY, name TEXT NOT NULL, contractor TEXT NOT NULL, verified_at INTEGER NOT NULL);
           CREATE TABLE IF NOT EXISTS sync_meta(id INTEGER PRIMARY KEY CHECK(id=1), state_cursor INTEGER NOT NULL);
@@ -137,6 +139,26 @@ impl Store {
         rows.collect()
     }
 
+    pub fn archive_cursor(&self)->rusqlite::Result<(i64,String)>{
+        Ok(self.0.query_row("SELECT revision,session FROM history_archive ORDER BY revision DESC,session DESC LIMIT 1",[],|r|Ok((r.get(0)?,r.get(1)?))).optional()?.unwrap_or((0,String::new())))
+    }
+    pub fn apply_archive(&mut self,rows:&[serde_json::Value])->rusqlite::Result<()>{
+        let t=self.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for row in rows{
+            let st=|key:&str|row[key].as_str().ok_or(rusqlite::Error::InvalidQuery);
+            let num=|key:&str|row[key].as_i64().ok_or(rusqlite::Error::InvalidQuery);
+            let broken=num("broken")?;
+            if !(0..=1).contains(&broken)||num("borrowed_at")?<=0||num("revision")?<0{return Err(rusqlite::Error::InvalidQuery);}
+            t.execute("INSERT INTO history_archive VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(session) DO UPDATE SET returned_at=excluded.returned_at,broken=excluded.broken,revision=excluded.revision WHERE excluded.revision>=history_archive.revision",
+                params![st("session")?,st("device_key")?,st("serial")?,st("employee")?,st("name")?,st("contractor")?,num("borrowed_at")?,row["returned_at"].as_i64(),broken,num("revision")?])?;
+        }
+        t.commit()
+    }
+    pub fn journal_rows(&self)->rusqlite::Result<Vec<serde_json::Value>>{
+        let mut stmt=self.0.prepare("SELECT session,device_key,serial,employee,name,contractor,borrowed_at,returned_at,broken FROM history_archive UNION ALL SELECT h.session,h.device,COALESCE(json_extract(d.payload,'$.serial'),h.device),h.employee,h.name,h.contractor,h.borrowed_at,h.returned_at,0 FROM loan_history h LEFT JOIN device_snapshot d ON d.device_key=h.device WHERE NOT EXISTS(SELECT 1 FROM history_archive a WHERE a.session=h.session) ORDER BY borrowed_at DESC")?;
+        let rows=stmt.query_map([],|r|Ok(serde_json::json!({"session":r.get::<_,String>(0)?,"device_key":r.get::<_,String>(1)?,"serial":r.get::<_,String>(2)?,"employee":r.get::<_,String>(3)?,"name":r.get::<_,String>(4)?,"contractor":r.get::<_,String>(5)?,"borrowed_at":r.get::<_,i64>(6)?,"returned_at":r.get::<_,Option<i64>>(7)?,"broken":r.get::<_,i64>(8)?!=0})))?;
+        rows.collect()
+    }
     pub fn history_cursor(&self)->rusqlite::Result<i64>{
         match self.setting("history_cursor")?{
             None=>Ok(0),

@@ -22,7 +22,7 @@ on:
         required: false
         type: string
       rollout_update_mode:
-        description: "Explicit owner choice (0.4.9 is OPTIONAL only)"
+        description: "Explicit owner choice (0.4.9 and 0.4.10 are OPTIONAL only)"
         required: true
         default: OPTIONAL
         type: choice
@@ -30,7 +30,7 @@ on:
           - OPTIONAL
           - REQUIRED
       field_confirmation:
-        description: "OFFICIAL OPTIONAL 0.4.9 for Owner-approved non-forced release (field pending); FIELD TEST <version> or FIELD PASS <version>"
+        description: "OFFICIAL OPTIONAL 0.4.10 for Owner-approved non-forced release (field pending); FIELD TEST <version> or FIELD PASS <version>"
         required: true
         type: string
       owner_confirmation:
@@ -68,6 +68,7 @@ jobs:
           set -euo pipefail
           python3 tools/launcher_release_owner_gate.py --output "$RUNNER_TEMP/owner-approval.private.json"
           test "$(cat release/version.txt)" = "$RELEASE_VERSION"
+          if [[ "$RELEASE_VERSION" == "0.4.10" ]]; then test "$ROLLOUT_UPDATE_MODE" = OPTIONAL; fi
           if [[ "$FIELD_CONFIRMATION" == "FIELD TEST $RELEASE_VERSION" || "$FIELD_CONFIRMATION" == "OFFICIAL OPTIONAL $RELEASE_VERSION" ]]; then
             test "$ROLLOUT_UPDATE_MODE" = OPTIONAL
           else

@@ -67,7 +67,7 @@ enum Cmd{
     NoticeSend(String,Vec<String>,String,u32),NoticeStatus(String),
     ApkRemove(String,String,String,u64,String,u32,Zeroizing<String>),
     ApkInspect(PathBuf,PathBuf,PathBuf,PathBuf),ApkSend(String,Vec<String>,u32,supra_pda_manager_core::remote_apk::Manifest,PathBuf,Zeroizing<String>),ApkStatus(String,bool,Zeroizing<String>),
-    Approve(String,String,bool,i64),ResetDeviceApproval(String,i64),ResetDeviceApprovalBatch(Vec<(String,i64)>),DeleteDevice(String,String,i64,Zeroizing<String>),ResolveConflict(String,String,i64),MaintenanceRequest(String,String,String,Zeroizing<String>),MaintenanceCancel(String,String,Zeroizing<String>),MaintenanceStatus(String),Exit,
+    Approve(String,String,bool,i64,bool),Condition(String,String,i64,bool,Zeroizing<String>),ResetDeviceApproval(String,i64),ResetDeviceApprovalBatch(Vec<(String,i64)>),DeleteDevice(String,String,i64,Zeroizing<String>),ResolveConflict(String,String,i64),MaintenanceRequest(String,String,String,Zeroizing<String>),MaintenanceCancel(String,String,Zeroizing<String>),MaintenanceStatus(String),Exit,
 }
 struct Update{
     authenticator:Option<(bool,Zeroizing<[u8;32]>)>,
@@ -183,7 +183,7 @@ impl Worker{
         self.apk_session.as_ref().filter(|c|c.session_valid()).ok_or("Nhập OTP OWNER mới".into())
     }
     fn action(&mut self,cmd:Cmd,out:&mut Update)->Result<String,String>{
-        if !self.state_ready&&!matches!(&cmd,Cmd::Login(..)|Cmd::Resume|Cmd::ResumeOtp(..)|Cmd::RequestCode(..)|Cmd::Logout|Cmd::Sync|Cmd::RefreshState|Cmd::RealtimeWake|Cmd::Exit){return Err("Đã xác thực nhưng chưa xác minh trạng thái PDA; vui lòng đồng bộ".into());}
+        if !self.state_ready&&!matches!(&cmd,Cmd::History(..)|Cmd::Login(..)|Cmd::Resume|Cmd::ResumeOtp(..)|Cmd::RequestCode(..)|Cmd::Logout|Cmd::Sync|Cmd::RefreshState|Cmd::RealtimeWake|Cmd::Exit){return Err("Đã xác thực nhưng chưa xác minh trạng thái PDA; vui lòng đồng bộ".into());}
         let is_totp=matches!(&cmd,Cmd::ResumeOtp(..));
         match cmd{
             Cmd::BeginAuthenticator(fleet,proof)=>{
@@ -292,9 +292,14 @@ impl Worker{
                 if refresh.is_ok(){out.rows=Some(self.devices()?);}
                 Ok(format!("Chờ duyệt: {accepted}/{}; chưa xác nhận: {}{}{}",targets.len(),failed.len(),if failed.is_empty(){String::new()}else{format!(" | {}",failed.join("; "))},if refresh.is_err(){" | Chưa đồng bộ lại danh sách"}else{""}))
             }
-            Cmd::Approve(device,credential,recover,revision)=>{
-                self.relay()?.approve_device_revision(&device,&credential,recover,revision).map_err(err)?;
+            Cmd::Approve(device,credential,recover,revision,broken)=>{
+                self.relay()?.approve_condition(&device,&credential,recover,revision,broken).map_err(err)?;
                 self.sync()?;out.rows=Some(self.devices()?);Ok("Đã duyệt thiết bị; PDA tự đồng bộ OTP".into())
+            }
+            Cmd::Condition(key,serial,revision,broken,proof)=>{
+                if proof.len()!=6||!proof.bytes().all(|b|b.is_ascii_digit()){return Err("Cần OTP đăng nhập hiện hành".into())}
+                self.relay()?.set_condition(&key,&serial,revision,broken,&proof).map_err(err)?;
+                self.sync()?;out.rows=Some(self.devices()?);Ok("Đã lưu tình trạng máy".into())
             }
             Cmd::Otp(device,challenge)=>{
                 if !self.relay.as_ref().is_some_and(|r|r.session_valid()){return Err("Cần đăng nhập quản trị".into());}
@@ -402,7 +407,7 @@ impl Worker{
                 if let Some(reason)=failure{Err(format!("Đã gửi {accepted}/{total}; còn lại chưa lưu: {reason}"))}
                 else{Ok(format!("Đã gửi {accepted}/{total} thay đổi • chờ PDA áp dụng"))}
             }
-            Cmd::History(offset)=>{out.history=Some(self.store.history_page(200,offset).map_err(|_|"Không đọc được lịch sử local")?);Ok(if self.store.history_incomplete().map_err(|_|"Lỗi lịch sử")?{"Lịch sử local chưa đầy đủ".into()}else{"Lịch sử local".into()})}
+            Cmd::History(_offset)=>{if !self.relay.as_ref().is_some_and(|r|r.session_valid()){return Err("Cần đăng nhập quản trị".into());}out.history=Some(self.store.journal_rows().map_err(|_|"Không đọc được lịch sử local")?);Ok(if self.store.history_incomplete().map_err(|_|"Lỗi lịch sử")?{"Lịch sử local chưa đầy đủ".into()}else{"Lịch sử local".into()})}
             Cmd::ResolveConflict(device,session,rev)=>{self.relay()?.resolve_conflict(&device,&session,rev).map_err(err)?;self.sync()?;out.rows=Some(self.devices()?);Ok("Đã yêu cầu hủy phiên xung đột; chờ PDA xác nhận".into())}
             Cmd::MaintenanceRequest(device,serial,model,proof)=>{
                 self.relay()?;
@@ -539,6 +544,7 @@ fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,ctx:egui::
         if login{if let Some(token)=worker.relay.as_ref().and_then(|r|r.realtime_token()){events=Some(EventWatch::start(token,wake.clone()));}}
         u.authenticated=worker.relay.as_ref().is_some_and(|r|r.session_valid());u.online=u.authenticated&&worker.state_ready;u.policy_rev=worker.policy_rev;
         if u.authenticated&&!u.online{u.status=format!("Đã xác thực; đang chờ đồng bộ PDA | {}",u.status);}
+        if u.authenticated&&net{u.history=worker.store.journal_rows().ok();}
         if u.online&&net&&worker.store.history_incomplete().unwrap_or(true){u.status.push_str(" | Lịch sử mượn/trả chưa đầy đủ");}
         if u.online&&!worker.discovery_available{u.status.push_str(" | Relay chưa hỗ trợ tự đăng ký.");}
         if let Some(rows)=u.rows.as_ref(){known_idle=u.online&&worker.discovery_available&&night_fleet_idle(rows,now());}

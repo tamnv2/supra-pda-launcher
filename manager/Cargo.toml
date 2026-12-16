@@ -1,6 +1,6 @@
 [package]
 name = "supra-pda-manager-core"
-version = "1.0.12"
+version = "1.0.13"
 edition = "2021"
 publish = false
 
@@ -30,6 +30,8 @@ rand = "0.8"
 qrcode = { version = "0.14", default-features = false }
 uuid = { version = "1", features = ["v4"] }
 zeroize = "1"
+chrono = "0.4"
+rust_xlsxwriter = "0.90"
 tray-icon = "0.19"
 raw-window-handle = "0.6"
 winreg = "0.52"

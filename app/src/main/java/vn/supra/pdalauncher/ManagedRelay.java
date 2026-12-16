@@ -95,7 +95,7 @@ final class ManagedRelay {
                 int status=battery.getIntExtra(android.os.BatteryManager.EXTRA_STATUS,-1);
                 if(level>=0&&scale>0&&level<=scale&&status>=android.os.BatteryManager.BATTERY_STATUS_CHARGING&&status<=android.os.BatteryManager.BATTERY_STATUS_FULL){
                     int pct=(int)Math.round(100.0*level/scale);
-                    boolean charging=status==android.os.BatteryManager.BATTERY_STATUS_CHARGING||status==android.os.BatteryManager.BATTERY_STATUS_FULL&&battery.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED,0)!=0;
+                    boolean charging=battery.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED,0)>0;
                     request.put("telemetry_v1",new JSONObject().put("battery_pct",pct).put("charging",charging));
                 }
             }
@@ -392,6 +392,19 @@ final class ManagedRelay {
      * to the actual borrow mutation must never create a second local loan.
      * Return true when the accepted loan is provisional/offline.
      */
+    static JSONObject employeePreview(Context c,String code)throws Exception{
+        String device=OfflineSessionJournal.current(c).deviceKey;
+        android.content.SharedPreferences cache=c.getSharedPreferences("managed_relay_sync",Context.MODE_PRIVATE);
+        try{
+            JSONObject employee=call(c,"employee-preview",new JSONObject().put("employee_code",code)).getJSONObject("employee");
+            if(!code.equalsIgnoreCase(employee.getString("employee_code")))throw new IllegalStateException("Employee mismatch");
+            cache.edit().putString("employee_preview:"+code,employee.toString()).apply();
+            return employee;
+        }catch(java.net.UnknownHostException|java.net.SocketTimeoutException|java.net.SocketException unavailable){
+            if(ManagedCredential.localEmployee(c,device,code)==null)throw new IllegalArgumentException("Employee not in local directory");
+            return new JSONObject(cache.getString("employee_preview:"+code,"{}")).put("employee_code",code);
+        }
+    }
     static synchronized boolean borrow(Context c,String code)throws Exception{
         if(RemoteApkInstall.removalInProgress(c))throw new IllegalStateException("APK removal in progress");
         if(OfflineSessionJournal.reapprovalPending(c)||OfflineSessionJournal.maintenanceLocked(c)||!ManagedAccess.enforcementReady(c))throw new IllegalStateException("Managed Home/guard not active");

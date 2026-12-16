@@ -72,8 +72,8 @@ def build_approval(
         raise ValueError("OWNER_MUST_SELECT_EXACT_SCOPE")
     if update_mode not in ("REQUIRED", "OPTIONAL"):
         raise ValueError("OWNER_MUST_SELECT_UPDATE_MODE")
-    # Exact Owner-approved 0.4.9 launch policy: never publish a forced receipt.
-    if version.strip() == "0.4.9" and update_mode != "OPTIONAL":
+    # Exact Owner-approved 0.4.9/0.4.10 launch policy: never publish a forced receipt.
+    if version.strip() in ("0.4.9", "0.4.10") and update_mode != "OPTIONAL":
         raise ValueError("OWNER_049_OPTIONAL_ONLY")
     if confirmation.strip() != f"DUYET {version} {scope} {update_mode}":
         raise ValueError("OWNER_CONFIRMATION_VERSION_SCOPE_MISMATCH")
@@ -195,3 +195,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+

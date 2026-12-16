@@ -15,7 +15,7 @@ public class GuardService extends AccessibilityService {
     private static volatile boolean connected;
     private static volatile GuardService active;
     private SharedPreferences.OnSharedPreferenceChangeListener managedListener,lockListener;
-    private String lastMeaningfulPackage;
+    private String lastMeaningfulPackage,lastMeaningfulClass="";
     private final android.os.Handler maintenanceHandler=new android.os.Handler(android.os.Looper.getMainLooper());
     private final Runnable activeSync=new Runnable(){public void run(){
         if(!connected)return;
@@ -98,7 +98,7 @@ public class GuardService extends AccessibilityService {
         // Never run the legacy HOME loop in Device Owner mode or when our HOME is not active.
         if (EnterprisePolicy.isOwner(this) || !EnterprisePolicy.isDefaultHome(this)) return;
 
-        if (TimedLock.active(this)&&!pkg.equals(getPackageName())&&!isAlwaysAllowedSystem(pkg)){performGlobalAction(GLOBAL_ACTION_HOME);return;}
+        if (TimedLock.active(this)&&!pkg.equals(getPackageName())&&!isAlwaysAllowedSystem(pkg)&&!RemoteApkInstall.confirmationAllowed(this,pkg,className)&&!(isInstallerPackage(pkg)&&Prefs.isUpdateSession(this))){performGlobalAction(GLOBAL_ACTION_HOME);return;}
         if (Prefs.isGuardPaused(this)) {
             return;
         }
@@ -108,7 +108,8 @@ public class GuardService extends AccessibilityService {
             return;
         }
 
-        if (isAlwaysAllowedSystem(pkg)||RemoteApkInstall.confirmationAllowed(this,pkg,className)) return;
+        if (isAlwaysAllowedSystem(pkg)) return;
+        if(RemoteApkInstall.confirmationAllowed(this,pkg,className)){lastMeaningfulPackage=pkg;lastMeaningfulClass=className;return;}
         // Before management enrollment, allow only the network panel and
         // Android's own credential confirmation, not arbitrary settings.
         if(!OfflineSessionJournal.enrolled(this)&&"com.android.settings".equals(pkg)
@@ -151,11 +152,16 @@ public class GuardService extends AccessibilityService {
         performGlobalAction(GLOBAL_ACTION_HOME);
     }
 
-    private void enforceTimedLock(){if (EnterprisePolicy.isOwner(this) || !EnterprisePolicy.isDefaultHome(this)) return;if(TimedLock.active(this))performGlobalAction(GLOBAL_ACTION_HOME);}
+    private void enforceTimedLock(){if (EnterprisePolicy.isOwner(this) || !EnterprisePolicy.isDefaultHome(this)) return;if(TimedLock.active(this)&&!trustedInstallerForeground())performGlobalAction(GLOBAL_ACTION_HOME);}
+    private boolean trustedInstallerForeground(){
+        return lastMeaningfulPackage!=null&&(RemoteApkInstall.confirmationAllowed(this,lastMeaningfulPackage,lastMeaningfulClass)
+            ||(isInstallerPackage(lastMeaningfulPackage)&&Prefs.isUpdateSession(this)));
+    }
     private void enforceManagedRevocation() {
         if (EnterprisePolicy.isOwner(this) || !EnterprisePolicy.isDefaultHome(this)) return;
         if(Prefs.isGuardPaused(this)&&!TimedLock.active(this))return;
         String foreground=lastMeaningfulPackage;
+        if(trustedInstallerForeground())return;
         if(foreground!=null&&!foreground.equals(getPackageName())&&!isAlwaysAllowedSystem(foreground)
             &&!ManagedAccess.mayLaunch(this,foreground)&&
             (!Prefs.isAdminSession(this)||TimedLock.active(this))){
