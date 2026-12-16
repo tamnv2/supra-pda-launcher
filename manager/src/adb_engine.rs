@@ -189,6 +189,36 @@ pub fn discover_adb()->Option<PathBuf>{
     if let Some(path)=std::env::var_os("PATH"){paths.extend(std::env::split_paths(&path).map(|p|p.join(if cfg!(windows){"adb.exe"}else{"adb"})));}
     paths.into_iter().find(|p|p.is_absolute()&&p.is_file())
 }
+fn qr_pair_endpoints(raw:&str,service:&str)->std::collections::BTreeSet<String>{
+    raw.lines().filter_map(|line|{
+        let f:Vec<_>=line.split_whitespace().collect();
+        if f.len()==3&&f[0].trim_end_matches('.')==service&&f[1].trim_end_matches('.')=="_adb-tls-pairing._tcp"&&valid_debug_address(f[2]){
+            Some(f[2].to_owned())
+        }else{None}
+    }).collect()
+}
+fn qr_paired_guid(raw:&str)->Option<String>{
+    let mut results=raw.lines().filter_map(|line|{
+        let line=line.trim();
+        let line=line.strip_prefix("Enter pairing code:").map(str::trim_start).unwrap_or(line);
+        let tail=line.strip_prefix("Successfully paired to ")?;
+        let (_,guid)=tail.rsplit_once(" [guid=")?;
+        let guid=guid.strip_suffix(']')?;
+        if guid.len()<=128&&guid.starts_with("adb-")&&guid[4..].bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_')&&guid.len()>4{Some(guid.to_owned())}else{None}
+    });
+    let guid=results.next()?;
+    if results.next().is_some(){None}else{Some(guid)}
+}
+#[cfg(test)]
+#[test]
+fn qr_session_matches_exact_service_and_guid(){
+    let raw="studio-abcdefghij _adb-tls-pairing._tcp. 192.168.1.2:1234\nstudio-other _adb-tls-pairing._tcp 192.168.1.3:1234\nstudio-abcdefghij _adb-tls-connect._tcp 192.168.1.2:5678";
+    assert_eq!(qr_pair_endpoints(raw,"studio-abcdefghij").into_iter().collect::<Vec<_>>(),vec!["192.168.1.2:1234".to_owned()]);
+    assert_eq!(qr_paired_guid("Successfully paired to 192.168.1.2:1234 [guid=adb-TEST-xyz]").as_deref(),Some("adb-TEST-xyz"));
+    assert_eq!(qr_paired_guid("Enter pairing code: Successfully paired to 192.168.1.2:1234 [guid=adb-TEST-xyz]").as_deref(),Some("adb-TEST-xyz"));
+    assert!(qr_paired_guid("Enter pairing code: Failed: [guid=adb-TEST-xyz]").is_none());
+    assert!(qr_paired_guid("Failed: [guid=adb-TEST-xyz]").is_none());
+}
 fn parse_discovery_endpoints(raw:&str)->Vec<(String,String)>{
     let mut result=std::collections::BTreeSet::new();
     for line in raw.lines(){
@@ -399,9 +429,43 @@ impl Engine {
         // logs, saved settings, or returned errors.
         let result=Self::output_with_input(adb,&["pair".into(),address.into()],Some(code.as_bytes()));
         match result{
-            Ok((true,text)) if text.lines().any(|l|l.trim_start().starts_with("Successfully paired to "))=>Ok(()),
+            Ok((true,text)) if qr_paired_guid(&text).is_some()=>Ok(()),
             _=>Err("ADB pairing not confirmed. Keep the PDA pairing dialog open and retry with its current code/port.".into())
         }
+    }
+    /// QR pairing: only the unique service requested by this session is eligible.
+    /// The ADB daemon auto-connects the GUID returned by the TLS pairing handshake.
+    pub fn pair_qr(adb:&Path,service:&str,secret:&str,cancel:&std::sync::atomic::AtomicBool)->Result<(),String>{
+        use std::sync::atomic::Ordering;
+        if !adb.is_absolute()||!adb.is_file()||service.len()!=17||!service.starts_with("studio-")||
+            !service[7..].bytes().all(|b|b.is_ascii_alphanumeric())||
+            secret.len()!=24||!secret.bytes().all(|b|b.is_ascii_alphanumeric()){
+            return Err("QR session or ADB path invalid".into())
+        }
+        let engine=Self::new(adb.to_path_buf(),PathBuf::new())?;
+        let deadline=Instant::now()+Duration::from_secs(90);
+        let address=loop{
+            if cancel.load(Ordering::Relaxed){return Err("QR pairing cancelled".into())}
+            if Instant::now()>=deadline{return Err("QR expired: no matching mDNS pairing service. Check Wi-Fi/mDNS or use manual pairing.".into())}
+            let (ok,raw)=engine.adb(&["mdns","services"])?;
+            if !ok{return Err("ADB mDNS unavailable; check platform-tools or use manual pairing.".into())}
+            let endpoints=qr_pair_endpoints(&raw,service);
+            if endpoints.len()>1{return Err("Ambiguous QR pairing endpoint; create a new QR.".into())}
+            if let Some(address)=endpoints.into_iter().next(){break address}
+            thread::sleep(Duration::from_millis(750));
+        };
+        if cancel.load(Ordering::Relaxed)||Instant::now()>=deadline{return Err("QR session ended".into())}
+        let (ok,raw)=Self::output_with_input(adb,&["pair".into(),address.into()],Some(secret.as_bytes()))?;
+        let guid=if ok{qr_paired_guid(&raw)}else{None}.ok_or("QR TLS pairing not confirmed; create a new QR.")?;
+        let transport=format!("{guid}._adb-tls-connect._tcp");
+        let connect_deadline=Instant::now()+Duration::from_secs(15);
+        while Instant::now()<connect_deadline{
+            if cancel.load(Ordering::Relaxed){return Err("QR cancelled; pairing may already exist, verify on PDA.".into())}
+            let devices=engine.devices()?;
+            if devices.iter().any(|d|d.state=="device"&&(d.serial==transport||d.serial==format!("{transport}."))){return Ok(())}
+            thread::sleep(Duration::from_millis(750));
+        }
+        Err("QR paired, but exact ADB transport not online. Check wireless debugging or use manual CONNECT.".into())
     }
     pub fn connect(adb:&Path,address:&str)->Result<(),String>{
         if !adb.is_absolute()||!adb.is_file()||!valid_debug_address(address){return Err("Invalid adb path or debug address".into())}
