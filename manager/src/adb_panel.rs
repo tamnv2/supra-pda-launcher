@@ -219,7 +219,7 @@ impl Panel{
         }}}
         self.qr_texture=Some(ctx.load_texture("adb-session-qr",egui::ColorImage::from_rgba_unmultiplied([side,side],&rgba),egui::TextureOptions::NEAREST));
         let adb=self.adb_path();self.invalidate();self.pair_code.zeroize();
-        self.status="Chờ PDA quét QR • tối đa 90 giây".into();
+        self.status="Chờ PDA quét QR • thời gian tìm thiết bị 90 giây".into();
         let (tx,rx)=mpsc::channel();self.rx=Some(rx);
         let cancel=Arc::new(AtomicBool::new(false));self.cancel=Some(cancel.clone());
         thread::spawn(move||{

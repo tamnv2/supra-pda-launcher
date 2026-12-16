@@ -199,7 +199,9 @@ fn qr_pair_endpoints(raw:&str,service:&str)->std::collections::BTreeSet<String>{
 }
 fn qr_paired_guid(raw:&str)->Option<String>{
     let mut results=raw.lines().filter_map(|line|{
-        let tail=line.trim().strip_prefix("Successfully paired to ")?;
+        let line=line.trim();
+        let line=line.strip_prefix("Enter pairing code:").map(str::trim_start).unwrap_or(line);
+        let tail=line.strip_prefix("Successfully paired to ")?;
         let (_,guid)=tail.rsplit_once(" [guid=")?;
         let guid=guid.strip_suffix(']')?;
         if guid.len()<=128&&guid.starts_with("adb-")&&guid[4..].bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_')&&guid.len()>4{Some(guid.to_owned())}else{None}
@@ -213,6 +215,8 @@ fn qr_session_matches_exact_service_and_guid(){
     let raw="studio-abcdefghij _adb-tls-pairing._tcp. 192.168.1.2:1234\nstudio-other _adb-tls-pairing._tcp 192.168.1.3:1234\nstudio-abcdefghij _adb-tls-connect._tcp 192.168.1.2:5678";
     assert_eq!(qr_pair_endpoints(raw,"studio-abcdefghij").into_iter().collect::<Vec<_>>(),vec!["192.168.1.2:1234".to_owned()]);
     assert_eq!(qr_paired_guid("Successfully paired to 192.168.1.2:1234 [guid=adb-TEST-xyz]").as_deref(),Some("adb-TEST-xyz"));
+    assert_eq!(qr_paired_guid("Enter pairing code: Successfully paired to 192.168.1.2:1234 [guid=adb-TEST-xyz]").as_deref(),Some("adb-TEST-xyz"));
+    assert!(qr_paired_guid("Enter pairing code: Failed: [guid=adb-TEST-xyz]").is_none());
     assert!(qr_paired_guid("Failed: [guid=adb-TEST-xyz]").is_none());
 }
 fn parse_discovery_endpoints(raw:&str)->Vec<(String,String)>{
@@ -425,7 +429,7 @@ impl Engine {
         // logs, saved settings, or returned errors.
         let result=Self::output_with_input(adb,&["pair".into(),address.into()],Some(code.as_bytes()));
         match result{
-            Ok((true,text)) if text.lines().any(|l|l.trim_start().starts_with("Successfully paired to "))=>Ok(()),
+            Ok((true,text)) if qr_paired_guid(&text).is_some()=>Ok(()),
             _=>Err("ADB pairing not confirmed. Keep the PDA pairing dialog open and retry with its current code/port.".into())
         }
     }
