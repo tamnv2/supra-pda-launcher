@@ -126,7 +126,11 @@ fn installation(engine:&Engine,serial:&str,p:&Preview,cancel:&AtomicBool)->Resul
                 if notice.is_some(){lines.push("ADB có cảnh báo; kiểm tra trực tiếp trên PDA, không suy ra Play Protect đã tắt.".into());}
             }
             Ok((InstallResult::Blocked{reason}|InstallResult::Failed{reason},_))|Err(reason)=>{
-                lines.push(format!("FAIL {}: {reason}",apk.info.package));
+                let code=install_error_code(&reason);
+                // Preserve the complete ADB detail for the local operator, but
+                // keep structured status on one line and mark continuations.
+                let detail=reason.lines().map(|line|format!("DETAIL: {line}")).collect::<Vec<_>>().join("\n");
+                lines.push(format!("FAIL {}: {code}\n{detail}",apk.info.package));
             }
         }
         if let Some(last)=lines.last(){engine.emit_progress(serial,last);}
@@ -725,6 +729,12 @@ fn installation_failures(lines:&[String])->(bool,bool){
 }
 // Export only package names, audited status and bounded error codes. Raw ADB
 // output/local paths/account data never enter the diagnostic ZIP.
+fn install_error_code(reason:&str)->&str{
+    reason.split(|c:char|!c.is_ascii_alphanumeric()&&c!='_').find(|word|word.len()<=80&&word.starts_with("INSTALL_FAILED_")&&word.bytes().all(|b|b.is_ascii_uppercase()||b.is_ascii_digit()||b==b'_')).unwrap_or_else(||{
+        let lower=reason.to_ascii_lowercase();
+        if reason.contains("INSTALL_TIMEOUT"){"INSTALL_TIMEOUT"}else if reason.contains("APK_INPUT_CHANGED"){"APK_INPUT_CHANGED"}else if lower.contains("verification")||lower.contains("play protect")||lower.contains("blocked")||lower.contains("VERIFICATION_OR_POLICY"){"VERIFICATION_OR_POLICY"}else{"INSTALL_UNCONFIRMED"}
+    })
+}
 fn setup_apk_results(state:&str)->Vec<serde_json::Value>{
     let result=state.split_once("=== SETUP RESULT ===\n").map(|(_,tail)|tail.split("\n=== AFTER SETUP ===").next().unwrap_or("")).unwrap_or("");
     let mut out=Vec::new();
@@ -734,12 +744,7 @@ fn setup_apk_results(state:&str)->Vec<serde_json::Value>{
         if !matches!(status,"PASS"|"SKIP"|"FAIL"){continue}
         let Some((package,reason))=tail.split_once(':')else{continue};
         if package.len()>255||!package.contains('.')||!package.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'.'||b==b'_'){continue}
-        let code=if status=="FAIL"{
-            reason.split(|c:char|!c.is_ascii_alphanumeric()&&c!='_').find(|word|word.len()<=80&&word.starts_with("INSTALL_FAILED_")&&word.bytes().all(|b|b.is_ascii_uppercase()||b.is_ascii_digit()||b==b'_')).unwrap_or_else(||{
-                let lower=reason.to_ascii_lowercase();
-                if reason.contains("INSTALL_TIMEOUT"){"INSTALL_TIMEOUT"}else if reason.contains("APK_INPUT_CHANGED"){"APK_INPUT_CHANGED"}else if lower.contains("verification")||lower.contains("play protect")||lower.contains("blocked"){"VERIFICATION_OR_POLICY"}else{"INSTALL_UNCONFIRMED"}
-            })
-        }else if status=="SKIP"{"RETAINED"}else{"INSTALLED"};
+        let code=if status=="FAIL"{install_error_code(reason)}else if status=="SKIP"{"RETAINED"}else{"INSTALLED"};
         out.push(serde_json::json!({"package":package,"status":status,"code":code}));
     }
     out
@@ -894,6 +899,7 @@ mod tests{
         let results=setup_apk_results(&snapshot);
         assert_eq!(results.len(),3);
         assert_eq!(results[1]["code"],"INSTALL_FAILED_VERIFICATION_FAILURE");
+        assert_eq!(install_error_code("Performing Streamed Install\nadb: Failure [INSTALL_FAILED_VERIFICATION_FAILURE: private]"),"INSTALL_FAILED_VERIFICATION_FAILURE");
         assert!(!format!("{results:?}").contains("private"));
     }
     #[test]fn r9_plan_highest_version_launcher_first_and_conflicting_hash(){
