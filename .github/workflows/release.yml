@@ -223,7 +223,6 @@ jobs:
           sha256sum "$APK" > "$APK.sha256"
 
       - name: Stamp signed APK SHA and create privacy-safe owner receipt
-        if: ${{ inputs.field_confirmation == format('FIELD PASS {0}', inputs.version) || inputs.field_confirmation == format('OFFICIAL OPTIONAL {0}', inputs.version) }}
         shell: bash
         run: |
           set -euo pipefail
@@ -260,9 +259,10 @@ jobs:
           # OWNER requested only the signed APK and portable EXE.
           # Keep legacy setup scripts in source; do not publish them.
           if [[ "$TAG" == *-field-test ]]; then
-            gh release create "$TAG" "$APK" "$APK.sha256" "$MANAGER" "$MANAGER.sha256" \
+            test "$(jq -er '.field_status' dist/launcher-rollout-receipt.json)" = MANUAL_FIELD_TEST
+            gh release create "$TAG" "$APK" "$APK.sha256" "dist/launcher-rollout-receipt.json" "$MANAGER" "$MANAGER.sha256" \
               --target "${{ github.sha }}" --title "SUPRA PDA Launcher $TAG (signed manual field test)" \
-              --notes "Owner-authorized manual field test. No production acceptance, no rollout receipt, no fleet activation." --prerelease --latest=false
+              --notes "Owner-authorized field test, OPTIONAL only. No production acceptance or automatic fleet activation; matching authenticated Inventory ROOT policy required for OTA." --prerelease --latest=false
             exit 0
           fi
           # OTA discovery uses the exact official release, not GitHub /latest.

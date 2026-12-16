@@ -137,7 +137,7 @@ def main() -> None:
         approval = json.loads(args.finalize.read_text())
         if approval.get("schema") != "supra.launcher.owner_approval.v1":
             raise SystemExit("RELEASE_APPROVAL_SCHEMA_INVALID")
-        if approval.get("field_status") not in ("FIELD_PASS", "FIELD_PENDING") or (approval["field_status"]=="FIELD_PENDING" and approval.get("required") is not False):
+        if approval.get("field_status") not in ("FIELD_PASS", "FIELD_PENDING", "MANUAL_FIELD_TEST") or (approval["field_status"] in ("FIELD_PENDING", "MANUAL_FIELD_TEST") and approval.get("required") is not False):
             raise SystemExit("OFFICIAL_RECEIPT_REQUIRES_EXPLICIT_PUBLICATION_STATUS")
         approval["sha256"] = hashlib.sha256(args.apk.read_bytes()).hexdigest()
         if not SHA256.fullmatch(approval["sha256"]):
@@ -160,6 +160,7 @@ def main() -> None:
             "approval_run": approval["approval_run"],
             "rollout_enabled": False,
             "field_status": approval["field_status"],
+            "release_tag": "v" + approval["version"] + ("-field-test" if approval["field_status"] == "MANUAL_FIELD_TEST" else ""),
         }
         args.receipt.write_text(json.dumps(public, indent=2) + "\n")
         print("OWNER_APPROVED_SCOPED_APK_DIGEST=PASS")
