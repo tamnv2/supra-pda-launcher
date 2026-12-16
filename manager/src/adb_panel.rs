@@ -7,6 +7,29 @@ use std::{collections::{BTreeMap,BTreeSet},path::{Path,PathBuf},sync::{mpsc,Arc,
 use sha2::{Sha256,Digest};
 
 const LAUNCHER:&str="vn.supra.pdalauncher";
+const DEFAULT_APK_DIR:&str=r"C:\ADB\platform-tools\setup-apk";
+fn endpoint(ip:&str,port:&str)->Option<String>{
+    let ip=ip.trim().parse::<std::net::IpAddr>().ok()?;
+    let port=port.trim().parse::<u16>().ok()?;
+    let address=std::net::SocketAddr::new(ip,port).to_string();
+    valid_debug_address(&address).then_some(address)
+}
+fn set_endpoint(address:&str,ip:&mut String,port:&mut String){
+    if let Ok(a)=address.parse::<std::net::SocketAddr>(){*ip=a.ip().to_string();*port=a.port().to_string();}
+}
+fn choose_apk_folder(current:&str)->Result<Option<String>,String>{
+    use std::os::windows::process::CommandExt;
+    let root=std::env::var_os("SystemRoot").ok_or("Không tìm thấy Windows")?;
+    let ps=PathBuf::from(root).join("System32").join("WindowsPowerShell").join("v1.0").join("powershell.exe");
+    // Fixed script. The current folder is supplied only as environment data.
+    let script=r#"[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false); Add-Type -AssemblyName System.Windows.Forms; $d=New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description='Select APK folder'; if(Test-Path -LiteralPath $env:SUPRA_APK_FOLDER -PathType Container){$d.SelectedPath=$env:SUPRA_APK_FOLDER}; if($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK){[Console]::Write($d.SelectedPath)}; $d.Dispose()"#;
+    let out=std::process::Command::new(ps).args(["-NoProfile","-STA","-Command",script]).env("SUPRA_APK_FOLDER",current).creation_flags(0x08000000).output().map_err(|e|e.to_string())?;
+    if !out.status.success(){return Err("Không mở được cửa sổ chọn thư mục".into());}
+    let path=String::from_utf8(out.stdout).map_err(|_|"Đường dẫn không hợp lệ")?;
+    if path.is_empty(){return Ok(None);}
+    if !Path::new(&path).is_dir(){return Err("Thư mục đã chọn không tồn tại".into());}
+    Ok(Some(path))
+}
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 enum Operation{
     #[default] Setup,Install,Configure,Apps,Battery,RestoreApps,RestoreBattery,Maintenance,Audit,Export,Adb,Test,Verification,QuickProfile,Profile,DeepProfile
@@ -140,7 +163,7 @@ fn installation(engine:&Engine,serial:&str,p:&Preview,cancel:&AtomicBool)->Resul
 #[derive(Default)]
 pub(super) struct Panel{
     pub open:bool,
-    adb:String,aapt:String,apk:String,pair_addr:String,pair_code:String,connect_addr:String,preview:Option<Preview>,selected:BTreeSet<String>,
+    adb:String,aapt:String,apk:String,pair_ip:String,pair_port:String,pair_code:String,connect_ip:String,connect_port:String,preview:Option<Preview>,selected:BTreeSet<String>,
     operation:Operation,keyboard:String,restore:String,export_package:String,
     rescan_pending:bool,discard_worker_output:bool,progress:Vec<(String,String)>,
     discovery:Vec<(String,String)>,
@@ -155,7 +178,7 @@ impl Panel{
         self.review=true;self.open=true;self.initialized=true;
         if std::env::args_os().any(|a|a=="--ui-review-diagnostic"){self.operation=Operation::DeepProfile;}
         self.adb="C:\\ADB\\platform-tools\\adb.exe".into();
-        self.apk="C:\\SUPRA\\setup-apk".into();
+        self.apk=DEFAULT_APK_DIR.into();
         self.restore="C:\\SUPRA\\setup-logs\\optimizer.tsv".into();
         self.status="Dữ liệu minh họa • Không kết nối PDA".into();
         self.preview=Some(Preview{
@@ -213,7 +236,9 @@ impl Panel{
     fn adb_path(&self)->PathBuf{if self.adb.trim().is_empty(){discover_adb().unwrap_or_default()}else{PathBuf::from(self.adb.trim())}}
     fn wireless(&mut self,ctx:egui::Context,pair:bool){
         if self.busy(){return}
-        let address=if pair{self.pair_addr.trim().to_owned()}else{let Some(v)=connect_address(&self.pair_addr,&self.connect_addr)else{self.status="Cổng CONNECT phải khác PAIRING".into();return};v};
+        let pair_address=endpoint(&self.pair_ip,&self.pair_port).unwrap_or_default();
+        let target=if pair{endpoint(&self.pair_ip,&self.pair_port)}else{endpoint(&self.connect_ip,&self.connect_port).and_then(|v|connect_address(&pair_address,&v))};
+        let Some(address)=target else{self.status="Kiểm tra địa chỉ IP và cổng; cổng kết nối phải khác cổng ghép nối".into();return};
         let code=Zeroizing::new(std::mem::take(&mut self.pair_code));
         let adb=self.adb_path();
         self.invalidate();self.status="Đang xử lý kết nối ADB…".into();
@@ -444,7 +469,7 @@ impl Panel{
         if !self.initialized{
             self.initialized=true;
             self.adb=discover_adb().map(|p|p.to_string_lossy().into_owned()).unwrap_or_default();
-            self.apk=std::env::current_exe().ok().and_then(|p|p.parent().map(|r|r.join("setup-apk"))).map(|p|p.to_string_lossy().into_owned()).unwrap_or_default();
+            self.apk=DEFAULT_APK_DIR.into();
             self.restore=default_backup().to_string_lossy().into_owned();
             if allowed&&!self.adb_path().as_os_str().is_empty(){self.scan(ctx.clone());}
         }
@@ -502,7 +527,7 @@ impl Panel{
             // Only lists and logs scroll; the tab is never a scrolling dialog.
             ui.columns(3,|cols|{
                 super::card(super::panel()).show(&mut cols[0],|ui|{
-                ui.set_min_width(ui.available_width());ui.set_min_height(232.0);
+                ui.set_min_width(ui.available_width());ui.set_min_height(250.0);
                 ui.scope(|ui|{
                     super::title(ui,"02   CÔNG CỤ & FILE");
                     let mut changed=false;
@@ -510,55 +535,70 @@ impl Panel{
                         ui.label("ADB");
                         ui.horizontal(|ui|{
                             let w=(ui.available_width()-92.0).max(70.0);
-                            changed|=ui.add_sized([w,30.0],egui::TextEdit::singleline(&mut self.adb).hint_text("adb.exe")).changed();
+                            changed|=ui.add_sized([w,30.0],egui::TextEdit::singleline(&mut self.adb).vertical_align(egui::Align::Center).hint_text("adb.exe")).changed();
                             if ui.button("Tự tìm").clicked(){self.adb=discover_adb().map(|p|p.to_string_lossy().into_owned()).unwrap_or_default();changed=true;}
                         });
                         ui.hyperlink_to("Platform-Tools chính thức","https://developer.android.com/tools/releases/platform-tools");
                         if self.operation.needs_plan(){
                             ui.label("Thư mục setup-apk / APK độc lập");
-                            changed|=ui.add(egui::TextEdit::singleline(&mut self.apk).desired_width(f32::INFINITY)).changed();
-                            ui.label("Tự chọn versionCode cao nhất mỗi package; Launcher cài cuối.");
+                            ui.horizontal(|ui|{
+                                let w=(ui.available_width()-76.0).max(60.0);
+                                changed|=ui.add_sized([w,30.0],egui::TextEdit::singleline(&mut self.apk).vertical_align(egui::Align::Center)).changed();
+                                if ui.button("Chọn…").clicked(){match choose_apk_folder(&self.apk){Ok(Some(v))=>{self.apk=v;changed=true;},Ok(None)=>{},Err(e)=>self.status=e}}
+                            });
+                            ui.label("Tự chọn versionCode cao nhất mỗi package; ưu tiên Launcher.");
                         }
                         ui.collapsing("AAPT (không bắt buộc)",|ui|{
-                            changed|=ui.add(egui::TextEdit::singleline(&mut self.aapt).hint_text("Trống = đọc AXML tích hợp").desired_width(f32::INFINITY)).changed();
+                            changed|=ui.add(egui::TextEdit::singleline(&mut self.aapt).vertical_align(egui::Align::Center).hint_text("Trống = đọc AXML tích hợp").desired_width(f32::INFINITY)).changed();
                         });
                         if self.operation.needs_backup()||self.operation.has_report()||matches!(self.operation,Operation::Audit|Operation::Export){
                             ui.label("File sao lưu / thư mục nhật ký");
-                            changed|=ui.add(egui::TextEdit::singleline(&mut self.restore).desired_width(f32::INFINITY)).changed();
+                            changed|=ui.add(egui::TextEdit::singleline(&mut self.restore).vertical_align(egui::Align::Center).desired_width(f32::INFINITY)).changed();
                         }
                         if self.operation==Operation::Export{
                             ui.label("Package cần xuất (chỉ mã APK, không xuất dữ liệu ứng dụng)");
-                            ui.add(egui::TextEdit::singleline(&mut self.export_package).hint_text(LAUNCHER).desired_width(f32::INFINITY));
+                            ui.add(egui::TextEdit::singleline(&mut self.export_package).vertical_align(egui::Align::Center).hint_text(LAUNCHER).desired_width(f32::INFINITY));
                         }
                         if matches!(self.operation,Operation::Setup|Operation::Configure){
                             ui.label("IME component tùy chọn");
-                            changed|=ui.add(egui::TextEdit::singleline(&mut self.keyboard).desired_width(f32::INFINITY)).changed();
+                            changed|=ui.add(egui::TextEdit::singleline(&mut self.keyboard).vertical_align(egui::Align::Center).desired_width(f32::INFINITY)).changed();
                         }
                     });
                     if changed{self.invalidate();self.discovery.clear();}
                 });
                 });
                 super::card(super::panel()).show(&mut cols[1],|ui|{
-                ui.set_min_width(ui.available_width());ui.set_min_height(232.0);
+                ui.set_min_width(ui.available_width());ui.set_min_height(250.0);
                 ui.scope(|ui|{
                     super::title(ui,"03   KẾT NỐI THIẾT BỊ");
                     ui.label("USB / emulator: chọn thiết bị đã cấp phép.");
                     if ui.add_enabled(ready&&!self.adb_path().as_os_str().is_empty(),egui::Button::new("Kết nối bằng QR (ưu tiên)")).clicked(){self.wireless_qr(ctx.clone());}
                     ui.label("Android 11+ • QR trong Wireless debugging");
-                    ui.collapsing("Kết nối thủ công (dự phòng)",|ui|{
-                    ui.label("Wi-Fi • PAIRING");
+                    ui.label("Ghép nối lần đầu");
                     ui.add_enabled_ui(ready,|ui|{
                         ui.horizontal(|ui|{
-                            let w=(ui.available_width()-100.0).max(80.0);
-                            ui.add_sized([w,30.0],egui::TextEdit::singleline(&mut self.pair_addr).hint_text("IP:cổng PAIR"));
-                            ui.add_sized([80.0,30.0],egui::TextEdit::singleline(&mut self.pair_code).password(true).hint_text("Mã 6 số"));
+                            let w=(ui.available_width()-74.0).max(48.0);
+                            ui.add_sized([w,28.0],egui::TextEdit::singleline(&mut self.pair_ip).vertical_align(egui::Align::Center).hint_text("Địa chỉ IP"));
+                            ui.add_sized([66.0,28.0],egui::TextEdit::singleline(&mut self.pair_port).vertical_align(egui::Align::Center).hint_text("Cổng"));
+                        });
+                        ui.horizontal(|ui|{
+                            ui.add_sized([90.0,28.0],egui::TextEdit::singleline(&mut self.pair_code).vertical_align(egui::Align::Center).password(true).hint_text("Mã 6 số"));
+                            if ui.add_enabled(endpoint(&self.pair_ip,&self.pair_port).is_some()&&valid_pair_code(&self.pair_code),egui::Button::new("Ghép nối")).clicked(){self.wireless(ctx.clone(),true);}
                         });
                     });
-                    if ui.add_enabled(ready&&valid_debug_address(self.pair_addr.trim())&&valid_pair_code(&self.pair_code),egui::Button::new("Ghép nối")).clicked(){self.wireless(ctx.clone(),true);}
-                    ui.label("Wi-Fi • CONNECT");
-                    ui.add_enabled_ui(ready,|ui|{ui.add(egui::TextEdit::singleline(&mut self.connect_addr).hint_text("IP:cổng hoặc chỉ số cổng").desired_width(f32::INFINITY));});
-                    if ui.add_enabled(ready&&connect_address(&self.pair_addr,&self.connect_addr).is_some(),egui::Button::new("Kết nối")).clicked(){self.wireless(ctx.clone(),false);}
-                    if ui.add_enabled(ready&&!self.adb_path().as_os_str().is_empty(),egui::Button::new("Tìm PDA qua mDNS")).clicked(){self.discover_wireless(ctx.clone());}
+                    ui.label("Kết nối thiết bị");
+                    ui.add_enabled_ui(ready,|ui|{
+                        ui.horizontal(|ui|{
+                            let w=(ui.available_width()-74.0).max(48.0);
+                            ui.add_sized([w,28.0],egui::TextEdit::singleline(&mut self.connect_ip).vertical_align(egui::Align::Center).hint_text("Địa chỉ IP"));
+                            ui.add_sized([66.0,28.0],egui::TextEdit::singleline(&mut self.connect_port).vertical_align(egui::Align::Center).hint_text("Cổng"));
+                        });
+                        ui.horizontal_wrapped(|ui|{
+                            let pair=endpoint(&self.pair_ip,&self.pair_port).unwrap_or_default();
+                            let valid=endpoint(&self.connect_ip,&self.connect_port).and_then(|v|connect_address(&pair,&v)).is_some();
+                            if ui.add_enabled(valid,egui::Button::new("Kết nối")).clicked(){self.wireless(ctx.clone(),false);}
+                            if ui.add_enabled(!self.adb_path().as_os_str().is_empty(),egui::Button::new("Tìm PDA qua mDNS")).clicked(){self.discover_wireless(ctx.clone());}
+                        });
                     });
                     if allowed&&!self.discovery.is_empty(){
                         ui.label("Chỉ là địa chỉ gợi ý, chưa cấp quyền ADB.");
@@ -567,7 +607,7 @@ impl Panel{
                                 ui.horizontal_wrapped(|ui|{
                                     ui.label(format!("{kind} • {address}"));
                                     if ui.add_enabled(ready,egui::Button::new("Chọn")).clicked(){
-                                        if kind=="PAIRING"{self.pair_addr=address.clone();}else{self.connect_addr=address.clone();}
+                                        if kind=="PAIRING"{set_endpoint(address,&mut self.pair_ip,&mut self.pair_port);}else{set_endpoint(address,&mut self.connect_ip,&mut self.connect_port);}
                                     }
                                 });
                             }
@@ -577,7 +617,7 @@ impl Panel{
                 });
                 });
                 super::card(super::panel()).show(&mut cols[2],|ui|{
-                ui.set_min_width(ui.available_width());ui.set_min_height(232.0);
+                ui.set_min_width(ui.available_width());ui.set_min_height(250.0);
                 ui.horizontal_wrapped(|ui|{
                     super::title(ui,"04   KIỂM TRA & THỰC THI");
                     if ui.add_enabled(ready&&!self.adb_path().as_os_str().is_empty(),egui::Button::new(if self.operation==Operation::Test{"Self-test"}else if self.operation==Operation::Adb{"Kiểm tra ADB"}else{"Kiểm tra / quét thiết bị"})).clicked(){self.scan(ctx.clone());}
@@ -588,7 +628,7 @@ impl Panel{
                     if !p.endpoints.is_empty(){
                         ui.collapsing("PDA phát hiện qua mDNS (chưa xác minh quyền)",|ui|{
                             egui::ScrollArea::vertical().id_salt("mdns-endpoints").max_height(72.0).show(ui,|ui|{
-                                for (kind,address) in &p.endpoints{ui.horizontal(|ui|{ui.label(format!("{kind} • {address}"));if ui.add_enabled(ready,egui::Button::new("Chọn")).clicked(){if kind=="PAIRING"{self.pair_addr=address.clone();}else{self.connect_addr=address.clone();}}});}
+                                for (kind,address) in &p.endpoints{ui.horizontal(|ui|{ui.label(format!("{kind} • {address}"));if ui.add_enabled(ready,egui::Button::new("Chọn")).clicked(){if kind=="PAIRING"{set_endpoint(address,&mut self.pair_ip,&mut self.pair_port);}else{set_endpoint(address,&mut self.connect_ip,&mut self.connect_port);}}});}
                             });
                         });
                     }
@@ -907,5 +947,22 @@ mod tests{
         assert_eq!(plan.iter().map(|a|(a.info.package.as_str(),a.info.version)).collect::<Vec<_>>(),vec![(LAUNCHER,2),("aaa.business",4),("zzz.business",7)]);
         assert!(choose_versions(vec![apk("aaa.business",2,1),apk("aaa.business",2,2)]).is_err());
         assert!(choose_versions(vec![apk("aaa.business",2,1),apk("aaa.business",2,1)]).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod manual_endpoint_tests {
+    use super::*;
+    #[test]
+    fn manual_ip_port_compose_and_validate() {
+        assert_eq!(endpoint("192.168.1.20","45001").as_deref(),Some("192.168.1.20:45001"));
+        assert_eq!(endpoint("2001:db8::1","45002").as_deref(),Some("[2001:db8::1]:45002"));
+        for (ip,port) in [("phone.local","45001"),("192.168.1.20:45001","45002"),("192.168.1.20","0"),("192.168.1.20","65536"),("0.0.0.0","45001")] {
+            assert!(endpoint(ip,port).is_none());
+        }
+        let (mut ip,mut port)=(String::new(),String::new());
+        set_endpoint("[2001:db8::1]:45002",&mut ip,&mut port);
+        assert_eq!(endpoint(&ip,&port).as_deref(),Some("[2001:db8::1]:45002"));
+        assert!(connect_address("192.168.1.20:45001","192.168.1.20:45001").is_none());
     }
 }

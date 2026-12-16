@@ -82,10 +82,10 @@ impl FleetClock{
         let epoch_ms=v.get("server_now_ms").and_then(Value::as_u64).filter(|n|*n>=1704067200000&&*n<=4102444800000).ok_or("Relay chưa cung cấp giờ OTP tin cậy")?;
         Ok(Self{key:Zeroizing::new(unhex32(string(v,"secret"))?),epoch_ms,anchor:Instant::now(),deadline})
     }
-    fn display(&self)->Option<String>{
+    fn display(&self)->Option<(String,f32)>{
         if Instant::now()>=self.deadline{return None;}
-        let t=(self.epoch_ms+self.anchor.elapsed().as_millis() as u64)/1000;
-        Some(format!("{}    |    {:02}s",fleet_totp(&self.key,t/30),30-t%30))
+        let t=self.epoch_ms+self.anchor.elapsed().as_millis() as u64;
+        Some((fleet_totp(&self.key,t/30_000),(30_000-t%30_000) as f32/1000.0))
     }
 }
 type FleetState=Arc<Mutex<Option<FleetClock>>>;
