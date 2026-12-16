@@ -45,6 +45,15 @@ class ReleaseScopeTests(unittest.TestCase):
         self.assert_blocked("OWNER_CONFIRMATION_VERSION_SCOPE_MISMATCH",
                             confirmation="DUYET 0.3.26 ALL OPTIONAL")
 
+    def test_049_owner_grant_optional_only(self):
+        self.assert_blocked("OWNER_049_OPTIONAL_ONLY", version="0.4.9",
+                            confirmation="DUYET 0.4.9 ALL REQUIRED")
+        a = valid(version="0.4.9", update_mode="OPTIONAL",
+                  confirmation="DUYET 0.4.9 ALL OPTIONAL")
+        self.assertEqual(a["version_code"], 409)
+        self.assertFalse(a["required"])
+        self.assertFalse(a["enabled"])
+
     def test_models_scope(self):
         approval = valid(scope="MODEL", models="dt50,NLS-MT90",
                          confirmation="DUYET 0.3.26 MODEL REQUIRED")
