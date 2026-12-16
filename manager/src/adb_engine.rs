@@ -379,12 +379,15 @@ impl Engine {
         Self::output_with_env(exe,args,input,None)
     }
     fn output_with_env(exe:&Path,args:&[OsString],input:Option<&[u8]>,env:Option<(&str,&OsStr)>)->Result<(bool,String),String>{
+        Self::output_with_wait(exe,args,input,env,None)
+    }
+    fn output_with_wait(exe:&Path,args:&[OsString],input:Option<&[u8]>,env:Option<(&str,&OsStr)>,wait:Option<&dyn Fn(u64)>)->Result<(bool,String),String>{
         let mut cmd=Command::new(exe);
         cmd.args(args);
         if let Some((k,v))=env{cmd.env(k,v);}
         #[cfg(windows)] {use std::os::windows::process::CommandExt;cmd.creation_flags(0x08000000);}
         let is_install=args.iter().any(|a|a==OsStr::new("install"));
-        let timeout=if is_install{Duration::from_secs(300)}else{Duration::from_secs(45)};
+        let timeout=if is_install{Duration::from_secs(180)}else{Duration::from_secs(45)};
         cmd.stdin(if input.is_some(){Stdio::piped()}else{Stdio::null()}).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child=cmd.spawn().map_err(|e|e.to_string())?;
         if let Some(data)=input{
@@ -399,12 +402,15 @@ impl Engine {
         };
         let out=thread::spawn(move||read(Box::new(stdout)));
         let err=thread::spawn(move||read(Box::new(stderr)));
-        let deadline=Instant::now()+timeout;
+        let started=Instant::now();let deadline=started+timeout;
+        let mut next_notice=10;
         let status=loop{
+            let elapsed=started.elapsed().as_secs();
+            if elapsed>=next_notice{if let Some(report)=wait{report(elapsed);}next_notice=elapsed+10;}
             match child.try_wait(){
                 Ok(Some(status))=>break status,
                 Ok(None) if Instant::now()<deadline=>thread::sleep(Duration::from_millis(50)),
-                Ok(None)=>{let _=child.kill();let _=child.wait();return Err("ADB/SDK command timed out; device result unconfirmed, rescan before retry".into())},
+                Ok(None)=>{let _=child.kill();let _=child.wait();return Err(if is_install{"INSTALL_TIMEOUT: chưa xác nhận kết quả; kiểm tra cảnh báo trên PDA, không tự thử lại".into()}else{"ADB/SDK command timed out; device result unconfirmed, rescan before retry".into()})},
                 Err(e)=>{let _=child.kill();let _=child.wait();return Err(e.to_string())}
             }
         };
@@ -908,11 +914,14 @@ impl Engine {
             ("disabled_packages",&["pm","list","packages","-d","--user","0"]),
             ("system_packages",&["pm","list","packages","-s","--user","0"]),
         ];
-        for (key,args) in quick.iter().chain(if full{more.iter()}else{more[..0].iter()}){
-            // Revalidate the same identity throughout the read-only scan.
-            if self.target_identity(serial)?!=identity{return Err("ADB target identity changed during profile".into())}
+        let mut inventory_cache=std::collections::BTreeMap::<&str,String>::new();
+        for (index,(key,args)) in quick.iter().chain(if full{more.iter()}else{more[..0].iter()}).enumerate(){
+            // Read-only scan in bounded groups. Every shell still checks the
+            // selected online transport; discard results on identity mismatch.
+            if index%8==0&&self.target_identity(serial)?!=identity{return Err("ADB target identity changed during profile".into())}
             match self.shell(serial,args){
                 Ok(raw)=>{
+                    if matches!(*key,"packages"|"package_versions"|"disabled_packages"){inventory_cache.insert(*key,raw.clone());}
                     let safe=if *key=="battery"{
                         raw.lines().filter(|line|{
                             let k=line.trim().split(':').next().unwrap_or("");
@@ -934,38 +943,29 @@ impl Engine {
                 Err(_)=>rows.push(format!("{key}: UNAVAILABLE (query failed or unsupported)")),
             }
         }
-        {
-            match (self.shell(serial,&["dumpsys","device_policy"]),self.shell(serial,&["pm","list","users"])){
-                (Ok(policy),Ok(users))=>rows.push(format!("owner_preflight: {}",owner_preflight(&policy,&users))),
-                _=>rows.push("owner_preflight: UNAVAILABLE".into()),
-            }
+        let users=self.shell(serial,&["pm","list","users"]);
+        match (self.shell(serial,&["dumpsys","device_policy"]),&users){
+            (Ok(policy),Ok(users))=>rows.push(format!("owner_preflight: {}",owner_preflight(&policy,users))),
+            _=>rows.push("owner_preflight: UNAVAILABLE".into()),
         }
         if full{
             // Read-only candidate evidence. Names do not establish vendor API support.
             if self.target_identity(serial)?!=identity{return Err("ADB target identity changed before scanner inventory".into())}
-            match self.shell(serial,&["pm","list","packages","--user","0"]){
-                Ok(raw)=>{
-                    let candidates=scanner_candidates(&raw);
+            match inventory_cache.get("packages"){
+                Some(raw)=>{
+                    let candidates=scanner_candidates(raw);
                     rows.push(if candidates.is_empty(){"scanner_candidates: UNAVAILABLE (no recognizable package names)".into()}else{format!("scanner_candidates: {}",candidates.join("; "))});
                     if !candidates.is_empty(){
-                        let mut inventory=Vec::new();
-                        for args in [
-                            &["pm","list","packages","--show-versioncode","--user","0"][..],
-                            &["pm","list","packages","-e","--user","0"][..],
-                            &["pm","list","packages","-d","--user","0"][..],
-                        ]{
-                            if self.target_identity(serial)?!=identity{return Err("ADB target identity changed during scanner inventory".into())}
-                            inventory.push(self.shell(serial,args).ok());
-                        }
-                        let details=scanner_package_evidence(&candidates,inventory[0].as_deref(),inventory[1].as_deref(),inventory[2].as_deref());
+                        let enabled=self.shell(serial,&["pm","list","packages","-e","--user","0"]).ok();
+                        let details=scanner_package_evidence(&candidates,inventory_cache.get("package_versions").map(String::as_str),enabled.as_deref(),inventory_cache.get("disabled_packages").map(String::as_str));
                         rows.push(format!("scanner_package_evidence: {details}"));
                     }else{rows.push("scanner_package_evidence: UNAVAILABLE".into());}
                 }
-                Err(_)=>{rows.push("scanner_candidates: UNAVAILABLE".into());rows.push("scanner_package_evidence: UNAVAILABLE".into());}
+                None=>{rows.push("scanner_candidates: UNAVAILABLE".into());rows.push("scanner_package_evidence: UNAVAILABLE".into());}
             }
             rows.push("scanner_config: NOT_VERIFIED (vendor API required; no scan data collected)".into());
             // Only the count and numeric Android user IDs, never profile names.
-            match self.shell(serial,&["pm","list","users"]){
+            match users{
                 Ok(raw)=>{
                     let ids=raw.lines().filter_map(|l|l.split("UserInfo{").nth(1)?.split(':').next()?.parse::<u32>().ok()).collect::<Vec<_>>();
                     rows.push(if ids.is_empty(){"android_users: UNAVAILABLE".into()}else{format!("android_users: {ids:?}")});
@@ -973,7 +973,8 @@ impl Engine {
                 Err(_)=>rows.push("android_users: UNAVAILABLE".into()),
             }
         }
-        match self.installed(serial,"vn.supra.pdalauncher"){
+        let launcher_version=if let Some(raw)=inventory_cache.get("package_versions").filter(|raw|raw.lines().any(|l|l.starts_with("package:"))&&!raw.contains("Unknown option")){parse_installed(raw,"vn.supra.pdalauncher")}else{self.installed(serial,"vn.supra.pdalauncher")};
+        match launcher_version{
             Ok(Some(v))=>rows.push(format!("launcher_version_code: {v}")),
             Ok(None)=>rows.push("launcher_version_code: NOT_INSTALLED".into()),
             Err(_)=>rows.push("launcher_version_code: UNAVAILABLE".into()),
@@ -1110,8 +1111,15 @@ impl Engine {
     }
     // R7: APK success and warnings are distinct; never infer Play Protect was disabled.
     pub fn install_report(&self,serial:&str,path:&Path)->Result<(InstallResult,Option<&'static str>),String>{
-        self.require_user_zero(serial)?;
+        let expected=file_sha256(path)?;
         let info=self.inspect_apk(path)?;
+        self.install_prepared_report(serial,path,&info,&expected)
+    }
+    /// Manifest metadata is bound to the SHA-256 by the reviewed plan.
+    /// Recheck the same bytes before any mutation, without re-reading the manifest.
+    pub fn install_prepared_report(&self,serial:&str,path:&Path,info:&ApkInfo,expected_sha:&str)->Result<(InstallResult,Option<&'static str>),String>{
+        self.require_user_zero(serial)?;
+        if !valid_package(&info.package)||info.version==0||!path.is_absolute()||file_sha256(path)?!=expected_sha{return Err("APK_INPUT_CHANGED: APK metadata/digest không còn hợp lệ".into())}
         if let Some(installed)=self.installed(serial,&info.package)?{
             if installed>info.version{return Ok((InstallResult::Skipped{installed},Some("NEWER_VERSION_NO_DOWNGRADE")))}
             if installed==info.version{
@@ -1120,13 +1128,15 @@ impl Engine {
                 let identity=self.target_identity(serial)?;
                 let current=self.installed_file_sha256(serial,&paths[0])?;
                 if self.target_identity(serial)?!=identity||self.installed_apk_paths(serial,&info.package)?!=paths{return Err("Package/target changed during comparison".into())}
-                if current==file_sha256(path)?{return Ok((InstallResult::Skipped{installed},Some("IDENTICAL_APK_SHA256")))}
+                if current==expected_sha{return Ok((InstallResult::Skipped{installed},Some("IDENTICAL_APK_SHA256")))}
                 return Ok((InstallResult::Blocked{reason:"Same versionCode, different APK SHA256. Refuse silent skip or overwrite; provide a new verified version.".into()},None))
             }
         }
         self.require_device(serial)?;
-        self.emit_progress(serial,&format!("RUN install {} versionCode {}",info.package,info.version));
-        let result=Self::output(&self.adb,&["-s".into(),serial.into(),"install".into(),"-r".into(),"--user".into(),"0".into(),path.as_os_str().to_owned()]);
+        self.emit_progress(serial,&format!("RUN install {} versionCode {} • nếu Android/Play Protect hỏi, xem và xác nhận trực tiếp trên PDA (chờ tối đa 180s)",info.package,info.version));
+        let waiting=|seconds|self.emit_progress(serial,&format!("WAIT {} • {seconds}s • nếu PDA đang hỏi xác nhận, xử lý trên PDA; không tự bỏ qua bảo mật",info.package));
+        // Standard install; no verifier changes, silent acceptance or auto-click.
+        let result=Self::output_with_wait(&self.adb,&["-s".into(),serial.into(),"install".into(),"-r".into(),"--user".into(),"0".into(),path.as_os_str().to_owned()],None,None,Some(&waiting));
         self.emit_progress(serial,&format!("{} install {}",if result.as_ref().is_ok_and(|(ok,text)|*ok&&text.lines().any(|l|l.trim()=="Success")){"ADB SUCCESS • verifying installed version"}else{"FAIL / BLOCKED"},info.package));
         let (ok,text)=result?;
         let lower=text.to_ascii_lowercase();

@@ -30,7 +30,7 @@ struct PlannedApk{path:PathBuf,info:ApkInfo,digest:[u8;32]}
 #[derive(Clone)]
 struct Input{adb:PathBuf,aapt:PathBuf,apk_root:PathBuf,operation:Operation}
 #[derive(Clone)]
-struct Preview{input:Input,plan:Vec<PlannedApk>,devices:Vec<Device>,verified:BTreeMap<String,TargetIdentity>,plan_error:Option<String>,endpoints:Vec<(String,String)>}
+struct Preview{input:Input,plan:Vec<PlannedApk>,devices:Vec<Device>,verified:BTreeMap<String,TargetIdentity>,plan_error:Option<String>,plan_warnings:Vec<String>,endpoints:Vec<(String,String)>}
 enum Event{Scanned(Result<Preview,String>),Discovered(Result<Vec<(String,String)>,String>),Connection(Result<String,String>),Progress(String,String),Row(String,String),Done}
 fn digest(path:&Path)->Result<[u8;32],String>{
     let mut f=std::fs::File::open(path).map_err(|e|e.to_string())?;
@@ -48,10 +48,10 @@ fn choose_versions(items:Vec<PlannedApk>)->Result<Vec<PlannedApk>,String>{
         packages.insert(item.info.package.clone(),item);
     }
     let mut plan:Vec<_>=packages.into_values().collect();
-    plan.sort_by(|a,b|(a.info.package==LAUNCHER,a.info.package.as_str()).cmp(&(b.info.package==LAUNCHER,b.info.package.as_str())));
+    plan.sort_by(|a,b|(a.info.package!=LAUNCHER,a.info.package.as_str()).cmp(&(b.info.package!=LAUNCHER,b.info.package.as_str())));
     Ok(plan)
 }
-fn build_plan(engine:&Engine,root:&Path,allow_empty:bool)->Result<Vec<PlannedApk>,String>{
+fn build_plan(engine:&Engine,root:&Path,allow_empty:bool,allow_partial:bool)->Result<(Vec<PlannedApk>,Vec<String>),String>{
     if !root.is_absolute(){return Err("Chọn đường dẫn tuyệt đối đến setup-apk hoặc APK độc lập".into())}
     let mut paths=Vec::new();
     if root.is_dir(){
@@ -63,14 +63,30 @@ fn build_plan(engine:&Engine,root:&Path,allow_empty:bool)->Result<Vec<PlannedApk
     else{return Err("Không tìm thấy thư mục / APK đã chọn".into())}
     paths.sort();
     if paths.is_empty()&&!allow_empty{return Err("Thư mục setup-apk chưa có APK".into())}
-    let mut items=Vec::new();
-    for path in paths{
-        let hash=digest(&path)?;
-        let info=engine.inspect_apk(&path)?;
-        if digest(&path)?!=hash{return Err("APK đã thay đổi khi đọc manifest".into())}
-        items.push(PlannedApk{path,info,digest:hash});
+    let mut items=Vec::new();let mut warnings=Vec::new();
+    for (index,path) in paths.into_iter().enumerate(){
+        let result=(||->Result<PlannedApk,String>{
+            let hash=digest(&path)?;
+            let info=engine.inspect_apk(&path)?;
+            if digest(&path)?!=hash{return Err("APK đã thay đổi khi đọc manifest".into())}
+            Ok(PlannedApk{path,info,digest:hash})
+        })();
+        match result{
+            Ok(item)=>items.push(item),
+            Err(error) if allow_partial=>warnings.push(format!("APK #{}: không đọc/xác minh được tệp ({error})",index+1)),
+            Err(error)=>return Err(error)
+        }
     }
-    choose_versions(items)
+    if allow_partial{
+        let mut hashes=BTreeMap::new();let mut conflicts=BTreeSet::new();
+        for item in &items{
+            if hashes.insert((item.info.package.clone(),item.info.version),item.digest).is_some_and(|old|old!=item.digest){conflicts.insert(item.info.package.clone());}
+        }
+        for pkg in &conflicts{warnings.push(format!("{pkg}: trùng versionCode nhưng khác nội dung"));}
+        items.retain(|item|!conflicts.contains(&item.info.package));
+    }
+    if items.is_empty()&&!allow_empty{return Err("Không có APK hợp lệ để thực thi".into())}
+    Ok((choose_versions(items)?,warnings))
 }
 fn targets(p:&Preview,selected:&BTreeSet<String>)->Vec<String>{
     p.devices.iter().filter(|d|d.state=="device"&&selected.contains(&d.serial)&&p.verified.contains_key(&d.serial)).map(|d|d.serial.clone()).collect()
@@ -92,16 +108,16 @@ fn default_backup()->PathBuf{
 }
 fn installation(engine:&Engine,serial:&str,p:&Preview,cancel:&AtomicBool)->Result<Vec<String>,String>{
     let full=p.input.operation==Operation::Setup;
-    if full&&!p.plan.iter().any(|x|x.info.package==LAUNCHER)&&engine.installed(serial,LAUNCHER)?.is_none(){return Err("Thiếu Launcher trong setup-apk và trên PDA; chọn mục 02 nếu chỉ cài APK nghiệp vụ".into())}
-    for apk in &p.plan{if digest(&apk.path)?!=apk.digest{return Err(format!("APK thay đổi sau kiểm tra: {}",apk.info.package))}}
-    let mut lines=Vec::new();let mut failed=false;
+    let mut lines=p.plan_warnings.iter().map(|v|format!("FAIL_INPUT: {v}")).collect::<Vec<_>>();
+    if full&&!p.plan.iter().any(|x|x.info.package==LAUNCHER)&&engine.installed(serial,LAUNCHER)?.is_none(){
+        lines.push(format!("FAIL {LAUNCHER}: thiếu APK Launcher"));
+    }
     for apk in &p.plan{
         if cancel.load(Ordering::Relaxed){lines.push("Đã dừng; các APK còn lại chưa xử lý".into());return Ok(lines)}
-        if full&&failed&&apk.info.package==LAUNCHER{lines.push("SKIP Launcher: APK nghiệp vụ lỗi".into());break}
-        if digest(&apk.path)?!=apk.digest{lines.push(format!("FAIL {}: APK đã thay đổi",apk.info.package));failed=true;continue}
         require_preview_target(engine,serial,p)?;
         engine.emit_progress(serial,&format!("APK {} • versionCode {}",apk.info.package,apk.info.version));
-        let result=engine.install_report(serial,&apk.path);
+        let expected=apk.digest.iter().map(|v|format!("{v:02x}")).collect::<Vec<_>>().join("");
+        let result=engine.install_prepared_report(serial,&apk.path,&apk.info,&expected);
         require_preview_target(engine,serial,p)?;
         match result{
             Ok((InstallResult::Skipped{installed},reason))=>lines.push(format!("SKIP {}: versionCode {installed} | {}",apk.info.package,reason.unwrap_or("VERIFIED"))),
@@ -110,12 +126,15 @@ fn installation(engine:&Engine,serial:&str,p:&Preview,cancel:&AtomicBool)->Resul
                 if notice.is_some(){lines.push("ADB có cảnh báo; kiểm tra trực tiếp trên PDA, không suy ra Play Protect đã tắt.".into());}
             }
             Ok((InstallResult::Blocked{reason}|InstallResult::Failed{reason},_))|Err(reason)=>{
-                lines.push(format!("FAIL {}: {reason}",apk.info.package));failed=true;
+                let code=install_error_code(&reason);
+                // Preserve the complete ADB detail for the local operator, but
+                // keep structured status on one line and mark continuations.
+                let detail=reason.lines().map(|line|format!("DETAIL: {line}")).collect::<Vec<_>>().join("\n");
+                lines.push(format!("FAIL {}: {code}\n{detail}",apk.info.package));
             }
         }
         if let Some(last)=lines.last(){engine.emit_progress(serial,last);}
     }
-    if full&&failed{lines.push("CONFIGURATION_SKIPPED • APK chưa hoàn tất".into());}
     Ok(lines)
 }
 #[derive(Default)]
@@ -145,7 +164,7 @@ impl Panel{
                 PlannedApk{path:"PickPack.apk".into(),info:ApkInfo{package:"vn.supra.pickpack".into(),version:1},digest:[0;32]},
                 PlannedApk{path:"Launcher.apk".into(),info:ApkInfo{package:LAUNCHER.into(),version:404},digest:[0;32]}
             ],
-            plan_error:None,endpoints:Vec::new(),
+            plan_error:None,plan_warnings:Vec::new(),endpoints:Vec::new(),
             devices:vec![Device{serial:"PDA-MT90-DEMO".into(),state:"device".into()},Device{serial:"PDA-DT50-DEMO".into(),state:"device".into()}],
             verified:[
                 ("PDA-MT90-DEMO".into(),TargetIdentity{identity:"DEMO-MT90".into(),model:"NLS-MT90".into(),sdk:29,fingerprint:"synthetic".into()}),
@@ -255,9 +274,9 @@ impl Panel{
                 let e=Engine::new(input.adb.clone(),input.aapt.clone())?;
                 let devices=if input.operation.needs_device(){e.devices()?}else{Vec::new()};
                 let endpoints=if input.operation.needs_device(){e.discovery_endpoints().unwrap_or_default()}else{Vec::new()};
-                let (plan,plan_error)=if input.operation.needs_plan(){match build_plan(&e,&input.apk_root,matches!(input.operation,Operation::Apps|Operation::Test)){Ok(p)=>(p,None),Err(e) if input.operation==Operation::Test=>return Err(e),Err(e)=>(Vec::new(),Some(e))}}else{(Vec::new(),None)};
+                let (plan,plan_warnings,plan_error)=if input.operation.needs_plan(){match build_plan(&e,&input.apk_root,matches!(input.operation,Operation::Apps|Operation::Test),matches!(input.operation,Operation::Setup|Operation::Install)){Ok((p,w))=>(p,w,None),Err(e) if input.operation==Operation::Test=>return Err(e),Err(e)=>(Vec::new(),Vec::new(),Some(e))}}else{(Vec::new(),Vec::new(),None)};
                 let verified=devices.iter().filter(|d|d.state=="device").filter_map(|d|e.target_identity(&d.serial).ok().map(|id|(d.serial.clone(),id))).collect();
-                Ok(Preview{input,plan,devices,verified,plan_error,endpoints})
+                Ok(Preview{input,plan,devices,verified,plan_error,plan_warnings,endpoints})
             })();
             if input_is_test(&result){
                 if let Ok(p)=&result{
@@ -310,17 +329,20 @@ impl Panel{
                                 if strategy.starts_with("BLOCKED_"){return Ok("PREFLIGHT_BLOCKED")}
                                 e.emit_progress(&serial,&format!("STAGE 1 • {strategy} • cài / cập nhật APK"));
                                 let installed=installation(e,&serial,&p,&cancel)?;
-                                let failed=installed.iter().any(|l|l.starts_with("FAIL ")||l.starts_with("CONFIGURATION_SKIPPED"));
+                                let (failed,launcher_failed)=installation_failures(&installed);
                                 let stopped=installed.iter().any(|l|l.starts_with("Đã dừng"));
                                 lines.extend(installed);
                                 if cancel.load(Ordering::Relaxed)||stopped{return Ok("CANCELLED")}
-                                if failed{return Ok("APK_FAILED")}
+                                if launcher_failed||e.installed(&serial,LAUNCHER)?.is_none(){
+                                    lines.push("CONFIGURATION_SKIPPED • Launcher chưa được xác minh".into());
+                                    return Ok("APK_FAILED")
+                                }
                                 require_preview_target(e,&serial,&p)?;
                                 e.emit_progress(&serial,"STAGE 2 • Device Owner, Home, quyền, giờ và bàn phím");
                                 let configuration=e.configure_existing_launcher(&serial,ime,false,&restore,&protected)?;
                                 let confirmed=configuration.iter().any(|l|l.starts_with("LAUNCHER_CONFIGURATION_PASS"));
                                 lines.extend(configuration);
-                                Ok(if confirmed{"CONFIGURATION_VERIFIED"}else{"CONFIGURATION_UNCONFIRMED"})
+                                Ok(if !confirmed{"CONFIGURATION_UNCONFIRMED"}else if failed{"PARTIAL_APK_FAILED"}else{"CONFIGURATION_VERIFIED"})
                             })();
                             let status=match work{Ok(v)=>v,Err(error)=>{lines.push(format!("CHƯA HOÀN TẤT: {error}"));"EXECUTION_FAILED"}};
                             lines.push(format!("SETUP_STATUS: {status}"));
@@ -366,7 +388,7 @@ impl Panel{
                 // Export only the allowlisted inspector output; omit raw failure strings.
                 let entries=self.rows.iter().map(|(serial,state)|{
                     let fields=if self.operation==Operation::Setup{setup_snapshots(state).1}else{profile_fields(state)};
-                    serde_json::json!({"adb_transport":serial,"status":if fields.is_empty(){"UNCONFIRMED"}else{"COLLECTED"},"setup_status":if self.operation==Operation::Setup{Some(setup_report_status(state))}else{None},"fields":fields})
+                    serde_json::json!({"adb_transport":serial,"status":if fields.is_empty(){"UNCONFIRMED"}else{"COLLECTED"},"setup_status":if self.operation==Operation::Setup{Some(setup_report_status(state))}else{None},"apk_results":if self.operation==Operation::Setup{setup_apk_results(state)}else{Vec::new()},"fields":fields})
                 }).collect::<Vec<_>>();
                 let report=serde_json::json!({"schema":"supra-pda-profile-v1","operation":self.operation.label(),"captured_at_unix_s":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs(),"devices":entries});
                 let json=serde_json::to_vec_pretty(&report).map_err(|e|e.to_string())?;
@@ -384,7 +406,7 @@ impl Panel{
                     if self.operation==Operation::Setup{
                         before.push(serde_json::json!({"adb_transport":serial,"fields":b}));
                         after.push(serde_json::json!({"adb_transport":serial,"fields":a}));
-                        changes.push(serde_json::json!({"adb_transport":serial,"setup_status":setup_report_status(state),"comparison":profile_changes(&b,&a)}));
+                        changes.push(serde_json::json!({"adb_transport":serial,"setup_status":setup_report_status(state),"apk_results":setup_apk_results(state),"comparison":profile_changes(&b,&a)}));
                     }
                     if !a.is_empty(){evidence.push(compatibility_evidence(serial,&a));}
                 }
@@ -562,6 +584,7 @@ impl Panel{
                 });
                 if let Some(p)=self.preview.clone(){
                     if let Some(err)=&p.plan_error{ui.colored_label(super::amber(),format!("Gói APK chưa hợp lệ: {err}"));}
+                    for warning in &p.plan_warnings{ui.colored_label(super::amber(),format!("Bỏ qua APK lỗi • {warning}"));}
                     if !p.endpoints.is_empty(){
                         ui.collapsing("PDA phát hiện qua mDNS (chưa xác minh quyền)",|ui|{
                             egui::ScrollArea::vertical().id_salt("mdns-endpoints").max_height(72.0).show(ui,|ui|{
@@ -620,7 +643,7 @@ impl Panel{
                         });
                     }
                 }else if !matches!(self.operation,Operation::Adb|Operation::Test){ui.label("Chưa quét danh sách thiết bị.");}
-                if self.operation==Operation::Setup{ui.label("Quét trước → cài APK → cấu hình Launcher → xác minh và quét lại. Không tối ưu pin hoặc tắt ứng dụng thừa.");}
+                if self.operation==Operation::Setup{ui.label("Quét trước → ưu tiên cài Launcher → cài từng APK độc lập → cấu hình Launcher nếu hợp lệ → xác minh. Nếu PDA hỏi xác nhận, xem và xử lý trên PDA.");}
                 if self.operation==Operation::Verification{ui.label("Chỉ đọc trạng thái; không thay đổi xác minh APK hoặc Play Protect.");}
                 });
             });
@@ -699,12 +722,40 @@ fn profile_fields(state:&str)->BTreeMap<String,String>{
     }
     out
 }
+fn installation_failures(lines:&[String])->(bool,bool){
+    let failed=lines.iter().any(|l|l.starts_with("FAIL ")||l.starts_with("FAIL_INPUT:"));
+    let launcher_failed=lines.iter().any(|l|l.starts_with("FAIL vn.supra.pdalauncher:"));
+    (failed,launcher_failed)
+}
+// Export only package names, audited status and bounded error codes. Raw ADB
+// output/local paths/account data never enter the diagnostic ZIP.
+fn install_error_code(reason:&str)->&str{
+    reason.split(|c:char|!c.is_ascii_alphanumeric()&&c!='_').find(|word|word.len()<=80&&word.starts_with("INSTALL_FAILED_")&&word.bytes().all(|b|b.is_ascii_uppercase()||b.is_ascii_digit()||b==b'_')).unwrap_or_else(||{
+        let lower=reason.to_ascii_lowercase();
+        if reason.contains("INSTALL_TIMEOUT"){"INSTALL_TIMEOUT"}else if reason.contains("APK_INPUT_CHANGED"){"APK_INPUT_CHANGED"}else if lower.contains("verification")||lower.contains("play protect")||lower.contains("blocked")||lower.contains("VERIFICATION_OR_POLICY"){"VERIFICATION_OR_POLICY"}else{"INSTALL_UNCONFIRMED"}
+    })
+}
+fn setup_apk_results(state:&str)->Vec<serde_json::Value>{
+    let result=state.split_once("=== SETUP RESULT ===\n").map(|(_,tail)|tail.split("\n=== AFTER SETUP ===").next().unwrap_or("")).unwrap_or("");
+    let mut out=Vec::new();
+    for line in result.lines(){
+        if line.starts_with("FAIL_INPUT:"){out.push(serde_json::json!({"status":"FAILED_INPUT","code":"APK_INPUT_INVALID"}));continue}
+        let Some((status,tail))=line.split_once(' ')else{continue};
+        if !matches!(status,"PASS"|"SKIP"|"FAIL"){continue}
+        let Some((package,reason))=tail.split_once(':')else{continue};
+        if package.len()>255||!package.contains('.')||!package.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'.'||b==b'_'){continue}
+        let code=if status=="FAIL"{install_error_code(reason)}else if status=="SKIP"{"RETAINED"}else{"INSTALLED"};
+        out.push(serde_json::json!({"package":package,"status":status,"code":code}));
+    }
+    out
+}
 fn setup_report_status(state:&str)->&'static str{
     let result=state.split_once("=== SETUP RESULT ===\n").map(|(_,tail)|tail.split("\n=== AFTER SETUP ===").next().unwrap_or("")).unwrap_or("");
     for line in result.lines(){
         match line{
             "SETUP_STATUS: CANCELLED"=>return "CANCELLED",
             "SETUP_STATUS: APK_FAILED"=>return "APK_FAILED",
+            "SETUP_STATUS: PARTIAL_APK_FAILED"=>return if setup_readback_verified(&setup_snapshots(state).1){"PARTIAL_APK_FAILED"}else{"READBACK_UNCONFIRMED"},
             "SETUP_STATUS: PREFLIGHT_BLOCKED"=>return "PREFLIGHT_BLOCKED",
             "SETUP_STATUS: EXECUTION_FAILED"=>return "EXECUTION_FAILED",
             "SETUP_STATUS: CONFIGURATION_UNCONFIRMED"=>return "CONFIGURATION_UNCONFIRMED",
@@ -835,12 +886,25 @@ mod tests{
     use super::*;
     fn apk(package:&str,version:u64,hash:u8)->PlannedApk{PlannedApk{path:format!("{package}-{version}.apk").into(),info:ApkInfo{package:package.into(),version},digest:[hash;32]}}
     #[test]fn only_explicitly_selected_online_transports(){
-        let p=Preview{input:Input{adb:"a".into(),aapt:"b".into(),apk_root:"c".into(),operation:Operation::Setup},plan:vec![],plan_error:None,endpoints:Vec::new(),devices:vec![Device{serial:"A".into(),state:"device".into()},Device{serial:"B".into(),state:"unauthorized".into()},Device{serial:"C".into(),state:"device".into()}],verified:[("A".into(),TargetIdentity{identity:"A".into(),model:"MT90".into(),sdk:29,fingerprint:"test".into()})].into_iter().collect()};
+        let p=Preview{input:Input{adb:"a".into(),aapt:"b".into(),apk_root:"c".into(),operation:Operation::Setup},plan:vec![],plan_error:None,plan_warnings:Vec::new(),endpoints:Vec::new(),devices:vec![Device{serial:"A".into(),state:"device".into()},Device{serial:"B".into(),state:"unauthorized".into()},Device{serial:"C".into(),state:"device".into()}],verified:[("A".into(),TargetIdentity{identity:"A".into(),model:"MT90".into(),sdk:29,fingerprint:"test".into()})].into_iter().collect()};
         assert_eq!(targets(&p,&["A".into(),"B".into(),"C".into(),"missing".into()].into_iter().collect()),vec!["A".to_owned()]);
     }
-    #[test]fn r7_plan_highest_version_launcher_last_and_conflicting_hash(){
+    #[test]fn independent_apk_outcomes_and_safe_export(){
+        let rows=vec!["PASS vn.supra.pdalauncher: versionCode 408".into(),"FAIL vn.supra.bao: Failure [INSTALL_FAILED_VERIFICATION_FAILURE: private account]".into(),"PASS com.sft.app: versionCode 1".into()];
+        assert_eq!(installation_failures(&rows),(true,false));
+        assert_eq!(installation_failures(&["FAIL vn.supra.pdalauncher: blocked".into()]),(true,true));
+        assert_eq!(installation_failures(&["FAIL_INPUT: invalid path".into()]),(true,false));
+        let snapshot=format!("=== SETUP RESULT ===\n{}\nSETUP_STATUS: PARTIAL_APK_FAILED\n=== AFTER SETUP ===\nhome: vn.supra.pdalauncher/.MainActivity\nlauncher_version_code: 408\nauto_time: 1\nauto_time_zone: 1",rows.join("\n"));
+        assert_eq!(setup_report_status(&snapshot),"PARTIAL_APK_FAILED");
+        let results=setup_apk_results(&snapshot);
+        assert_eq!(results.len(),3);
+        assert_eq!(results[1]["code"],"INSTALL_FAILED_VERIFICATION_FAILURE");
+        assert_eq!(install_error_code("Performing Streamed Install\nadb: Failure [INSTALL_FAILED_VERIFICATION_FAILURE: private]"),"INSTALL_FAILED_VERIFICATION_FAILURE");
+        assert!(!format!("{results:?}").contains("private"));
+    }
+    #[test]fn r9_plan_highest_version_launcher_first_and_conflicting_hash(){
         let plan=choose_versions(vec![apk(LAUNCHER,2,1),apk("zzz.business",3,2),apk("aaa.business",4,3),apk("zzz.business",7,4)]).unwrap();
-        assert_eq!(plan.iter().map(|a|(a.info.package.as_str(),a.info.version)).collect::<Vec<_>>(),vec![("aaa.business",4),("zzz.business",7),(LAUNCHER,2)]);
+        assert_eq!(plan.iter().map(|a|(a.info.package.as_str(),a.info.version)).collect::<Vec<_>>(),vec![(LAUNCHER,2),("aaa.business",4),("zzz.business",7)]);
         assert!(choose_versions(vec![apk("aaa.business",2,1),apk("aaa.business",2,2)]).is_err());
         assert!(choose_versions(vec![apk("aaa.business",2,1),apk("aaa.business",2,1)]).is_ok());
     }
