@@ -22,14 +22,15 @@ on:
         required: false
         type: string
       rollout_update_mode:
-        description: "Explicit owner choice: REQUIRED or OPTIONAL"
+        description: "Explicit owner choice (0.4.9 is OPTIONAL only)"
         required: true
+        default: OPTIONAL
         type: choice
         options:
           - OPTIONAL
           - REQUIRED
       field_confirmation:
-        description: "OFFICIAL OPTIONAL 0.4.6 for Owner-approved non-forced release (field pending); FIELD TEST <version> or FIELD PASS <version>"
+        description: "OFFICIAL OPTIONAL 0.4.9 for Owner-approved non-forced release (field pending); FIELD TEST <version> or FIELD PASS <version>"
         required: true
         type: string
       owner_confirmation:
