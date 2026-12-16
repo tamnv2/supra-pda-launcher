@@ -55,11 +55,16 @@ final class SessionLinkQa {
         }
         return b;
     }
-    private static boolean matches(Bundle loan,Bundle link){
+    // Bind the local app session to the authoritative loan AND its employee.
+    // Employee code is an identifier, not an authentication credential.
+    static boolean matchesLocalLoan(Bundle loan,Bundle link){
         return loan!=null&&link!=null&&loan.getBoolean("active")&&loan.getBoolean("verified")&&
             loan.getLong("loan_rev",-1)==link.getLong("loan_rev",-2)&&!loan.getString("loan_id","").isEmpty()&&
-            loan.getString("loan_id","").equals(link.getString("loan_id",""));
+            loan.getString("loan_id","").equals(link.getString("loan_id",""))&&
+            !loan.getString("employee_code","").isEmpty()&&
+            loan.getString("employee_code","").equalsIgnoreCase(link.getString("employee_code",""));
     }
+    private static boolean matches(Bundle loan,Bundle link){return matchesLocalLoan(loan,link);}
     private static boolean matches(Bundle loan,JSONObject link){
         return link!=null&&loan.getBoolean("active")&&loan.getBoolean("verified")&&
             loan.getLong("loan_rev",-1)==link.optLong("loan_rev",-2)&&loan.getString("loan_id","").equals(link.optString("loan_id"));

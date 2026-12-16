@@ -62,7 +62,7 @@ fn night_fleet_idle(rows:&[Value],at:i64)->bool{
 }
 fn valid_apk_job_id(id:&str)->bool{uuid::Uuid::parse_str(id).is_ok_and(|u|u.to_string()==id)}
 enum Cmd{
-    Login(String,Zeroizing<String>),Resume,RequestCode(String),Logout,Sync,RefreshState,RealtimeWake,
+    Login(String,Zeroizing<String>),Resume,ResumeOtp(String,Zeroizing<String>),BeginAuthenticator(bool,Zeroizing<String>),ConfirmAuthenticator(Zeroizing<String>),CancelAuthenticator,RequestCode(String),Logout,Sync,RefreshState,RealtimeWake,
     Otp(String,String),TimedLock(Vec<String>,u32),Return(Vec<(String,String,i64)>),Save(Vec<Edit>,i64),History(u32),
     NoticeSend(String,Vec<String>,String,u32),NoticeStatus(String),
     ApkRemove(String,String,String,u64,String,u32,Zeroizing<String>),
@@ -70,6 +70,7 @@ enum Cmd{
     Approve(String,String,bool,i64),ResetDeviceApproval(String,i64),ResetDeviceApprovalBatch(Vec<(String,i64)>),DeleteDevice(String,String,i64,Zeroizing<String>),ResolveConflict(String,String,i64),MaintenanceRequest(String,String,String,Zeroizing<String>),MaintenanceCancel(String,String,Zeroizing<String>),MaintenanceStatus(String),Exit,
 }
 struct Update{
+    authenticator:Option<(bool,Zeroizing<[u8;32]>)>,
     operator:Option<String>,status:String, rows:Option<Vec<Value>>,
     output:Option<String>,online:bool,authenticated:bool,policy_rev:i64,history:Option<Vec<Value>>,saved:Vec<RuleKey>,saved_rev:Option<i64>,latency:Option<u128>,command_done:bool,maintenance:Option<(String,Value)>,notice:Option<Value>,apk:Option<Value>,apk_manifest:Option<supra_pda_manager_core::remote_apk::Manifest>,apk_last_id:Option<String>,
 }
@@ -82,14 +83,23 @@ impl FleetClock{
         let epoch_ms=v.get("server_now_ms").and_then(Value::as_u64).filter(|n|*n>=1704067200000&&*n<=4102444800000).ok_or("Relay chưa cung cấp giờ OTP tin cậy")?;
         Ok(Self{key:Zeroizing::new(unhex32(string(v,"secret"))?),epoch_ms,anchor:Instant::now(),deadline})
     }
-    fn display(&self)->Option<String>{
+    fn verify_business_code(&self,code:&str)->Option<u64>{
+        if Instant::now()>=self.deadline||code.len()!=6||!code.bytes().all(|b|b.is_ascii_digit()){return None;}
+        let t=(self.epoch_ms+self.anchor.elapsed().as_millis() as u64)/30_000;
+        let seed=Zeroizing::new(supra_pda_manager_core::authenticator_fleet_seed(&self.key));
+        [t.saturating_sub(1),t,t.saturating_add(1)].into_iter().find(|step|{
+            let old=fleet_totp(&self.key,*step);let new=supra_pda_manager_core::authenticator_totp(seed.as_ref(),*step);
+            [old,new].iter().any(|v|v.bytes().zip(code.bytes()).fold(0u8,|d,(a,b)|d|(a^b))==0)
+        })
+    }
+    fn display(&self,authenticator:bool)->Option<(String,f32)>{
         if Instant::now()>=self.deadline{return None;}
-        let t=(self.epoch_ms+self.anchor.elapsed().as_millis() as u64)/1000;
-        Some(format!("{}    |    {:02}s",fleet_totp(&self.key,t/30),30-t%30))
+        let t=self.epoch_ms+self.anchor.elapsed().as_millis() as u64;
+        Some((if authenticator{supra_pda_manager_core::authenticator_totp(&supra_pda_manager_core::authenticator_fleet_seed(&self.key),t/30_000)}else{fleet_totp(&self.key,t/30_000)},(30_000-t%30_000) as f32/1000.0))
     }
 }
 type FleetState=Arc<Mutex<Option<FleetClock>>>;
-struct Worker{store:Store,legacy_client_id:String,relay:Option<RelayClient>,state_ready:bool,policy_rev:i64,fleet:FleetState,pending:Vec<Value>,discovery_available:bool,maintenance_session:Option<(String,RelayClient)>,apk_session:Option<RelayClient>}
+struct Worker{auth_pending:Option<(String,bool,Zeroizing<[u8;32]>,Instant)>,store:Store,legacy_client_id:String,relay:Option<RelayClient>,state_ready:bool,policy_rev:i64,fleet:FleetState,pending:Vec<Value>,discovery_available:bool,maintenance_session:Option<(String,RelayClient)>,apk_session:Option<RelayClient>}
 impl Worker{
     fn open(path:PathBuf,fleet:FleetState)->Result<Self,String>{
         let store=Store::open(path).map_err(|_|"Không mở được dữ liệu local")?;
@@ -97,7 +107,7 @@ impl Worker{
             Some(x)=>String::from_utf8(x).map_err(|_|"Manager ID lỗi")?,
             None=>{let id=uuid::Uuid::new_v4().to_string();store.save_setting("manager_id",id.as_bytes()).map_err(|_|"Lỗi SQLite")?;id}
         };
-        Ok(Self{store,legacy_client_id:id,relay:None,state_ready:false,policy_rev:0,fleet,pending:Vec::new(),discovery_available:false,maintenance_session:None,apk_session:None})
+        Ok(Self{auth_pending:None,store,legacy_client_id:id,relay:None,state_ready:false,policy_rev:0,fleet,pending:Vec::new(),discovery_available:false,maintenance_session:None,apk_session:None})
     }
     fn client_id_for(&self,username:&str)->Result<String,String>{
         let login=username.trim().to_ascii_lowercase();
@@ -156,20 +166,55 @@ impl Worker{
         if !name.eq_ignore_ascii_case("tamnv2"){return None;}
         self.store.setting("owner_apk_last_job_v1").ok().flatten().and_then(|v|String::from_utf8(v).ok()).filter(|id|valid_apk_job_id(id))
     }
+    fn owner_proof(&self,proof:&str)->Result<RelayClient,String>{
+        if proof.len()==6&&proof.bytes().all(|b|b.is_ascii_digit()){
+            self.relay()?.business_step_up(proof).map_err(err)
+        }else{RelayClient::login_privileged("tamnv2",proof,self.client_id_for("tamnv2")?).map_err(err)}
+    }
     fn apk_client(&mut self,proof:&str)->Result<&RelayClient,String>{
         self.relay()?;
         let saved=crate::vault::remembered_session(&self.store)?.ok_or("Cần phiên OWNER")?;
         if !string(&saved,"username").eq_ignore_ascii_case("tamnv2"){return Err("Chỉ OWNER có quyền phân phối APK".into())}
         if !proof.is_empty(){
-            let client=RelayClient::login_privileged("tamnv2",proof,self.client_id_for("tamnv2")?).map_err(err)?;
+            let client=self.owner_proof(proof)?;
             if let Err(e)=client.register(&self.store){client.logout();return Err(err(e))}
             if let Some(old)=self.apk_session.replace(client){old.logout();}
         }
         self.apk_session.as_ref().filter(|c|c.session_valid()).ok_or("Nhập OTP OWNER mới".into())
     }
     fn action(&mut self,cmd:Cmd,out:&mut Update)->Result<String,String>{
-        if !self.state_ready&&!matches!(&cmd,Cmd::Login(..)|Cmd::Resume|Cmd::RequestCode(..)|Cmd::Logout|Cmd::Sync|Cmd::RefreshState|Cmd::RealtimeWake|Cmd::Exit){return Err("Đã xác thực nhưng chưa xác minh trạng thái PDA; vui lòng đồng bộ".into());}
+        if !self.state_ready&&!matches!(&cmd,Cmd::Login(..)|Cmd::Resume|Cmd::ResumeOtp(..)|Cmd::RequestCode(..)|Cmd::Logout|Cmd::Sync|Cmd::RefreshState|Cmd::RealtimeWake|Cmd::Exit){return Err("Đã xác thực nhưng chưa xác minh trạng thái PDA; vui lòng đồng bộ".into());}
+        let is_totp=matches!(&cmd,Cmd::ResumeOtp(..));
         match cmd{
+            Cmd::BeginAuthenticator(fleet,proof)=>{
+                let saved=crate::vault::remembered_session(&self.store)?.ok_or("Cần phiên quản trị đã xác thực")?;
+                let name=string(&saved,"username").to_owned();
+                let result=if fleet{
+                    let client=RelayClient::login_privileged(&name,&proof,self.client_id_for(&name)?).map_err(err)?;
+                    let result=client.fleet_key().map_err(err).and_then(|v|{
+                        let f=FleetClock::from_reply(&v,client.session_deadline())?;
+                        Ok(supra_pda_manager_core::authenticator_fleet_seed(&f.key))
+                    });
+                    client.logout();result
+                }else{
+                    let reply=self.relay()?.begin_authenticator(&name,&proof).map_err(err)?;
+                    unhex32(string(&reply,"secret"))
+                };
+                let key=Zeroizing::new(result?);
+                self.auth_pending=Some((name,fleet,key.clone(),Instant::now()+Duration::from_secs(180)));
+                out.authenticator=Some((fleet,key));
+                Ok("Quét QR và nhập mã 6 số để xác nhận".into())
+            }
+            Cmd::ConfirmAuthenticator(proof)=>{
+                let (_name,fleet,key,deadline)=self.auth_pending.take().ok_or("Chưa bắt đầu liên kết")?;
+                if Instant::now()>=deadline{return Err("QR đã hết hạn; thiết lập lại".into());}
+                if fleet{
+                    let step=now().max(0) as u64/30_000;
+                    supra_pda_manager_core::authenticator_step(key.as_ref(),&proof,step).ok_or("Mã xác nhận sai; bắt đầu lại")?;
+                }else{self.relay()?.confirm_authenticator(&proof).map_err(err)?;}
+                Ok(if fleet{"Đã liên kết mã nghiệp vụ PDA".into()}else{"Đã liên kết OTP đăng nhập riêng trên mọi máy".into()})
+            }
+            Cmd::CancelAuthenticator=>{self.auth_pending=None;Ok("Đã hủy liên kết".into())}
             Cmd::Resume=>{
                 if let Some(c)=self.apk_session.take(){c.logout();}
                 let Some(saved)=crate::vault::remembered_session(&self.store)? else{return Ok("Chưa đăng nhập".into());};
@@ -182,12 +227,14 @@ impl Worker{
                 crate::vault::remember_session(&self.store,&name,&client.saved_session())?;
                 self.relay=Some(client);out.apk_last_id=self.last_apk_job(&name);out.operator=Some(name);self.sync()?;out.rows=Some(self.devices()?);Ok("Đã khôi phục phiên đăng nhập".into())
             }
-            Cmd::Login(name,proof)=>{
+            Cmd::Login(name,proof)|Cmd::ResumeOtp(name,proof)=>{
+                self.auth_pending=None;
                 if let Some(c)=self.apk_session.take(){c.logout();}
                 if let Some(saved)=crate::vault::remembered_session(&self.store).ok().flatten(){RelayClient::forget_remembered(&saved["session"]);}
                 crate::vault::forget_session(&self.store)?;
                 self.relay=None;self.state_ready=false;self.pending.clear();*self.fleet.lock().map_err(|_|"Lỗi OTP")?=None;
-                let mut client=RelayClient::login_privileged(&name,&proof,self.client_id_for(&name)?).map_err(|e|format!("Xác thực: {}",err(e)))?;
+                let id=self.client_id_for(&name)?;
+                let mut client=if is_totp{RelayClient::login_authenticator(&name,&proof,id)}else{RelayClient::login_privileged(&name,&proof,id)}.map_err(|e|format!("Xác thực: {}",err(e)))?;
                 let registration=match client.register(&self.store){
                     Err(RelayError::AuthDetail("MANAGER_ID_CONFLICT",_))=>{
                         // Legacy installations may have been registered by a different operator.
@@ -211,7 +258,7 @@ impl Worker{
                 Ok("Đã đăng nhập và đồng bộ".into())
             }
             Cmd::RequestCode(name)=>{RelayClient::request_code(&name).map_err(|e|format!("Gửi OTP: {}",err(e)))?;Ok("Đã yêu cầu gửi OTP Email".into())}
-            Cmd::Logout=>{self.state_ready=false;if let Some(c)=self.apk_session.take(){c.logout();}let saved=crate::vault::remembered_session(&self.store).ok().flatten();crate::vault::forget_session(&self.store)?;if let Some(saved)=saved{RelayClient::forget_remembered(&saved["session"]);}if let Some((_,relay))=self.maintenance_session.take(){relay.logout();}*self.fleet.lock().map_err(|_|"Lỗi OTP")?=None;self.pending.clear();if let Some(relay)=self.relay.take(){relay.logout();}out.rows=Some(Vec::new());Ok("Đã đăng xuất".into())}
+            Cmd::Logout=>{self.auth_pending=None;self.state_ready=false;if let Some(c)=self.apk_session.take(){c.logout();}let saved=crate::vault::remembered_session(&self.store).ok().flatten();crate::vault::forget_session(&self.store)?;if let Some(saved)=saved{RelayClient::forget_remembered(&saved["session"]);}if let Some((_,relay))=self.maintenance_session.take(){relay.logout();}*self.fleet.lock().map_err(|_|"Lỗi OTP")?=None;self.pending.clear();if let Some(relay)=self.relay.take(){relay.logout();}out.rows=Some(Vec::new());Ok("Đã đăng xuất".into())}
             Cmd::Sync=>{self.sync()?;out.rows=Some(self.devices()?);let relay=self.relay()?;let fleet=relay.fleet_key().map_err(err)?;let next=FleetClock::from_reply(&fleet,relay.session_deadline())?;*self.fleet.lock().map_err(|_|"Lỗi OTP")?=Some(next);Ok("Đã đồng bộ".into())}
             Cmd::RefreshState|Cmd::RealtimeWake=>{self.sync()?;out.rows=Some(self.devices()?);Ok("Đã làm mới trạng thái PDA".into())}
             Cmd::ResetDeviceApproval(device,rev)=>{
@@ -223,7 +270,7 @@ impl Worker{
                 self.relay()?;
                 let saved=crate::vault::remembered_session(&self.store)?.ok_or("Cần phiên OWNER")?;
                 if !string(&saved,"username").eq_ignore_ascii_case("tamnv2"){return Err("Chỉ OWNER có quyền xóa PDA".into())}
-                let client=RelayClient::login_privileged("tamnv2",&proof,self.client_id_for("tamnv2")?).map_err(err)?;
+                let client=self.owner_proof(&proof)?;
                 if let Err(e)=client.register(&self.store){client.logout();return Err(err(e));}
                 let result=client.delete_device(&device,&serial,revision);client.logout();
                 let response=result.map_err(err)?;
@@ -361,7 +408,7 @@ impl Worker{
                 self.relay()?;
                 // Repair intent is durable and does not require a live privileged session.
                 if let Some((_,session))=self.maintenance_session.take(){session.logout();}
-                let client=RelayClient::login_privileged("tamnv2",&proof,self.client_id_for("tamnv2")?).map_err(err)?;
+                let client=self.owner_proof(&proof)?;
                 if let Err(e)=client.register(&self.store){client.logout();return Err(err(e));}
                 let response=match client.request_repair(&device,&serial,&model){
                     Ok(v)=>v,
@@ -376,7 +423,7 @@ impl Worker{
             }
             Cmd::MaintenanceCancel(device,id,proof)=>{
                 self.relay()?;
-                let client=RelayClient::login_privileged("tamnv2",&proof,self.client_id_for("tamnv2")?).map_err(err)?;
+                let client=self.owner_proof(&proof)?;
                 if let Err(e)=client.register(&self.store){client.logout();return Err(err(e));}
                 let result=client.cancel_repair(&device,&id);client.logout();let response=result?;
                 out.maintenance=Some((device,response));self.sync()?;out.rows=Some(self.devices()?);
@@ -453,9 +500,9 @@ impl EventWatch{
 impl Drop for EventWatch{fn drop(&mut self){self.stop.store(true,std::sync::atomic::Ordering::Release);}}
 fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,ctx:egui::Context,fleet:FleetState,wake:mpsc::Sender<Cmd>){
     let mut worker=match Worker::open(path,fleet.clone()){
-        Ok(w)=>w,Err(e)=>{let _=tx.send(Update{operator:None,status:e,rows:None,output:None,online:false,authenticated:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None,notice:None,apk:None,apk_manifest:None,apk_last_id:None});ctx.request_repaint();return;}
+        Ok(w)=>w,Err(e)=>{let _=tx.send(Update{authenticator:None,operator:None,status:e,rows:None,output:None,online:false,authenticated:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None,notice:None,apk:None,apk_manifest:None,apk_last_id:None});ctx.request_repaint();return;}
     };
-    let _=tx.send(Update{operator:None,status:"Chưa đăng nhập".into(),rows:Some(Vec::new()),output:None,online:false,authenticated:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None,notice:None,apk:None,apk_manifest:None,apk_last_id:None});ctx.request_repaint();
+    let _=tx.send(Update{authenticator:None,operator:None,status:"Chưa đăng nhập".into(),rows:Some(Vec::new()),output:None,online:false,authenticated:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None,notice:None,apk:None,apk_manifest:None,apk_last_id:None});ctx.request_repaint();
     let mut last_sync=Instant::now();let mut last_key=Instant::now();let mut delay=Duration::from_secs(3);let mut events:Option<EventWatch>=None;
     use std::sync::atomic::Ordering;
     let _=wake.send(Cmd::Resume);
@@ -480,10 +527,10 @@ fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,ctx:egui::
                 (if last_key.elapsed()>=Duration::from_secs(120){last_key=Instant::now();Cmd::Sync}else{Cmd::RefreshState},false)}
             }
         };
-        let mut u=Update{operator:None,status:String::new(),rows:None,output:None,online:false,authenticated:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None,notice:None,apk:None,apk_manifest:None,apk_last_id:None};
+        let mut u=Update{authenticator:None,operator:None,status:String::new(),rows:None,output:None,online:false,authenticated:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None,notice:None,apk:None,apk_manifest:None,apk_last_id:None};
         u.command_done=manual;
-        let started=Instant::now();let login=matches!(&cmd,Cmd::Login(..)|Cmd::Resume);let logout=matches!(&cmd,Cmd::Logout);if login||logout{events.take();}
-        let net=matches!(&cmd,Cmd::Sync|Cmd::RefreshState|Cmd::RealtimeWake|Cmd::Login(..)|Cmd::Resume);
+        let started=Instant::now();let login=matches!(&cmd,Cmd::Login(..)|Cmd::Resume|Cmd::ResumeOtp(..));let logout=matches!(&cmd,Cmd::Logout);if login||logout{events.take();}
+        let net=matches!(&cmd,Cmd::Sync|Cmd::RefreshState|Cmd::RealtimeWake|Cmd::Login(..)|Cmd::Resume|Cmd::ResumeOtp(..));
         if login||logout{known_idle=false;night_paused=false;}
         u.status=match worker.action(cmd,&mut u){
             Ok(s)=>{if net{u.latency=Some(started.elapsed().as_millis());delay=Duration::from_secs(if events.as_ref().is_some_and(|e|e.connected.load(Ordering::Acquire)){60}else{15});last_sync=Instant::now();}s},
@@ -506,7 +553,7 @@ mod account_id_tests{
     use super::*;
     #[test]fn separate_stable_operator_ids(){
         let store=Store::open(":memory:").unwrap();
-        let worker=Worker{store,legacy_client_id:uuid::Uuid::new_v4().to_string(),relay:None,state_ready:false,policy_rev:0,fleet:Arc::new(Mutex::new(None)),pending:Vec::new(),discovery_available:false,maintenance_session:None,apk_session:None};
+        let worker=Worker{auth_pending:None,store,legacy_client_id:uuid::Uuid::new_v4().to_string(),relay:None,state_ready:false,policy_rev:0,fleet:Arc::new(Mutex::new(None)),pending:Vec::new(),discovery_available:false,maintenance_session:None,apk_session:None};
         let owner=worker.client_id_for("tamnv2").unwrap();let admin=worker.client_id_for("admin").unwrap();
         assert_eq!(owner,worker.legacy_client_id);assert_ne!(owner,admin);assert_eq!(admin,worker.client_id_for(" ADMIN ").unwrap());assert_ne!(admin,worker.client_id_for("vps").unwrap());assert_ne!(admin,worker.client_id_for("dienhx").unwrap());assert_eq!(worker.client_id_for("dienhx").unwrap(),worker.client_id_for("DIENHX").unwrap());assert!(worker.client_id_for("invalid user").is_err());
     }

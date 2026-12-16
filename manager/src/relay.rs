@@ -97,6 +97,26 @@ impl RelayClient{
             .header("Content-Type","application/json").body(body).send().map_err(|_|RelayError::Transport)?)?;
         Ok(Self{http,session:RefCell::new(Session::from_reply(&reply)?),client_id})
     }
+    pub fn login_authenticator(username:&str,proof:&str,client_id:String)->Result<Self,RelayError>{
+        let http=client()?;
+        let reply=decode(http.post(format!("{BASE}/api/pda-manager/auth/totp-login")).header("Content-Type","application/json").body(json!({"username":username,"password":proof,"remember":true}).to_string()).send().map_err(|_|RelayError::Transport)?)?;
+        Ok(Self{http,session:RefCell::new(Session::from_reply(&reply)?),client_id})
+    }
+    fn auth_action(&self,operation:&str,body:Value)->Result<Value,RelayError>{
+        if !self.session_valid(){return Err(RelayError::Auth);}
+        decode(self.http.post(format!("{BASE}/api/pda-manager/auth/{operation}")).bearer_auth(&self.session.borrow().bearer).header("Content-Type","application/json").body(body.to_string()).send().map_err(|_|RelayError::Transport)?)
+    }
+    pub fn begin_authenticator(&self,username:&str,proof:&str)->Result<Value,RelayError>{
+        self.auth_action("totp-begin",json!({"username":username,"password":proof}))
+    }
+    pub fn confirm_authenticator(&self,code:&str)->Result<(),RelayError>{
+        let v=self.auth_action("totp-confirm",json!({"code":code}))?;
+        if v.get("enrolled").and_then(Value::as_bool)==Some(true){Ok(())}else{Err(RelayError::Malformed)}
+    }
+    pub fn business_step_up(&self,code:&str)->Result<Self,RelayError>{
+        let reply=self.auth_action("business-proof",json!({"code":code}))?;
+        Ok(Self{http:self.http.clone(),session:RefCell::new(Session::from_reply(&reply)?),client_id:self.client_id.clone()})
+    }
     pub fn saved_session(&self)->Value{let s=self.session.borrow();json!({"token":s.bearer,"expires_at":s.expires_at,"remember_token":s.remember,"remember_expires_at":s.remember_expires})}
     pub fn resume_session(reply:&Value,client_id:String)->Result<Self,RelayError>{
         let http=client()?;

@@ -11,6 +11,10 @@ import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.graphics.Typeface;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.os.BatteryManager;
@@ -52,6 +56,8 @@ public class MainActivity extends Activity {
     private LinearLayout appArea;
     private TextView clock;
     private TextView battery;
+    private ImageView wifiIndicator;
+    private ConnectivityManager.NetworkCallback wifiCallback;
     private LinearLayout timeWarningCard;
     private TextView timeWarningText;
     private ImageView guardPauseIcon;
@@ -197,6 +203,7 @@ public class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        startWifiIndicator();
         noticeForeground=true;
         OfflineSessionJournal.prefs(this).registerOnSharedPreferenceChangeListener(journalUiListener);
         if(!packageReceiverRegistered){
@@ -256,6 +263,7 @@ public class MainActivity extends Activity {
         noticeForeground=false;
         if(noticeDialog!=null){noticeDialog.dismiss();noticeDialog=null;}
         super.onPause();
+        stopWifiIndicator();
         OfflineSessionJournal.prefs(this).unregisterOnSharedPreferenceChangeListener(journalUiListener);handler.removeCallbacks(managedUiRefresh);
         if(packageReceiverRegistered){unregisterReceiver(packageReceiver);packageReceiverRegistered=false;}
         handler.removeCallbacks(clockTick);handler.removeCallbacks(managedTick);handler.removeCallbacks(lockUiTick);ManagedEvents.clearDiscovery();
@@ -358,15 +366,25 @@ public class MainActivity extends Activity {
         LinearLayout metaRow = new LinearLayout(this);
         metaRow.setOrientation(LinearLayout.HORIZONTAL);
         metaRow.setGravity(Gravity.CENTER_VERTICAL);
-        metaRow.setPadding(brandSize + dp(9), dp(4), 0, dp(9));
+        metaRow.setPadding(0, dp(4), 0, dp(9));
 
         clock = new TextView(this);
         clock.setTextSize(compact ? 13f : 14f);
         clock.setTextColor(0xFF475569);
         clock.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         clock.setSingleLine(true);
+        clock.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
         clock.setEllipsize(TextUtils.TruncateAt.END);
         metaRow.addView(clock, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        wifiIndicator = new ImageView(this);
+        wifiIndicator.setImageResource(R.drawable.ic_wifi_disconnected);
+        wifiIndicator.setColorFilter(0xFF64748B);
+        wifiIndicator.setContentDescription("Chưa kết nối Wi-Fi");
+        LinearLayout.LayoutParams wifiLp = new LinearLayout.LayoutParams(dp(24), dp(24));
+        wifiLp.setMargins(dp(5), 0, dp(5), 0);
+        metaRow.addView(wifiIndicator, wifiLp);
+        updateWifiIndicator();
 
         battery = new TextView(this);
         battery.setGravity(Gravity.CENTER);
@@ -379,6 +397,7 @@ public class MainActivity extends Activity {
         root.addView(metaRow);
 
         managedEmployeeInput=new EditText(this);
+        managedEmployeeInput.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
         managedEmployeeInput.setSingleLine(true);managedEmployeeInput.setTextSize(compact?14f:16f);
         managedEmployeeInput.setKeyListener(android.text.method.DigitsKeyListener.getInstance("0123456789"));
         managedEmployeeInput.setRawInputType(InputType.TYPE_CLASS_NUMBER);
@@ -408,7 +427,8 @@ public class MainActivity extends Activity {
         timedLockCountdown.setTextColor(0xFF8A4B08);timedLockPanel.addView(timedLockCountdown);
         timedLockHint=new TextView(this);timedLockHint.setGravity(Gravity.CENTER);timedLockHint.setTextSize(12f);
         timedLockHint.setText("Tự động mở khóa khi hết thời gian");timedLockPanel.addView(timedLockHint);
-        timedLockOtp=new EditText(this);timedLockOtp.setSingleLine(true);timedLockOtp.setGravity(Gravity.CENTER);
+        timedLockOtp=new EditText(this);
+        timedLockOtp.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);timedLockOtp.setSingleLine(true);timedLockOtp.setGravity(Gravity.CENTER);
         timedLockOtp.setInputType(InputType.TYPE_CLASS_NUMBER|InputType.TYPE_NUMBER_VARIATION_PASSWORD);
         timedLockOtp.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(6)});
         timedLockOtp.setHint("OTP mở khóa 6 số");
@@ -1014,6 +1034,7 @@ public class MainActivity extends Activity {
 
     private void showFleetAdminOtp(String title,Runnable onSuccess){
         EditText input=new EditText(this);
+        input.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
         input.setSingleLine(true);input.setInputType(InputType.TYPE_CLASS_NUMBER|InputType.TYPE_NUMBER_VARIATION_PASSWORD);
         input.setHint("OTP 6 số");
         final boolean[] recoveryMode={false};
@@ -1168,7 +1189,49 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void startWifiIndicator() {
+        updateWifiIndicator();
+        if (wifiCallback != null) return;
+        ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+        if (cm == null) return;
+        ConnectivityManager.NetworkCallback callback = new ConnectivityManager.NetworkCallback() {
+            @Override public void onAvailable(Network n) { handler.post(MainActivity.this::updateWifiIndicator); }
+            @Override public void onLost(Network n) { handler.post(MainActivity.this::updateWifiIndicator); }
+            @Override public void onCapabilitiesChanged(Network n, NetworkCapabilities c) { handler.post(MainActivity.this::updateWifiIndicator); }
+        };
+        try {
+            cm.registerNetworkCallback(new NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build(), callback);
+            wifiCallback = callback;
+        } catch (RuntimeException ignored) { }
+    }
+
+    private void stopWifiIndicator() {
+        if (wifiCallback == null) return;
+        ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+        try { if (cm != null) cm.unregisterNetworkCallback(wifiCallback); }
+        catch (RuntimeException ignored) { }
+        wifiCallback = null;
+    }
+
+    private void updateWifiIndicator() {
+        if (wifiIndicator == null) return;
+        boolean connected = false, validated = false;
+        ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+        try {
+            if (cm != null) for (Network network : cm.getAllNetworks()) {
+                NetworkCapabilities caps = cm.getNetworkCapabilities(network);
+                if (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) continue;
+                connected = true;
+                validated |= caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+            }
+        } catch (RuntimeException ignored) { }
+        wifiIndicator.setImageResource(connected ? R.drawable.ic_wifi_connected : R.drawable.ic_wifi_disconnected);
+        wifiIndicator.setColorFilter(validated ? 0xFF15803D : connected ? 0xFFDC2626 : 0xFF64748B);
+        wifiIndicator.setContentDescription(validated ? "Wi-Fi có Internet" : connected ? "Wi-Fi chưa xác thực Internet" : "Chưa kết nối Wi-Fi");
+    }
+
     private void updateClock() {
+        updateWifiIndicator();
         if (clock != null) {
             SimpleDateFormat formatter = new SimpleDateFormat(
                     "HH:mm  •  dd/MM/yyyy", Locale.getDefault());
