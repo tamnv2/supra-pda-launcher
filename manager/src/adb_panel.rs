@@ -45,7 +45,7 @@ impl Operation{
     fn needs_backup(self)->bool{matches!(self,Self::Setup|Self::Configure|Self::Apps|Self::Battery|Self::RestoreApps|Self::RestoreBattery)}
     fn is_profile(self)->bool{matches!(self,Self::QuickProfile|Self::Profile|Self::DeepProfile)}
     fn has_report(self)->bool{self.is_profile()||self==Self::Setup}
-    fn needs_device(self)->bool{!matches!(self,Self::Adb|Self::Test|Self::Maintenance)}
+    fn needs_device(self)->bool{!matches!(self,Self::Adb|Self::Test|Self::Maintenance|Self::UpdateLauncher)}
     fn mutates(self)->bool{matches!(self,Self::Setup|Self::Install|Self::UpdateLauncher|Self::Configure|Self::Apps|Self::Battery|Self::RestoreApps|Self::RestoreBattery|Self::UninstallLauncher)}
 }
 #[derive(Clone)]
@@ -54,12 +54,79 @@ struct PlannedApk{path:PathBuf,info:ApkInfo,digest:[u8;32]}
 struct Input{adb:PathBuf,aapt:PathBuf,apk_root:PathBuf,operation:Operation}
 #[derive(Clone)]
 struct Preview{input:Input,plan:Vec<PlannedApk>,devices:Vec<Device>,verified:BTreeMap<String,TargetIdentity>,plan_error:Option<String>,plan_warnings:Vec<String>,endpoints:Vec<(String,String)>}
-enum Event{Scanned(Result<Preview,String>),Discovered(Result<Vec<(String,String)>,String>),Connection(Result<String,String>),Progress(String,String),Row(String,String),Done}
+enum Event{Scanned(Result<Preview,String>),Discovered(Result<Vec<(String,String)>,String>),Connection(Result<String,String>),QrConnection(Result<String,String>),Progress(String,String),Row(String,String),Done}
 fn digest(path:&Path)->Result<[u8;32],String>{
     let mut f=std::fs::File::open(path).map_err(|e|e.to_string())?;
     let mut h=Sha256::new();let mut b=[0u8;65536];
     loop{let n=f.read(&mut b).map_err(|e|e.to_string())?;if n==0{break}h.update(&b[..n]);}
     Ok(h.finalize().into())
+}
+/// Only replace APKs proven by their manifest to be the Launcher. The official
+/// APK bytes are bound to the verified Owner receipt and signed Release checksum.
+fn refresh_launcher_folder(root:&Path,aapt:&Path,cancel:&AtomicBool)->Result<Vec<String>,String>{
+    if !root.is_absolute()||!root.is_dir(){return Err("Chọn thư mục chứa APK hiện có (đường dẫn tuyệt đối)".into())}
+    let root=root.to_path_buf();
+    let inspect=|path:&Path|if aapt.as_os_str().is_empty(){Engine::inspect_r7_manifest(path)}else{Engine::inspect_apk_with(aapt,path)};
+    let (bytes,code,sha)=supra_pda_manager_core::manager_ota::official_launcher_apk()?;
+    if cancel.load(Ordering::Relaxed){return Err("Đã hủy trước khi thay file".into())}
+    let name=format!("SUPRA-PDA-Launcher-v{}.{}.{}.apk",code/10000,(code/100)%100,code%100);
+    let dest=root.join(name);
+    let stage=root.join(format!(".supra-launcher-{}",uuid::Uuid::new_v4()));
+    std::fs::create_dir(&stage).map_err(|e|e.to_string())?;
+    // The backup subdirectory is never scanned by the normal APK setup plan.
+    let backup=stage.join("old");
+    let new=stage.join("new.apk");
+    let mut moved=Vec::<(PathBuf,PathBuf)>::new();
+    let work=(||->Result<Vec<String>,String>{
+        std::fs::create_dir(&backup).map_err(|e|e.to_string())?;
+        let mut f=std::fs::OpenOptions::new().write(true).create_new(true).open(&new).map_err(|e|e.to_string())?;
+        f.write_all(&bytes).and_then(|_|f.sync_all()).map_err(|e|e.to_string())?;drop(f);
+        let candidate=inspect(&new)?;
+        let hash=|p:&Path|digest(p).map(|d|d.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join(""));
+        if candidate.package!=LAUNCHER||candidate.version!=code||hash(&new)?!=sha{return Err("APK phát hành sai package/versionCode/SHA256".into())}
+        let mut old=Vec::new();let mut unreadable=Vec::new();
+        for entry in std::fs::read_dir(&root).map_err(|e|e.to_string())?{
+            let entry=entry.map_err(|e|e.to_string())?;let path=entry.path();
+            if !entry.file_type().map_err(|e|e.to_string())?.is_file()||!path.extension().and_then(|v|v.to_str()).is_some_and(|v|v.eq_ignore_ascii_case("apk")){continue}
+            match inspect(&path){
+                Ok(info) if info.package==LAUNCHER=>{
+                    if info.version>code{return Err("Thư mục có Launcher mới hơn phát hành; không hạ cấp".into())}
+                    old.push((path.clone(),hash(&path)?));
+                },
+                Err(_)=>unreadable.push(path.file_name().unwrap_or_default().to_string_lossy().into_owned()),
+                _=>{}
+            }
+        }
+        if dest.exists()&&!old.iter().any(|(p,_)|p==&dest){return Err("Tên APK đích đã tồn tại nhưng chưa xác minh là Launcher; không ghi đè".into())}
+        for (path,expected) in old{
+            if cancel.load(Ordering::Relaxed){return Err("Đã hủy trước khi thay file".into())}
+            if hash(&path)?!=expected{return Err("APK cũ thay đổi trong lúc kiểm tra; thử lại".into())}
+            let target=backup.join(path.file_name().ok_or("Tên APK không hợp lệ")?);
+            std::fs::rename(&path,&target).map_err(|e|e.to_string())?;
+            moved.push((path,target));
+        }
+        if cancel.load(Ordering::Relaxed)||dest.exists(){return Err("Đã hủy hoặc file đích vừa xuất hiện".into())}
+        // Publish atomically without allowing an unexpected concurrent file to be overwritten.
+        std::fs::hard_link(&new,&dest).map_err(|e|format!("Không thể công bố APK an toàn: {e}"))?;
+        let mut lines=vec![format!("PASS Launcher versionCode {code}: {}",dest.display()),format!("PASS đã thay {} APK Launcher cũ; không cài lên PDA",moved.len())];
+        for file in unreadable{lines.push(format!("CHƯA XÁC NHẬN: không đọc được {file}; giữ nguyên"));}
+        Ok(lines)
+    })();
+    match work{
+        Ok(mut lines)=>{
+            if let Err(e)=std::fs::remove_dir_all(&stage){lines.push(format!("CHƯA XÁC NHẬN xóa bản sao tạm: {} ({e})",stage.display()));}
+            Ok(lines)
+        },
+        Err(error)=>{
+            let mut restore_errors=Vec::new();
+            for (original,saved) in moved.into_iter().rev(){
+                if original.exists(){restore_errors.push(format!("Đường dẫn đã có file: {}",original.display()));}
+                else if let Err(e)=std::fs::rename(&saved,&original){restore_errors.push(e.to_string());}
+            }
+            if restore_errors.is_empty(){let _=std::fs::remove_dir_all(&stage);Err(error)}
+            else{Err(format!("{error}; bản sao khôi phục còn tại {}: {}",backup.display(),restore_errors.join("; ")))}
+        }
+    }
 }
 fn choose_versions(items:Vec<PlannedApk>)->Result<Vec<PlannedApk>,String>{
     let mut hashes=BTreeMap::<(String,u64),[u8;32]>::new();
@@ -225,7 +292,7 @@ impl Panel{
             // its queued results into a newly authorized session. Keep the receiver
             // until completion so another ADB operation cannot overlap it.
             if self.discard_worker_output{
-                if matches!(&event,Event::Scanned(_)|Event::Discovered(_)|Event::Connection(_)|Event::Done){finished=true;}
+                if matches!(&event,Event::Scanned(_)|Event::Discovered(_)|Event::Connection(_)|Event::QrConnection(_)|Event::Done){finished=true;}
                 continue;
             }
             match event{
@@ -233,9 +300,10 @@ impl Panel{
             Event::Scanned(Err(e))=>{self.status=e;finished=true;}
             Event::Discovered(result)=>{match result{Ok(endpoints)=>{self.discovery=endpoints;self.status=format!("mDNS: {} điểm kết nối phát hiện; chưa xác minh quyền",self.discovery.len());},Err(e)=>{self.discovery.clear();self.status=format!("mDNS chưa xác nhận: {e}");}}finished=true;}
             Event::Connection(result)=>{self.rescan_pending=result.is_ok();self.status=result.unwrap_or_else(|e|e);finished=true;}
+            Event::QrConnection(result)=>{self.status=result.unwrap_or_else(|e|e);finished=true;}
             Event::Progress(serial,state)=>{self.status=format!("{serial} • {state}");self.progress.push((serial,state));},
             Event::Row(serial,state)=>self.rows.push((serial,state)),
-            Event::Done=>{self.status="Đã kết thúc lượt thao tác; xem kết quả từng PDA".into();finished=true;}
+            Event::Done=>{self.status="Đã kết thúc lượt thao tác; xem kết quả".into();finished=true;}
         }}
         if disconnected&&!finished{self.status="Luồng ADB kết thúc bất thường; kết quả chưa xác nhận".into();}
         if finished||disconnected{self.rx=None;self.cancel=None;self.confirm=false;self.qr_texture=None;
@@ -276,9 +344,10 @@ impl Panel{
         let (tx,rx)=mpsc::channel();self.rx=Some(rx);
         let cancel=Arc::new(AtomicBool::new(false));self.cancel=Some(cancel.clone());
         thread::spawn(move||{
-            let result=Engine::pair_qr(&adb,&service,secret.as_str(),&cancel)
+            let report=|msg:&str|{let _=tx.send(Event::Progress("QR".into(),msg.into()));ctx.request_repaint();};
+            let result=Engine::pair_qr(&adb,&service,secret.as_str(),&cancel,&report)
                 .map(|_|"QR thành công • ADB online. Kiểm tra và chọn đúng PDA trước khi setup.".into());
-            let _=tx.send(Event::Connection(result));ctx.request_repaint();
+            let _=tx.send(Event::QrConnection(result));ctx.request_repaint();
         });
     }
     // Discovery never requires an APK plan or an authorized device. It only
@@ -294,7 +363,7 @@ impl Panel{
         });
     }
     fn scan(&mut self,ctx:egui::Context){
-        if self.busy()||self.operation==Operation::Maintenance{return}
+        if self.busy()||matches!(self.operation,Operation::Maintenance|Operation::UpdateLauncher){return}
         self.invalidate();self.rows.clear();self.progress.clear();self.status="Đang kiểm tra...".into();
         let input=Input{adb:self.adb_path(),aapt:self.aapt.trim().into(),apk_root:self.apk.trim().into(),operation:self.operation};
         let (tx,rx)=mpsc::channel();self.rx=Some(rx);
@@ -319,6 +388,19 @@ impl Panel{
                 }
             }
             let _=tx.send(Event::Scanned(result));ctx.request_repaint();
+        });
+    }
+    fn update_launcher_folder(&mut self,ctx:egui::Context){
+        if self.busy()||self.operation!=Operation::UpdateLauncher{return}
+        let root=PathBuf::from(self.apk.trim());let aapt=PathBuf::from(self.aapt.trim());
+        self.invalidate();self.rows.clear();self.progress.clear();
+        let (tx,rx)=mpsc::channel();self.rx=Some(rx);
+        let cancel=Arc::new(AtomicBool::new(false));self.cancel=Some(cancel.clone());
+        self.status="Đang tải Launcher chính thức và xác minh SHA256…".into();
+        thread::spawn(move||{
+            let result=refresh_launcher_folder(&root,&aapt,&cancel);
+            let _=tx.send(Event::Row("Thư mục APK".into(),result.map(|v|v.join("\n")).unwrap_or_else(|e|format!("FAIL Launcher: {e}"))));
+            let _=tx.send(Event::Done);ctx.request_repaint();
         });
     }
     fn start(&mut self,ctx:egui::Context){
@@ -346,23 +428,6 @@ impl Panel{
                 progress_ctx.request_repaint();
             }));
             let protected:BTreeSet<_>=p.plan.iter().map(|a|a.info.package.clone()).collect();
-            // A fresh private staging directory lives only for this explicit operation.
-            let staging=std::env::temp_dir().join(format!("SUPRA-launcher-{}",uuid::Uuid::new_v4()));
-            let mut staged_created=false;
-            let official=if p.input.operation==Operation::UpdateLauncher{
-                let result=(||->Result<(PathBuf,u64,String),String>{
-                    if cancel.load(Ordering::Relaxed){return Err("Đã dừng".into())}
-                    for serial in &ids{let _=tx.send(Event::Progress(serial.clone(),"Tải APK phát hành ALL / OPTIONAL và kiểm tra checksum…".into()));}
-                    ctx.request_repaint();
-                    std::fs::create_dir(&staging).map_err(|e|e.to_string())?;staged_created=true;
-                    let (bytes,code,sha)=supra_pda_manager_core::manager_ota::official_launcher_apk()?;
-                    let path=staging.join("Launcher.apk");
-                    let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(|e|e.to_string())?;
-                    file.write_all(&bytes).map_err(|e|e.to_string())?;file.sync_all().map_err(|e|e.to_string())?;
-                    Ok((path,code,sha))
-                })();Some(result)
-            }else{None};
-
             for serial in ids{
                 let run=(||->Result<Vec<String>,String>{
                     if cancel.load(Ordering::Relaxed){return Err("Đã dừng trước khi thực thi".into())}
@@ -373,11 +438,6 @@ impl Panel{
                     let ime=if keyboard.is_empty(){None}else{Some(keyboard.as_str())};
                     match p.input.operation{
                         Operation::Install=>installation(e,&serial,&p,&cancel),
-                        Operation::UpdateLauncher=>{
-                            let (path,code,hash)=official.as_ref().ok_or("Thiếu APK phát hành")?.as_ref().map_err(|e|e.clone())?;
-                            let target=p.verified.get(&serial).ok_or("Thiếu định danh PDA")?;
-                            e.update_official_launcher(&serial,path,*code,hash,&staging.join(uuid::Uuid::new_v4().to_string()),target,&cancel)
-                        },
                         Operation::UninstallLauncher=>{
                             let identity=e.target_identity(&serial)?;
                             if !approved.contains(&identity.identity.to_ascii_uppercase()){return Err("Không có biên nhận bàn giao đúng PDA".into());}
@@ -439,10 +499,9 @@ impl Panel{
                         _=>Err("Không có thao tác thiết bị cho mục này".into())
                     }
                 })();
-                let state=run.map(|x|x.join("\n")).unwrap_or_else(|e|if p.input.operation==Operation::UpdateLauncher{format!("FAIL Launcher: {e}")}else{format!("CHƯA HOÀN TẤT: {e}")});
+                let state=run.map(|x|x.join("\n")).unwrap_or_else(|e|format!("CHƯA HOÀN TẤT: {e}"));
                 let _=tx.send(Event::Row(serial,state));ctx.request_repaint();
             }
-            if staged_created{let _=std::fs::remove_dir_all(&staging);}
             let _=tx.send(Event::Done);ctx.request_repaint();
         });
     }
@@ -591,8 +650,8 @@ impl Panel{
                             if ui.add_sized([76.0,30.0],egui::Button::new("Tự tìm")).clicked(){self.adb=discover_adb().map(|p|p.to_string_lossy().into_owned()).unwrap_or_default();changed=true;}
                         });
                         ui.hyperlink_to("Platform-Tools chính thức","https://developer.android.com/tools/releases/platform-tools");
-                        if self.operation.needs_plan(){
-                            ui.label("Thư mục setup-apk / APK độc lập");
+                        if self.operation.needs_plan()||self.operation==Operation::UpdateLauncher{
+                            ui.label(if self.operation==Operation::UpdateLauncher{"Thư mục chứa APK"}else{"Thư mục setup-apk / APK độc lập"});
                             ui.horizontal(|ui|{
                                 let w=(ui.available_width()-76.0-ui.spacing().item_spacing.x).max(60.0);
                                 changed|=ui.add_sized([w,30.0],egui::TextEdit::singleline(&mut self.apk).vertical_align(egui::Align::Center)).changed();
@@ -691,7 +750,10 @@ impl Panel{
                 ui.set_min_width(ui.available_width());ui.set_min_height((body_h-16.0).max(100.0));
                 ui.horizontal_wrapped(|ui|{
                     super::title(ui,"04   KIỂM TRA & THỰC THI");
-                    if ui.add_enabled(ready&&!self.adb_path().as_os_str().is_empty(),egui::Button::new(if self.operation==Operation::Test{"Self-test"}else if self.operation==Operation::Adb{"Kiểm tra ADB"}else{"Kiểm tra / quét thiết bị"})).clicked(){self.scan(ctx.clone());}
+                    if self.operation==Operation::UpdateLauncher{
+                        if ui.add_enabled(ready,egui::Button::new("Tải và thay Launcher trong thư mục")).clicked(){self.confirm=true;}
+                        if self.confirm{ui.label("Xác nhận thay APK Launcher cũ trong thư mục đã chọn?");if ui.add_enabled(ready,egui::Button::new("Xác nhận")).clicked(){self.update_launcher_folder(ctx.clone());}if ui.button("Hủy").clicked(){self.confirm=false;}}
+                    }else if ui.add_enabled(ready&&!self.adb_path().as_os_str().is_empty(),egui::Button::new(if self.operation==Operation::Test{"Self-test"}else if self.operation==Operation::Adb{"Kiểm tra ADB"}else{"Kiểm tra / quét thiết bị"})).clicked(){self.scan(ctx.clone());}
                 });
                 if let Some(p)=self.preview.clone(){
                     if let Some(err)=&p.plan_error{ui.colored_label(super::amber(),format!("Gói APK chưa hợp lệ: {err}"));}
@@ -766,10 +828,10 @@ impl Panel{
                             }
                         });
                     }
-                }else if !matches!(self.operation,Operation::Adb|Operation::Test){ui.label("Chưa quét danh sách thiết bị.");}
+                }else if !matches!(self.operation,Operation::Adb|Operation::Test|Operation::UpdateLauncher){ui.label("Chưa quét danh sách thiết bị.");}
                 if self.operation==Operation::Setup{ui.label("Quét trước → ưu tiên cài Launcher → cài từng APK độc lập → cấu hình Launcher nếu hợp lệ → xác minh. Nếu PDA hỏi xác nhận, xem và xử lý trên PDA.");}
                 if self.operation==Operation::UninstallLauncher{ui.label("Chỉ OWNER, thiết bị đã bàn giao xác minh, cần OTP nghiệp vụ; không cưỡng chế thu hồi Device Owner.");}
-                if self.operation==Operation::UpdateLauncher{ui.label("Cập nhật thủ công từ Release ALL / OPTIONAL. Cần JAVA_HOME và Android SDK build-tools (apksigner); chỉ PDA đã cài Launcher, không hạ cấp.");}
+                if self.operation==Operation::UpdateLauncher{ui.label("Tải APK từ Release ALL / OPTIONAL vào thư mục đã chọn; thay bản Launcher cũ đã xác minh. Không cần kết nối PDA.");}
                 if self.operation==Operation::Verification{ui.label("Chỉ đọc trạng thái; không thay đổi xác minh APK hoặc Play Protect.");}
                 ui.separator();
                 egui::ScrollArea::vertical().id_salt("adb-results").max_height((ui.available_height()-4.0).max(40.0)).auto_shrink([false,false]).show(ui,|ui|{

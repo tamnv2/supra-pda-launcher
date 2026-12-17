@@ -27,11 +27,11 @@ fn red()->C{if is_light(){C::from_rgb(177,39,65)}else{C::from_rgb(255,124,143)}}
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum UiMode{Light,Dark,Auto}
 impl UiMode{
-    fn name(self)->&'static str{match self{Self::Light=>"light",Self::Dark=>"dark",Self::Auto=>"contrast"}}
+    fn name(self)->&'static str{match self{Self::Light=>"light",Self::Dark=>"dark",Self::Auto=>"auto"}}
     fn icon(self)->&'static str{match self{Self::Light=>"sun",Self::Dark=>"moon",Self::Auto=>"auto-theme"}}
-    fn tooltip(self)->&'static str{match self{Self::Light=>"Giao diện sáng",Self::Dark=>"Giao diện tối",Self::Auto=>"Tương phản cao"}}
-    fn light(self)->bool{self==Self::Light}
-    fn load()->Self{use winreg::{RegKey,enums::HKEY_CURRENT_USER};let value=RegKey::predef(HKEY_CURRENT_USER).open_subkey("Software\\SUPRA\\PDA Manager").and_then(|k|k.get_value::<String,_>("UiMode")).unwrap_or_default();match value.as_str(){"dark"=>Self::Dark,"contrast"=>Self::Auto,_=>Self::Light}}
+    fn tooltip(self)->&'static str{match self{Self::Light=>"Giao diện sáng",Self::Dark=>"Giao diện tối",Self::Auto=>"Tự động: sáng 06:00–17:59, tối 18:00–05:59 (giờ máy tính)"}}
+    fn light(self)->bool{use chrono::Timelike;match self{Self::Light=>true,Self::Dark=>false,Self::Auto=>(6..18).contains(&chrono::Local::now().hour())}}
+    fn load()->Self{use winreg::{RegKey,enums::HKEY_CURRENT_USER};let value=RegKey::predef(HKEY_CURRENT_USER).open_subkey("Software\\SUPRA\\PDA Manager").and_then(|k|k.get_value::<String,_>("UiMode")).unwrap_or_default();match value.as_str(){"dark"=>Self::Dark,"contrast"|"auto"=>Self::Auto,_=>Self::Light}}
     fn save(self)->std::io::Result<()>{use winreg::{RegKey,enums::HKEY_CURRENT_USER};let (key,_)=RegKey::predef(HKEY_CURRENT_USER).create_subkey("Software\\SUPRA\\PDA Manager")?;key.set_value("UiMode",&self.name())}
 }
 
@@ -376,7 +376,7 @@ impl Dashboard{
         ui.columns(4,|cols|{
             let w=cols[0].available_width();
             card(panel()).show(&mut cols[0],|ui|{
-                ui.set_min_size(egui::vec2((w-16.0).max(10.0),145.0));
+                ui.set_min_size(egui::vec2((w-16.0).max(10.0),110.0));
                 ui.horizontal(|ui|{title(ui,"ĐĂNG NHẬP QUẢN TRỊ");ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
                     if icon_button(ui,"download","Kiểm tra cập nhật Manager",!self.review){self.ota_open=true;if self.ota_candidate.is_none()&&self.ota_rx.is_none(){self.ota_check(ctx);}}
                     muted(ui,format!("v{}",env!("CARGO_PKG_VERSION")));
@@ -408,9 +408,10 @@ impl Dashboard{
             });
             let w=cols[1].available_width();
             card(panel()).show(&mut cols[1],|ui|{
-                ui.set_min_size(egui::vec2((w-16.0).max(10.0),145.0));
+                ui.set_min_size(egui::vec2((w-16.0).max(10.0),110.0));
                 title(ui,"THỐNG KÊ PDA");
-                let (rect,response)=ui.allocate_exact_size(egui::vec2(ui.available_width(),100.0),Sense::hover());
+                let grid_height=if ui.available_width()<340.0{100.0}else{90.0};
+                let (rect,response)=ui.allocate_exact_size(egui::vec2(ui.available_width(),grid_height),Sense::hover());
                 if self.online&&!known_conditions{response.on_hover_text("Chưa xác nhận tình trạng của một số PDA; không suy diễn Không vỡ hoặc Vỡ.");}
                 let cw=rect.width()/4.0;let ch=rect.height()/2.0;
                 let p=ui.painter();p.line_segment([egui::pos2(rect.left(),rect.center().y),egui::pos2(rect.right(),rect.center().y)],Stroke::new(1.0,border()));
@@ -425,7 +426,7 @@ impl Dashboard{
             });
             let w=cols[2].available_width();
             card(panel()).show(&mut cols[2],|ui|{
-                ui.set_min_size(egui::vec2((w-16.0).max(10.0),145.0));
+                ui.set_min_size(egui::vec2((w-16.0).max(10.0),110.0));
                 title(ui,"OTP NGHIỆP VỤ PDA");
                 let display=if self.review{Some(("847192".to_owned(),23.0))}else if self.online{self.fleet.lock().ok().and_then(|f|f.as_ref().and_then(|f|f.display(self.fleet_auth)))}else{None};
                 let digits=display.as_ref().map_or("------",|(code,_)|code.as_str());
@@ -458,7 +459,7 @@ impl Dashboard{
             });
             let w=cols[3].available_width();
             card(panel()).show(&mut cols[3],|ui|{
-                ui.set_min_size(egui::vec2((w-16.0).max(10.0),145.0));
+                ui.set_min_size(egui::vec2((w-16.0).max(10.0),110.0));
                 title(ui,"GOOGLE AUTHENTICATOR");
                 for (label,description,action,fleet) in [
                     ("Supra Manager PDA","Đăng nhập riêng theo tài khoản","Liên kết đăng nhập",false),
@@ -466,7 +467,7 @@ impl Dashboard{
                     ui.horizontal(|ui|{
                         let button_width=128.0;
                         let text_width=(ui.available_width()-button_width-ui.spacing().item_spacing.x).max(40.0);
-                        ui.allocate_ui_with_layout(egui::vec2(text_width,43.0),Layout::top_down(Align::Min),|ui|{
+                        ui.allocate_ui_with_layout(egui::vec2(text_width,37.0),Layout::top_down(Align::Min),|ui|{
                             ui.set_width(text_width);
                             ui.label(bold_text(label).size(13.0));ui.label(T::new(description).size(11.0).color(ui_muted()));
                         });
@@ -1245,7 +1246,8 @@ impl eframe::App for Dashboard{
             if self.hidden||self.exiting{return;}
         }
         if !self.review&&self.ota_candidate.is_none()&&self.ota_rx.is_none()&&self.ota_checked.map_or(true,|t|t.elapsed()>=Duration::from_secs(6*60*60)){self.ota_check(ctx);}
-        let desired=self.ui_mode.light();let contrast=self.ui_mode==UiMode::Auto;if desired!=is_light()||contrast!=high_contrast(){CONTRAST_UI.with(|v|v.set(contrast));apply_theme(ctx,desired);}
+        let desired=self.ui_mode.light();let contrast=false;if desired!=is_light()||contrast!=high_contrast(){CONTRAST_UI.with(|v|v.set(contrast));apply_theme(ctx,desired);}
+        if self.ui_mode==UiMode::Auto{ctx.request_repaint_after(Duration::from_secs(30));}
         self.render(ctx);
         if let Some(marker)=&self.lifecycle_marker{self.lifecycle_frames+=1;let _=std::fs::write(marker.with_extension("paint"),self.lifecycle_frames.to_string());}
         if self.initial_hide{
