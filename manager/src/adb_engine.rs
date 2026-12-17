@@ -1180,6 +1180,41 @@ impl Engine {
         if work.is_err(){let _=std::fs::remove_dir_all(dir);}
         work
     }
+    /// Verify both APK signatures against the currently installed Launcher before
+    /// standard ADB update. No fresh installation or signer migration in this action.
+    pub fn update_official_launcher(&self,serial:&str,path:&Path,expected_code:u64,expected_sha:&str,export_dir:&Path,expected_identity:&TargetIdentity,cancel:&std::sync::atomic::AtomicBool)->Result<Vec<String>,String>{
+        const PKG:&str="vn.supra.pdalauncher";
+        let info=self.inspect_apk(path)?;
+        if info.package!=PKG||info.version!=expected_code||file_sha256(path)?!=expected_sha{return Err("Sai package, versionCode hoặc SHA256 của Launcher".into())}
+        if &self.target_identity(serial)?!=expected_identity{return Err("PDA đã thay đổi".into())}
+        let installed=self.installed(serial,PKG)?.ok_or("Launcher chưa được cài; dùng nghiệp vụ Setup đầy đủ")?;
+        if installed>info.version{return Err("PDA có versionCode mới hơn; không hạ cấp".into())}
+        let java=std::env::var_os("JAVA_HOME").map(PathBuf::from).map(|p|p.join("bin").join(if cfg!(windows){"java.exe"}else{"java"}))
+            .filter(|p|p.is_file()).ok_or("Cần JAVA_HOME để xác minh chữ ký Launcher")?;
+        let sdk=std::env::var_os("ANDROID_SDK_ROOT").or_else(||std::env::var_os("ANDROID_HOME")).map(PathBuf::from)
+            .or_else(||std::env::var_os("LOCALAPPDATA").map(|p|PathBuf::from(p).join("Android").join("Sdk"))).ok_or("Cần Android SDK build-tools")?;
+        let mut jars=std::fs::read_dir(sdk.join("build-tools")).map_err(|_|"Thiếu Android SDK build-tools")?.filter_map(Result::ok)
+            .map(|e|e.path().join("lib").join("apksigner.jar")).filter(|p|p.is_file()).collect::<Vec<_>>();
+        jars.sort();let jar=jars.last().ok_or("Thiếu apksigner.jar")?;
+        let signer=Self::inspect_signer(&java,jar,path)?;
+        self.export_apk(serial,PKG,export_dir)?;
+        let old_paths=self.installed_apk_paths(serial,PKG)?;
+        if old_paths.len()!=1{return Err("Launcher split APK chưa được hỗ trợ".into())}
+        let old=export_dir.join(format!("01-{}",old_paths[0].rsplit('/').next().ok_or("Invalid APK path")?));
+        if Self::inspect_signer(&java,jar,&old)?!=signer{return Err("Chữ ký Launcher không khớp; từ chối cập nhật".into())}
+        if &self.target_identity(serial)?!=expected_identity||self.installed(serial,PKG)?!=Some(installed)||self.installed_file_sha256(serial,&old_paths[0])?!=file_sha256(&old)?{return Err("PDA/APK thay đổi sau khi xác minh".into())}
+        if cancel.load(std::sync::atomic::Ordering::Relaxed){return Err("Đã dừng trước khi cài".into())}
+        let (result,notice)=self.install_prepared_report(serial,path,&info,expected_sha)?;
+        match result{
+            InstallResult::Installed{version} if version==expected_code=>{},
+            InstallResult::Skipped{installed} if installed==expected_code&&notice==Some("IDENTICAL_APK_SHA256")=>{},
+            InstallResult::Blocked{reason}|InstallResult::Failed{reason}=>return Err(reason),
+            _=>return Err("Không xác nhận được phiên bản Launcher".into())
+        }
+        let paths=self.installed_apk_paths(serial,PKG)?;
+        if paths.len()!=1||self.installed_file_sha256(serial,&paths[0])?!=expected_sha||self.installed(serial,PKG)?!=Some(expected_code)||&self.target_identity(serial)?!=expected_identity{return Err("Không xác minh được SHA/versionCode sau cài".into())}
+        Ok(vec![format!("PASS Launcher • versionCode {expected_code} • chữ ký và SHA256 đã xác minh{}",notice.map(|n|format!(" • {n}")).unwrap_or_default())])
+    }
     // Standard ADB install only. No downgrade, uninstall, verification bypass,
     // security-setting changes or generic success when the device refuses.
     pub fn install(&self,serial:&str,path:&Path)->Result<InstallResult,String>{

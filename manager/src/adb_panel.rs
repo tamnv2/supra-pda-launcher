@@ -32,11 +32,11 @@ fn choose_apk_folder(current:&str)->Result<Option<String>,String>{
 }
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 enum Operation{
-    #[default] Setup,Install,Configure,Apps,Battery,RestoreApps,RestoreBattery,Maintenance,UninstallLauncher,Audit,Export,Adb,Test,Verification,QuickProfile,Profile,DeepProfile
+    #[default] Setup,Install,UpdateLauncher,Configure,Apps,Battery,RestoreApps,RestoreBattery,Maintenance,UninstallLauncher,Audit,Export,Adb,Test,Verification,QuickProfile,Profile,DeepProfile
 }
 impl Operation{
     fn label(self)->&'static str{match self{
-        Self::Setup=>"Setup đầy đủ",Self::Install=>"Cài / cập nhật APK",Self::Configure=>"Cấu hình Launcher",
+        Self::Setup=>"Setup đầy đủ",Self::Install=>"Cài / cập nhật APK",Self::UpdateLauncher=>"Cập nhật Launcher",Self::Configure=>"Cấu hình Launcher",
         Self::Apps=>"Tắt app thừa",Self::Battery=>"Tối ưu pin",Self::RestoreApps=>"Khôi phục ứng dụng",
         Self::RestoreBattery=>"Khôi phục pin",Self::Maintenance=>"Bảo trì Launcher",Self::UninstallLauncher=>"Gỡ Launcher / khôi phục Home",Self::Audit=>"Kiểm tra ứng dụng",Self::Export=>"Xuất APK từ PDA",
         Self::Adb=>"Kiểm tra ADB",Self::Test=>"Self-test bộ setup",Self::Verification=>"Kiểm tra xác minh APK",Self::QuickProfile=>"Quét nhanh PDA",Self::Profile=>"Quét đầy đủ PDA",Self::DeepProfile=>"Chẩn đoán chuyên sâu"
@@ -46,7 +46,7 @@ impl Operation{
     fn is_profile(self)->bool{matches!(self,Self::QuickProfile|Self::Profile|Self::DeepProfile)}
     fn has_report(self)->bool{self.is_profile()||self==Self::Setup}
     fn needs_device(self)->bool{!matches!(self,Self::Adb|Self::Test|Self::Maintenance)}
-    fn mutates(self)->bool{matches!(self,Self::Setup|Self::Install|Self::Configure|Self::Apps|Self::Battery|Self::RestoreApps|Self::RestoreBattery|Self::UninstallLauncher)}
+    fn mutates(self)->bool{matches!(self,Self::Setup|Self::Install|Self::UpdateLauncher|Self::Configure|Self::Apps|Self::Battery|Self::RestoreApps|Self::RestoreBattery|Self::UninstallLauncher)}
 }
 #[derive(Clone)]
 struct PlannedApk{path:PathBuf,info:ApkInfo,digest:[u8;32]}
@@ -346,6 +346,23 @@ impl Panel{
                 progress_ctx.request_repaint();
             }));
             let protected:BTreeSet<_>=p.plan.iter().map(|a|a.info.package.clone()).collect();
+            // A fresh private staging directory lives only for this explicit operation.
+            let staging=std::env::temp_dir().join(format!("SUPRA-launcher-{}",uuid::Uuid::new_v4()));
+            let mut staged_created=false;
+            let official=if p.input.operation==Operation::UpdateLauncher{
+                let result=(||->Result<(PathBuf,u64,String),String>{
+                    if cancel.load(Ordering::Relaxed){return Err("Đã dừng".into())}
+                    for serial in &ids{let _=tx.send(Event::Progress(serial.clone(),"Tải APK phát hành ALL / OPTIONAL và kiểm tra checksum…".into()));}
+                    ctx.request_repaint();
+                    std::fs::create_dir(&staging).map_err(|e|e.to_string())?;staged_created=true;
+                    let (bytes,code,sha)=supra_pda_manager_core::manager_ota::official_launcher_apk()?;
+                    let path=staging.join("Launcher.apk");
+                    let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(|e|e.to_string())?;
+                    file.write_all(&bytes).map_err(|e|e.to_string())?;file.sync_all().map_err(|e|e.to_string())?;
+                    Ok((path,code,sha))
+                })();Some(result)
+            }else{None};
+
             for serial in ids{
                 let run=(||->Result<Vec<String>,String>{
                     if cancel.load(Ordering::Relaxed){return Err("Đã dừng trước khi thực thi".into())}
@@ -356,6 +373,11 @@ impl Panel{
                     let ime=if keyboard.is_empty(){None}else{Some(keyboard.as_str())};
                     match p.input.operation{
                         Operation::Install=>installation(e,&serial,&p,&cancel),
+                        Operation::UpdateLauncher=>{
+                            let (path,code,hash)=official.as_ref().ok_or("Thiếu APK phát hành")?.as_ref().map_err(|e|e.clone())?;
+                            let target=p.verified.get(&serial).ok_or("Thiếu định danh PDA")?;
+                            e.update_official_launcher(&serial,path,*code,hash,&staging.join(uuid::Uuid::new_v4().to_string()),target,&cancel)
+                        },
                         Operation::UninstallLauncher=>{
                             let identity=e.target_identity(&serial)?;
                             if !approved.contains(&identity.identity.to_ascii_uppercase()){return Err("Không có biên nhận bàn giao đúng PDA".into());}
@@ -417,9 +439,10 @@ impl Panel{
                         _=>Err("Không có thao tác thiết bị cho mục này".into())
                     }
                 })();
-                let state=run.map(|x|x.join("\n")).unwrap_or_else(|e|format!("CHƯA HOÀN TẤT: {e}"));
+                let state=run.map(|x|x.join("\n")).unwrap_or_else(|e|if p.input.operation==Operation::UpdateLauncher{format!("FAIL Launcher: {e}")}else{format!("CHƯA HOÀN TẤT: {e}")});
                 let _=tx.send(Event::Row(serial,state));ctx.request_repaint();
             }
+            if staged_created{let _=std::fs::remove_dir_all(&staging);}
             let _=tx.send(Event::Done);ctx.request_repaint();
         });
     }
@@ -512,15 +535,13 @@ impl Panel{
         ui.scope(|ui|{
             let ready=allowed&&!self.review&&!self.busy();
             ui.spacing_mut().item_spacing=egui::vec2(6.0,4.0);ui.spacing_mut().interact_size.y=28.0;
-            ui.horizontal_wrapped(|ui|{super::title(ui,"SETUP PDA");});
-            ui.separator();
             super::card(super::panel()).show(ui,|ui|{
                 super::title(ui,"01   CHỌN NGHIỆP VỤ");
                 let before=self.operation;
                 ui.add_enabled_ui(ready||self.review,|ui|{
                     ui.columns(5,|cols|{
                         for (column,ops) in [
-                            vec![Operation::Setup,Operation::Install,Operation::Configure],
+                            vec![Operation::Setup,Operation::Install,Operation::UpdateLauncher,Operation::Configure],
                             vec![Operation::Adb,Operation::QuickProfile,Operation::Profile,Operation::DeepProfile],
                             vec![Operation::Audit,Operation::Export,Operation::Test,Operation::Verification],
                             vec![Operation::Maintenance,Operation::Battery,Operation::RestoreBattery],
@@ -565,17 +586,17 @@ impl Panel{
                     ui.add_enabled_ui(ready,|ui|{
                         ui.label("ADB");
                         ui.horizontal(|ui|{
-                            let w=(ui.available_width()-92.0).max(70.0);
+                            let w=(ui.available_width()-76.0-ui.spacing().item_spacing.x).max(60.0);
                             changed|=ui.add_sized([w,30.0],egui::TextEdit::singleline(&mut self.adb).vertical_align(egui::Align::Center).hint_text("adb.exe")).changed();
-                            if ui.button("Tự tìm").clicked(){self.adb=discover_adb().map(|p|p.to_string_lossy().into_owned()).unwrap_or_default();changed=true;}
+                            if ui.add_sized([76.0,30.0],egui::Button::new("Tự tìm")).clicked(){self.adb=discover_adb().map(|p|p.to_string_lossy().into_owned()).unwrap_or_default();changed=true;}
                         });
                         ui.hyperlink_to("Platform-Tools chính thức","https://developer.android.com/tools/releases/platform-tools");
                         if self.operation.needs_plan(){
                             ui.label("Thư mục setup-apk / APK độc lập");
                             ui.horizontal(|ui|{
-                                let w=(ui.available_width()-76.0).max(60.0);
+                                let w=(ui.available_width()-76.0-ui.spacing().item_spacing.x).max(60.0);
                                 changed|=ui.add_sized([w,30.0],egui::TextEdit::singleline(&mut self.apk).vertical_align(egui::Align::Center)).changed();
-                                if ui.button("Chọn…").clicked(){match choose_apk_folder(&self.apk){Ok(Some(v))=>{self.apk=v;changed=true;},Ok(None)=>{},Err(e)=>self.status=e}}
+                                if ui.add_sized([76.0,30.0],egui::Button::new("Chọn…")).clicked(){match choose_apk_folder(&self.apk){Ok(Some(v))=>{self.apk=v;changed=true;},Ok(None)=>{},Err(e)=>self.status=e}}
                             });
                             
                         }
@@ -748,6 +769,7 @@ impl Panel{
                 }else if !matches!(self.operation,Operation::Adb|Operation::Test){ui.label("Chưa quét danh sách thiết bị.");}
                 if self.operation==Operation::Setup{ui.label("Quét trước → ưu tiên cài Launcher → cài từng APK độc lập → cấu hình Launcher nếu hợp lệ → xác minh. Nếu PDA hỏi xác nhận, xem và xử lý trên PDA.");}
                 if self.operation==Operation::UninstallLauncher{ui.label("Chỉ OWNER, thiết bị đã bàn giao xác minh, cần OTP nghiệp vụ; không cưỡng chế thu hồi Device Owner.");}
+                if self.operation==Operation::UpdateLauncher{ui.label("Cập nhật thủ công từ Release ALL / OPTIONAL. Cần JAVA_HOME và Android SDK build-tools (apksigner); chỉ PDA đã cài Launcher, không hạ cấp.");}
                 if self.operation==Operation::Verification{ui.label("Chỉ đọc trạng thái; không thay đổi xác minh APK hoặc Play Protect.");}
                 ui.separator();
                 egui::ScrollArea::vertical().id_salt("adb-results").max_height((ui.available_height()-4.0).max(40.0)).auto_shrink([false,false]).show(ui,|ui|{

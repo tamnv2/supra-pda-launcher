@@ -1,0 +1,61 @@
+name: Repair Manager 1.0.14 legacy OTA (Owner approval required)
+on:
+  workflow_dispatch:
+    inputs:
+      owner_confirmation:
+        description: "DUYET OTA MANAGER 1.0.14"
+        required: true
+        type: string
+      source_run:
+        description: "Successful Manager 1.0.14 release workflow run ID"
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: manager-114-legacy-ota
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify owner and exact main CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CONFIRM: ${{ inputs.owner_confirmation }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = tamnv2/supra-pda-launcher
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_ACTOR" = tamnv2
+          test "$GITHUB_TRIGGERING_ACTOR" = tamnv2
+          test "$CONFIRM" = "DUYET OTA MANAGER 1.0.14"
+          python3 tools/verify_release_ci.py
+  bridge:
+    needs: verify
+    runs-on: ubuntu-latest
+    environment: launcher-production
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Advertise already approved EXE to legacy Manager clients
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CONFIRM: ${{ inputs.owner_confirmation }}
+          SOURCE_RUN: ${{ inputs.source_run }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = tamnv2/supra-pda-launcher
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_ACTOR" = tamnv2
+          test "$GITHUB_TRIGGERING_ACTOR" = tamnv2
+          test "$CONFIRM" = "DUYET OTA MANAGER 1.0.14"
+          python3 tools/repair_manager_114_ota.py

@@ -66,6 +66,43 @@ pub fn check()->Result<Option<Candidate>,String>{
         }
     }Ok(best)
 }
+/// Explicit Setup CMD action, not a Launcher OTA channel change. Only a public
+/// ALL/OPTIONAL release with an Owner receipt and matching asset checksums is eligible.
+pub fn official_launcher_apk()->Result<(Vec<u8>,u64,String),String>{
+    let c=client()?;
+    let releases:Value=serde_json::from_slice(&read(&c,API,8*1024*1024)?).map_err(|e|e.to_string())?;
+    let mut candidates=releases.as_array().ok_or("Invalid release list")?.iter().filter_map(|r|{
+        let tag=official_tag(r)?;
+        let v=version(tag.strip_prefix('v')?)?;
+        if v[1]>99||v[2]>99{return None}
+        let code=u64::from(v[0])*10000+u64::from(v[1])*100+u64::from(v[2]);
+        if code==0||code>i32::MAX as u64{return None}
+        asset(r,tag,"launcher-rollout-receipt.json")?;
+        Some((v,code,tag,r))
+    }).collect::<Vec<_>>();
+    candidates.sort_by(|a,b|b.0.cmp(&a.0));
+    for (_,code,tag,r) in candidates{
+        let receipt:Value=serde_json::from_slice(&read(&c,&format!("{ROOT}{tag}/launcher-rollout-receipt.json"),64*1024)?).map_err(|e|e.to_string())?;
+        if receipt["schema"].as_str()!=Some("supra.launcher.owner_receipt.v1")||receipt["approved_by"].as_str()!=Some("tamnv2")||receipt["version"].as_str()!=tag.strip_prefix('v')||receipt["version_code"].as_u64()!=Some(code){return Err("Biên nhận phát hành Launcher không hợp lệ".into())}
+        if receipt["scope"].as_str()!=Some("ALL")||receipt["required"].as_bool()!=Some(false)||!matches!(receipt["field_status"].as_str(),Some("FIELD_PASS"|"FIELD_PENDING")){continue}
+        let name=format!("SUPRA-PDA-Launcher-{tag}.apk");
+        let apk=asset(r,tag,&name).ok_or("Thiếu APK phát hành")?;
+        let checksum=format!("{name}.sha256");
+        asset(r,tag,&checksum).ok_or("Thiếu checksum phát hành")?;
+        let hash=receipt["sha256"].as_str().filter(|h|valid_hash(h)).ok_or("SHA256 biên nhận không hợp lệ")?;
+        let size=apk["size"].as_u64().filter(|n|*n>0&&*n<=128*1024*1024).ok_or("Kích thước APK không hợp lệ")?;
+        if apk["digest"].as_str().is_some_and(|d|d!=format!("sha256:{hash}")){return Err("SHA256 asset khác biên nhận".into())}
+        let checksum_bytes=read(&c,&format!("{ROOT}{tag}/{checksum}"),4096)?;
+        let checksum_text=std::str::from_utf8(&checksum_bytes).map_err(|e|e.to_string())?;
+        let mut parts=checksum_text.split_whitespace();
+        if parts.next()!=Some(hash)||parts.next().map(|p|p.trim_start_matches('*').rsplit('/').next().unwrap_or(""))!=Some(name.as_str())||parts.next().is_some(){return Err("File checksum khác biên nhận".into())}
+        let bytes=read(&c,&format!("{ROOT}{tag}/{name}"),size)?;
+        if bytes.len() as u64!=size||format!("{:x}",Sha256::digest(&bytes))!=hash{return Err("SHA256/kích thước APK sai".into())}
+        return Ok((bytes,code,hash.to_owned()))
+    }
+    Err("Không có phát hành Launcher ALL / OPTIONAL có biên nhận hợp lệ".into())
+}
+
 fn hash_file(path:&Path)->Result<String,String>{
     let mut f=std::fs::File::open(path).map_err(|e|e.to_string())?;let mut h=Sha256::new();let mut buf=[0;65536];
     loop{let n=f.read(&mut buf).map_err(|e|e.to_string())?;if n==0{break}h.update(&buf[..n]);}Ok(format!("{:x}",h.finalize()))
