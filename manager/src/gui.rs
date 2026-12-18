@@ -248,7 +248,7 @@ impl Dashboard{
                 apps.push(json!({"label":label,"package_name":pkg,"cert_hash":"a".repeat(64),"effective_allowed":allowed,"version_code":1}));
             }
             let employed=i!=4&&i!=6;let key=format!("{:064x}",i+1);
-            d.rows.push(json!({"device_key":key,"serial":format!("PDA-{:06}",812+i),"employee":if employed{format!("NV{}",1001+i)}else{String::new()},"full_name":if employed{["Trần Văn An","Lê Thị Bình","Phạm Minh Cường","Nguyễn Thị Dung","", "Đỗ Văn Em",""][i]}else{""},"contractor":if i<2{"NCC A"}else{"NCC B"},"session":if employed{"synthetic"}else{""},"apps":apps,"model":"NLS-MT90","broken":i==3,"policy_applied_rev":7}));
+            d.rows.push(json!({"device_key":key,"serial":format!("PDA-{:06}",812+i),"employee":if employed{format!("NV{}",1001+i)}else{String::new()},"full_name":if employed{["Trần Văn An","Lê Thị Bình","Phạm Minh Cường","Nguyễn Thị Dung","", "Đỗ Văn Em",""][i]}else{""},"contractor":if i<2{"NCC A"}else{"NCC B"},"session":if employed{"synthetic"}else{""},"apps":apps,"model":"NLS-MT90","broken":i==3,"damaged":i==2||i==3,"policy_applied_rev":7}));
             if (1..=3).contains(&i){d.selected.insert(identity(d.rows.last().unwrap()));}
         }
         d.rebuild_apps();
@@ -580,7 +580,7 @@ impl Dashboard{
             ui.horizontal_wrapped(|ui|{
                 // Header checkbox is the sole select-all control.
                 ui.checkbox(&mut self.active_only,"Có Mã nhân viên").on_hover_text("Hiện PDA đang mượn và PDA chờ duyệt");
-                muted(ui,format!("Đã chọn: {}",self.selected.len()));
+                muted(ui,format!("Đang chọn: {}",self.selected.len()));
                 if button(ui,"Bỏ chọn",!self.selected.is_empty(),false){self.selected.clear();self.focused_device=None;self.app_selected.clear();self.focused_app=None;self.maintenance_proof.zeroize();self.confirm=None;self.rebuild_apps();}
                 let targets:Vec<String>=self.selected_rows().iter().filter(|r|!pending(r)).map(|r|string(r,"device_key").to_owned()).collect();
                 let ready=self.online&&!self.busy&&!targets.is_empty()&&targets.len()==self.selected.len()&&self.selected_rows().iter().all(|r|r.get("timed_lock_supported").and_then(Value::as_bool)==Some(true));
@@ -697,10 +697,10 @@ impl Dashboard{
             ui.horizontal_wrapped(|ui|{
                 if ui.checkbox(&mut self.common_only,"Chỉ app chung").changed(){self.rebuild_apps();}
                 ui.add_enabled(self.drafts.is_empty()&&!self.busy&&self.online,egui::Checkbox::new(&mut self.global_scope,"Chính sách toàn bộ PDA"));
-                ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
-                    ui.label(T::new(format!("Đã áp dụng {applied}/{count}")).color(if applied==count{green()}else{amber()}));
-                    muted(ui,format!("{count} PDA • {} ứng dụng",self.apps.len()));
-                });
+            });
+            ui.horizontal(|ui|{
+                ui.label(T::new(format!("Đã áp dụng {applied}/{count}")).color(if applied==count{green()}else{amber()}));
+                muted(ui,format!("{count} PDA • {} ứng dụng",self.apps.len()));
             });
             if self.draft_rev.is_some_and(|r|r!=self.revision){ui.label(T::new("Chính sách đã thay đổi trên service. Hoàn tác và chọn lại để tránh ghi đè.").color(amber()));}
             if self.global_scope{ui.label(T::new("ĐANG CHỈNH CHÍNH SÁCH CHUNG • Ngoại lệ từng PDA vẫn ưu tiên.").color(amber()));}
@@ -709,7 +709,7 @@ impl Dashboard{
                 let global=self.drafts.keys().filter(|k|k.0.is_empty()).count();
                 let chosen:BTreeSet<_>=self.view_rows().into_iter().map(|r|string(r,"device_key").to_owned()).collect();
                 let outside=self.drafts.keys().filter(|k|!k.0.is_empty()&&!chosen.contains(&k.0)).count();
-                if outside>0{ui.label(T::new(format!("{outside} thay đổi thuộc lựa chọn PDA trước đó. Xem chi tiết trước khi lưu.")).color(amber()));}
+                ui.label(T::new(format!("Thay đổi chờ lưu (lựa chọn cũ): {outside} PDA. Xem chi tiết trước khi lưu.")).color(if outside>0{amber()}else{ui_muted()}));
                 egui::CollapsingHeader::new(format!("Phạm vi chờ lưu: {devices} PDA • {global} chính sách chung")).show(ui,|ui|{
                     egui::ScrollArea::vertical().id_salt("draft-preview").max_height((ui.available_height()-120.0).clamp(36.0,100.0)).show(ui,|ui|{
                         for (key,allow) in &self.drafts{
@@ -720,7 +720,7 @@ impl Dashboard{
                 });
             }
             ui.add_space(2.0);ui.spacing_mut().item_spacing.y=0.0;
-            let names=["Tên ứng dụng","Package","Trạng thái","Đồng nhất"];let labels:Vec<_>=names.iter().enumerate().map(|(i,v)|sort_label(v,i,self.app_sort)).collect();let widths=[0.25,0.35,0.19,0.21];let cols:Vec<_>=widths.iter().zip(&labels).map(|(w,l)|(*w,l.as_str(),ui_muted())).collect();
+            let names=["Tên ứng dụng","Package","Quyền","Phạm vi"];let labels:Vec<_>=names.iter().enumerate().map(|(i,v)|sort_label(v,i,self.app_sort)).collect();let widths=[0.25,0.35,0.19,0.21];let cols:Vec<_>=widths.iter().zip(&labels).map(|(w,l)|(*w,l.as_str(),ui_muted())).collect();
             let query=self.app_search.trim().to_lowercase();
             let visible:Vec<usize>=(0..self.apps.len()).filter(|i|query.is_empty()||self.apps[*i].label.to_lowercase().contains(&query)||self.apps[*i].key.0.to_lowercase().contains(&query)).collect();
             let count=visible.iter().filter(|i|self.app_selected.contains(&self.apps[**i].key)).count();let all=!visible.is_empty()&&count==visible.len();
@@ -732,7 +732,7 @@ impl Dashboard{
                     let a=self.apps[indices[i]].clone();let selected=self.app_selected.contains(&a.key);
                     let (s,c)=self.draft_state(&a);
                     let actual=a.state(&BTreeMap::new());
-                    let (same,sc)=if a.devices.len()!=a.total{(format!("{}/{} PDA",a.devices.len(),a.total),amber())}else if actual==AppState::Mixed{("Khác quyền".into(),amber())}else if actual==AppState::Unknown{("Chưa rõ".into(),ui_muted())}else{("Đồng nhất".into(),green())};
+                    let (same,sc)=if a.devices.len()!=a.total{(format!("{}/{} PDA",a.devices.len(),a.total),amber())}else if actual==AppState::Mixed{("Không đồng nhất".into(),amber())}else if actual==AppState::Unknown{("Chưa rõ".into(),ui_muted())}else{("Đồng nhất".into(),green())};
                     let cols=[(widths[0],a.label.as_str(),white()),(widths[1],a.key.0.as_str(),ui_muted()),(widths[2],s.as_str(),c),(widths[3],same.as_str(),sc)];
                     let response=table_line(ui,&cols,self.focused_app.as_ref()==Some(&a.key),false,Some(selected),Some(c)).on_hover_text(format!("{}\n{}\nChữ ký: {}\n{}\n{}",a.label,a.key.0,a.key.1,s,if a.editable(){"Nhấp đúp để đổi trạng thái (chưa lưu)"}else{"Không đủ APP hoặc chưa có quyền xác nhận; chỉ xem"}));
                     if response.double_clicked()&&!checkbox_hit(&response)&&a.editable()&&self.can_stage(){
@@ -1079,7 +1079,7 @@ impl Dashboard{
         }
         egui::CentralPanel::default().frame(egui::Frame::default().fill(bg()).inner_margin(8)).show(ctx,|ui|{
             if self.adb_panel.open{
-                self.top(ui,ctx);ui.separator();
+                if !self.locked{self.top(ui,ctx);ui.separator();}
                 if self.adb_panel.open{
                     self.adb_panel.handed_over=if self.online&&self.user.eq_ignore_ascii_case("tamnv2"){
                         self.rows.iter().filter(|r|!pending(r)&&string(r,"session").is_empty()&&number(r,"return_pending")==0&&string(r,"conflict_session").is_empty()&&r.get("repair_v2").is_some_and(|m|string(m,"status")=="REVOKE_PASS")).map(|r|string(r,"serial").trim().to_ascii_uppercase()).filter(|s|!s.is_empty()).collect()
@@ -1327,9 +1327,10 @@ impl eframe::App for Dashboard{
             }
             let screenshot=ctx.input(|i|i.events.iter().find_map(|e|if let egui::Event::Screenshot{image,..}=e{Some(image.clone())}else{None}));
             if let Some(img)=screenshot{
-                let expected=if std::env::args_os().any(|a|a=="--ui-review-compact"){[1280,800]}else{[1600,900]};
-                if img.size!=expected{
-                    let _=std::fs::write(path.with_extension("error.txt"),format!("Expected {:?}, actual screenshot {:?}",expected,img.size));
+                let expected=if std::env::args_os().any(|a|a=="--ui-review-compact"){[1280,800]}else if std::env::args_os().any(|a|a=="--ui-review-1366"){[1366,768]}else{[1600,900]};
+                let scaled=img.size==[expected[0]*3/2,expected[1]*3/2];
+                if img.size!=expected&&!scaled{
+                    let _=std::fs::write(path.with_extension("error.txt"),format!("Expected {:?} (or 150% DPI), actual screenshot {:?}",expected,img.size));
                     std::process::exit(4);
                 }
                 let bytes:Vec<u8>=img.pixels.iter().flat_map(|p|p.to_array()).collect();
@@ -1385,7 +1386,8 @@ pub fn run()->Result<(),String>{
     let lifecycle=lifecycle_review_path();
     let path=if capture.is_none()&&lifecycle.is_none(){Some(data_path()?)}else{None};
     let compact=std::env::args_os().any(|a|a=="--ui-review-compact");
-    let size=if compact&&capture.is_some(){[1280.0,800.0]}else{[1600.0,900.0]};
+    let medium=std::env::args_os().any(|a|a=="--ui-review-1366");
+    let size=if capture.is_some()&&compact{[1280.0,800.0]}else if capture.is_some()&&medium{[1366.0,768.0]}else{[1600.0,900.0]};
     let start_hidden=capture.is_none()&&std::env::args_os().any(|a|a=="--background");
     let viewport=egui::ViewportBuilder::default().with_visible(true).with_inner_size(size).with_min_inner_size([960.0,640.0]).with_clamp_size_to_monitor_size(capture.is_none()).with_icon(egui::IconData{rgba:crate::brand_icon::rgba(64),width:64,height:64});
     let options=eframe::NativeOptions{viewport,centered:capture.is_none(),renderer:eframe::Renderer::Wgpu,..Default::default()};
@@ -1455,9 +1457,13 @@ mod dashboard_tests{
     }
     #[test]fn locked_setup_hides_admin_dialogs(){
         let ctx=egui::Context::default();configure(&ctx);
+        let input=egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1600.0,900.0))),..Default::default()};
+        let mut locked=Dashboard::fixture();locked.locked=true;
+        let locked_shapes=ctx.run(input.clone(),|ctx|locked.render(ctx)).shapes.len();
         let mut d=Dashboard::fixture();
         d.locked=true;d.adb_panel.open=true;d.admin_menu=Some("synthetic-admin-menu".into());
-        let _=ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1600.0,900.0))),..Default::default()},|ctx|d.render(ctx));
+        let setup_shapes=ctx.run(input,|ctx|d.render(ctx)).shapes.len();
+        assert!(setup_shapes>locked_shapes,"Setup must remain visible while locked");
         assert_eq!(d.admin_menu.as_deref(),Some("synthetic-admin-menu"),"locked Setup must not render admin dialogs");
     }
     #[test]fn pending_approval_and_confirmation_are_inside_visible_clip(){

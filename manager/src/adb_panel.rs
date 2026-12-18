@@ -217,20 +217,20 @@ impl Panel{
                 PlannedApk{path:"Launcher.apk".into(),info:ApkInfo{package:LAUNCHER.into(),version:404},digest:[0;32]}
             ],
             plan_error:None,plan_warnings:Vec::new(),endpoints:Vec::new(),
-            devices:vec![Device{serial:"PDA-MT90-DEMO".into(),state:"device".into()},Device{serial:"PDA-DT50-DEMO".into(),state:"device".into()}],
+            devices:vec![Device{serial:"NLS-MT90-01".into(),state:"device".into()},Device{serial:"NLS-MT90-02".into(),state:"device".into()}],
             verified:[
-                ("PDA-MT90-DEMO".into(),TargetIdentity{identity:"DEMO-MT90".into(),model:"NLS-MT90".into(),sdk:29,fingerprint:"synthetic".into()}),
-                ("PDA-DT50-DEMO".into(),TargetIdentity{identity:"DEMO-DT50".into(),model:"DT50".into(),sdk:30,fingerprint:"synthetic".into()})
+                ("NLS-MT90-01".into(),TargetIdentity{identity:"DEMO-MT90-01".into(),model:"NLS-MT90".into(),sdk:29,fingerprint:"synthetic".into()}),
+                ("NLS-MT90-02".into(),TargetIdentity{identity:"DEMO-MT90-02".into(),model:"NLS-MT90".into(),sdk:29,fingerprint:"synthetic".into()})
             ].into_iter().collect(),
         });
-        self.selected.insert("PDA-MT90-DEMO".into());
-        self.rows=vec![("PDA-MT90-DEMO".into(),"Dữ liệu kiểm thử • Chờ xác nhận".into())];
-        self.progress=vec![("PDA-MT90-DEMO".into(),"[REVIEW] Dữ liệu giả lập, không chạy ADB".into())];
+        self.selected.insert("NLS-MT90-01".into());
+        self.rows=vec![("NLS-MT90-01".into(),"Dữ liệu kiểm thử • Chờ xác nhận".into())];
+        self.progress=vec![("NLS-MT90-01".into(),"[REVIEW] Dữ liệu giả lập, không chạy ADB".into())];
         if self.operation==Operation::DeepProfile{
             for cmd in ["am get-current-user","getprop ro.serialno","getprop ro.product.model","getprop ro.build.version.sdk","getprop ro.build.fingerprint","dumpsys meminfo vn.supra.pdalauncher","pidof vn.supra.pdalauncher"]{
-                for phase in ["RUN","DONE"]{self.progress.push(("PDA-MT90-DEMO".into(),format!("[00:14] {phase} adb shell {cmd}")));}
+                for phase in ["RUN","DONE"]{self.progress.push(("NLS-MT90-01".into(),format!("[00:14] {phase} adb shell {cmd}")));}
             }
-            self.rows=vec![("PDA-MT90-DEMO".into(),"DỮ LIỆU KIỂM THỬ — KHÔNG ĐỌC PDA\nscanner_config: NOT_VERIFIED\nandroid_users: [0]\nlauncher_version_code: 404\nlauncher_memory: SYNTHETIC\nlauncher_pid: SYNTHETIC\nlauncher_exit_counts: UNAVAILABLE\nraw_logcat: NOT_COLLECTED".into())];
+            self.rows=vec![("NLS-MT90-01".into(),"DỮ LIỆU KIỂM THỬ — KHÔNG ĐỌC PDA\nscanner_config: NOT_VERIFIED\nandroid_users: [0]\nlauncher_version_code: 404\nlauncher_memory: SYNTHETIC\nlauncher_pid: SYNTHETIC\nlauncher_exit_counts: UNAVAILABLE\nraw_logcat: NOT_COLLECTED".into())];
         }
     }
     pub fn busy(&self)->bool{self.rx.is_some()}
@@ -266,6 +266,7 @@ impl Panel{
         }
     }
     fn adb_path(&self)->PathBuf{if self.adb.trim().is_empty(){discover_adb().unwrap_or_default()}else{PathBuf::from(self.adb.trim())}}
+    fn ensure_adb_or_existing(path:PathBuf)->Result<PathBuf,String>{if path.is_file(){Ok(path)}else{ensure_adb()}}
     fn wireless(&mut self,ctx:egui::Context,pair:bool){
         if self.busy(){return}
         let pair_address=endpoint(&self.pair_ip,&self.pair_port).unwrap_or_default();
@@ -276,8 +277,8 @@ impl Panel{
         self.invalidate();self.status="Đang xử lý kết nối ADB…".into();
         let (tx,rx)=mpsc::channel();self.rx=Some(rx);
         thread::spawn(move||{
-            let result=if pair{Engine::pair(&adb,&address,&code).map(|_|"Đã ghép nối. Nhập cổng CONNECT trên màn hình Wireless debugging chính.".into())}
-                else{Engine::connect(&adb,&address).map(|_|"Đã xác nhận ADB online. Kiểm tra và chọn đúng thiết bị.".into())};
+            let result=Self::ensure_adb_or_existing(adb).and_then(|adb|if pair{Engine::pair(&adb,&address,&code).map(|_|"Đã ghép nối. Nhập cổng CONNECT trên màn hình Wireless debugging chính.".into())}
+                else{Engine::connect(&adb,&address).map(|_|"Đã xác nhận ADB online. Kiểm tra và chọn đúng thiết bị.".into())});
             let _=tx.send(Event::Connection(result));ctx.request_repaint();
         });
     }
@@ -301,7 +302,7 @@ impl Panel{
         let cancel=Arc::new(AtomicBool::new(false));self.cancel=Some(cancel.clone());
         thread::spawn(move||{
             let log_tx=tx.clone();let log_ctx=ctx.clone();
-            let result=Engine::pair_qr(&adb,&service,secret.as_str(),&cancel,&|line|{let _=log_tx.send(Event::QrLog(line.to_owned()));log_ctx.request_repaint();})
+            let result=Self::ensure_adb_or_existing(adb).and_then(|adb|Engine::pair_qr(&adb,&service,secret.as_str(),&cancel,&|line|{let _=log_tx.send(Event::QrLog(line.to_owned()));log_ctx.request_repaint();}))
                 .map(|_|"QR thành công • ADB online. Kiểm tra và chọn đúng PDA trước khi setup.".into());
             let _=tx.send(Event::Connection(result));ctx.request_repaint();
         });
@@ -314,7 +315,7 @@ impl Panel{
         self.status="Đang tìm thiết bị Wireless debugging…".into();
         let (tx,rx)=mpsc::channel();self.rx=Some(rx);
         thread::spawn(move||{
-            let result=Engine::new(adb,PathBuf::new()).and_then(|e|e.discovery_endpoints());
+            let result=Self::ensure_adb_or_existing(adb).and_then(|adb|Engine::new(adb,PathBuf::new()).and_then(|e|e.discovery_endpoints()));
             let _=tx.send(Event::Discovered(result));ctx.request_repaint();
         });
     }
@@ -724,7 +725,7 @@ impl Panel{
                         ui.horizontal(|ui|{
                             let w=(ui.available_width()-74.0).max(48.0);
                             ui.add_sized([w,28.0],egui::TextEdit::singleline(&mut self.pair_ip).vertical_align(egui::Align::Center).hint_text("Địa chỉ IP"));
-                            ui.add_sized([66.0,28.0],egui::TextEdit::singleline(&mut self.pair_port).vertical_align(egui::Align::Center).hint_text("Cổng"));
+                            ui.add_sized([90.0,28.0],egui::TextEdit::singleline(&mut self.pair_port).vertical_align(egui::Align::Center).hint_text("Cổng"));
                         });
                         ui.horizontal(|ui|{
                             ui.add_sized([90.0,28.0],egui::TextEdit::singleline(&mut self.pair_code).vertical_align(egui::Align::Center).password(true).hint_text("Mã 6 số"));
@@ -736,7 +737,7 @@ impl Panel{
                         ui.horizontal(|ui|{
                             let w=(ui.available_width()-74.0).max(48.0);
                             ui.add_sized([w,28.0],egui::TextEdit::singleline(&mut self.connect_ip).vertical_align(egui::Align::Center).hint_text("Địa chỉ IP"));
-                            ui.add_sized([66.0,28.0],egui::TextEdit::singleline(&mut self.connect_port).vertical_align(egui::Align::Center).hint_text("Cổng"));
+                            ui.add_sized([90.0,28.0],egui::TextEdit::singleline(&mut self.connect_port).vertical_align(egui::Align::Center).hint_text("Cổng"));
                         });
                         ui.horizontal_wrapped(|ui|{
                             let pair=endpoint(&self.pair_ip,&self.pair_port).unwrap_or_default();
@@ -763,6 +764,7 @@ impl Panel{
                 });
             });
             super::card(super::panel()).show(&mut left_ui,|ui|{
+                ui.colored_label(super::amber(),"CHƯA HOÀN TẤT HẬU KỲ • MT90 chưa khóa lệnh hậu kỳ; giữ kết nối ADB, chuyển USB hoặc thao tác thủ công.");
                 ui.horizontal_wrapped(|ui|{
                     super::title(ui,"05   TIẾN TRÌNH & KẾT QUẢ");
                     if self.busy(){ui.spinner();if ui.button("Dừng sau thao tác hiện tại").clicked(){self.stop();}}
@@ -771,6 +773,7 @@ impl Panel{
                         if ui.add_enabled(ready,egui::Button::new(if self.operation.has_report(){"Xuất ZIP báo cáo"}else{"Lưu nhật ký"})).clicked(){self.save_report();}
                     }
                 });
+                ui.set_min_height((body_h-top_h-16.0).max(180.0));
                 ui.label(if self.status.is_empty(){"Đang chờ thao tác".to_owned()}else{self.status.clone()});
                 egui::ScrollArea::vertical().id_salt("adb-live").max_height((ui.available_height()-4.0).max(40.0)).auto_shrink([false,false]).stick_to_bottom(!self.review).show(ui,|ui|{
                     for (serial,state) in &self.progress{if !state.contains("adb shell"){ui.label(format!("{serial} | {state}"));}}

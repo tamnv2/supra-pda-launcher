@@ -154,8 +154,12 @@ fn backup_fingerprint(raw:&str)->Result<&str,String>{
 // Parallel PDA workers share one restore log. Format the whole line first and
 // append it under one lock so two workers cannot interleave fragments.
 static BACKUP_LOG_LOCK:std::sync::Mutex<()>=std::sync::Mutex::new(());
+#[cfg(test)]
 fn append_backup_log(log:&mut std::fs::File,lines:&[String])->std::io::Result<()>{
     let _guard=BACKUP_LOG_LOCK.lock().unwrap_or_else(|p|p.into_inner());
+    append_backup_log_unlocked(log,lines)
+}
+fn append_backup_log_unlocked(log:&mut std::fs::File,lines:&[String])->std::io::Result<()>{
     for line in lines{log.write_all(line.as_bytes())?;log.write_all(b"\n")?;}
     log.sync_all()
 }
@@ -875,6 +879,7 @@ impl Engine {
                 let fp_raw=self.shell(serial,&["getprop","ro.build.fingerprint"])?;
                 let fp=backup_fingerprint(&fp_raw)?;
                 let home_path=restore.with_extension("home.tsv");
+                let _backup_guard=BACKUP_LOG_LOCK.lock().unwrap_or_else(|p|p.into_inner());
                 let old=if home_path.exists(){std::fs::read_to_string(&home_path).map_err(|e|e.to_string())?}else{String::new()};
                 let recorded=old.lines().any(|l|l.split('\t').next()==Some(hardware.as_str()));
                 if !recorded{
@@ -980,8 +985,6 @@ impl Engine {
         let fingerprint_raw=self.shell(serial,&["getprop","ro.build.fingerprint"])?;
         let fingerprint=backup_fingerprint(&fingerprint_raw)?;
         let warehouse=warehouse_model(&model)||serial.strip_prefix("emulator-").is_some_and(|v|!v.is_empty()&&v.bytes().all(|b|b.is_ascii_digit()));
-        let prior=if restore.exists(){std::fs::read_to_string(restore).map_err(|e|e.to_string())?}else{String::new()};
-        let mut log=std::fs::OpenOptions::new().create(true).append(true).open(restore).map_err(|e|e.to_string())?;
         let mut candidates=0;let mut verified=0;
         for (index,pkg) in OPTIONAL_GOOGLE.into_iter().enumerate(){
             if index>=CORE_OPTIONAL_COUNT&&!warehouse{lines.push(format!("OPTIMIZER_SKIP {pkg} KEEP_USER_CHOICE"));continue;}
@@ -995,9 +998,15 @@ impl Engine {
             };
             if !matches!(state,0|1){lines.push(format!("OPTIMIZER_SKIP {pkg} ORIGINAL_DISABLED_STATE"));candidates-=1;continue}
             if self.shell(serial,&["getprop","ro.build.fingerprint"])?!=fingerprint{return Err("Firmware changed; stop optimizer".into())}
+            let _backup_guard=BACKUP_LOG_LOCK.lock().unwrap_or_else(|p|p.into_inner());
+            let prior=if restore.exists(){std::fs::read_to_string(restore).map_err(|e|e.to_string())?}else{String::new()};
             let records:Vec<_>=prior.lines().map(|l|l.split('\t').collect::<Vec<_>>()).filter(|v|v.first()==Some(&hardware.as_str())&&(v.get(1)==Some(&pkg)||v.get(2)==Some(&pkg))).collect();
             if records.iter().any(|v|v.len()!=4||v[1]!=fingerprint||!matches!(v[3],"0"|"1")){return Err("Legacy or mismatched backup; choose a new restore log before changing packages".into())}
-            if records.is_empty(){append_backup_log(&mut log,&[format!("{hardware}\t{fingerprint}\t{pkg}\t{state}")]).map_err(|e|e.to_string())?;}
+            if records.is_empty(){
+                let mut log=std::fs::OpenOptions::new().create(true).append(true).open(restore).map_err(|e|e.to_string())?;
+                append_backup_log_unlocked(&mut log,&[format!("{hardware}\t{fingerprint}\t{pkg}\t{state}")]).map_err(|e|e.to_string())?;
+            }
+            drop(_backup_guard);
             let result=self.shell(serial,&["pm","disable-user","--user","0",pkg]);
             let ok=result.is_ok()&&self.shell(serial,&["pm","list","packages","-d","--user","0"]).is_ok_and(|v|package_list(&v).contains(pkg))&&self.shell(serial,&["dumpsys","package",pkg]).is_ok_and(|v|package_enabled_state(&v,pkg)==Ok(3))
                 &&self.shell(serial,&["cmd","package","resolve-activity","--brief","--user","0","-a","android.intent.action.MAIN","-c","android.intent.category.LAUNCHER","-p",pkg]).is_ok_and(|v|no_launch_activity(&v,pkg));
@@ -1062,10 +1071,20 @@ impl Engine {
             if !valid_setting_value(&old){return Err(format!("Unknown original setting {ns}/{key}; no changes"))}
             values.push((ns,key,target,old));
         }
+        let _backup_guard=BACKUP_LOG_LOCK.lock().unwrap_or_else(|p|p.into_inner());
+        let prior=if file.exists(){std::fs::read_to_string(&file).map_err(|e|e.to_string())?}else{String::new()};
+        backup.clear();
+        for line in prior.lines(){
+            let v:Vec<_>=line.split('\t').collect();
+            if v.first()!=Some(&hardware.as_str()){continue}
+            if v.len()!=5||v[1]!=fp||!R7_BATTERY.iter().any(|(n,k,_)|*n==v[2]&&*k==v[3])||!valid_setting_value(v[4]){return Err("Invalid or firmware-mismatched battery backup; no changes".into())}
+            if backup.insert((v[2],v[3]),v[4]).is_some_and(|old|old!=v[4]){return Err("Conflicting battery backup; no changes".into())}
+        }
         let mut out=std::fs::OpenOptions::new().create(true).append(true).open(&file).map_err(|e|e.to_string())?;
         let new_lines=values.iter().filter(|(ns,key,_,_)|!backup.contains_key(&(*ns,*key)))
             .map(|(ns,key,_,old)|format!("{hardware}\t{fp}\t{ns}\t{key}\t{old}")).collect::<Vec<_>>();
-        append_backup_log(&mut out,&new_lines).map_err(|e|e.to_string())?;
+        append_backup_log_unlocked(&mut out,&new_lines).map_err(|e|e.to_string())?;
+        drop(_backup_guard);
         let mut lines=Vec::new();
         for (ns,key,target,_) in values{
             if self.optimizer_identity(serial)?!=hardware||self.shell(serial,&["getprop","ro.build.fingerprint"])?!=fp{return Err("Device identity changed; stop battery profile".into())}
@@ -1626,6 +1645,22 @@ mod tests{
         let lines=text.lines().collect::<Vec<_>>();
         assert_eq!(lines.len(),800);
         assert!(lines.iter().all(|line|{let f=line.split('\t').collect::<Vec<_>>();f.len()==3&&f[2].len()==64&&f[2].chars().all(|c|c=='x')}));
+    }
+    #[test]fn parallel_backup_check_and_append_deduplicates(){
+        let path=std::env::temp_dir().join(format!("supra-backup-once-{}.tsv",uuid::Uuid::new_v4()));
+        let start=std::sync::Arc::new(std::sync::Barrier::new(3));
+        let handles=(0..3).map(|_|{let path=path.clone();let start=start.clone();std::thread::spawn(move||{
+            start.wait();
+            let _guard=BACKUP_LOG_LOCK.lock().unwrap_or_else(|p|p.into_inner());
+            let old=std::fs::read_to_string(&path).unwrap_or_default();
+            if !old.lines().any(|line|line.starts_with("device-1\t")){
+                let mut log=std::fs::OpenOptions::new().create(true).append(true).open(&path).unwrap();
+                append_backup_log_unlocked(&mut log,&["device-1\tfingerprint\tpackage\t1".into()]).unwrap();
+            }
+        })}).collect::<Vec<_>>();
+        for handle in handles{handle.join().unwrap();}
+        let text=std::fs::read_to_string(&path).unwrap();let _=std::fs::remove_file(&path);
+        assert_eq!(text.lines().count(),1);
     }
     #[cfg(windows)]
     #[test]fn java_discovery_probes_android_studio_jbr_directly(){
