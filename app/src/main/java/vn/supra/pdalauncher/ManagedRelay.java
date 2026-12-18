@@ -19,7 +19,28 @@ final class ManagedRelay {
     private static long directoryUpdated=-DIRECTORY_PERIOD;
     private ManagedRelay(){}
     static final class Rejected extends Exception {
-        final int status; Rejected(int status){super("HTTP "+status);this.status=status;}
+        final int status; final String code;
+        Rejected(int status){this(status,"");}
+        Rejected(int status,String code){super(code.isEmpty()?"HTTP "+status:"HTTP "+status+" "+code);this.status=status;this.code=code;}
+    }
+    private static String errorCode(HttpsURLConnection conn){
+        try(InputStream in=conn.getErrorStream()){
+            if(in==null)return "";
+            ByteArrayOutputStream out=new ByteArrayOutputStream();
+            byte[] buf=new byte[1024];int n;
+            while((n=in.read(buf))!=-1){
+                if(out.size()+n>16384)return "";
+                out.write(buf,0,n);
+            }
+            String code=new JSONObject(new String(out.toByteArray(),StandardCharsets.UTF_8)).optString("error","");
+            return code.matches("[A-Z0-9_]{1,64}")?code:"";
+        }catch(Exception ignored){return "";}
+    }
+    private static boolean syncRevoked(JSONObject value){
+        return value.optBoolean("credential_revoked",false)||value.optBoolean("pda_credential_revoked",false)||value.optBoolean("revoked",false);
+    }
+    private static void revokeQuietly(Context c){
+        try{revoke(c);}catch(Exception ignored){LauncherDiagnostics.recordOperationalEvent(c,"managed_relay","revocation_cleanup_pending");}
     }
     private static JSONObject call(Context c,String device,String token,String action,JSONObject body)throws Exception{
         byte[] bytes=body.toString().getBytes(StandardCharsets.UTF_8);
@@ -34,7 +55,11 @@ final class ManagedRelay {
             conn.setFixedLengthStreamingMode(bytes.length);
             try(OutputStream out=conn.getOutputStream()){out.write(bytes);}
             int code=conn.getResponseCode();
-            if(code!=200)throw new Rejected(code);
+            if(code!=200){
+                String reason=errorCode(conn);
+                if(code==401&&"PDA_CREDENTIAL_REVOKED".equals(reason))revokeQuietly(c);
+                throw new Rejected(code,reason);
+            }
             ManagedNetworkPolicy.observeManifest(c,conn,started);
             try(InputStream in=conn.getInputStream();ByteArrayOutputStream out=new ByteArrayOutputStream()){
                 byte[] buf=new byte[8192];int n;
@@ -54,6 +79,7 @@ final class ManagedRelay {
     // All cleanup is resumable after process death. Keep the durable local
     // reapproval gate until a fresh credential is explicitly approved.
     private static void resumeDeletionReset(Context c)throws Exception{
+        if(OfflineSessionJournal.revoked(c))return;
         if(OfflineSessionJournal.deletionResetRevision(c)<=0)return;
         if(!deletionLocalIdle(c))throw new IllegalStateException("Deletion cleanup not idle");
         ManagedEvents.stop();
@@ -66,9 +92,29 @@ final class ManagedRelay {
         directoryUpdated=-DIRECTORY_PERIOD;
         DeviceRegistryClient.syncIfNeeded(c);
     }
+    /** Stop with the old credential, clean local secrets and release Owner once. */
+    static synchronized void revoke(Context c)throws Exception{
+        if(!OfflineSessionJournal.revoked(c))OfflineSessionJournal.markRevoked(c);
+        try{SessionLinkQa.revoke(c);}catch(Exception ignored){}
+        if(EnterprisePolicy.isOwner(c))EnterprisePolicy.releaseRevokedOwner(c);
+        ManagedEvents.stop();
+        ManagedSync.cancelRetired(c);
+        ManagedCredential.clearForDeletion(c);
+        AdminOtp.clearForDeletion(c);
+        for(String name:new String[]{"managed_relay_sync","managed_timed_lock","managed_notice_v1","remote_apk_v1"}){
+            c.getSharedPreferences(name,Context.MODE_PRIVATE).edit().clear().apply();
+        }
+        Prefs.resetRegistryForDeletion(c);
+        OfflineSessionJournal.wipeForRevocation(c);
+        directoryUpdated=-DIRECTORY_PERIOD;
+    }
     private static void acceptDeletionReceipt(Context c,JSONObject value)throws Exception{
         if(!value.optBoolean("deleted")||!Prefs.getRegistryDeviceKey(c).equals(value.getString("device_key")))
             throw new IllegalStateException("Deletion receipt mismatch");
+        if(!value.has("delete_revision")){
+            revoke(c);
+            throw new Rejected(401,"PDA_CREDENTIAL_REVOKED");
+        }
         OfflineSessionJournal.beginDeletionReset(c,value.getLong("delete_revision"));
         resumeDeletionReset(c);
         throw new ReapprovalPending();
@@ -80,7 +126,7 @@ final class ManagedRelay {
         JSONObject request=new JSONObject().put("policy_rev",local.optLong("policy_rev",-1))
             .put("reapproval_v1",true).put("delete_v1",true).put("delete_local_idle",deletionLocalIdle(c)).put("reapproval_local_idle",OfflineSessionJournal.reapprovalLocalIdle(c))
             .put("employee_directory",refresh).put("fleet_version",AdminOtp.version(c)).put("notice_v1",true).put("timed_lock_v1",true).put("lock_received_revision",TimedLock.revision(c));
-        if(android.os.Build.VERSION.SDK_INT>=29)request.put("apk_v1",true).put("apk_remove_v1",EnterprisePolicy.isOwner(c));
+        if(android.os.Build.VERSION.SDK_INT>=29)request.put("apk_v1",true).put("apk_delivery_v2",true).put("apk_remove_v1",EnterprisePolicy.isOwner(c));
         if(SessionLinkQa.trustedPackage(c))request.put("session_link_qa_v1",true);
         long locallyReleased=TimedLock.localUnlockRevision(c);
         if(locallyReleased>0)request.put("lock_local_unlock_revision",locallyReleased);
@@ -104,6 +150,10 @@ final class ManagedRelay {
         if(maintenance!=null&&maintenance.optBoolean("repair_v2"))request.put("repair_receipt_id",maintenance.getString("requestId"));
         JSONObject value=call(c,"sync",request);
         if(!local.getString("device").equals(value.getString("device_key")))throw new IllegalStateException("Wrong PDA");
+        if(syncRevoked(value)){
+            revoke(c);
+            throw new Rejected(401,"PDA_CREDENTIAL_REVOKED");
+        }
         if(value.optBoolean("repair_retired")){
             if(maintenance==null||!maintenance.optBoolean("repair_v2")||!maintenance.getString("requestId").equals(value.optString("request_id")))throw new IllegalStateException("Repair receipt mismatch");
             return value;
@@ -142,6 +192,7 @@ final class ManagedRelay {
         }catch(Exception e){return "";}
     }
     static synchronized boolean discover(Context c)throws Exception{
+        if(OfflineSessionJournal.revoked(c))return false;
         resumeDeletionReset(c);
         if(OfflineSessionJournal.enrolled(c))return true;
         String device=Prefs.getRegistryDeviceKey(c);
@@ -163,7 +214,11 @@ final class ManagedRelay {
             conn.setRequestProperty("Content-Type","application/json");conn.setFixedLengthStreamingMode(bytes.length);
             try(OutputStream out=conn.getOutputStream()){out.write(bytes);}
             int status=conn.getResponseCode();
-            if(status!=200)throw new Rejected(status);
+            if(status!=200){
+                String reason=errorCode(conn);
+                if("PDA_CREDENTIAL_REVOKED".equals(reason))revokeQuietly(c);
+                throw new Rejected(status,reason);
+            }
             try(InputStream in=conn.getInputStream();ByteArrayOutputStream out=new ByteArrayOutputStream()){
                 byte[] buf=new byte[1024];int n;
                 while((n=in.read(buf))!=-1){if(out.size()+n>4096)throw new IllegalStateException("Discovery response too large");out.write(buf,0,n);}
@@ -175,6 +230,7 @@ final class ManagedRelay {
         return true;
     }
     static synchronized void enrollFromSetup(Context c,String ticket)throws Exception{
+        if(OfflineSessionJournal.revoked(c))throw new IllegalStateException("PDA đã bị thu hồi; cần cài đặt lại");
         boolean repair=OwnerMaintenance.handedOver(c);
         if(repair){
             if(!EnterprisePolicy.isOwner(c))throw new IllegalStateException("Physical Owner setup required");
@@ -207,7 +263,12 @@ final class ManagedRelay {
             conn.setUseCaches(false);conn.setRequestMethod("POST");conn.setDoOutput(true);
             conn.setRequestProperty("Content-Type","application/json");conn.setFixedLengthStreamingMode(bytes.length);
             try(OutputStream out=conn.getOutputStream()){out.write(bytes);}
-            if(conn.getResponseCode()!=200)throw new Rejected(conn.getResponseCode());
+            int code=conn.getResponseCode();
+            if(code!=200){
+                String reason=errorCode(conn);
+                if("PDA_CREDENTIAL_REVOKED".equals(reason))revokeQuietly(c);
+                throw new Rejected(code,reason);
+            }
         }finally{conn.disconnect();}
         if(repair){
             // Only the successful, device-bound server ticket authorizes replacing
@@ -219,6 +280,10 @@ final class ManagedRelay {
     }
     private static void completeEnrollment(Context c,String device,String token)throws Exception{
         JSONObject result=call(c,device,token,"sync",new JSONObject().put("policy_rev",-1).put("employee_directory",true).put("fleet_version",0).put("timed_lock_v1",true));
+        if(syncRevoked(result)){
+            revoke(c);
+            throw new Rejected(401,"PDA_CREDENTIAL_REVOKED");
+        }
         if(!device.equals(result.getString("device_key"))||result.getLong("loan_rev")<0||result.optJSONArray("policy")==null)
             throw new IllegalStateException("Enrollment state mismatch");
         if(result.optLong("fleet_version",0)<=0||result.optJSONArray("employee_codes")==null)
@@ -264,6 +329,7 @@ final class ManagedRelay {
     }
     private static final class ReapprovalPending extends Exception {}
     static synchronized void sync(Context c)throws Exception{
+        if(OfflineSessionJournal.revoked(c))return;
         try{resumeDeletionReset(c);syncApproved(c);}catch(ReapprovalPending pending){/* durable local gate; normal sync retries */}
     }
     private static void syncApproved(Context c)throws Exception{
@@ -393,6 +459,8 @@ final class ManagedRelay {
      * Return true when the accepted loan is provisional/offline.
      */
     static JSONObject employeePreview(Context c,String code)throws Exception{
+        if(!code.matches("[A-Za-z0-9._-]{1,64}"))throw new IllegalArgumentException("Invalid employee");
+        if(OfflineSessionJournal.revoked(c))throw new IllegalStateException("PDA đã bị thu hồi");
         String device=OfflineSessionJournal.current(c).deviceKey;
         android.content.SharedPreferences cache=c.getSharedPreferences("managed_relay_sync",Context.MODE_PRIVATE);
         try{
@@ -406,9 +474,10 @@ final class ManagedRelay {
         }
     }
     static synchronized boolean borrow(Context c,String code)throws Exception{
+        if(OfflineSessionJournal.revoked(c))throw new IllegalStateException("PDA đã bị thu hồi");
         if(RemoteApkInstall.removalInProgress(c))throw new IllegalStateException("APK removal in progress");
         if(OfflineSessionJournal.reapprovalPending(c)||OfflineSessionJournal.maintenanceLocked(c)||!ManagedAccess.enforcementReady(c))throw new IllegalStateException("Managed Home/guard not active");
-        if(!code.matches("[A-Za-z0-9_-]{1,64}"))throw new IllegalArgumentException("Invalid employee");
+        if(!code.matches("[A-Za-z0-9._-]{1,64}"))throw new IllegalArgumentException("Invalid employee");
         android.net.ConnectivityManager cm=(android.net.ConnectivityManager)c.getSystemService(Context.CONNECTIVITY_SERVICE);
         if(cm!=null&&cm.getActiveNetwork()==null){
             OfflineSessionJournal.borrowLocal(c,code);return true;

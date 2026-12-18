@@ -9,6 +9,7 @@ public class BootReceiver extends BroadcastReceiver {
         if(!Intent.ACTION_BOOT_COMPLETED.equals(intent.getAction()))return;
         try {
             LauncherDiagnostics.onSystemClockOrBoot(context);
+            if(OfflineSessionJournal.revoked(context))return;
             if(OfflineSessionJournal.maintenanceLocked(context))return;
             if(EnterprisePolicy.isOwner(context)&&!EnterprisePolicy.isDefaultHome(context))
                 EnterprisePolicy.recoverHomeAfterUpdate(context);

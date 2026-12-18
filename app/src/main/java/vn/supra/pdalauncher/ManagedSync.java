@@ -31,7 +31,7 @@ final class ManagedSync {
     interface Done {void completed(boolean success);}
     static void schedule(Context context){
         Context c=context.getApplicationContext();
-        if(!OfflineSessionJournal.enrolled(c)||OwnerMaintenance.receiptConfirmed(c))return;
+        if(!OfflineSessionJournal.enrolled(c)||OwnerMaintenance.receiptConfirmed(c)||OfflineSessionJournal.revoked(c))return;
         JobScheduler scheduler=(JobScheduler)c.getSystemService(Context.JOB_SCHEDULER_SERVICE);
         if(scheduler==null||scheduler.getPendingJob(JOB_ID)!=null)return;
         JobInfo job=new JobInfo.Builder(JOB_ID,new ComponentName(c,ManagedSyncJob.class))
@@ -44,7 +44,7 @@ final class ManagedSync {
         if(scheduler!=null)scheduler.cancel(JOB_ID);
         DIRTY.set(false);
     }
-    static void invalidate(Context c){DIRTY.set(true);run(c,true,null);}
+    static void invalidate(Context c){if(OfflineSessionJournal.revoked(c))return;DIRTY.set(true);run(c,true,null);}
     static boolean networkAvailable(Context c){
         try{
             android.net.ConnectivityManager m=(android.net.ConnectivityManager)c.getSystemService(Context.CONNECTIVITY_SERVICE);
@@ -54,7 +54,7 @@ final class ManagedSync {
     }
     static boolean run(Context context,boolean manual,Done done){
         Context c=context.getApplicationContext();
-        if(!OfflineSessionJournal.enrolled(c)||OwnerMaintenance.receiptConfirmed(c))return false;
+        if(!OfflineSessionJournal.enrolled(c)||OwnerMaintenance.receiptConfirmed(c)||OfflineSessionJournal.revoked(c))return false;
         // Existing ticks observe recovery; no new receiver, wake lock or timer.
         // Explicit user/command sync still uses the existing error path.
         // Existing command hints and scheduled jobs must respect quiet hours too.
@@ -70,8 +70,10 @@ final class ManagedSync {
             try{if(!NightSyncPolicy.pause(c)){ManagedRelay.sync(c);ok=true;retryInterval=ACTIVE_INTERVAL_MS;retryJitter=0;}}
             catch(Exception e){retryInterval=Math.min(60_000L,Math.max(ACTIVE_INTERVAL_MS,retryInterval*2));retryJitter=failureJitter(retryInterval);LauncherDiagnostics.recordOperationalEvent(c,"managed_sync","retry_required");}
             finally{
-                try{EnterprisePolicy.sync(c);}catch(RuntimeException ignored){}
-                TimedLock.reconcile(c);
+                if(!OfflineSessionJournal.revoked(c)){
+                    try{EnterprisePolicy.sync(c);}catch(RuntimeException ignored){}
+                    TimedLock.reconcile(c);
+                }
                 RUNNING.set(false);
                 if(done!=null)done.completed(ok);
                 if(ok&&DIRTY.get())run(c,true,null);

@@ -18,10 +18,11 @@ final class ManagedEvents{
     static void tick(Context context,Runnable onDiscovery){
         Context c=context.getApplicationContext();
         // Inspect the local journal outside the socket monitor.
-        if(NightSyncPolicy.pause(c)){stop();return;}
+        if(NightSyncPolicy.pause(c)||OfflineSessionJournal.revoked(c)){stop();return;}
         tickOpen(c,onDiscovery);
     }
     private static synchronized void tickOpen(Context c,Runnable onDiscovery){
+        if(OfflineSessionJournal.revoked(c)){stop();return;}
         if(onDiscovery!=null)discovery=onDiscovery;
         String key=Prefs.getRegistryDeviceKey(c);
         if(OwnerMaintenance.receiptConfirmed(c)||!key.matches("[0-9a-f]{64}")){stop();return;}
@@ -43,7 +44,8 @@ final class ManagedEvents{
         });
     }
     private static void hint(Context c){
-        if(OfflineSessionJournal.enrolled(c))ManagedSync.invalidate(c);
+        if(OfflineSessionJournal.revoked(c))stop();
+        else if(OfflineSessionJournal.enrolled(c))ManagedSync.invalidate(c);
         else{Runnable run;synchronized(ManagedEvents.class){run=discovery;}if(run!=null)run.run();}
     }
     private static synchronized void failed(WebSocket ws){if(socket!=ws)return;socket=null;live=false;next=SystemClock.elapsedRealtime()+retry+ManagedSync.failureJitter(retry);retry=Math.min(60_000L,retry*2);}

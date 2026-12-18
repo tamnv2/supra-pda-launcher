@@ -77,6 +77,10 @@ public class MainActivity extends Activity {
     private TextView managedEmployeeCode, managedEmployeeContractor, managedEmployeeName;
     private EditText managedEmployeeInput;
     private LinearLayout managedEmployeeRow;
+    private LinearLayout managedInputRow;
+    private Button managedInputMode;
+    private boolean managedTextInput;
+    private boolean revokedUiShown;
     private AlertDialog noticeDialog;
     private boolean noticeForeground;
     private LinearLayout timedLockPanel;
@@ -105,7 +109,7 @@ public class MainActivity extends Activity {
     private long discoveryInterval=5000L;
     private final Runnable managedUiRefresh=()->{if(!isFinishing()&&!isDestroyed()){refreshManagedSession();loadAllowedApps();}};
     private final android.content.SharedPreferences.OnSharedPreferenceChangeListener journalUiListener=(prefs,key)->{handler.removeCallbacks(managedUiRefresh);handler.post(managedUiRefresh);};
-    private final Runnable managedTick=new Runnable(){public void run(){ManagedEvents.tick(MainActivity.this,()->handler.post(()->discoverIfNeeded(true)));syncManaged(false);showManagedNotice();if(noticeForeground&&noticeDialog==null)RemoteApkInstall.showConfirmation(MainActivity.this);discoverIfNeeded(false);if(TimedLock.reconcile(MainActivity.this)){refreshManagedSession();loadAllowedApps();}if(TimedLock.active(MainActivity.this)||(timedLockPanel!=null&&timedLockPanel.getVisibility()==View.VISIBLE)){refreshManagedSession();loadAllowedApps();}handler.postDelayed(this,5000L);}};
+    private final Runnable managedTick=new Runnable(){public void run(){if(OfflineSessionJournal.revoked(MainActivity.this)){showRevokedScreen();return;}ManagedEvents.tick(MainActivity.this,()->handler.post(()->discoverIfNeeded(true)));syncManaged(false);showManagedNotice();if(noticeForeground&&noticeDialog==null)RemoteApkInstall.showConfirmation(MainActivity.this);discoverIfNeeded(false);if(TimedLock.reconcile(MainActivity.this)){refreshManagedSession();loadAllowedApps();}if(TimedLock.active(MainActivity.this)||(timedLockPanel!=null&&timedLockPanel.getVisibility()==View.VISIBLE)){refreshManagedSession();loadAllowedApps();}handler.postDelayed(this,5000L);}};
     private String discoveryStatus="Đang đồng bộ danh tính";
     private static final int LOCAL_MAINTENANCE=4202;
     private final Runnable setupRetry=()->trySetupEnrollment();
@@ -116,6 +120,7 @@ public class MainActivity extends Activity {
 
     private final Runnable clockTick = new Runnable() {
         @Override public void run() {
+            if(OfflineSessionJournal.revoked(MainActivity.this)){handler.removeCallbacks(this);showRevokedScreen();return;}
             updateClock();
             updateGuardPauseUi();
         updateDeveloperIcon();
@@ -155,6 +160,7 @@ public class MainActivity extends Activity {
         LauncherDiagnostics.initialize(this);
         acceptSetupIntent(getIntent());
         buildUi();
+        if(OfflineSessionJournal.revoked(this)){showRevokedScreen();applyImmersive();return;}
         updateDeviceIdentityUi();
         DeviceRegistryClient.syncIfNeeded(this);
         UpdateManager.checkOnLaunch(this);
@@ -162,16 +168,20 @@ public class MainActivity extends Activity {
     }
 
     @Override protected void onNewIntent(Intent intent){
-        super.onNewIntent(intent);acceptSetupIntent(intent);trySetupEnrollment();syncManaged(false);
+        super.onNewIntent(intent);
+        if(OfflineSessionJournal.revoked(this)){showRevokedScreen();return;}
+        acceptSetupIntent(intent);trySetupEnrollment();syncManaged(false);
     }
     private void acceptSetupIntent(Intent intent){
         if(intent==null)return;
+        if(OfflineSessionJournal.revoked(this))return;
         String ticket=intent.getStringExtra("pdam_setup_ticket");intent.removeExtra("pdam_setup_ticket");
         if(ticket!=null&&ticket.matches("[0-9a-f]{64}")&&(!OfflineSessionJournal.enrolled(this)||OwnerMaintenance.handedOver(this)&&EnterprisePolicy.isOwner(this))){
             setupTicket=ticket;setupUntil=android.os.SystemClock.elapsedRealtime()+600_000L;
         }
     }
     private void trySetupEnrollment(){
+        if(OfflineSessionJournal.revoked(this))return;
         if(setupTicket==null||setupRunning||isFinishing()||isDestroyed())return;
         if(android.os.SystemClock.elapsedRealtime()>=setupUntil){setupTicket=null;android.util.Log.w("SUPRA_SETUP","ENROLL_TIMEOUT");return;}
         setupRunning=true;final String ticket=setupTicket;
@@ -203,6 +213,7 @@ public class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        if(OfflineSessionJournal.revoked(this)){showRevokedScreen();return;}
         startWifiIndicator();
         noticeForeground=true;
         OfflineSessionJournal.prefs(this).registerOnSharedPreferenceChangeListener(journalUiListener);
@@ -402,8 +413,16 @@ public class MainActivity extends Activity {
         managedEmployeeInput.setKeyListener(android.text.method.DigitsKeyListener.getInstance("0123456789"));
         managedEmployeeInput.setRawInputType(InputType.TYPE_CLASS_NUMBER);
         managedEmployeeInput.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(64)});
-        managedEmployeeInput.setHint("Nhập mã nhân viên");managedEmployeeInput.setVisibility(View.GONE);
-        root.addView(managedEmployeeInput,new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,dp(48)));
+        managedEmployeeInput.setHint("Nhập mã nhân viên");
+        managedInputRow=new LinearLayout(this);managedInputRow.setOrientation(LinearLayout.HORIZONTAL);
+        managedInputRow.setVisibility(View.GONE);
+        managedInputRow.addView(managedEmployeeInput,new LinearLayout.LayoutParams(0,dp(48),1f));
+        managedInputMode=new Button(this);managedInputMode.setAllCaps(false);managedInputMode.setText("ABC");
+        managedInputMode.setTextSize(compact?12f:14f);
+        managedInputMode.setContentDescription("Chuyển nhập mã nhân viên hoặc tên đăng nhập");
+        managedInputMode.setOnClickListener(v->toggleManagedInputMode());
+        managedInputRow.addView(managedInputMode,new LinearLayout.LayoutParams(dp(64),dp(48)));
+        root.addView(managedInputRow);
         managedEmployeeRow=new LinearLayout(this);managedEmployeeRow.setOrientation(LinearLayout.HORIZONTAL);
         managedEmployeeRow.setVisibility(View.GONE);
         managedSessionButton = new Button(this);
@@ -604,6 +623,7 @@ public class MainActivity extends Activity {
     }
 
     private void discoverIfNeeded(boolean manual){
+        if(OfflineSessionJournal.revoked(this)){showRevokedScreen();return;}
         if(OfflineSessionJournal.enrolled(this)||discoveryRunning||setupRunning||setupTicket!=null)return;
         long now=android.os.SystemClock.elapsedRealtime();
         if(!manual&&now-lastDiscovery<(ManagedEvents.connected()?Math.max(30_000L,discoveryInterval):discoveryInterval))return;
@@ -625,12 +645,100 @@ public class MainActivity extends Activity {
             });
         });
     }
+    private void toggleManagedInputMode(){
+        if(managedEmployeeInput==null)return;
+        managedTextInput=!managedTextInput;
+        int start=managedEmployeeInput.getSelectionStart(),end=managedEmployeeInput.getSelectionEnd();
+        if(managedTextInput){
+            managedEmployeeInput.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
+        }else{
+            managedEmployeeInput.setInputType(InputType.TYPE_CLASS_NUMBER);
+            managedEmployeeInput.setKeyListener(android.text.method.DigitsKeyListener.getInstance("0123456789"));
+            managedEmployeeInput.setRawInputType(InputType.TYPE_CLASS_NUMBER);
+        }
+        managedEmployeeInput.setSingleLine(true);
+        managedEmployeeInput.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(64)});
+        managedEmployeeInput.setHint(managedTextInput?"Nhập mã nhân viên hoặc tên đăng nhập":"Nhập mã nhân viên");
+        if(managedInputMode!=null)managedInputMode.setText(managedTextInput?"123":"ABC");
+        int length=managedEmployeeInput.length();
+        if(start>=0&&end>=0)managedEmployeeInput.setSelection(Math.min(start,length),Math.min(end,length));
+    }
+    private void setManagedInputVisible(boolean visible){
+        if(managedInputRow!=null)managedInputRow.setVisibility(visible?View.VISIBLE:View.GONE);
+        if(managedEmployeeInput!=null)managedEmployeeInput.setVisibility(visible?View.VISIBLE:View.GONE);
+    }
+    private void showRevokedScreen(){
+        if(revokedUiShown)return;
+        revokedUiShown=true;
+        handler.removeCallbacks(managedTick);handler.removeCallbacks(clockTick);handler.removeCallbacks(managedUiRefresh);
+        LinearLayout root=new LinearLayout(this);root.setOrientation(LinearLayout.VERTICAL);
+        root.setGravity(Gravity.CENTER);root.setPadding(dp(24),dp(24),dp(24),dp(24));
+        root.setBackgroundColor(0xFFF5F6F8);
+        TextView title=new TextView(this);title.setText("Đã bị thu hồi");title.setTextSize(24f);
+        title.setTypeface(Typeface.DEFAULT,Typeface.BOLD);title.setGravity(Gravity.CENTER);
+        title.setTextColor(0xFFB42318);root.addView(title);
+        TextView message=new TextView(this);
+        message.setText("Thiết bị này đã bị quản trị viên thu hồi. Các chức năng SUPRA đã dừng và dữ liệu cục bộ đã được xóa.\n\nHãy gỡ cài đặt Launcher hoặc chọn ứng dụng màn hình chính khác.");
+        message.setTextSize(16f);message.setGravity(Gravity.CENTER);message.setPadding(0,dp(16),0,dp(20));
+        root.addView(message);
+        Button uninstall=new Button(this);uninstall.setAllCaps(false);uninstall.setText("Gỡ cài đặt");
+        uninstall.setOnClickListener(v->launchRevokedUninstall());root.addView(uninstall);
+        if(!EnterprisePolicy.isOwner(this)){
+            Button home=new Button(this);home.setAllCaps(false);home.setText("Chọn màn hình chính khác");
+            home.setOnClickListener(v->changeDefaultHome());root.addView(home);
+        }
+        setContentView(root);
+        applyImmersive();
+        promptRevokedUninstallOnce();
+    }
+    private void promptRevokedUninstallOnce(){
+        if(OfflineSessionJournal.revocationPrompted(this)||isFinishing()||isDestroyed())return;
+        OfflineSessionJournal.markRevocationPrompted(this);
+        try{
+            new AlertDialog.Builder(this)
+                    .setTitle("Gỡ cài đặt SUPRA Launcher?")
+                    .setMessage("PDA đã bị thu hồi. Bạn có thể gỡ cài đặt ngay bây giờ hoặc để sau; chức năng SUPRA vẫn bị khóa.")
+                    .setPositiveButton("Gỡ cài đặt",(d,w)->launchRevokedUninstall())
+                    .setNegativeButton("Để sau",null)
+                    .show();
+        }catch(RuntimeException ignored){}
+    }
+    private void changeDefaultHome(){
+        try{startActivity(new Intent(Settings.ACTION_HOME_SETTINGS));}
+        catch(RuntimeException e){
+            try{startActivity(new Intent(Settings.ACTION_SETTINGS));}catch(RuntimeException ignored){}
+        }
+    }
+    private void launchRevokedUninstall(){
+        if(!EnterprisePolicy.releaseRevokedOwner(this)){
+            Toast.makeText(this,"Không gỡ được quyền quản trị Device Owner nên chưa thể mở trình gỡ cài đặt. Hãy thử lại; nếu vẫn lỗi, dùng SUPRA PDA Manager để gỡ cài đặt.",Toast.LENGTH_LONG).show();
+            return;
+        }
+        Intent uninstall=new Intent(Intent.ACTION_UNINSTALL_PACKAGE);
+        uninstall.setData(android.net.Uri.parse("package:"+getPackageName()));
+        uninstall.putExtra(Intent.EXTRA_RETURN_RESULT,true);
+        ResolveInfo handler=getPackageManager().resolveActivity(uninstall,PackageManager.MATCH_DEFAULT_ONLY);
+        if(handler==null||handler.activityInfo==null){
+            uninstall=new Intent(Intent.ACTION_DELETE,android.net.Uri.parse("package:"+getPackageName()));
+            handler=getPackageManager().resolveActivity(uninstall,PackageManager.MATCH_DEFAULT_ONLY);
+        }
+        if(handler==null||handler.activityInfo==null){
+            Toast.makeText(this,"PDA không tìm thấy trình gỡ cài đặt.",Toast.LENGTH_LONG).show();return;
+        }
+        Prefs.beginUninstallSession(this,handler.activityInfo.packageName);
+        try{startActivity(uninstall);}
+        catch(RuntimeException e){
+            Prefs.clearUninstallSession(this);
+            Toast.makeText(this,"Không mở được trình gỡ cài đặt: "+e.getMessage(),Toast.LENGTH_LONG).show();
+        }
+    }
     private void refreshManagedSession() {
+        if(OfflineSessionJournal.revoked(this)){showRevokedScreen();return;}
         if(managedSessionButton==null)return;
         handler.removeCallbacks(lockUiTick);
         managedSessionButton.setVisibility(View.VISIBLE);managedEmployeeInfo.setVisibility(View.GONE);
         if(TimedLock.active(this)&&!OfflineSessionJournal.maintenanceLocked(this)){
-            managedEmployeeRow.setVisibility(View.GONE);managedEmployeeInput.setVisibility(View.GONE);
+            managedEmployeeRow.setVisibility(View.GONE);setManagedInputVisible(false);
             long rev=TimedLock.revision(this);
             if(displayedLockRevision!=rev){displayedLockRevision=rev;resetTimedLockInput();}
             long remaining=TimedLock.remaining(this);
@@ -641,12 +749,12 @@ public class MainActivity extends Activity {
         }
         if(timedLockPanel.getVisibility()!=View.GONE){timedLockPanel.setVisibility(View.GONE);displayedLockRevision=-1;resetTimedLockInput();}
         if(OfflineSessionJournal.reapprovalPending(this)){
-            managedEmployeeRow.setVisibility(View.VISIBLE);managedEmployeeInput.setVisibility(View.GONE);
+            managedEmployeeRow.setVisibility(View.VISIBLE);setManagedInputVisible(false);
             managedSessionButton.setEnabled(false);managedSessionButton.setText(OfflineSessionJournal.deletionResetRevision(this)>0?"Đang đặt lại đăng ký PDA":("Chờ duyệt PDA • "+ManagedRelay.discoveryFingerprint(this)));return;
         }
         if(OfflineSessionJournal.maintenanceLocked(this)){
             managedEmployeeRow.setVisibility(View.VISIBLE);
-            managedEmployeeInput.setVisibility(View.GONE);
+            setManagedInputVisible(false);
             managedSessionButton.setEnabled(false);
             try{
                 org.json.JSONObject maintenance=OfflineSessionJournal.maintenance(this);
@@ -657,7 +765,7 @@ public class MainActivity extends Activity {
         }
         if(!OfflineSessionJournal.enrolled(this)){
             managedEmployeeRow.setVisibility(View.VISIBLE);
-            managedEmployeeInput.setVisibility(View.VISIBLE);managedEmployeeInput.setEnabled(false);
+            setManagedInputVisible(true);managedEmployeeInput.setEnabled(false);
             managedSessionButton.setEnabled(!discoveryRunning);managedSessionButton.setText(discoveryRunning?"Đang kết nối…":discoveryStatus);
             return;
         }
@@ -666,7 +774,7 @@ public class MainActivity extends Activity {
             OfflineSessionState state=OfflineSessionJournal.current(this);
             org.json.JSONObject local=OfflineSessionJournal.syncState(this);
             boolean idle=!state.active()&&!local.optBoolean("conflict")&&!local.has("return_ack")&&!local.has("discard_ack");
-            managedEmployeeInput.setVisibility(idle?View.VISIBLE:View.GONE);
+            setManagedInputVisible(idle);
             managedEmployeeInput.setEnabled(idle&&!managedBusy);
             managedSessionButton.setEnabled(!managedBusy);
             if(managedBusy)managedSessionButton.setText("Đang xử lý");
@@ -682,7 +790,7 @@ public class MainActivity extends Activity {
             }
             else managedSessionButton.setText("Xác nhận mã nhân viên");
         }catch(Exception e){
-            managedEmployeeInput.setVisibility(View.GONE);
+            setManagedInputVisible(false);
             managedSessionButton.setText("Lỗi trạng thái quản lý");managedSessionButton.setEnabled(false);
         }
     }
@@ -710,6 +818,7 @@ public class MainActivity extends Activity {
         }catch(Exception e){timedLockOtp.setError("Không xác thực được OTP");}
     }
     private void showManagedNotice(){
+        if(OfflineSessionJournal.revoked(this)){showRevokedScreen();return;}
         if(!noticeForeground||isFinishing()||isDestroyed()||noticeDialog!=null||OfflineSessionJournal.maintenanceLocked(this))return;
         JSONObject next=NoticeInbox.next(this);if(next==null)return;
         String id=next.optString("message_id");
@@ -727,6 +836,7 @@ public class MainActivity extends Activity {
         dialog.show();
     }
     private void syncManaged(boolean manual) {
+        if(OfflineSessionJournal.revoked(this)){showRevokedScreen();return;}
         ManagedSync.run(this,manual,ok -> runOnUiThread(() -> {
             if(isFinishing()||isDestroyed())return;
             refreshManagedSession();loadAllowedApps();
@@ -735,6 +845,7 @@ public class MainActivity extends Activity {
         }));
     }
     private void submitManagedEmployee(){
+        if(OfflineSessionJournal.revoked(this)){showRevokedScreen();return;}
         if(!OfflineSessionJournal.enrolled(this)){discoverIfNeeded(true);refreshManagedSession();return;}
         if(managedBusy||OfflineSessionJournal.reapprovalPending(this))return;
         try{
@@ -744,7 +855,7 @@ public class MainActivity extends Activity {
             }
         }catch(Exception e){managedError();return;}
         final String code=managedEmployeeInput.getText().toString().trim();
-        if(!code.matches("[0-9]{1,64}")){managedEmployeeInput.setError("Mã nhân viên không hợp lệ");return;}
+        if(!code.matches("[A-Za-z0-9._-]{1,64}")){managedEmployeeInput.setError("Mã nhân viên hoặc tên đăng nhập không hợp lệ");return;}
         if(!ManagedAccess.enforcementReady(this)){
             Toast.makeText(this,"Cần bật Launcher mặc định và chế độ bảo vệ trước khi mở khóa.",Toast.LENGTH_LONG).show();return;
         }
@@ -782,7 +893,8 @@ public class MainActivity extends Activity {
                 });
             }catch(ManagedRelay.Rejected e){
                 runOnUiThread(()->{managedBusy=false;if(isFinishing()||isDestroyed())return;refreshManagedSession();
-                    Toast.makeText(this,e.status==404?"Mã nhân viên không hợp lệ hoặc đã ngừng hoạt động":
+                    Toast.makeText(this,"PDA_DAMAGED".equals(e.code)?"PDA đang hư hỏng, không thể cho mượn":
+                        e.status==404?"Mã nhân viên không hợp lệ hoặc đã ngừng hoạt động":
                         e.status==409?"PDA đang được mượn hoặc vượt giới hạn":"Service chưa chấp nhận yêu cầu",Toast.LENGTH_LONG).show();});
             }catch(IllegalArgumentException e){
                 runOnUiThread(()->{managedBusy=false;if(isFinishing()||isDestroyed())return;

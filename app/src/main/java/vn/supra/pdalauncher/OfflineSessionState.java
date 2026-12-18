@@ -46,7 +46,7 @@ final class OfflineSessionState {
     OfflineSessionState request(String code, long elapsed) {
         OfflineSessionState s = observe(elapsed);
         if (s.active() || s.failures >= MAX_FAILURES) return s;
-        if (code == null || !code.matches("[A-Za-z0-9_-]{1,64}"))
+        if (code == null || !code.matches("[A-Za-z0-9._-]{1,64}"))
             throw new IllegalArgumentException("Invalid employee");
         return new OfflineSessionState(deviceKey,code,OfflineUnlockCode.newChallenge(),"",
                 s.failures,0,elapsed);

@@ -66,8 +66,12 @@ pub fn check()->Result<Option<Candidate>,String>{
         }
     }Ok(best)
 }
+fn launcher_release_eligible(v:&[u32],required:bool,field:&str)->bool{
+    if required&&(v==[0,4,9].as_slice()||v==[0,4,10].as_slice()||field!="FIELD_PASS"){return false}
+    true
+}
 /// Explicit Setup CMD action, not a Launcher OTA channel change. Only a public
-/// ALL/OPTIONAL release with an Owner receipt and matching asset checksums is eligible.
+/// ALL release (OPTIONAL, or REQUIRED with FIELD_PASS) and a matching receipt/checksum is eligible.
 pub fn official_launcher_apk()->Result<(Vec<u8>,u64,String),String>{
     let c=client()?;
     let releases:Value=serde_json::from_slice(&read(&c,API,8*1024*1024)?).map_err(|e|e.to_string())?;
@@ -81,10 +85,12 @@ pub fn official_launcher_apk()->Result<(Vec<u8>,u64,String),String>{
         Some((v,code,tag,r))
     }).collect::<Vec<_>>();
     candidates.sort_by(|a,b|b.0.cmp(&a.0));
-    for (_,code,tag,r) in candidates{
+    for (v,code,tag,r) in candidates{
         let receipt:Value=serde_json::from_slice(&read(&c,&format!("{ROOT}{tag}/launcher-rollout-receipt.json"),64*1024)?).map_err(|e|e.to_string())?;
         if receipt["schema"].as_str()!=Some("supra.launcher.owner_receipt.v1")||receipt["approved_by"].as_str()!=Some("tamnv2")||receipt["version"].as_str()!=tag.strip_prefix('v')||receipt["version_code"].as_u64()!=Some(code){return Err("Biên nhận phát hành Launcher không hợp lệ".into())}
-        if receipt["scope"].as_str()!=Some("ALL")||receipt["required"].as_bool()!=Some(false)||!matches!(receipt["field_status"].as_str(),Some("FIELD_PASS"|"FIELD_PENDING")){continue}
+        let required=receipt["required"].as_bool().unwrap_or(false);
+        let field=receipt["field_status"].as_str().unwrap_or("");
+        if receipt["scope"].as_str()!=Some("ALL")||!matches!(field,"FIELD_PASS"|"FIELD_PENDING")||!launcher_release_eligible(&v,required,field){continue}
         let name=format!("SUPRA-PDA-Launcher-{tag}.apk");
         let apk=asset(r,tag,&name).ok_or("Thiếu APK phát hành")?;
         let checksum=format!("{name}.sha256");
@@ -100,7 +106,7 @@ pub fn official_launcher_apk()->Result<(Vec<u8>,u64,String),String>{
         if bytes.len() as u64!=size||format!("{:x}",Sha256::digest(&bytes))!=hash{return Err("SHA256/kích thước APK sai".into())}
         return Ok((bytes,code,hash.to_owned()))
     }
-    Err("Không có phát hành Launcher ALL / OPTIONAL có biên nhận hợp lệ".into())
+    Err("Không có phát hành Launcher ALL / OPTIONAL hoặc REQUIRED đủ FIELD_PASS có biên nhận hợp lệ".into())
 }
 
 fn hash_file(path:&Path)->Result<String,String>{
@@ -186,4 +192,5 @@ mod tests{
     }
     #[test]fn only_public_newer_exact_asset(){let(mut r,mut m)=fixture();assert!(candidate(&r,&m,"1.0.5").is_some());assert!(candidate(&r,&m,"1.0.6").is_none());assert!(candidate(&r,&m,"1.1.0").is_none());r["prerelease"]=Value::Bool(true);assert!(candidate(&r,&m,"1.0.5").is_none());r["prerelease"]=Value::Bool(false);r["draft"]=Value::Bool(true);assert!(candidate(&r,&m,"1.0.5").is_none());r["draft"]=Value::Bool(false);m["asset"]=Value::String("other.exe".into());assert!(candidate(&r,&m,"1.0.5").is_none());}
     #[test]fn reject_bad_size_hash_and_tag(){let(mut r,mut m)=fixture();m["sha256"]=Value::String("bad".into());assert!(candidate(&r,&m,"1.0.5").is_none());let(_,mut m)=fixture();m["size"]=Value::from(99);assert!(candidate(&r,&m,"1.0.5").is_none());let(_,m)=fixture();r["tag_name"]=Value::String("v0.4.6-field-test".into());assert!(candidate(&r,&m,"1.0.5").is_none());}
+    #[test]fn required_launcher_accepts_only_field_pass_and_never_legacy(){assert!(launcher_release_eligible(&[0,4,11],true,"FIELD_PASS"));assert!(!launcher_release_eligible(&[0,4,11],true,"FIELD_PENDING"));assert!(!launcher_release_eligible(&[0,4,9],true,"FIELD_PASS"));assert!(!launcher_release_eligible(&[0,4,10],true,"FIELD_PASS"));assert!(launcher_release_eligible(&[0,4,9],false,"FIELD_PENDING"));}
 }

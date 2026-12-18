@@ -37,7 +37,7 @@ final class OfflineUnlockCode {
                            String employeeCode) throws GeneralSecurityException {
         if (deviceSecret == null || deviceKey == null || !deviceKey.matches("[0-9a-f]{64}") ||
                 challenge == null || !challenge.matches("[0-9]{16}") ||
-                employeeCode == null || !employeeCode.matches("[A-Za-z0-9_-]{1,64}"))
+                employeeCode == null || !employeeCode.matches("[A-Za-z0-9._-]{1,64}"))
             throw new IllegalArgumentException("Invalid unlock input");
         String message = "SUPRA-PDA-UNLOCK-V1\n" + deviceKey + "\n" + challenge +
                 "\n" + employeeCode;

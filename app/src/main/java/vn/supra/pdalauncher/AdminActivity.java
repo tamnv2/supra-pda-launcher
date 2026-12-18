@@ -55,14 +55,14 @@ public class AdminActivity extends Activity {
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
-        if (!Prefs.isAdminSession(this)) { finish(); return; }
+        if (!Prefs.isAdminSession(this) || OfflineSessionJournal.revoked(this)) { finish(); return; }
         allowed = Prefs.getAllowed(this);
         buildUi();
     }
 
     @Override protected void onResume() {
         super.onResume();
-        if(!Prefs.isAdminSession(this)){finish();return;}
+        if(!Prefs.isAdminSession(this) || OfflineSessionJournal.revoked(this)){finish();return;}
         refreshStatus();
         if(!packageReceiverRegistered){
             if(android.os.Build.VERSION.SDK_INT>=33)registerReceiver(packageReceiver,AndroidAppState.changes(),Context.RECEIVER_NOT_EXPORTED);
