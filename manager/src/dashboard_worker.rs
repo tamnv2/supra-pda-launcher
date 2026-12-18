@@ -16,6 +16,9 @@ fn err(e:RelayError)->String{match e{
         "PRIVILEGED_AUTH_RATE_LIMITED"|"PRIVILEGED_CODE_COOLDOWN"=>format!("Giới hạn xác thực / gửi mã; thử lại sau {retry} giây"),
         "MANAGER_ID_CONFLICT"=>"Manager ID đã thuộc tài khoản khác".into(),
         "PDA_MANAGER_PASSWORD_REQUIRED"=>"Tài khoản này dùng mật khẩu Inventory, không cần OTP Email".into(),
+        "CODE_PENDING_UNTIL_CONSUMED"=>"Mã OTP đã gửi; hãy nhập mã hiện tại trước khi yêu cầu mã mới".into(),
+        "PDA_ACTIVE_LOAN_CANNOT_DAMAGE"=>"PDA đang cho mượn; cần trả máy trước khi đánh dấu hư hỏng".into(),
+        "PDA_DAMAGED"=>"PDA đã được đánh dấu hư hỏng và không thể cho mượn".into(),
         _=>format!("Xác thực chưa thành công ({code})"),
     },
     RelayError::Http(n)=>format!("Service từ chối (HTTP {n})"),
@@ -67,7 +70,7 @@ enum Cmd{
     NoticeSend(String,Vec<String>,String,u32),NoticeStatus(String),
     ApkRemove(String,String,String,u64,String,u32,Zeroizing<String>),
     ApkInspect(PathBuf,PathBuf,PathBuf,PathBuf),ApkSend(String,Vec<String>,u32,supra_pda_manager_core::remote_apk::Manifest,PathBuf,Zeroizing<String>),ApkStatus(String,bool,Zeroizing<String>),
-    Approve(String,String,bool,i64,bool),Condition(String,String,i64,bool,Zeroizing<String>),ResetDeviceApproval(String,i64),ResetDeviceApprovalBatch(Vec<(String,i64)>),DeleteDevice(String,String,i64,Zeroizing<String>),ResolveConflict(String,String,i64),MaintenanceRequest(String,String,String,Zeroizing<String>),MaintenanceCancel(String,String,Zeroizing<String>),MaintenanceStatus(String),Exit,
+    Approve(String,String,bool,i64,bool,bool),Condition(String,String,i64,bool,bool,Zeroizing<String>),ResetDeviceApproval(String,i64),ResetDeviceApprovalBatch(Vec<(String,i64)>),DeleteDevice(String,String,i64,Zeroizing<String>),ResolveConflict(String,String,i64),MaintenanceRequest(String,String,String,Zeroizing<String>),MaintenanceCancel(String,String,Zeroizing<String>),MaintenanceStatus(String),Exit,
 }
 struct Update{
     authenticator:Option<(bool,Zeroizing<[u8;32]>)>,
@@ -292,13 +295,13 @@ impl Worker{
                 if refresh.is_ok(){out.rows=Some(self.devices()?);}
                 Ok(format!("Chờ duyệt: {accepted}/{}; chưa xác nhận: {}{}{}",targets.len(),failed.len(),if failed.is_empty(){String::new()}else{format!(" | {}",failed.join("; "))},if refresh.is_err(){" | Chưa đồng bộ lại danh sách"}else{""}))
             }
-            Cmd::Approve(device,credential,recover,revision,broken)=>{
-                self.relay()?.approve_condition(&device,&credential,recover,revision,broken).map_err(err)?;
+            Cmd::Approve(device,credential,recover,revision,broken,damaged)=>{
+                self.relay()?.approve_condition(&device,&credential,recover,revision,broken,damaged).map_err(err)?;
                 self.sync()?;out.rows=Some(self.devices()?);Ok("Đã duyệt thiết bị; PDA tự đồng bộ OTP".into())
             }
-            Cmd::Condition(key,serial,revision,broken,proof)=>{
+            Cmd::Condition(key,serial,revision,broken,damaged,proof)=>{
                 if proof.len()!=6||!proof.bytes().all(|b|b.is_ascii_digit()){return Err("Cần OTP đăng nhập hiện hành".into())}
-                self.relay()?.set_condition(&key,&serial,revision,broken,&proof).map_err(err)?;
+                self.relay()?.set_condition(&key,&serial,revision,broken,damaged,&proof).map_err(err)?;
                 self.sync()?;out.rows=Some(self.devices()?);Ok("Đã lưu tình trạng máy".into())
             }
             Cmd::Otp(device,challenge)=>{

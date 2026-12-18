@@ -74,7 +74,7 @@ final class EnterprisePolicy {
     /** Only called after an authenticated setup ticket was redeemed and
      * the local journal was committed; never an exported admin command. */
     static synchronized void ensureOwnerDefaults(Context c){
-        if(!isOwner(c)||OfflineSessionJournal.maintenanceLocked(c))return;
+        if(!isOwner(c)||OfflineSessionJournal.maintenanceLocked(c)||OfflineSessionJournal.revoked(c))return;
         DevicePolicyManager policy=dpm(c);
         if(!isDefaultHome(c)||!prefs(c).getBoolean("owner_defaults",false)){
             IntentFilter filter=new IntentFilter(Intent.ACTION_MAIN);
@@ -99,7 +99,7 @@ final class EnterprisePolicy {
     /** Restore only an existing managed HOME assignment after our own APK replacement.
      * Never re-enroll, clear maintenance, suspend packages or change session state here. */
     static synchronized boolean recoverHomeAfterUpdate(Context c){
-        if(!isOwner(c)||OfflineSessionJournal.maintenanceLocked(c))return false;
+        if(!isOwner(c)||OfflineSessionJournal.maintenanceLocked(c)||OfflineSessionJournal.revoked(c))return false;
         if(!OfflineSessionJournal.enrolled(c)&&!prefs(c).getBoolean("owner_defaults",false))return false;
         if(isDefaultHome(c)&&prefs(c).getBoolean("owner_defaults",false))return true;
         IntentFilter filter=new IntentFilter(Intent.ACTION_MAIN);
@@ -108,7 +108,7 @@ final class EnterprisePolicy {
         return isDefaultHome(c);
     }
     static void activateManagedProvisioned(Context c){
-        if(!isOwner(c)||!isDefaultHome(c)||!OfflineSessionJournal.enrolled(c)||OfflineSessionJournal.maintenanceLocked(c))
+        if(!isOwner(c)||!isDefaultHome(c)||!OfflineSessionJournal.enrolled(c)||OfflineSessionJournal.maintenanceLocked(c)||OfflineSessionJournal.revoked(c))
             throw new IllegalStateException("Managed provisioning not ready");
         IntentFilter filter=new IntentFilter(Intent.ACTION_MAIN);filter.addCategory(Intent.CATEGORY_HOME);filter.addCategory(Intent.CATEGORY_DEFAULT);
         dpm(c).addPersistentPreferredActivity(admin(c),filter,new ComponentName(c,MainActivity.class));
@@ -139,6 +139,7 @@ final class EnterprisePolicy {
         requireAdmin(c);dpm(c).clearPackagePersistentPreferredActivities(admin(c),c.getPackageName());
     }
     static synchronized void sync(Context c) {
+        if(OfflineSessionJournal.revoked(c))return;
         if(!enabled(c))return;
         if(OfflineSessionJournal.maintenanceLocked(c))return;
         try { reconcile(c); }
@@ -270,5 +271,24 @@ final class EnterprisePolicy {
     }
     static boolean ownerPresentVerified(Context c){return dpm(c).isDeviceOwnerApp(c.getPackageName());}
     static boolean adminPresentVerified(Context c){return dpm(c).isAdminActive(admin(c));}
+    /** Revocation is server-authorized and already persisted before this call. */
+    static synchronized boolean releaseRevokedOwner(Context c){
+        if(!isOwner(c))return true;
+        try{
+            deactivateInternal(c);
+            dpm(c).clearPackagePersistentPreferredActivities(admin(c),c.getPackageName());
+            ComponentName systemHome=selectSystemHome(c);
+            if(systemHome!=null){
+                IntentFilter filter=new IntentFilter(Intent.ACTION_MAIN);
+                filter.addCategory(Intent.CATEGORY_HOME);filter.addCategory(Intent.CATEGORY_DEFAULT);
+                dpm(c).addPersistentPreferredActivity(admin(c),filter,systemHome);
+            }
+            dpm(c).clearDeviceOwnerApp(c.getPackageName());
+            return !ownerPresentVerified(c);
+        }catch(RuntimeException e){
+            LauncherDiagnostics.recordOperationalEvent(c,"enterprise_policy","revoked_owner_release_failed");
+            return false;
+        }
+    }
 
 }

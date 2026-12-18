@@ -18,6 +18,7 @@ final class SessionLinkQa {
     private static final ExecutorService IO=Executors.newSingleThreadExecutor(r->{Thread t=new Thread(r,"pda-session-link-qa");t.setDaemon(true);return t;});
     private static final AtomicReference<Runnable> REMOTE=new AtomicReference<>();
     private static final AtomicBoolean LOCAL=new AtomicBoolean(),RUNNING=new AtomicBoolean();
+    private static final AtomicBoolean ALLOWED=new AtomicBoolean(false);
     private static String deniedLoan="";
     private static long deniedUntil=0;
     interface Transport{JSONObject call(String operation,JSONObject body)throws Exception;}
@@ -91,13 +92,27 @@ final class SessionLinkQa {
         if(!matches(loan(c),state))qa(c,"end",state);
     }
     static void localChanged(Context context){
-        if(!configured())return;Context c=context.getApplicationContext();
+        if(!configured()||!ALLOWED.get())return;Context c=context.getApplicationContext();
         LOCAL.set(true);drain(c);
     }
     static void accept(Context context,JSONObject server,Transport transport){
         if(!configured())return;Context c=context.getApplicationContext();
+        boolean allowed=server!=null&&server.optBoolean("session_link_allowed",false);
+        ALLOWED.set(allowed);
+        if(!allowed){REMOTE.set(()->endLocal(c));drain(c);return;}
         JSONObject view=server.optJSONObject("session_link_qa");
         REMOTE.set(()->reconcile(c,view,transport));drain(c);
+    }
+    static void revoke(Context context){
+        ALLOWED.set(false);LOCAL.set(false);
+        if(!configured())return;
+        Context c=context.getApplicationContext();
+        REMOTE.set(()->endLocal(c));drain(c);
+    }
+    private static void endLocal(Context c){
+        if(!trustedPackage(c))return;
+        Bundle state=qa(c,"state",null);
+        if(state!=null&&!state.getString("grant_id","").isEmpty())qa(c,"end",state);
     }
     private static void drain(Context c){
         if(!RUNNING.compareAndSet(false,true))return;
@@ -114,6 +129,7 @@ final class SessionLinkQa {
     }
     private static void reconcile(Context c,JSONObject view,Transport t){
         if(!trustedPackage(c))return;
+        if(!ALLOWED.get()){endLocal(c);return;}
         Bundle loan=loan(c),state=qa(c,"state",null);
         if(state==null)return; // OS may suspend the package; do not lift suspension.
         if(!matches(loan,state)&&!state.getString("grant_id","").isEmpty())qa(c,"end",state);

@@ -29,6 +29,9 @@ fn decode(r:reqwest::blocking::Response)->Result<Value,RelayError>{
                     "ISSUE_COOLDOWN"|"PRIVILEGED_CODE_COOLDOWN"=>Some("PRIVILEGED_CODE_COOLDOWN"),
                     "MANAGER_ID_CONFLICT"=>Some("MANAGER_ID_CONFLICT"),
                     "PDA_MANAGER_PASSWORD_REQUIRED"=>Some("PDA_MANAGER_PASSWORD_REQUIRED"),
+                    "CODE_PENDING_UNTIL_CONSUMED"=>Some("CODE_PENDING_UNTIL_CONSUMED"),
+                    "PDA_ACTIVE_LOAN_CANNOT_DAMAGE"=>Some("PDA_ACTIVE_LOAN_CANNOT_DAMAGE"),
+                    "PDA_DAMAGED"=>Some("PDA_DAMAGED"),
                     "PRIVILEGED_AUTH_UNAVAILABLE"=>Some("PRIVILEGED_AUTH_UNAVAILABLE"),
                     _=>None,
                 };
@@ -174,11 +177,11 @@ impl RelayClient{
     pub fn approve_device_revision(&self,key:&str,credential:&str,recover:bool,revision:i64)->Result<Value,RelayError>{
         self.call("approve-device",json!({"device_key":key,"credential_hash":credential,"recover":recover,"reapproval_revision":revision}))
     }
-    pub fn approve_condition(&self,key:&str,credential:&str,recover:bool,revision:i64,broken:bool)->Result<Value,RelayError>{
-        self.call("approve-device",json!({"device_key":key,"credential_hash":credential,"recover":recover,"reapproval_revision":revision,"broken":broken}))
+    pub fn approve_condition(&self,key:&str,credential:&str,recover:bool,revision:i64,broken:bool,damaged:bool)->Result<Value,RelayError>{
+        self.call("approve-device",json!({"device_key":key,"credential_hash":credential,"recover":recover,"reapproval_revision":revision,"broken":broken,"damaged":damaged}))
     }
-    pub fn set_condition(&self,key:&str,serial:&str,revision:i64,broken:bool,code:&str)->Result<Value,RelayError>{
-        self.auth_action("condition-update",json!({"device_key":key,"serial":serial,"expected_revision":revision,"broken":broken,"code":code}))
+    pub fn set_condition(&self,key:&str,serial:&str,revision:i64,broken:bool,damaged:bool,code:&str)->Result<Value,RelayError>{
+        self.auth_action("condition-update",json!({"device_key":key,"serial":serial,"expected_revision":revision,"broken":broken,"damaged":damaged,"code":code}))
     }
     pub fn delete_device(&self,key:&str,serial:&str,revision:i64)->Result<Value,RelayError>{
         self.call("delete-device",json!({"device_key":key,"serial":serial,"expected_revision":revision}))

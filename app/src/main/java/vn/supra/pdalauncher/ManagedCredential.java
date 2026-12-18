@@ -50,7 +50,7 @@ final class ManagedCredential {
         java.util.Set<String> seen=new java.util.HashSet<>();
         for(int i=0;i<codes.length();i++){
             String code=codes.getString(i);
-            if(!code.matches("[A-Za-z0-9_-]{1,64}")||!seen.add(code.toLowerCase(java.util.Locale.ROOT)))
+            if(!code.matches("[A-Za-z0-9._-]{1,64}")||!seen.add(code.toLowerCase(java.util.Locale.ROOT)))
                 throw new IllegalArgumentException("Invalid employee directory");
         }
         Cipher cipher=Cipher.getInstance("AES/GCM/NoPadding");

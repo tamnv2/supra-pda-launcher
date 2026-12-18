@@ -22,9 +22,10 @@ public class GuardService extends AccessibilityService {
         if(releaseRequested()){disableSelf();return;}
         android.os.PowerManager pm=(android.os.PowerManager)getSystemService(Context.POWER_SERVICE);
         if(NightSyncPolicy.pause(GuardService.this))ManagedEvents.stop();
+        else if(OfflineSessionJournal.revoked(GuardService.this))ManagedEvents.stop();
         else if(pm!=null&&pm.isInteractive()&&OfflineSessionJournal.enrolled(GuardService.this)&&EnterprisePolicy.isDefaultHome(GuardService.this))
             {ManagedEvents.tick(GuardService.this,null);ManagedSync.run(GuardService.this,false,null);}
-        TimedLock.reconcile(GuardService.this);
+        if(!OfflineSessionJournal.revoked(GuardService.this))TimedLock.reconcile(GuardService.this);
         maintenanceHandler.postDelayed(this,5000L);
     }};
     private final Runnable maintenanceExpiry=()->{
@@ -98,6 +99,12 @@ public class GuardService extends AccessibilityService {
         // Never run the legacy HOME loop in Device Owner mode or when our HOME is not active.
         if (EnterprisePolicy.isOwner(this) || !EnterprisePolicy.isDefaultHome(this)) return;
 
+        if(OfflineSessionJournal.revoked(this)){
+            if(pkg.equals(getPackageName())||isAlwaysAllowedSystem(pkg)||"com.android.settings".equals(pkg)
+                ||isInstallerPackage(pkg)||isHomePackage(pkg)||isEmergencyDialerPackage(pkg)){lastMeaningfulPackage=pkg;return;}
+            performGlobalAction(GLOBAL_ACTION_HOME);return;
+        }
+
         if (TimedLock.active(this)&&!pkg.equals(getPackageName())&&!isAlwaysAllowedSystem(pkg)&&!RemoteApkInstall.confirmationAllowed(this,pkg,className)&&!(isInstallerPackage(pkg)&&Prefs.isUpdateSession(this))){performGlobalAction(GLOBAL_ACTION_HOME);return;}
         if (Prefs.isGuardPaused(this)) {
             return;
@@ -159,7 +166,18 @@ public class GuardService extends AccessibilityService {
     }
     private void enforceManagedRevocation() {
         if (EnterprisePolicy.isOwner(this) || !EnterprisePolicy.isDefaultHome(this)) return;
-        if(Prefs.isGuardPaused(this)&&!TimedLock.active(this))return;
+        boolean guardPaused=Prefs.isGuardPaused(this)&&!TimedLock.active(this);
+        if(OfflineSessionJournal.revoked(this)){
+            String foreground=lastMeaningfulPackage;
+            if(foreground!=null&&!foreground.equals(getPackageName())
+                &&!isAlwaysAllowedSystem(foreground)&&!"com.android.settings".equals(foreground)
+                &&!isInstallerPackage(foreground)&&!isHomePackage(foreground)
+                &&!isEmergencyDialerPackage(foreground)
+                &&!ManagedAccess.mayLaunch(this,foreground))
+                performGlobalAction(GLOBAL_ACTION_HOME);
+            return;
+        }
+        if(guardPaused)return;
         String foreground=lastMeaningfulPackage;
         if(trustedInstallerForeground())return;
         if(foreground!=null&&!foreground.equals(getPackageName())&&!isAlwaysAllowedSystem(foreground)
@@ -218,6 +236,17 @@ public class GuardService extends AccessibilityService {
     private boolean isInstallerPackage(String pkg) {
         return "com.android.packageinstaller".equals(pkg)
                 || "com.google.android.packageinstaller".equals(pkg);
+    }
+    private boolean isHomePackage(String pkg) {
+        for(android.content.pm.ResolveInfo r:getPackageManager().queryIntentActivities(
+                new android.content.Intent(android.content.Intent.ACTION_MAIN).addCategory(android.content.Intent.CATEGORY_HOME),0))
+            if(r.activityInfo!=null&&pkg.equals(r.activityInfo.packageName))return true;
+        return false;
+    }
+    private boolean isEmergencyDialerPackage(String pkg) {
+        return "com.android.phone".equals(pkg)||"com.android.dialer".equals(pkg)
+                ||"com.google.android.dialer".equals(pkg)||"com.android.emergency".equals(pkg)
+                ||"com.android.server.telecom".equals(pkg);
     }
 
     private boolean isExternalSourcesScreen(String className) {

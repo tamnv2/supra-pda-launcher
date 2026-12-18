@@ -9,6 +9,17 @@ pub type AppKey=(String,String);
 pub struct Edit{pub key:RuleKey,pub allow:bool}
 pub fn text<'a>(v:&'a Value,k:&str)->&'a str{v.get(k).and_then(Value::as_str).unwrap_or("")}
 pub fn pending(v:&Value)->bool{v.get("pending").and_then(Value::as_bool)==Some(true)}
+pub fn damaged(v:&Value)->bool{v.get("damaged").and_then(Value::as_bool)==Some(true)}
+pub fn condition_known(v:&Value)->bool{v.get("broken").and_then(Value::as_bool).is_some()}
+pub fn condition_text(v:&Value)->&'static str{
+    match (v.get("broken").and_then(Value::as_bool),v.get("damaged").and_then(Value::as_bool)){
+        (Some(true),Some(true))=>"Vỡ + hư hỏng",
+        (_,Some(true))=>"Hư hỏng",
+        (Some(true),_)=>"Vỡ",
+        (Some(false),_)=>"Không vỡ / không hư hỏng",
+        _=>"Chưa xác nhận",
+    }
+}
 pub fn identity(v:&Value)->String{format!("{}:{}",text(v,"device_key"),text(v,"credential_hash"))}
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct AppRow{pub key:AppKey,pub label:String,pub devices:BTreeMap<String,Option<bool>>,pub total:usize}
@@ -78,5 +89,15 @@ mod tests{
         let mut a=app("shared",'a',true);a["effective_allowed"]=Value::Null;
         let rows=vec![row("A",vec![a])];let selected=rows.iter().map(identity).collect();let apps=apps_for(&rows,&selected,true);
         assert_eq!(apps[0].state(&BTreeMap::new()),AppState::Unknown);let mut draft=BTreeMap::new();stage(&apps[0],true,&mut draft);assert!(draft.is_empty());
+    }
+    #[test]fn damaged_is_independent_and_legacy_defaults_to_false(){
+        let mut broken=json!({"broken":true,"damaged":false});
+        assert!(condition_known(&broken));assert!(!damaged(&broken));assert_eq!(condition_text(&broken),"Vỡ");
+        broken["damaged"]=json!(true);
+        assert_eq!(condition_text(&broken),"Vỡ + hư hỏng");
+        let legacy=json!({"broken":false});
+        assert!(!damaged(&legacy));assert_eq!(condition_text(&legacy),"Không vỡ / không hư hỏng");
+        let damaged_only=json!({"broken":false,"damaged":true});
+        assert!(damaged(&damaged_only));assert_eq!(condition_text(&damaged_only),"Hư hỏng");
     }
 }

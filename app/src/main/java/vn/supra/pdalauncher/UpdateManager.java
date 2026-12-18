@@ -46,6 +46,7 @@ final class UpdateManager {
     private UpdateManager() {}
 
     static void checkOnLaunch(final Activity activity) {
+        if(OfflineSessionJournal.revoked(activity))return;
         if(OwnerMaintenance.handedOver(activity))return;
         if (Prefs.getRequiredUpdateCode(activity) > 0
                 && Prefs.getRequiredUpdateCode(activity) <= BuildConfig.VERSION_CODE) {
@@ -66,6 +67,7 @@ final class UpdateManager {
     }
 
     static void check(final Activity activity, final boolean showUpToDate) {
+        if(OfflineSessionJournal.revoked(activity))return;
         checkInternal(activity, showUpToDate);
     }
 
@@ -123,7 +125,8 @@ final class UpdateManager {
                 String sha256 = manifest.optString("sha256", "")
                         .trim().toLowerCase(Locale.US);
                 String apkPath = manifest.optString("apk_path", "").trim();
-                boolean required = manifest.optBoolean("required", true);
+                // Backend policy defaults omitted `required` to OPTIONAL.
+                boolean required = manifest.optBoolean("required", false);
                 String policyId = manifest.optString("policy_id", "foundation");
 
                 if (latestVersion.length() == 0
@@ -141,9 +144,10 @@ final class UpdateManager {
                     final String urlToDownload = SERVICE_BASE + apkPath;
                     final String expectedSha256 = sha256;
 
-                    // Once a newer release is observed, persist the gate locally.
-                    // It stays enforced across app restarts and installer cancellation.
-                    if (required) {
+                    boolean silent = required && SelfUpdateInstaller.eligible(activity);
+                    // A Device Owner can install without an operator tap. Do not
+                    // leave a blocking cache when the OS/Play Protect rejects it.
+                    if (!silent && required) {
                         Prefs.markRequiredUpdate(
                                 activity, versionToShow, latestVersionCode,
                                 urlToDownload, expectedSha256);
@@ -151,10 +155,13 @@ final class UpdateManager {
                         Prefs.clearRequiredUpdate(activity);
                     }
                     LauncherDiagnostics.recordUpdateEvent(
-                            activity, required ? "update_required" : "update_available",
+                            activity, silent ? "update_required_silent" : required ? "update_required" : "update_available",
                             versionToShow + " policy=" + policyId);
                     activity.runOnUiThread(() -> {
-                        if (required) {
+                        if (silent) {
+                            dismissRequiredDialog();
+                            startDownload(activity, versionToShow, urlToDownload, expectedSha256);
+                        } else if (required) {
                             showRequiredUpdateDialog(
                                     activity, versionToShow, urlToDownload, expectedSha256);
                         } else {
@@ -247,16 +254,17 @@ final class UpdateManager {
             } catch (Exception ignored) { }
         }
 
-        AlertDialog dialog = new AlertDialog.Builder(activity)
-                .setTitle("Bắt buộc cập nhật " + version)
+        AlertDialog.Builder builder = new AlertDialog.Builder(activity)
+                .setTitle("Có bản cập nhật quan trọng " + version)
                 .setMessage(
-                        "Đã có phiên bản Launcher mới. Cần cập nhật để tiếp tục sử dụng PDA.\n\n"
+                        "Đã có phiên bản Launcher mới. Hãy cập nhật khi thuận tiện; nếu Android hoặc Play Protect chặn cài đặt, bạn vẫn có thể tiếp tục sử dụng PDA và thử lại sau.\n\n"
                         + "Nếu bản phát hành được tạm dừng do lỗi, bấm “Kiểm tra lại” "
-                        + "để nhận trạng thái mới từ hệ thống.")
+                                + "để nhận trạng thái mới từ hệ thống.")
                 .setPositiveButton("Cập nhật", null)
                 .setNeutralButton("Kiểm tra lại", null)
-                .setCancelable(false)
-                .create();
+                .setNegativeButton("Để sau", null)
+                .setCancelable(true);
+        AlertDialog dialog = builder.create();
 
         dialog.setCanceledOnTouchOutside(false);
         dialog.setOnShowListener(ignored -> {

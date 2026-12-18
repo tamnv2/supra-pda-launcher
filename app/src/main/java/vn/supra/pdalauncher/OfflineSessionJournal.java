@@ -18,6 +18,7 @@ import javax.crypto.spec.SecretKeySpec;
  */
 final class OfflineSessionJournal {
     private static final String PREF = "managed_offline_session_v1";
+    private static final String REVOKED_PREF = "managed_revocation_v1";
     private static final String ALIAS = "supra_pda_manager_hmac_v1";
     private static final String RECORD = "state";
     private static final int MAX_PENDING = 100;
@@ -28,6 +29,28 @@ final class OfflineSessionJournal {
 
     static SharedPreferences prefs(Context c) {
         return c.getSharedPreferences(PREF, Context.MODE_PRIVATE);
+    }
+    private static SharedPreferences revocationPrefs(Context c) {
+        return c.getSharedPreferences(REVOKED_PREF, Context.MODE_PRIVATE);
+    }
+    static boolean revoked(Context c) {
+        return revocationPrefs(c).getBoolean("revoked", false);
+    }
+    static synchronized void markRevoked(Context c) throws Exception {
+        if (!revocationPrefs(c).edit().putBoolean("revoked", true).commit())
+            throw new IllegalStateException("Revocation persist failed");
+    }
+    static boolean revocationPrompted(Context c) {
+        return revocationPrefs(c).getBoolean("uninstall_prompted", false);
+    }
+    static void markRevocationPrompted(Context c) {
+        revocationPrefs(c).edit().putBoolean("uninstall_prompted", true).apply();
+    }
+    static synchronized void wipeForRevocation(Context c) throws Exception {
+        try { keyStore().deleteEntry(ALIAS); } catch (Exception ignored) { }
+        if (!prefs(c).edit().clear().commit())
+            throw new IllegalStateException("Revocation cleanup failed");
+        cached = null; cachedApprovals = null; cachedConflict = false;
     }
     private static KeyStore keyStore() throws Exception {
         KeyStore ks=KeyStore.getInstance("AndroidKeyStore");
@@ -362,7 +385,7 @@ final class OfflineSessionJournal {
         if(before.active()&&!before.session.equals(session)){
             j.put("conflict",true);save(c,j,before);return;
         }
-        if(!session.isEmpty()&&!employee.matches("[A-Za-z0-9_-]{1,64}"))
+        if(!session.isEmpty()&&!employee.matches("[A-Za-z0-9._-]{1,64}"))
             throw new IllegalStateException("Invalid server employee");
         String name=session.isEmpty()?"":remote.optString("full_name",session.equals(before.session)?j.optString("employee_full_name",""):"");
         String ncc=session.isEmpty()?"":remote.optString("contractor",session.equals(before.session)?j.optString("employee_contractor",""):"");
