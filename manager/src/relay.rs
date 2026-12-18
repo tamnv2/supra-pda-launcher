@@ -67,7 +67,7 @@ struct WireLoan {
     name:String,contractor:String,at:i64,returned:bool,
 }
 #[derive(Deserialize)]
-struct SyncPage {#[serde(default)] archive:Option<Vec<Value>>,events:Vec<WireEvent>,devices:Vec<Value>,state_cursor:i64,policy_rev:i64,policy:Option<Vec<Value>>,history_floor:i64,history_gap:bool,more:bool}
+struct SyncPage {#[serde(default)] archive:Option<Vec<Value>>,events:Vec<WireEvent>,devices:Vec<Value>,state_cursor:i64,policy_rev:i64,policy:Option<Vec<Value>>,history_floor:i64,history_gap:bool,more:bool,stats:Option<Value>,pending_repair:Option<Value>}
 pub fn cached_policy(store:&Store)->Result<(i64,Vec<Value>),RelayError>{
     match store.setting("relay_policy_v1").map_err(|_|RelayError::LocalStorage)?{
         None=>Ok((-1,Vec::new())),
@@ -270,12 +270,13 @@ impl RelayClient{
     }
     /// Acknowledge only after durable local event application and snapshot commit.
     /// A missing history baseline is not silently skipped.
-    pub fn pull(&self,store:&mut Store)->Result<(bool,i64),RelayError>{
+    pub fn pull(&self,store:&mut Store)->Result<(bool,i64,Option<Value>),RelayError>{
         let cursor=store.state_cursor().map_err(|_|RelayError::LocalStorage)?;
         let (policy_rev,_)=cached_policy(store)?;
         let (archive_cursor,archive_after_session)=store.archive_cursor().map_err(|_|RelayError::LocalStorage)?;
         let page:SyncPage=serde_json::from_value(self.call("sync",json!({"state_cursor":cursor,"policy_rev":policy_rev,"delete_v1":true,"archive_cursor":archive_cursor,"archive_after_session":archive_after_session}))?).map_err(|_|RelayError::Malformed)?;
         if page.events.len()>100||page.devices.len()>100||page.state_cursor<cursor||page.policy_rev<policy_rev{return Err(RelayError::Malformed);}
+        let stats=if page.stats.is_some()||page.pending_repair.is_some(){Some(json!({"stats":page.stats,"pending_repair":page.pending_repair}))}else{None};
         if let Some(archive)=&page.archive{if archive.len()>100{return Err(RelayError::Malformed);}store.apply_archive(archive).map_err(|_|RelayError::LocalStorage)?;}
         if let Some(rules)=&page.policy{
             if !validate_rules(rules){return Err(RelayError::Malformed);}
@@ -290,7 +291,7 @@ impl RelayClient{
             store.save_device_page(cursor,page.state_cursor,&page.devices).map_err(|_|RelayError::LocalStorage)?;
             let delivered=page.events.last().map(|e|e.seq).unwrap_or(page.history_floor);
             if (!page.events.is_empty()||page.history_gap)&&delivered>0&&delivered<=next{self.call("ack",json!({"seq":delivered}))?;}
-            return Ok((page.more,page.policy_rev));
+            return Ok((page.more,page.policy_rev,stats));
         }
         // Validate sequence before mutating the projection. A valid authenticated
         // page can still have a local per-device projection gap after account switch.
@@ -322,12 +323,12 @@ impl RelayClient{
             let next=store.retain_gap_page(history,page.history_floor,&records).map_err(|_|RelayError::LocalStorage)?;
             store.save_device_page(cursor,page.state_cursor,&page.devices).map_err(|_|RelayError::LocalStorage)?;
             if let Some(delivered)=page.events.last().map(|e|e.seq).filter(|n|*n<=next){self.call("ack",json!({"seq":delivered}))?;}
-            return Ok((page.more,page.policy_rev));
+            return Ok((page.more,page.policy_rev,stats));
         }
         store.save_device_page(cursor,page.state_cursor,&page.devices).map_err(|_|RelayError::LocalStorage)?;
         if last>history{store.advance_history_cursor(history,last).map_err(|_|RelayError::LocalStorage)?;}
         if last>0{self.call("ack",json!({"seq":last}))?;}
-        Ok((page.more,page.policy_rev))
+        Ok((page.more,page.policy_rev,stats))
     }
 }
 

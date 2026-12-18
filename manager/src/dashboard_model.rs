@@ -10,6 +10,17 @@ pub struct Edit{pub key:RuleKey,pub allow:bool}
 pub fn text<'a>(v:&'a Value,k:&str)->&'a str{v.get(k).and_then(Value::as_str).unwrap_or("")}
 pub fn pending(v:&Value)->bool{v.get("pending").and_then(Value::as_bool)==Some(true)}
 pub fn damaged(v:&Value)->bool{v.get("damaged").and_then(Value::as_bool)==Some(true)}
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct BackendStats{pub damaged:Option<usize>,pub available:Option<usize>,pub pending_repair:Option<usize>}
+pub fn backend_stats(v:Option<&Value>)->BackendStats{
+    let n=|x:Option<&Value>|x.and_then(Value::as_u64).and_then(|n|usize::try_from(n).ok());
+    let v=v.unwrap_or(&Value::Null);
+    BackendStats{
+        damaged:n(v.pointer("/stats/damaged")),
+        available:n(v.pointer("/stats/available")),
+        pending_repair:n(v.get("pending_repair")).or_else(||n(v.pointer("/stats/pending_repair"))),
+    }
+}
 pub fn condition_known(v:&Value)->bool{v.get("broken").and_then(Value::as_bool).is_some()}
 pub fn condition_text(v:&Value)->&'static str{
     match (v.get("broken").and_then(Value::as_bool),v.get("damaged").and_then(Value::as_bool)){
@@ -99,5 +110,12 @@ mod tests{
         assert!(!damaged(&legacy));assert_eq!(condition_text(&legacy),"Không vỡ / không hư hỏng");
         let damaged_only=json!({"broken":false,"damaged":true});
         assert!(damaged(&damaged_only));assert_eq!(condition_text(&damaged_only),"Hư hỏng");
+    }
+    #[test]fn backend_stats_reads_sync_counts_and_ignores_malformed_numbers(){
+        let s=backend_stats(Some(&json!({"stats":{"damaged":2,"available":5},"pending_repair":3})));
+        assert_eq!((s.damaged,s.available,s.pending_repair),(Some(2),Some(5),Some(3)));
+        let s=backend_stats(Some(&json!({"stats":{"damaged":"2","available":-1},"pending_repair":"3"})));
+        assert_eq!((s.damaged,s.available,s.pending_repair),(None,None,None));
+        assert_eq!(backend_stats(None),BackendStats::default());
     }
 }

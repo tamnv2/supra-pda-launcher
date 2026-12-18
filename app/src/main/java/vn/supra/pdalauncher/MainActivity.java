@@ -710,7 +710,10 @@ public class MainActivity extends Activity {
         }
     }
     private void launchRevokedUninstall(){
-        if(EnterprisePolicy.isOwner(this))EnterprisePolicy.releaseRevokedOwner(this);
+        if(!EnterprisePolicy.releaseRevokedOwner(this)){
+            Toast.makeText(this,"Không gỡ được quyền quản trị Device Owner nên chưa thể mở trình gỡ cài đặt. Hãy thử lại; nếu vẫn lỗi, dùng SUPRA PDA Manager để gỡ cài đặt.",Toast.LENGTH_LONG).show();
+            return;
+        }
         Intent uninstall=new Intent(Intent.ACTION_UNINSTALL_PACKAGE);
         uninstall.setData(android.net.Uri.parse("package:"+getPackageName()));
         uninstall.putExtra(Intent.EXTRA_RETURN_RESULT,true);
