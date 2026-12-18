@@ -236,6 +236,7 @@ impl Panel{
     pub fn busy(&self)->bool{self.rx.is_some()}
     pub fn stop(&self){if let Some(flag)=&self.cancel{flag.store(true,Ordering::Relaxed);}}
     fn invalidate(&mut self){self.preview=None;self.selected.clear();self.confirm=false;}
+    fn ends_worker(event:&Event)->bool{matches!(event,Event::Scanned(_)|Event::Discovered(_)|Event::Connection(_)|Event::Adb(_)|Event::Done)}
     fn poll(&mut self){
         let mut messages=Vec::new();let mut disconnected=false;
         if let Some(rx)=&self.rx{loop{match rx.try_recv(){Ok(e)=>messages.push(e),Err(mpsc::TryRecvError::Empty)=>break,Err(mpsc::TryRecvError::Disconnected)=>{disconnected=true;break}}}}
@@ -245,7 +246,7 @@ impl Panel{
             // its queued results into a newly authorized session. Keep the receiver
             // until completion so another ADB operation cannot overlap it.
             if self.discard_worker_output{
-                if matches!(&event,Event::Scanned(_)|Event::Discovered(_)|Event::Connection(_)|Event::Adb(_)|Event::QrLog(_)|Event::Done){finished=true;}
+                if Self::ends_worker(&event){finished=true;}
                 continue;
             }
             match event{
@@ -1086,6 +1087,11 @@ mod tests{
     #[test]fn only_explicitly_selected_online_transports(){
         let p=Preview{input:Input{adb:"a".into(),aapt:"b".into(),apk_root:"c".into(),operation:Operation::Setup},plan:vec![],plan_error:None,plan_warnings:Vec::new(),endpoints:Vec::new(),devices:vec![Device{serial:"A".into(),state:"device".into()},Device{serial:"B".into(),state:"unauthorized".into()},Device{serial:"C".into(),state:"device".into()}],verified:[("A".into(),TargetIdentity{identity:"A".into(),model:"MT90".into(),sdk:29,fingerprint:"test".into()})].into_iter().collect()};
         assert_eq!(targets(&p,&["A".into(),"B".into(),"C".into(),"missing".into()].into_iter().collect()),vec!["A".to_owned()]);
+    }
+    #[test]fn qr_progress_does_not_end_discarded_worker(){
+        assert!(!Panel::ends_worker(&Event::QrLog("progress".into())));
+        assert!(Panel::ends_worker(&Event::Connection(Ok("done".into()))));
+        assert!(Panel::ends_worker(&Event::Done));
     }
     #[test]fn independent_apk_outcomes_and_safe_export(){
         let rows=vec!["PASS vn.supra.pdalauncher: versionCode 408".into(),"FAIL vn.supra.bao: Failure [INSTALL_FAILED_VERIFICATION_FAILURE: private account]".into(),"PASS com.sft.app: versionCode 1".into()];

@@ -151,6 +151,14 @@ fn package_enabled_state(raw:&str,pkg:&str)->Result<u8,String>{
 fn backup_fingerprint(raw:&str)->Result<&str,String>{
     if raw.is_empty()||raw.eq_ignore_ascii_case("unknown")||raw.chars().any(char::is_control){Err("Firmware fingerprint unconfirmed".into())}else{Ok(raw)}
 }
+// Parallel PDA workers share one restore log. Format the whole line first and
+// append it under one lock so two workers cannot interleave fragments.
+static BACKUP_LOG_LOCK:std::sync::Mutex<()>=std::sync::Mutex::new(());
+fn append_backup_log(log:&mut std::fs::File,lines:&[String])->std::io::Result<()>{
+    let _guard=BACKUP_LOG_LOCK.lock().unwrap_or_else(|p|p.into_inner());
+    for line in lines{log.write_all(line.as_bytes())?;log.write_all(b"\n")?;}
+    log.sync_all()
+}
 fn package_list(raw:&str)->std::collections::BTreeSet<&str>{
     raw.lines().filter_map(|l|l.trim().strip_prefix("package:")).filter(|p|valid_package(p)).collect()
 }
@@ -206,6 +214,10 @@ fn verify_adb_signature(adb:&Path)->Result<(),String>{
 }
 /// S4: find ADB, otherwise download/extract the official Platform-Tools.
 /// Only an explicit UI action or worker operation calls this; tests never download.
+#[cfg(windows)]
+struct StagingDir<'a>{path:&'a Path}
+#[cfg(windows)]
+impl Drop for StagingDir<'_>{fn drop(&mut self){let _=std::fs::remove_dir_all(self.path);}}
 pub fn ensure_adb()->Result<PathBuf,String>{
     if let Some(p)=discover_adb(){return Ok(p)}
     #[cfg(not(windows))]{return Err("Tự động tải Platform-Tools chỉ hỗ trợ Windows; hãy cài ADB thủ công".into())}
@@ -216,6 +228,7 @@ pub fn ensure_adb()->Result<PathBuf,String>{
         let base=local.join("SUPRA-PDA-Manager");std::fs::create_dir_all(&base).map_err(|e|e.to_string())?;
         let stamp=uuid::Uuid::new_v4().to_string();
         let staging=base.join(format!("download-{stamp}"));std::fs::create_dir_all(&staging).map_err(|e|e.to_string())?;
+        let _staging_cleanup=StagingDir{path:&staging};
         let zip=staging.join("platform-tools.zip");
         let client=reqwest::blocking::Client::builder().https_only(true).connect_timeout(Duration::from_secs(15)).timeout(Duration::from_secs(180))
             .redirect(reqwest::redirect::Policy::limited(5)).user_agent("SUPRA-PDA-Manager-Setup").build().map_err(|e|e.to_string())?;
@@ -248,6 +261,12 @@ pub fn ensure_adb()->Result<PathBuf,String>{
     }
 }
 // S3: locate installed Java/SDK automatically; never require manual env setup.
+#[cfg(windows)]
+fn push_java_candidates(root:&Path,exe:&str,out:&mut Vec<PathBuf>){
+    // Android Studio installs a JBR directly at <root>\bin\java.exe.
+    out.push(root.join("bin").join(exe));
+    if let Ok(entries)=std::fs::read_dir(root){for entry in entries.filter_map(Result::ok){for probe in [entry.path().join("bin").join(exe),entry.path().join("jbr").join("bin").join(exe)]{out.push(probe);}}}
+}
 fn find_java()->Result<PathBuf,String>{
     let exe=if cfg!(windows){"java.exe"}else{"java"};
     let mut candidates=Vec::new();
@@ -258,11 +277,13 @@ fn find_java()->Result<PathBuf,String>{
         let local=std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
         let mut roots=vec![pf.join("Android").join("Android Studio").join("jbr"),pf.join("Android").join("Android Studio").join("jre"),pf.join("Eclipse Adoptium"),pf.join("Microsoft"),pf.join("Java")];
         if let Some(local)=local{roots.push(local.join("Programs").join("Android Studio").join("jbr"));}
-        for root in roots{
-            if let Ok(entries)=std::fs::read_dir(&root){for entry in entries.filter_map(Result::ok){for probe in [entry.path().join("bin").join(exe),entry.path().join("jbr").join("bin").join(exe)]{candidates.push(probe);}}}
-        }
+        for root in roots{push_java_candidates(&root,exe,&mut candidates);}
     }
     candidates.into_iter().find(|p|p.is_absolute()&&p.is_file()).ok_or("Không tìm thấy Java (JAVA_HOME/PATH/Android Studio JBR); kiểm tra cài đặt Java".into())
+}
+fn build_tools_version(name:&str)->(u64,u64,u64){
+    let mut parts=name.split('.').map(|p|p.parse::<u64>().unwrap_or(0));
+    (parts.next().unwrap_or(0),parts.next().unwrap_or(0),parts.next().unwrap_or(0))
 }
 fn find_apksigner_jar()->Result<PathBuf,String>{
     let mut roots=Vec::new();
@@ -272,10 +293,11 @@ fn find_apksigner_jar()->Result<PathBuf,String>{
     let mut jars=Vec::new();
     for sdk in roots{
         if let Ok(entries)=std::fs::read_dir(sdk.join("build-tools")){
-            for entry in entries.filter_map(Result::ok){let jar=entry.path().join("lib").join("apksigner.jar");if jar.is_file(){jars.push(jar);}}
+            for entry in entries.filter_map(Result::ok){let jar=entry.path().join("lib").join("apksigner.jar");if jar.is_file(){jars.push((build_tools_version(&entry.file_name().to_string_lossy()),jar));}}
         }
     }
-    jars.sort();jars.pop().ok_or("Không tìm thấy Android SDK build-tools/apksigner.jar; kiểm tra cài đặt Android SDK".into())
+    jars.sort_by(|a,b|a.0.cmp(&b.0).then_with(||a.1.cmp(&b.1)));
+    jars.pop().map(|(_,jar)|jar).ok_or("Không tìm thấy Android SDK build-tools/apksigner.jar; kiểm tra cài đặt Android SDK".into())
 }
 fn qr_pair_endpoints(raw:&str,service:&str)->std::collections::BTreeSet<String>{
     raw.lines().filter_map(|line|{
@@ -975,7 +997,7 @@ impl Engine {
             if self.shell(serial,&["getprop","ro.build.fingerprint"])?!=fingerprint{return Err("Firmware changed; stop optimizer".into())}
             let records:Vec<_>=prior.lines().map(|l|l.split('\t').collect::<Vec<_>>()).filter(|v|v.first()==Some(&hardware.as_str())&&(v.get(1)==Some(&pkg)||v.get(2)==Some(&pkg))).collect();
             if records.iter().any(|v|v.len()!=4||v[1]!=fingerprint||!matches!(v[3],"0"|"1")){return Err("Legacy or mismatched backup; choose a new restore log before changing packages".into())}
-            if records.is_empty(){writeln!(log,"{hardware}\t{fingerprint}\t{pkg}\t{state}").map_err(|e|e.to_string())?;log.sync_all().map_err(|e|e.to_string())?;}
+            if records.is_empty(){append_backup_log(&mut log,&[format!("{hardware}\t{fingerprint}\t{pkg}\t{state}")]).map_err(|e|e.to_string())?;}
             let result=self.shell(serial,&["pm","disable-user","--user","0",pkg]);
             let ok=result.is_ok()&&self.shell(serial,&["pm","list","packages","-d","--user","0"]).is_ok_and(|v|package_list(&v).contains(pkg))&&self.shell(serial,&["dumpsys","package",pkg]).is_ok_and(|v|package_enabled_state(&v,pkg)==Ok(3))
                 &&self.shell(serial,&["cmd","package","resolve-activity","--brief","--user","0","-a","android.intent.action.MAIN","-c","android.intent.category.LAUNCHER","-p",pkg]).is_ok_and(|v|no_launch_activity(&v,pkg));
@@ -1041,10 +1063,9 @@ impl Engine {
             values.push((ns,key,target,old));
         }
         let mut out=std::fs::OpenOptions::new().create(true).append(true).open(&file).map_err(|e|e.to_string())?;
-        for (ns,key,_,old) in &values{
-            if !backup.contains_key(&(*ns,*key)){writeln!(out,"{hardware}\t{fp}\t{ns}\t{key}\t{old}").map_err(|e|e.to_string())?;}
-        }
-        out.sync_all().map_err(|e|e.to_string())?;
+        let new_lines=values.iter().filter(|(ns,key,_,_)|!backup.contains_key(&(*ns,*key)))
+            .map(|(ns,key,_,old)|format!("{hardware}\t{fp}\t{ns}\t{key}\t{old}")).collect::<Vec<_>>();
+        append_backup_log(&mut out,&new_lines).map_err(|e|e.to_string())?;
         let mut lines=Vec::new();
         for (ns,key,target,_) in values{
             if self.optimizer_identity(serial)?!=hardware||self.shell(serial,&["getprop","ro.build.fingerprint"])?!=fp{return Err("Device identity changed; stop battery profile".into())}
@@ -1585,6 +1606,41 @@ mod tests{
     #[test]fn r7_local_backup_identity_is_strict(){
         assert_eq!(local_backup_id("A0123456789ABCDE").as_deref(),Some("local-android-id:a0123456789abcde"));
         for invalid in ["","null","unknown","0000000000000000","123","0123456789abcdeg","0123456789abcdef\n"]{assert!(local_backup_id(invalid).is_none());}
+    }
+    #[test]fn parallel_backup_append_keeps_lines_intact(){
+        let path=std::env::temp_dir().join(format!("supra-backup-{}.tsv",uuid::Uuid::new_v4()));
+        let mut handles=Vec::new();
+        for worker in 0..4{
+            let path=path.clone();
+            handles.push(std::thread::spawn(move||{
+                let mut log=std::fs::OpenOptions::new().create(true).append(true).open(&path).unwrap();
+                for batch in 0..20{
+                    let lines=(0..10).map(|i|format!("T{worker}\t{}\t{}",batch*10+i,"x".repeat(64))).collect::<Vec<_>>();
+                    append_backup_log(&mut log,&lines).unwrap();
+                }
+            }));
+        }
+        for handle in handles{handle.join().unwrap();}
+        let text=std::fs::read_to_string(&path).unwrap();
+        let _=std::fs::remove_file(&path);
+        let lines=text.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(),800);
+        assert!(lines.iter().all(|line|{let f=line.split('\t').collect::<Vec<_>>();f.len()==3&&f[2].len()==64&&f[2].chars().all(|c|c=='x')}));
+    }
+    #[cfg(windows)]
+    #[test]fn java_discovery_probes_android_studio_jbr_directly(){
+        let root=std::env::temp_dir().join(format!("supra-java-{}",uuid::Uuid::new_v4()));
+        let bin=root.join("bin");std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("java.exe"),b"fixture").unwrap();
+        let mut candidates=Vec::new();
+        push_java_candidates(&root,"java.exe",&mut candidates);
+        let expected=bin.join("java.exe");
+        assert_eq!(candidates.first(),Some(&expected));
+        let _=std::fs::remove_dir_all(&root);
+    }
+    #[test]fn build_tools_versions_sort_numerically(){
+        assert!(build_tools_version("34.0.0")>build_tools_version("8.1.0"));
+        assert!(build_tools_version("35.0.1")>build_tools_version("34.9.9"));
     }
     #[test]fn metadata_requires_exact_package(){
         assert_eq!(parse_badging("package: name='vn.supra.test' versionCode='19' versionName='1.9'").unwrap(),ApkInfo{package:"vn.supra.test".into(),version:19});
