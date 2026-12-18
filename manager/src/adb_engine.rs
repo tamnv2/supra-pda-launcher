@@ -184,10 +184,98 @@ fn optional_reason(pkg:&str,all:&std::collections::BTreeSet<&str>,disabled:&std:
 // R7 discovery: exact online endpoint, including a uniquely matching mDNS transport.
 pub fn discover_adb()->Option<PathBuf>{
     let mut paths=Vec::new();
+    if let Some(local)=std::env::var_os("LOCALAPPDATA"){paths.push(PathBuf::from(local).join("SUPRA-PDA-Manager").join("platform-tools").join(if cfg!(windows){"adb.exe"}else{"adb"}));}
     if let Ok(exe)=std::env::current_exe(){if let Some(root)=exe.parent(){paths.push(root.join("platform-tools").join("adb.exe"));paths.push(root.join("adb.exe"));}}
     #[cfg(windows)] paths.push(PathBuf::from(r"C:\ADB\platform-tools\adb.exe"));
     if let Some(path)=std::env::var_os("PATH"){paths.extend(std::env::split_paths(&path).map(|p|p.join(if cfg!(windows){"adb.exe"}else{"adb"})));}
     paths.into_iter().find(|p|p.is_absolute()&&p.is_file())
+}
+#[cfg(windows)]
+fn verify_adb_signature(adb:&Path)->Result<(),String>{
+    use std::os::windows::process::CommandExt;
+    let root=std::env::var_os("SystemRoot").ok_or("Windows SystemRoot unavailable")?;
+    let ps=PathBuf::from(root).join("System32").join("WindowsPowerShell").join("v1.0").join("powershell.exe");
+    let script="$s=(Get-AuthenticodeSignature -LiteralPath $env:SUPRA_ADB_PATH).Status; $c=(Get-AuthenticodeSignature -LiteralPath $env:SUPRA_ADB_PATH).SignerCertificate.Subject; Write-Output $s; Write-Output $c";
+    let out=std::process::Command::new(ps).args(["-NoLogo","-NoProfile","-NonInteractive","-Command",script]).env("SUPRA_ADB_PATH",adb)
+        .creation_flags(0x08000000).output().map_err(|e|e.to_string())?;
+    let text=String::from_utf8_lossy(&out.stdout);
+    if !out.status.success()||!text.lines().any(|l|l.trim()=="Valid")||!text.to_ascii_lowercase().contains("google"){
+        return Err("ADB tải về không có chữ ký Authenticode hợp lệ của Google".into())
+    }
+    Ok(())
+}
+/// S4: find ADB, otherwise download/extract the official Platform-Tools.
+/// Only an explicit UI action or worker operation calls this; tests never download.
+pub fn ensure_adb()->Result<PathBuf,String>{
+    if let Some(p)=discover_adb(){return Ok(p)}
+    #[cfg(not(windows))]{return Err("Tự động tải Platform-Tools chỉ hỗ trợ Windows; hãy cài ADB thủ công".into())}
+    #[cfg(windows)]{
+        use std::io::Read as _;
+        use std::os::windows::process::CommandExt;
+        let local=std::env::var_os("LOCALAPPDATA").map(PathBuf::from).ok_or("Thiếu LOCALAPPDATA để lưu Platform-Tools")?;
+        let base=local.join("SUPRA-PDA-Manager");std::fs::create_dir_all(&base).map_err(|e|e.to_string())?;
+        let stamp=uuid::Uuid::new_v4().to_string();
+        let staging=base.join(format!("download-{stamp}"));std::fs::create_dir_all(&staging).map_err(|e|e.to_string())?;
+        let zip=staging.join("platform-tools.zip");
+        let client=reqwest::blocking::Client::builder().https_only(true).connect_timeout(Duration::from_secs(15)).timeout(Duration::from_secs(180))
+            .redirect(reqwest::redirect::Policy::limited(5)).user_agent("SUPRA-PDA-Manager-Setup").build().map_err(|e|e.to_string())?;
+        let response=client.get("https://dl.google.com/android/repository/platform-tools-latest-windows.zip").send().map_err(|e|format!("Không tải được Platform-Tools: {e}"))?;
+        if response.status()!=reqwest::StatusCode::OK{return Err(format!("Nguồn Platform-Tools trả về HTTP {}",response.status()))}
+        const LIMIT:u64=128*1024*1024;
+        if response.content_length().is_some_and(|n|n>LIMIT){return Err("Gói Platform-Tools vượt giới hạn".into())}
+        let mut data=Vec::new();response.take(LIMIT+1).read_to_end(&mut data).map_err(|e|e.to_string())?;
+        if data.len() as u64>LIMIT{return Err("Gói Platform-Tools vượt giới hạn".into())}
+        std::fs::write(&zip,&data).map_err(|e|e.to_string())?;
+        let extract=staging.join("extract");std::fs::create_dir_all(&extract).map_err(|e|e.to_string())?;
+        let root=std::env::var_os("SystemRoot").ok_or("Windows SystemRoot unavailable")?;
+        let ps=PathBuf::from(root).join("System32").join("WindowsPowerShell").join("v1.0").join("powershell.exe");
+        let status=std::process::Command::new(&ps).args(["-NoLogo","-NoProfile","-NonInteractive","-Command","Expand-Archive -LiteralPath $env:SUPRA_ADB_ZIP -DestinationPath $env:SUPRA_ADB_EXTRACT -Force"])
+            .env("SUPRA_ADB_ZIP",&zip).env("SUPRA_ADB_EXTRACT",&extract).creation_flags(0x08000000).status().map_err(|e|e.to_string())?;
+        if !status.success(){return Err("Không giải nén được Platform-Tools chính thức".into())}
+        let downloaded=extract.join("platform-tools");let adb=downloaded.join("adb.exe");
+        if !adb.is_file(){return Err("Gói Platform-Tools thiếu adb.exe".into())}
+        verify_adb_signature(&adb)?;
+        let final_dir=base.join("platform-tools");
+        if final_dir.exists(){
+            let old=base.join(format!("platform-tools-old-{stamp}"));
+            std::fs::rename(&final_dir,&old).map_err(|e|e.to_string())?;
+            if let Err(e)=std::fs::rename(&downloaded,&final_dir){let _=std::fs::rename(&old,&final_dir);return Err(e.to_string())}
+            let _=std::fs::remove_dir_all(&old);
+        }else{std::fs::rename(&downloaded,&final_dir).map_err(|e|e.to_string())?;}
+        let _=std::fs::remove_dir_all(&staging);
+        let adb=final_dir.join("adb.exe");if !adb.is_file(){return Err("Không tìm thấy adb.exe sau giải nén".into())}
+        Ok(adb)
+    }
+}
+// S3: locate installed Java/SDK automatically; never require manual env setup.
+fn find_java()->Result<PathBuf,String>{
+    let exe=if cfg!(windows){"java.exe"}else{"java"};
+    let mut candidates=Vec::new();
+    if let Some(home)=std::env::var_os("JAVA_HOME"){candidates.push(PathBuf::from(home).join("bin").join(exe));}
+    if let Some(path)=std::env::var_os("PATH"){candidates.extend(std::env::split_paths(&path).map(|p|p.join(exe)));}
+    #[cfg(windows)]{
+        let pf=std::env::var_os("ProgramFiles").map(PathBuf::from).unwrap_or_else(||PathBuf::from(r"C:\Program Files"));
+        let local=std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        let mut roots=vec![pf.join("Android").join("Android Studio").join("jbr"),pf.join("Android").join("Android Studio").join("jre"),pf.join("Eclipse Adoptium"),pf.join("Microsoft"),pf.join("Java")];
+        if let Some(local)=local{roots.push(local.join("Programs").join("Android Studio").join("jbr"));}
+        for root in roots{
+            if let Ok(entries)=std::fs::read_dir(&root){for entry in entries.filter_map(Result::ok){for probe in [entry.path().join("bin").join(exe),entry.path().join("jbr").join("bin").join(exe)]{candidates.push(probe);}}}
+        }
+    }
+    candidates.into_iter().find(|p|p.is_absolute()&&p.is_file()).ok_or("Không tìm thấy Java (JAVA_HOME/PATH/Android Studio JBR); kiểm tra cài đặt Java".into())
+}
+fn find_apksigner_jar()->Result<PathBuf,String>{
+    let mut roots=Vec::new();
+    for key in ["ANDROID_SDK_ROOT","ANDROID_HOME"]{if let Some(v)=std::env::var_os(key){roots.push(PathBuf::from(v));}}
+    if let Some(local)=std::env::var_os("LOCALAPPDATA"){roots.push(PathBuf::from(local).join("Android").join("Sdk"));}
+    #[cfg(windows)]{if let Some(pf)=std::env::var_os("ProgramFiles"){roots.push(PathBuf::from(pf).join("Android").join("Sdk"));}}
+    let mut jars=Vec::new();
+    for sdk in roots{
+        if let Ok(entries)=std::fs::read_dir(sdk.join("build-tools")){
+            for entry in entries.filter_map(Result::ok){let jar=entry.path().join("lib").join("apksigner.jar");if jar.is_file(){jars.push(jar);}}
+        }
+    }
+    jars.sort();jars.pop().ok_or("Không tìm thấy Android SDK build-tools/apksigner.jar; kiểm tra cài đặt Android SDK".into())
 }
 fn qr_pair_endpoints(raw:&str,service:&str)->std::collections::BTreeSet<String>{
     raw.lines().filter_map(|line|{
@@ -209,6 +297,12 @@ fn qr_paired_guid(raw:&str)->Option<String>{
     let guid=results.next()?;
     if results.next().is_some(){None}else{Some(guid)}
 }
+fn qr_connect_endpoints(raw:&str,guid:&str)->std::collections::BTreeSet<String>{
+    raw.lines().filter_map(|line|{
+        let f:Vec<_>=line.split_whitespace().collect();
+        if f.len()==3&&f[0].trim_end_matches('.')==guid&&f[1].trim_end_matches('.')=="_adb-tls-connect._tcp"&&valid_debug_address(f[2]){Some(f[2].to_owned())}else{None}
+    }).collect()
+}
 #[cfg(test)]
 #[test]
 fn qr_session_matches_exact_service_and_guid(){
@@ -218,6 +312,8 @@ fn qr_session_matches_exact_service_and_guid(){
     assert_eq!(qr_paired_guid("Enter pairing code: Successfully paired to 192.168.1.2:1234 [guid=adb-TEST-xyz]").as_deref(),Some("adb-TEST-xyz"));
     assert!(qr_paired_guid("Enter pairing code: Failed: [guid=adb-TEST-xyz]").is_none());
     assert!(qr_paired_guid("Failed: [guid=adb-TEST-xyz]").is_none());
+    assert_eq!(qr_connect_endpoints(raw,"adb-TEST-xyz").into_iter().collect::<Vec<_>>(),Vec::<String>::new());
+    assert_eq!(qr_connect_endpoints("adb-TEST-xyz _adb-tls-connect._tcp. 192.168.1.9:5555\nother _adb-tls-connect._tcp 1.2.3.4:5","adb-TEST-xyz").into_iter().collect::<Vec<_>>(),vec!["192.168.1.9:5555".to_owned()]);
 }
 fn parse_discovery_endpoints(raw:&str)->Vec<(String,String)>{
     let mut result=std::collections::BTreeSet::new();
@@ -363,6 +459,7 @@ fn account_summary(raw:&str)->(Vec<u32>,std::collections::BTreeSet<String>){
     (counts,types)
 }
 type Progress=std::sync::Arc<dyn Fn(&str,&str)+Send+Sync>;
+#[derive(Clone)]
 pub struct Engine { adb:PathBuf, aapt:PathBuf, progress:Option<Progress> }
 impl Engine {
     pub fn new(adb:PathBuf,aapt:PathBuf)->Result<Self,String>{
@@ -441,37 +538,80 @@ impl Engine {
     }
     /// QR pairing: only the unique service requested by this session is eligible.
     /// The ADB daemon auto-connects the GUID returned by the TLS pairing handshake.
-    pub fn pair_qr(adb:&Path,service:&str,secret:&str,cancel:&std::sync::atomic::AtomicBool)->Result<(),String>{
+    pub fn pair_qr(adb:&Path,service:&str,secret:&str,cancel:&std::sync::atomic::AtomicBool,observe:&dyn Fn(&str))->Result<(),String>{
         use std::sync::atomic::Ordering;
+        let started=Instant::now();
+        let note=|message:String|{let seconds=started.elapsed().as_secs();observe(&format!("[{:02}:{:02}] {message}",seconds/60,seconds%60));};
         if !adb.is_absolute()||!adb.is_file()||service.len()!=17||!service.starts_with("studio-")||
             !service[7..].bytes().all(|b|b.is_ascii_alphanumeric())||
             secret.len()!=24||!secret.bytes().all(|b|b.is_ascii_alphanumeric()){
             return Err("QR session or ADB path invalid".into())
         }
         let engine=Self::new(adb.to_path_buf(),PathBuf::new())?;
-        let deadline=Instant::now()+Duration::from_secs(90);
+        let (ok,version)=engine.adb(&["version"])?;
+        if !ok{return Err("ADB version unavailable; check platform-tools or use manual pairing.".into())}
+        note(format!("adb version: {}",version.lines().next().unwrap_or("(không có)").trim()));
+        let find_deadline=started+Duration::from_secs(90);
+        let mut last_mdns=String::new();
         let address=loop{
             if cancel.load(Ordering::Relaxed){return Err("QR pairing cancelled".into())}
-            if Instant::now()>=deadline{return Err("QR expired: no matching mDNS pairing service. Check Wi-Fi/mDNS or use manual pairing.".into())}
+            if Instant::now()>=find_deadline{return Err("QR expired: no matching mDNS pairing service within 90 seconds. Check Wi-Fi/mDNS or use manual pairing.".into())}
             let (ok,raw)=engine.adb(&["mdns","services"])?;
             if !ok{return Err("ADB mDNS unavailable; check platform-tools or use manual pairing.".into())}
+            let summary=raw.lines().map(str::trim).filter(|line|!line.is_empty()).collect::<Vec<_>>().join(" | ");
+            if summary!=last_mdns{
+                note(format!("adb mdns services: {}",if summary.is_empty(){"(chưa thấy dịch vụ)"}else{summary.as_str()}));
+                last_mdns=summary;
+            }
             let endpoints=qr_pair_endpoints(&raw,service);
-            if endpoints.len()>1{return Err("Ambiguous QR pairing endpoint; create a new QR.".into())}
-            if let Some(address)=endpoints.into_iter().next(){break address}
+            if endpoints.len()>1{note("Có nhiều dịch vụ pairing trùng phiên QR; dừng để tránh ghép sai PDA".into());return Err("Ambiguous QR pairing endpoint; create a new QR.".into())}
+            if let Some(address)=endpoints.into_iter().next(){note(format!("Thấy dịch vụ pairing khớp phiên QR: {address}"));break address}
             thread::sleep(Duration::from_millis(750));
         };
-        if cancel.load(Ordering::Relaxed)||Instant::now()>=deadline{return Err("QR session ended".into())}
+        if cancel.load(Ordering::Relaxed)||Instant::now()>=find_deadline{return Err("QR session ended".into())}
+        note("Đang gửi mã ghép nối TLS qua stdin (không ghi mã vào nhật ký)".into());
         let (ok,raw)=Self::output_with_input(adb,&["pair".into(),address.into()],Some(secret.as_bytes()))?;
         let guid=if ok{qr_paired_guid(&raw)}else{None}.ok_or("QR TLS pairing not confirmed; create a new QR.")?;
+        note(format!("Kết quả pair: {} • GUID {guid}",if ok{"ADB báo thành công"}else{"ADB báo thất bại"}));
         let transport=format!("{guid}._adb-tls-connect._tcp");
-        let connect_deadline=Instant::now()+Duration::from_secs(15);
-        while Instant::now()<connect_deadline{
+        let connect_deadline=started+Duration::from_secs(120);
+        let mut last_devices=String::new();let mut last_connect_mdns=String::new();let mut attempted=std::collections::BTreeSet::new();
+        loop{
             if cancel.load(Ordering::Relaxed){return Err("QR cancelled; pairing may already exist, verify on PDA.".into())}
+            if Instant::now()>=connect_deadline{return Err("QR paired, but exact ADB transport not confirmed online within 120 seconds total. Check authorization on PDA, Wireless debugging, Wi-Fi/NAT, or try manual CONNECT.".into())}
             let devices=engine.devices()?;
-            if devices.iter().any(|d|d.state=="device"&&(d.serial==transport||d.serial==format!("{transport}."))){return Ok(())}
+            let summary=devices.iter().map(|d|format!("{} {}",d.serial,d.state)).collect::<Vec<_>>().join(" | ");
+            if summary!=last_devices{
+                note(format!("adb devices -l: {}",if summary.is_empty(){"(chưa có thiết bị)"}else{summary.as_str()}));
+                last_devices=summary;
+            }
+            let candidate=devices.iter().find(|d|d.state=="device"&&(d.serial==transport||d.serial==format!("{transport}.")||attempted.contains(&d.serial)));
+            if let Some(device)=candidate{
+                let hardware=engine.shell(&device.serial,&["getprop","ro.serialno"]).map(|v|v.trim().to_owned()).unwrap_or_default();
+                if hardware.is_empty(){note(format!("Transport {} ở trạng thái device nhưng chưa đọc được getprop ro.serialno; chưa xác nhận serial",device.serial));return Err("ADB transport online nhưng chưa xác minh được serial PDA. Kiểm tra lại kết nối; chưa coi là thành công.".into())}
+                note(format!("Đã xác nhận ADB online: transport {} state=device, serial thiết bị {}",device.serial,hardware));
+                return Ok(())
+            }
+            let (ok,mdns)=engine.adb(&["mdns","services"])?;
+            if ok{
+                let connect_addresses=qr_connect_endpoints(&mdns,&guid);
+                let relevant=mdns.clone();
+                if relevant!=last_connect_mdns{
+                    note(format!("adb mdns services (connect): {}",relevant.lines().map(str::trim).filter(|l|!l.is_empty()).collect::<Vec<_>>().join(" | ")));
+                    last_connect_mdns=relevant;
+                }
+                if connect_addresses.len()>1{note("Có nhiều endpoint connect cho cùng GUID; không tự chọn".into());return Err("Ambiguous ADB TLS connect endpoint for this GUID; create a new QR.".into())}
+                if let Some(endpoint)=connect_addresses.into_iter().next(){
+                    if attempted.insert(endpoint.clone()){
+                        note(format!("Thấy endpoint _adb-tls-connect._tcp cho GUID: {endpoint}; gọi adb connect"));
+                        let (connected,raw)=engine.adb(&["connect",endpoint.as_str()])?;
+                        note(format!("Kết quả adb connect {endpoint}: {}",raw.lines().map(str::trim).find(|l|!l.is_empty()).unwrap_or("(không có phản hồi)").chars().take(300).collect::<String>()));
+                        if !connected{note("adb connect báo lỗi; tiếp tục theo dõi transport cho tới hết thời gian".into());}
+                    }
+                }
+            }
             thread::sleep(Duration::from_millis(750));
         }
-        Err("QR paired, but exact ADB transport not online. Check wireless debugging or use manual CONNECT.".into())
     }
     pub fn connect(adb:&Path,address:&str)->Result<(),String>{
         if !adb.is_absolute()||!adb.is_file()||!valid_debug_address(address){return Err("Invalid adb path or debug address".into())}
@@ -640,14 +780,9 @@ impl Engine {
         const CERT:&str="cd428e9a816eb5ba2f10d4ef4d1d415a3d04cdc2f88362be7a316290c3a3992b";
         let identity=self.target_identity(serial)?;
         if self.inspect_apk(apk)?.package!=PKG||file_sha256(apk)?!=expected{return Err("APK Báo hàng chưa xác minh".into());}
-        let java=std::env::var_os("JAVA_HOME").map(PathBuf::from).map(|p|p.join("bin").join(if cfg!(windows){"java.exe"}else{"java"}))
-            .filter(|p|p.is_file()).ok_or("Cần JAVA_HOME để xác minh chữ ký Báo hàng")?;
-        let sdk=std::env::var_os("ANDROID_SDK_ROOT").or_else(||std::env::var_os("ANDROID_HOME")).map(PathBuf::from)
-            .or_else(||std::env::var_os("LOCALAPPDATA").map(|p|PathBuf::from(p).join("Android").join("Sdk"))).ok_or("Cần Android SDK build-tools")?;
-        let mut jars=std::fs::read_dir(sdk.join("build-tools")).map_err(|_|"Thiếu Android SDK build-tools")?.filter_map(Result::ok)
-            .map(|e|e.path().join("lib").join("apksigner.jar")).filter(|p|p.is_file()).collect::<Vec<_>>();
-        jars.sort();let jar=jars.last().ok_or("Thiếu apksigner.jar")?;
-        if Self::inspect_signer(&java,jar,apk)?!=CERT{return Err("Chữ ký Báo hàng khác chữ ký được phép; không cấp quyền".into());}
+        let java=find_java()?;
+        let jar=find_apksigner_jar()?;
+        if Self::inspect_signer(&java,&jar,apk)?!=CERT{return Err("Chữ ký Báo hàng khác chữ ký được phép; không cấp quyền".into());}
         let paths=self.installed_apk_paths(serial,PKG)?;
         if paths.len()!=1||self.installed_file_sha256(serial,&paths[0])?!=expected||self.target_identity(serial)?!=identity{return Err("APK Báo hàng đang cài không khớp SHA256".into());}
         let verify=||->Result<(),String>{
@@ -681,8 +816,8 @@ impl Engine {
     pub fn setup_launcher(&self,serial:&str,path:&Path,keyboard:Option<&str>,optimize:bool,battery:bool,restore:&Path,business_packages:&std::collections::BTreeSet<String>)->Result<Vec<String>,String>{
         self.configure_launcher(serial,Some(path),keyboard,optimize,battery,restore,business_packages)
     }
-    pub fn configure_existing_launcher(&self,serial:&str,keyboard:Option<&str>,optimize:bool,restore:&Path,business_packages:&std::collections::BTreeSet<String>)->Result<Vec<String>,String>{
-        self.configure_launcher(serial,None,keyboard,optimize,false,restore,business_packages)
+    pub fn configure_existing_launcher(&self,serial:&str,keyboard:Option<&str>,optimize:bool,battery:bool,restore:&Path,business_packages:&std::collections::BTreeSet<String>)->Result<Vec<String>,String>{
+        self.configure_launcher(serial,None,keyboard,optimize,battery,restore,business_packages)
     }
     fn configure_launcher(&self,serial:&str,path:Option<&Path>,keyboard:Option<&str>,optimize:bool,battery:bool,restore:&Path,business_packages:&std::collections::BTreeSet<String>)->Result<Vec<String>,String>{
         const PKG:&str="vn.supra.pdalauncher";
@@ -1189,19 +1324,14 @@ impl Engine {
         if &self.target_identity(serial)?!=expected_identity{return Err("PDA đã thay đổi".into())}
         let installed=self.installed(serial,PKG)?.ok_or("Launcher chưa được cài; dùng nghiệp vụ Setup đầy đủ")?;
         if installed>info.version{return Err("PDA có versionCode mới hơn; không hạ cấp".into())}
-        let java=std::env::var_os("JAVA_HOME").map(PathBuf::from).map(|p|p.join("bin").join(if cfg!(windows){"java.exe"}else{"java"}))
-            .filter(|p|p.is_file()).ok_or("Cần JAVA_HOME để xác minh chữ ký Launcher")?;
-        let sdk=std::env::var_os("ANDROID_SDK_ROOT").or_else(||std::env::var_os("ANDROID_HOME")).map(PathBuf::from)
-            .or_else(||std::env::var_os("LOCALAPPDATA").map(|p|PathBuf::from(p).join("Android").join("Sdk"))).ok_or("Cần Android SDK build-tools")?;
-        let mut jars=std::fs::read_dir(sdk.join("build-tools")).map_err(|_|"Thiếu Android SDK build-tools")?.filter_map(Result::ok)
-            .map(|e|e.path().join("lib").join("apksigner.jar")).filter(|p|p.is_file()).collect::<Vec<_>>();
-        jars.sort();let jar=jars.last().ok_or("Thiếu apksigner.jar")?;
-        let signer=Self::inspect_signer(&java,jar,path)?;
+        let java=find_java()?;
+        let jar=find_apksigner_jar()?;
+        let signer=Self::inspect_signer(&java,&jar,path)?;
         self.export_apk(serial,PKG,export_dir)?;
         let old_paths=self.installed_apk_paths(serial,PKG)?;
         if old_paths.len()!=1{return Err("Launcher split APK chưa được hỗ trợ".into())}
         let old=export_dir.join(format!("01-{}",old_paths[0].rsplit('/').next().ok_or("Invalid APK path")?));
-        if Self::inspect_signer(&java,jar,&old)?!=signer{return Err("Chữ ký Launcher không khớp; từ chối cập nhật".into())}
+        if Self::inspect_signer(&java,&jar,&old)?!=signer{return Err("Chữ ký Launcher không khớp; từ chối cập nhật".into())}
         if &self.target_identity(serial)?!=expected_identity||self.installed(serial,PKG)?!=Some(installed)||self.installed_file_sha256(serial,&old_paths[0])?!=file_sha256(&old)?{return Err("PDA/APK thay đổi sau khi xác minh".into())}
         if cancel.load(std::sync::atomic::Ordering::Relaxed){return Err("Đã dừng trước khi cài".into())}
         let (result,notice)=self.install_prepared_report(serial,path,&info,expected_sha)?;
