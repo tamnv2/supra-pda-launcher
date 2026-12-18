@@ -1096,6 +1096,9 @@ impl Dashboard{
                 self.main_panels(ui);
             }
         });
+        // G9: when locked, keep the running Setup panel visible but hide every
+        // administrative dialog until the screen is explicitly unlocked.
+        if self.locked{return;}
         if let Some((key,serial,revision))=self.condition_target.clone(){
             let mut open=true;let mut close=false;
             centered_window(ctx,"Sửa tình trạng máy",360.0).open(&mut open).show(ctx,|ui|{
@@ -1449,6 +1452,13 @@ mod dashboard_tests{
                 assert!(viewport.expand(1.0).contains(rect.min)&&viewport.expand(1.0).contains(rect.max),"dialog clipped: {rect:?}");
             }
         }
+    }
+    #[test]fn locked_setup_hides_admin_dialogs(){
+        let ctx=egui::Context::default();configure(&ctx);
+        let mut d=Dashboard::fixture();
+        d.locked=true;d.adb_panel.open=true;d.admin_menu=Some("synthetic-admin-menu".into());
+        let _=ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1600.0,900.0))),..Default::default()},|ctx|d.render(ctx));
+        assert_eq!(d.admin_menu.as_deref(),Some("synthetic-admin-menu"),"locked Setup must not render admin dialogs");
     }
     #[test]fn pending_approval_and_confirmation_are_inside_visible_clip(){
         for (w,h) in [(1600.0,900.0),(1280.0,800.0),(1200.0,720.0)]{
