@@ -596,7 +596,7 @@ impl Dashboard{
             if let Some(delivery)=u.auth_delivery{
                 let seconds=delivery.get("cooldown_seconds").and_then(Value::as_u64).or_else(||delivery.get("retry_after_seconds").and_then(Value::as_u64)).unwrap_or(0).min(3600);
                 self.auth_cooldown_until=if seconds>0{Some(Instant::now()+Duration::from_secs(seconds))}else{None};
-                if string(&delivery,"status")=="code_sent"||delivery.get("error").and_then(Value::as_str)==Some("ISSUE_COOLDOWN"){self.auth_delivery=Some(delivery);}
+                if string(&delivery,"status")=="code_sent"||delivery.get("error").and_then(Value::as_str)==Some("ISSUE_COOLDOWN")||string(&delivery,"delivery_status")=="failed"{self.auth_delivery=Some(delivery);}
             }
             if let Some(v)=u.policy_preview{self.policy_preview=Some(v);}
             if let Some(v)=u.manual_assets{self.manual_assets=Some(v);self.manual_error.clear();}
@@ -775,6 +775,10 @@ impl Dashboard{
                             }else if d.get("error").and_then(Value::as_str)==Some("ISSUE_COOLDOWN"){
                                 let retry=d.get("retry_after_seconds").and_then(Value::as_i64).unwrap_or(0).max(remaining as i64);
                                 muted(ui,format!("Đã gửi mã gần đây; thử lại sau {retry} giây."));
+                                let corr=string(&d,"correlation_id");if !corr.is_empty(){muted(ui,format!("Mã tham chiếu: {corr}"));}
+                            }else if string(&d,"delivery_status")=="failed"||d.get("error").and_then(Value::as_str)==Some("PRIVILEGED_CODE_EMAIL_FAILED"){
+                                muted(ui,"Gửi email OTP thất bại.");
+                                let corr=string(&d,"correlation_id");if !corr.is_empty(){muted(ui,format!("Mã tham chiếu: {corr}"));}
                             }
                         }
                         if resend{self.send(Cmd::ResendCode(self.user.trim().into()));}

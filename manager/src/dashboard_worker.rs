@@ -10,7 +10,7 @@ fn now()->i64{SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().a
 fn err(e:RelayError)->String{match e{
     RelayError::Auth=>"Cần xác thực lại tài khoản quản trị".into(),
     RelayError::HistoryBootstrap=>"Thiếu lịch sử đồng bộ; cần phục hồi dữ liệu quản lý".into(),
-    RelayError::AuthDetail(code,retry)=>match code{
+    RelayError::AuthDetail(code,retry,_)=>match code{
         "INVALID_CREDENTIALS"=>"Mã xác thực không hợp lệ, đã dùng hoặc tài khoản chưa đủ quyền".into(),
         "PRIVILEGED_CODE_EMAIL_FAILED"=>"Service không gửi được email OTP".into(),
         "PRIVILEGED_AUTH_RATE_LIMITED"|"PRIVILEGED_CODE_COOLDOWN"=>format!("Giới hạn xác thực / gửi mã; thử lại sau {retry} giây"),
@@ -277,9 +277,13 @@ impl Worker{
                 let channel=match delivery.get("channel").and_then(Value::as_str){Some("cloudflare_email")|Some("gmail")|Some("email")=>"email",Some("totp")=>"ứng dụng xác thực",_=>"kênh đã đăng ký"};
                 Ok(format!("Đã gửi mã tới {channel}; có thể gửi lại sau {cooldown} giây"))
             }
-            Err(RelayError::AuthDetail("PRIVILEGED_CODE_COOLDOWN",retry))=>{
-                out.auth_delivery=Some(serde_json::json!({"error":"ISSUE_COOLDOWN","cooldown_seconds":retry,"retry_after_seconds":retry}));
+            Err(RelayError::AuthDetail("PRIVILEGED_CODE_COOLDOWN",retry,correlation))=>{
+                out.auth_delivery=Some(serde_json::json!({"error":"ISSUE_COOLDOWN","cooldown_seconds":retry,"retry_after_seconds":retry,"correlation_id":correlation}));
                 Err(format!("Đã gửi mã gần đây; thử lại sau {retry} giây"))
+            }
+            Err(RelayError::AuthDetail("PRIVILEGED_CODE_EMAIL_FAILED",_,correlation))=>{
+                out.auth_delivery=Some(serde_json::json!({"error":"PRIVILEGED_CODE_EMAIL_FAILED","delivery_status":"failed","correlation_id":correlation}));
+                Err("Không gửi được email OTP; thử lại sau".into())
             }
             Err(e)=>Err(format!("Gửi mã: {}",err(e))),
         }
@@ -364,7 +368,7 @@ impl Worker{
                 let id=self.client_id_for(&name)?;
                 let mut client=if is_totp{RelayClient::login_authenticator(&name,&proof,id)}else{RelayClient::login_privileged(&name,&proof,id)}.map_err(|e|format!("Xác thực: {}",err(e)))?;
                 let registration=match client.register(&self.store){
-                    Err(RelayError::AuthDetail("MANAGER_ID_CONFLICT",_))=>{
+                    Err(RelayError::AuthDetail("MANAGER_ID_CONFLICT",_,_))=>{
                         // Legacy installations may have been registered by a different operator.
                         // Reuse this verified session; do not consume a second email OTP.
                         let id=uuid::Uuid::new_v4().to_string();

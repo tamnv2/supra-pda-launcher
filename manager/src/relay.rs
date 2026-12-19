@@ -9,7 +9,7 @@ use std::{cell::RefCell,io::Read,time::{Duration,Instant}};
 const BASE:&str="https://inventory.supra.cc.cd";
 const MAX_BODY:u64=16*1024*1024;
 #[derive(Debug,PartialEq,Eq)]
-pub enum RelayError {Auth,AuthDetail(&'static str,u64),Transport,Http(u16),Malformed,LocalStorage,HistoryBootstrap}
+pub enum RelayError {Auth,AuthDetail(&'static str,u64,Option<String>),Transport,Http(u16),Malformed,LocalStorage,HistoryBootstrap}
 fn client()->Result<Client,RelayError>{
     Client::builder().https_only(true).redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5)).timeout(Duration::from_secs(15))
@@ -57,7 +57,12 @@ fn decode(r:reqwest::blocking::Response)->Result<Value,RelayError>{
                     "AUTH_REQUIRED"=>Some("AUTH_REQUIRED"),
                     _=>None,
                 };
-                if let Some(code)=known{return Err(RelayError::AuthDetail(code,retry));}
+                if let Some(code)=known{
+                    let correlation=v.get("correlation_id").and_then(Value::as_str)
+                        .map(|value|value.chars().take(128).collect::<String>())
+                        .filter(|value|!value.is_empty());
+                    return Err(RelayError::AuthDetail(code,retry,correlation));
+                }
             }
         }
         if status==401||status==403{return Err(RelayError::Auth);}
