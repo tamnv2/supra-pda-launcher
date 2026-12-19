@@ -21,10 +21,10 @@ const VERIFIER_KEY:&str="manager_admin_verifier_v1";
 /// the future server-side Login OTP; the UI keeps it disabled until a trusted
 /// backend verification call exists.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum UnlockMethod{OfflineAuthenticator,ManagerAdminPassword,BackendLoginOtp}
+pub enum UnlockMethod{OfflineAuthenticator,ManagerAdminPassword,LauncherPassword,BackendLoginOtp}
 impl UnlockMethod{
-    pub fn audit_name(self)->&'static str{match self{Self::OfflineAuthenticator=>"authenticator_totp",Self::ManagerAdminPassword=>"manager_admin_password",Self::BackendLoginOtp=>"backend_login_otp"}}
-    pub fn label(self)->&'static str{match self{Self::OfflineAuthenticator=>"Authenticator TOTP (ngoại tuyến)",Self::ManagerAdminPassword=>"Mật khẩu quản trị Manager",Self::BackendLoginOtp=>"OTP đăng nhập backend"}}
+    pub fn audit_name(self)->&'static str{match self{Self::OfflineAuthenticator=>"authenticator_totp",Self::ManagerAdminPassword=>"manager_admin_password",Self::LauncherPassword=>"launcher_password",Self::BackendLoginOtp=>"backend_login_otp"}}
+    pub fn label(self)->&'static str{match self{Self::OfflineAuthenticator=>"Authenticator TOTP (ngoại tuyến)",Self::ManagerAdminPassword=>"Mật khẩu quản trị Manager",Self::LauncherPassword=>"Mã quản trị Launcher (4 số)",Self::BackendLoginOtp=>"OTP đăng nhập backend"}}
 }
 pub fn clamp_idle_seconds(seconds:u32)->u32{seconds.clamp(MIN_IDLE_SECONDS,MAX_IDLE_SECONDS)}
 pub fn idle_expired(elapsed_millis:u128,seconds:u32)->bool{elapsed_millis>=u128::from(clamp_idle_seconds(seconds))*1000}
