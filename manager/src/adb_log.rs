@@ -399,7 +399,7 @@ mod secure_windows {
     const STATUS_OBJECT_NAME_NOT_FOUND: NtStatus = 0xC000_0034u32 as i32;
     const STATUS_OBJECT_PATH_NOT_FOUND: NtStatus = 0xC000_003Au32 as i32;
     const STATUS_OBJECT_NAME_COLLISION: NtStatus = 0xC000_0035u32 as i32;
-    const FILE_RENAME_INFO_CLASS: i32 = 3;
+    const FILE_RENAME_INFORMATION_CLASS: i32 = 10;
     const FILE_DISPOSITION_INFO_CLASS: i32 = 4;
     #[repr(C)]
     struct UnicodeString {
@@ -495,6 +495,13 @@ mod secure_windows {
             options: u32,
             ea_buffer: *mut c_void,
             ea_length: u32,
+        ) -> NtStatus;
+        fn NtSetInformationFile(
+            file: Handle,
+            io_status: *mut IoStatusBlock,
+            information: *mut c_void,
+            length: u32,
+            class: i32,
         ) -> NtStatus;
     }
     pub(super) struct InterProcessLock {
@@ -858,7 +865,8 @@ mod secure_windows {
     fn set_rename(source: &File, parent: &File, name: &OsStr) -> io::Result<()> {
         let name = wide(name)?;
         let name_offset = offset_of!(FileRenameInfo, file_name);
-        let total = name_offset.checked_add(name.len() * 2).ok_or_else(|| {
+        // NtSetInformationFile expects the full structure and UTF-16 name bytes.
+        let total = size_of::<FileRenameInfo>().checked_add(name.len() * 2).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "rename buffer length overflow")
         })?;
         if total > u32::MAX as usize {
@@ -872,9 +880,7 @@ mod secure_windows {
         unsafe {
             ptr::write(
                 base.cast::<RenameFlags>(),
-                RenameFlags {
-                    replace_if_exists: 0,
-                },
+                RenameFlags { replace_if_exists: 0 },
             );
             ptr::write(
                 base.add(offset_of!(FileRenameInfo, root_directory))
@@ -892,16 +898,21 @@ mod secure_windows {
                 name.len(),
             );
         }
-        if unsafe {
-            SetFileInformationByHandle(
+        let mut io_status = IoStatusBlock {
+            status: 0,
+            information: 0,
+        };
+        let status = unsafe {
+            NtSetInformationFile(
                 source.as_raw_handle() as Handle,
-                FILE_RENAME_INFO_CLASS,
+                &mut io_status,
                 base.cast(),
                 total as u32,
+                FILE_RENAME_INFORMATION_CLASS,
             )
-        } == 0
-        {
-            return Err(last_error());
+        };
+        if status < 0 {
+            return Err(nt_error(status));
         }
         Ok(())
     }
@@ -922,7 +933,8 @@ mod secure_windows {
     }
     fn rename_if_present(parent: &File, from: &OsStr, to: &OsStr) -> io::Result<()> {
         let Some(source) =
-            open_existing(parent, from, DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE)?
+            open_existing(parent, from, DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+                .map_err(|error| io::Error::new(error.kind(), format!("open rotation source: {error}")))?
         else {
             return Ok(());
         };
@@ -933,8 +945,10 @@ mod secure_windows {
                 "generation source is a directory",
             ));
         }
-        open_destination(parent, to)?;
+        open_destination(parent, to)
+            .map_err(|error| io::Error::new(error.kind(), format!("validate rotation destination: {error}")))?;
         set_rename(&source, parent, to)
+            .map_err(|error| io::Error::new(error.kind(), format!("rename rotation source: {error}")))
     }
     fn delete_if_present(parent: &File, name: &OsStr) -> io::Result<()> {
         let Some(file) = open_existing(parent, name, DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE)?
