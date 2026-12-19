@@ -580,6 +580,66 @@ fn account_summary(raw:&str)->(Vec<u32>,std::collections::BTreeSet<String>){
     let types=raw.lines().filter_map(|l|l.trim().strip_prefix("Account {")?.rsplit_once(", type=")?.1.strip_suffix('}')).filter(|s|!s.is_empty()&&s.len()<=128&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b"_.-".contains(&b))).map(str::to_owned).collect();
     (counts,types)
 }
+const NO_EXIT_CODE:i32=-1;
+const PERMISSION_EVIDENCE_LIMIT:usize=180;
+#[derive(Clone,Copy,PartialEq,Eq,Debug)]
+enum PermissionStatus{Ok,Denied,Unsupported}
+impl PermissionStatus{
+    fn as_str(self)->&'static str{match self{Self::Ok=>"OK",Self::Denied=>"Từ chối",Self::Unsupported=>"Không hỗ trợ"}}
+}
+fn shell_detail(args:&[&str])->String{
+    let label=args.first().copied().unwrap_or("shell");
+    if matches!(label,"pm"|"cmd"|"dpm"|"getprop"|"ime"|"date"|"dumpsys"){args.join(" ")}
+    else if label=="settings"{args.iter().take(5).copied().collect::<Vec<_>>().join(" ")}
+    else{args.iter().take(2).copied().collect::<Vec<_>>().join(" ")}
+}
+fn shell_error_output(text:&str)->bool{
+    text.lines().any(|l|l.trim_start().starts_with("Error:")||l.contains("SecurityException")||l.contains("Exception occurred"))
+}
+fn permission_unsupported(text:&str)->bool{
+    let lower=text.to_ascii_lowercase();
+    ["unknown appop","unknown operation","unknown permission","unknown command","unknown service",
+        "not changeable","not a changeable permission type","unsupported","not supported","no such operation",
+        "no such permission","not implemented","can't find service","cannot find service","operation not supported"]
+        .iter().any(|marker|lower.contains(marker))
+}
+fn permission_denied(text:&str)->bool{
+    let lower=text.to_ascii_lowercase();
+    ["permission denied","permission denial","denied","deny","granted=false","allow=false","not allowed","not permitted",
+        "securityexception","operation not permitted","failed","failure"]
+        .iter().any(|marker|lower.contains(marker))
+}
+fn permission_status(grant_exit:i32,grant_out:&str,readback_exit:i32,readback_out:&str,verified:bool)->PermissionStatus{
+    if verified&&grant_exit==0&&readback_exit==0&&!shell_error_output(grant_out)&&!shell_error_output(readback_out){return PermissionStatus::Ok}
+    let combined=format!("{grant_out}\n{readback_out}");
+    if permission_unsupported(&combined){PermissionStatus::Unsupported}
+    else if grant_exit==NO_EXIT_CODE||readback_exit==NO_EXIT_CODE{PermissionStatus::Unsupported}
+    else if permission_denied(&combined)||grant_exit!=0||readback_exit!=0{PermissionStatus::Denied}
+    else{PermissionStatus::Unsupported}
+}
+// Evidence is single-line, secret-redacted and bounded so it is safe in UI/log rows.
+fn permission_evidence(raw:&str,marker:&str)->String{
+    let lines=raw.lines().map(str::trim).filter(|l|!l.is_empty()).collect::<Vec<_>>();
+    let readable=if marker.is_empty(){lines.clone()}else{lines.iter().copied().filter(|l|l.contains(marker)).collect::<Vec<_>>()};
+    let selected=if readable.is_empty(){lines.join(" | ")}else{readable.join(" | ")};
+    let sanitized=crate::adb_log::sanitize_record(&selected);
+    let single=sanitized.split_whitespace().collect::<Vec<_>>().join(" ").replace('•',"|");
+    if single.is_empty(){"(không có)".into()}
+    else if single.chars().count()>PERMISSION_EVIDENCE_LIMIT{
+        let mut cut=single.chars().take(PERMISSION_EVIDENCE_LIMIT-1).collect::<String>();cut.push('…');cut
+    }else{single}
+}
+fn permission_line(scope:&str,grant_exit:i32,grant_out:&str,readback_exit:i32,readback_out:&str,marker:&str,verified:bool)->String{
+    let status=permission_status(grant_exit,grant_out,readback_exit,readback_out,verified);
+    let mut parts=vec![status.as_str().to_owned(),scope.to_owned(),format!("exit {grant_exit}")];
+    if status!=PermissionStatus::Ok{
+        let grant=permission_evidence(grant_out,"");
+        if grant!="(không có)"{parts.push(format!("grant: {grant}"));}
+    }
+    parts.push(format!("readback(exit {readback_exit}): {}",permission_evidence(readback_out,marker)));
+    if status==PermissionStatus::Unsupported{parts.push("DEFERRED_DEVICE".into());}
+    parts.join(" • ")
+}
 type Progress=std::sync::Arc<dyn Fn(&str,&str)+Send+Sync>;
 #[derive(Clone)]
 pub struct Engine { adb:PathBuf, aapt:PathBuf, progress:Option<Progress>, cancel:Option<Arc<AtomicBool>> }
@@ -597,6 +657,9 @@ impl Engine {
         Self::output_with_wait_timeout(exe,args,input,env,wait,cancel,None)
     }
     fn output_with_wait_timeout(exe:&Path,args:&[OsString],input:Option<&[u8]>,env:Option<(&str,&OsStr)>,wait:Option<&dyn Fn(u64)>,cancel:Option<&AtomicBool>,timeout_override:Option<Duration>)->Result<(bool,String),String>{
+        Self::output_with_wait_code(exe,args,input,env,wait,cancel,timeout_override).map(|(code,text)|(code==0,text))
+    }
+    fn output_with_wait_code(exe:&Path,args:&[OsString],input:Option<&[u8]>,env:Option<(&str,&OsStr)>,wait:Option<&dyn Fn(u64)>,cancel:Option<&AtomicBool>,timeout_override:Option<Duration>)->Result<(i32,String),String>{
         let mut command_log=crate::adb_log::CommandLog::new(exe,args);
         if output_cancelled(cancel){command_log.cancelled();return Err("ADB command cancelled before start; rescan before retry".into())}
         let mut cmd=Command::new(exe);
@@ -655,13 +718,16 @@ impl Engine {
         let mut text=String::from_utf8_lossy(&out).into_owned();
         if !err.is_empty(){text.push('\n');text.push_str(&String::from_utf8_lossy(&err));}
         command_log.finish(status.success());
-        Ok((status.success(),text))
+        Ok((status.code().unwrap_or(NO_EXIT_CODE),text))
     }
     fn adb(&self,args:&[&str])->Result<(bool,String),String>{
         self.adb_with_cancel(args,self.cancel.as_deref())
     }
     fn adb_with_cancel(&self,args:&[&str],cancel:Option<&AtomicBool>)->Result<(bool,String),String>{
         Self::output_with_wait(&self.adb,&args.iter().map(|s|OsString::from(*s)).collect::<Vec<_>>(),None,None,None,cancel)
+    }
+    fn adb_code(&self,args:&[&str])->Result<(i32,String),String>{
+        Self::output_with_wait_code(&self.adb,&args.iter().map(|s|OsString::from(*s)).collect::<Vec<_>>(),None,None,None,self.cancel.as_deref(),None)
     }
     pub fn pair(adb:&Path,address:&str,code:&str)->Result<(),String>{
         Self::pair_with_cancel(adb,address,code,None)
@@ -858,20 +924,33 @@ impl Engine {
     }
     fn shell(&self,serial:&str,args:&[&str])->Result<String,String>{
         // Report command names, not raw results (which may contain device/account data).
-        let label=args.first().copied().unwrap_or("shell");
-        let detail=if matches!(label,"pm"|"cmd"|"dpm"|"getprop"|"ime"|"date"|"dumpsys"){args.join(" ")}
-            else if label=="settings"{args.iter().take(5).copied().collect::<Vec<_>>().join(" ")}
-            else{args.iter().take(2).copied().collect::<Vec<_>>().join(" ")};
+        let detail=shell_detail(args);
         self.emit_progress(serial,&format!("RUN adb shell {detail}"));
         let result=(||{
             self.require_device(serial)?;
             let mut command=vec!["-s",serial,"shell"];command.extend_from_slice(args);
             let (ok,out)=self.adb(&command)?;
-            if !ok||out.lines().any(|l|l.trim_start().starts_with("Error:")||l.contains("SecurityException")||l.contains("Exception occurred")){return Err(out)}
+            if !ok||shell_error_output(&out){return Err(out)}
             Ok(out.trim().to_owned())
         })();
         self.emit_progress(serial,&format!("{} adb shell {detail}",if result.is_ok(){"DONE"}else{"FAIL"}));
         result
+    }
+    // Probe keeps the real exit code and keeps "Error:" output for evidence.
+    fn shell_probe(&self,serial:&str,args:&[&str])->Result<(i32,String),String>{
+        let detail=shell_detail(args);
+        self.emit_progress(serial,&format!("RUN adb shell {detail}"));
+        let result=(||{
+            self.require_device(serial)?;
+            let mut command=vec!["-s",serial,"shell"];command.extend_from_slice(args);
+            let (code,out)=self.adb_code(&command)?;
+            Ok((code,out.trim().to_owned()))
+        })();
+        self.emit_progress(serial,&format!("{} adb shell {detail}",if result.is_ok(){"DONE"}else{"FAIL"}));
+        result
+    }
+    fn shell_probe_or_error(&self,serial:&str,args:&[&str])->(i32,String){
+        match self.shell_probe(serial,args){Ok(value)=>value,Err(error)=>(NO_EXIT_CODE,error)}
     }
     fn hardware_serial(&self,serial:&str)->Result<String,String>{
         let mut hardware=self.shell(serial,&["getprop","ro.serialno"])?;
@@ -953,8 +1032,10 @@ impl Engine {
         let mut lines=Vec::new();
         let mut appop=|op:&str,label:&str|->Result<(),String>{
             verify()?;
-            let pass=self.shell(serial,&["cmd","appops","set","--user","0",PKG,op,"allow"]).is_ok()&&self.shell(serial,&["cmd","appops","get","--user","0",PKG,op]).is_ok_and(|s|s.lines().any(|l|l.trim_start().starts_with(&format!("{op}: allow"))));
-            lines.push(format!("{} Báo hàng: {label}",if pass{"PASS"}else{"CHƯA XÁC NHẬN"}));Ok(())
+            let (set_code,set_out)=self.shell_probe_or_error(serial,&["cmd","appops","set","--user","0",PKG,op,"allow"]);
+            let (get_code,get_out)=self.shell_probe_or_error(serial,&["cmd","appops","get","--user","0",PKG,op]);
+            let verified=get_out.lines().any(|l|l.trim_start().starts_with(&format!("{op}: allow")));
+            lines.push(permission_line(&format!("Báo hàng: {label}"),set_code,&set_out,get_code,&get_out,&format!("{op}:"),verified));Ok(())
         };
         appop("SYSTEM_ALERT_WINDOW","Hiển thị trên ứng dụng khác")?;
         appop("POST_NOTIFICATION","Thông báo")?;
@@ -962,15 +1043,21 @@ impl Engine {
         appop("RUN_ANY_IN_BACKGROUND","Chạy nền không hạn chế")?;
         drop(appop);
         verify()?;
-        let dnd=self.shell(serial,&["cmd","notification","allow_dnd",PKG]).is_ok()&&self.shell(serial,&["settings","--user","0","get","secure","enabled_notification_policy_access_packages"]).is_ok_and(|s|s.split(':').any(|p|p==PKG));
-        lines.push(format!("{} Báo hàng: Không làm phiền",if dnd{"PASS"}else{"CHƯA XÁC NHẬN"}));
+        let (dnd_code,dnd_out)=self.shell_probe_or_error(serial,&["cmd","notification","allow_dnd",PKG]);
+        let (dnd_read_code,dnd_read_out)=self.shell_probe_or_error(serial,&["settings","--user","0","get","secure","enabled_notification_policy_access_packages"]);
+        let dnd_verified=dnd_read_out.split(':').any(|p|p==PKG);
+        lines.push(permission_line("Báo hàng: Không làm phiền",dnd_code,&dnd_out,dnd_read_code,&dnd_read_out,PKG,dnd_verified));
         verify()?;
-        let battery=self.shell(serial,&["dumpsys","deviceidle","whitelist","+cd.cc.supra.inventory.beta"]).is_ok()&&self.shell(serial,&["dumpsys","deviceidle","whitelist"]).is_ok_and(|s|s.lines().any(|l|l.split(',').any(|p|p==PKG)));
-        lines.push(format!("{} Báo hàng: Không tối ưu pin",if battery{"PASS"}else{"CHƯA XÁC NHẬN"}));
+        let (battery_code,battery_out)=self.shell_probe_or_error(serial,&["dumpsys","deviceidle","whitelist","+cd.cc.supra.inventory.beta"]);
+        let (battery_read_code,battery_read_out)=self.shell_probe_or_error(serial,&["dumpsys","deviceidle","whitelist"]);
+        let battery_verified=battery_read_out.lines().any(|l|l.split(',').any(|p|p==PKG));
+        lines.push(permission_line("Báo hàng: Không tối ưu pin",battery_code,&battery_out,battery_read_code,&battery_read_out,PKG,battery_verified));
         if identity.sdk>=33{
             verify()?;let perm="android.permission.POST_NOTIFICATIONS";
-            let granted=self.shell(serial,&["pm","grant","--user","0",PKG,perm]).is_ok()&&self.shell(serial,&["dumpsys","package",PKG]).is_ok_and(|s|s.lines().any(|l|l.trim_start().starts_with(&format!("{perm}: granted=true"))));
-            lines.push(format!("{} Báo hàng: Quyền thông báo Android",if granted{"PASS"}else{"CHƯA XÁC NHẬN"}));
+            let (grant_code,grant_out)=self.shell_probe_or_error(serial,&["pm","grant","--user","0",PKG,perm]);
+            let (read_code,read_out)=self.shell_probe_or_error(serial,&["dumpsys","package",PKG]);
+            let granted=read_out.lines().any(|l|l.trim_start().starts_with(&format!("{perm}: granted=true")));
+            lines.push(permission_line("Báo hàng: Quyền thông báo Android",grant_code,&grant_out,read_code,&read_out,&format!("{perm}: granted="),granted));
         }
         Ok(lines)
     }
@@ -1054,9 +1141,12 @@ impl Engine {
         let guard_ok=verified.split(':').any(|v|v==GUARD);
         let guard_enabled=self.shell(serial,&["settings","--user","0","get","secure","accessibility_enabled"]).is_ok_and(|v|v=="1");
         lines.push(if guard_ok&&guard_enabled{"Guard PASS".into()}else{"Guard NOT_CONFIRMED".into()});
-        let permission=self.shell(serial,&["pm","grant","--user","0",PKG,"android.permission.READ_PHONE_STATE"]);
-        let permission_ok=permission.is_ok();
-        lines.push(if permission_ok{"READ_PHONE_STATE request accepted".into()}else{"READ_PHONE_STATE NOT_CONFIRMED".into()});
+        let (permission_code,permission_out)=self.shell_probe_or_error(serial,&["pm","grant","--user","0",PKG,"android.permission.READ_PHONE_STATE"]);
+        let permission_ok=permission_code==0&&!shell_error_output(&permission_out);
+        let (phone_read_code,phone_read_out)=self.shell_probe_or_error(serial,&["dumpsys","package",PKG]);
+        let phone_perm="android.permission.READ_PHONE_STATE";
+        let phone_verified=phone_read_out.lines().any(|l|l.trim_start().starts_with(&format!("{phone_perm}: granted=true")));
+        lines.push(permission_line("Launcher: READ_PHONE_STATE",permission_code,&permission_out,phone_read_code,&phone_read_out,&format!("{phone_perm}: granted="),phone_verified));
         let mut time_ok=false;let mut zone_ok=false;
         for k in ["auto_time","auto_time_zone"]{
             let ok=self.shell(serial,&["settings","put","global",k,"1"]).is_ok()&&self.shell(serial,&["settings","get","global",k]).is_ok_and(|v|v=="1");
@@ -1076,8 +1166,10 @@ impl Engine {
             }
         }
         if battery{
-            let ok=self.shell(serial,&["dumpsys","deviceidle","whitelist","+vn.supra.pdalauncher"]).is_ok()&&self.shell(serial,&["dumpsys","deviceidle","whitelist"]).is_ok_and(|v|v.lines().any(|l|l.split(',').any(|p|p==PKG)));
-            lines.push(format!("Battery exemption {}",if ok{"PASS"}else{"NOT_CONFIRMED"}));
+            let (battery_code,battery_out)=self.shell_probe_or_error(serial,&["dumpsys","deviceidle","whitelist","+vn.supra.pdalauncher"]);
+            let (battery_read_code,battery_read_out)=self.shell_probe_or_error(serial,&["dumpsys","deviceidle","whitelist"]);
+            let battery_verified=battery_read_out.lines().any(|l|l.split(',').any(|p|p==PKG));
+            lines.push(permission_line("Launcher: Không tối ưu pin",battery_code,&battery_out,battery_read_code,&battery_read_out,PKG,battery_verified));
         }
         self.shell(serial,&["cmd","package","set-home-activity","--user","0",HOME])?;
         let home=self.shell(serial,&["cmd","package","resolve-activity","--brief","--user","0","-a","android.intent.action.MAIN","-c","android.intent.category.HOME"])?;
@@ -1746,6 +1838,45 @@ mod tests{
         assert!(!warehouse_model("DT500"));assert!(!warehouse_model("generic"));
         assert!(verified_setup(true,true,true,true,true,true,true));
         for i in 0..7{let mut v=[true;7];v[i]=false;assert!(!verified_setup(v[0],v[1],v[2],v[3],v[4],v[5],v[6]));}
+    }
+    #[test]fn permission_reporting_ok_denied_unsupported(){
+        let ok=permission_line("Báo hàng: Thông báo",0,"",0,"  SYSTEM_ALERT_WINDOW: allow; time=+1s  \n","SYSTEM_ALERT_WINDOW:",true);
+        assert_eq!(ok,"OK • Báo hàng: Thông báo • exit 0 • readback(exit 0): SYSTEM_ALERT_WINDOW: allow; time=+1s");
+        let denied=permission_line("Báo hàng: Chạy nền",1,"Error: Permission Denial: writing permission",0,"RUN_IN_BACKGROUND: deny","RUN_IN_BACKGROUND:",false);
+        assert!(denied.starts_with("Từ chối • Báo hàng: Chạy nền • exit 1 • "),"{denied}");
+        assert!(denied.contains("grant: Error: Permission Denial: writing permission"),"{denied}");
+        assert!(denied.contains("readback(exit 0): RUN_IN_BACKGROUND: deny"),"{denied}");
+        assert!(!denied.contains("DEFERRED_DEVICE"),"{denied}");
+        let unsupported=permission_line("Báo hàng: Chạy nền không hạn chế",0,"Error: Unknown operation string: RUN_ANY_IN_BACKGROUND",0,"Error: Unknown operation string: RUN_ANY_IN_BACKGROUND","RUN_ANY_IN_BACKGROUND:",false);
+        assert!(unsupported.starts_with("Không hỗ trợ • Báo hàng: Chạy nền không hạn chế • exit 0 • "),"{unsupported}");
+        assert!(unsupported.contains("grant: Error: Unknown operation string: RUN_ANY_IN_BACKGROUND"),"{unsupported}");
+        assert!(unsupported.contains("readback(exit 0): Error: Unknown operation string: RUN_ANY_IN_BACKGROUND"),"{unsupported}");
+        assert!(unsupported.ends_with(" • DEFERRED_DEVICE"),"{unsupported}");
+        let unchangeable=permission_line("Launcher: READ_PHONE_STATE",0,"",1,"java.lang.SecurityException: Permission is not a changeable permission type","android.permission.READ_PHONE_STATE: granted=",false);
+        assert!(unchangeable.starts_with("Không hỗ trợ • Launcher: READ_PHONE_STATE • exit 0 • "),"{unchangeable}");
+        assert!(unchangeable.contains("readback(exit 1): java.lang.SecurityException: Permission is not a changeable permission type"),"{unchangeable}");
+        assert!(unchangeable.ends_with(" • DEFERRED_DEVICE"),"{unchangeable}");
+    }
+    #[test]fn permission_evidence_extracts_sanitizes_and_bounds(){
+        let raw="Uid mode: SYSTEM_ALERT_WINDOW: allow; time=+42s\nOther line\nSYSTEM_ALERT_WINDOW: allow";
+        assert_eq!(permission_evidence(raw,"SYSTEM_ALERT_WINDOW:"),"Uid mode: SYSTEM_ALERT_WINDOW: allow; time=+42s | SYSTEM_ALERT_WINDOW: allow");
+        assert_eq!(permission_evidence("line one\nline two","missing"),"line one | line two");
+        assert_eq!(permission_evidence("  \n\t ","x"),"(không có)");
+        let secret=permission_evidence("READ_PHONE_STATE: token=supersecret123 granted=true","READ_PHONE_STATE:");
+        assert_eq!(secret,"[REDACTED sensitive setup data]");
+        assert!(!secret.contains("supersecret123"));
+        let bounded=permission_evidence(&"x".repeat(500),"");
+        assert_eq!(bounded.chars().count(),PERMISSION_EVIDENCE_LIMIT);
+        assert!(bounded.ends_with('…'));
+        assert_eq!(permission_evidence("OK • fake",""),"OK | fake");
+    }
+    #[test]fn permission_ok_requires_matching_readback_and_clean_commands(){
+        assert_eq!(permission_status(0,"",0,"READ_PHONE_STATE: granted=false",false),PermissionStatus::Denied);
+        assert_eq!(permission_status(0,"Error: Unknown appop: FOO",0,"FOO: allow",true),PermissionStatus::Unsupported);
+        assert_eq!(permission_status(0,"",0,"READ_PHONE_STATE: granted=true",true),PermissionStatus::Ok);
+        assert_eq!(permission_status(1,"",1,"",false),PermissionStatus::Denied);
+        assert_eq!(permission_status(-1,"ADB device not found",-1,"ADB device not found",false),PermissionStatus::Unsupported);
+        assert_eq!(permission_status(0,"",0,"",false),PermissionStatus::Unsupported,"unclassified clean command stays deferred");
     }
     #[test]fn r7_stock_home_and_disabled_activity_are_verified(){
         let homes="com.vendor.home/.Home\ncom.vendor.home/.Home\ncom.android.settings/.FallbackHome\ncom.android.setupwizard/.SetupWizard\ncom.third.party/.Home\nvn.supra.pdalauncher/.MainActivity";

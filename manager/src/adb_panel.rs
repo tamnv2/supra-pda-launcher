@@ -8,11 +8,65 @@ use sha2::{Sha256,Digest};
 
 const LAUNCHER:&str="vn.supra.pdalauncher";
 const DEFAULT_APK_DIR:&str=r"C:\ADB\platform-tools\setup-apk";
-fn endpoint(ip:&str,port:&str)->Option<String>{
-    let ip=ip.trim().parse::<std::net::IpAddr>().ok()?;
-    let port=port.trim().parse::<u16>().ok()?;
-    let address=std::net::SocketAddr::new(ip,port).to_string();
+fn endpoint_text(value:&str)->Option<String>{
+    let address=value.trim().parse::<std::net::SocketAddr>().ok()?.to_string();
     valid_debug_address(&address).then_some(address)
+}
+// Rows are addressed by a stable id, not by their position in the list. This
+// keeps async results, validation and removal bound to the device the user
+// typed even after another row is added or deleted.
+#[derive(Clone)]
+struct ManualRow{id:u64,connect:String,pair:String,code:Zeroizing<String>}
+impl ManualRow{
+    fn new(id:u64)->Self{Self{id,connect:String::new(),pair:String::new(),code:Zeroizing::new(String::new())}}
+}
+struct ManualDevice{id:u64,label:String,connect:String,pair:Option<(String,Zeroizing<String>)>}
+struct ManualOutcome{id:u64,label:String,pair_result:Option<Result<(),String>>,connect_result:Option<Result<(),String>>}
+fn manual_outcome_line(outcome:&ManualOutcome)->String{
+    let mut parts=Vec::new();
+    if let Some(result)=&outcome.pair_result{parts.push(match result{Ok(())=>"Ghép nối: OK".to_owned(),Err(error)=>format!("Ghép nối: LỖI — {error}")});}
+    if let Some(result)=&outcome.connect_result{parts.push(match result{Ok(())=>"Kết nối: OK".to_owned(),Err(error)=>format!("Kết nối: LỖI — {error}")});}
+    if outcome.pair_result.as_ref().is_some_and(|result|result.is_err()){parts.push("Kết nối: BỎ QUA do ghép nối lỗi".into());}
+    if parts.is_empty(){"Chưa có kết quả".into()}else{parts.join(" • ")}
+}
+// Every pairing attempt runs before the first connect attempt. A failed pair
+// only and always suppresses the connect of that same row; other rows continue.
+fn run_manual_devices<P,C>(devices:Vec<ManualDevice>,mut pair:P,mut connect:C)->Vec<ManualOutcome>
+where P:FnMut(&str,&str)->Result<(),String>,C:FnMut(&str)->Result<(),String>{
+    let mut outcomes=devices.iter().map(|device|ManualOutcome{id:device.id,label:device.label.clone(),pair_result:None,connect_result:None}).collect::<Vec<_>>();
+    let mut pair_ok=vec![true;devices.len()];
+    for (index,device) in devices.iter().enumerate(){
+        if let Some((address,code))=&device.pair{
+            let result=pair(address,code.as_str());
+            pair_ok[index]=result.is_ok();
+            outcomes[index].pair_result=Some(result);
+        }
+    }
+    for (index,device) in devices.iter().enumerate(){
+        if pair_ok[index]{outcomes[index].connect_result=Some(connect(&device.connect));}
+    }
+    outcomes
+}
+fn manual_devices(rows:&[ManualRow])->Result<Vec<ManualDevice>,String>{
+    let mut devices=Vec::new();
+    for (index,row) in rows.iter().enumerate(){
+        let number=index+1;
+        let connect=row.connect.trim();let pair=row.pair.trim();
+        if connect.is_empty()&&pair.is_empty()&&row.code.trim().is_empty(){continue}
+        let Some(connect_endpoint)=endpoint_text(connect)else{return Err(format!("Hàng {number}: nhập IP:Port kết nối hợp lệ"))};
+        let pair=if pair.is_empty(){
+            if !row.code.trim().is_empty(){return Err(format!("Hàng {number}: nhập IP:Port ghép nối hoặc xóa mã 6 số"))}
+            None
+        }else{
+            let Some(pair_address)=endpoint_text(pair)else{return Err(format!("Hàng {number}: nhập IP:Port ghép nối hợp lệ"))};
+            if !valid_pair_code(row.code.as_str()){return Err(format!("Hàng {number}: mã ghép nối phải đủ 6 số"))}
+            if connect_address(&pair_address,&connect_endpoint).is_none(){return Err(format!("Hàng {number}: cổng kết nối phải khác cổng ghép nối"))}
+            Some((pair_address,row.code.clone()))
+        };
+        devices.push(ManualDevice{id:row.id,label:format!("Hàng {number}"),connect:connect_endpoint,pair});
+    }
+    if devices.is_empty(){return Err("Nhập ít nhất một PDA: IP:Port Connect, tùy chọn IP:Port Pair + mã 6 số".into())}
+    Ok(devices)
 }
 fn sanitize_qr_log_line(line:&str)->String{
     let line=line.trim();
@@ -57,9 +111,6 @@ fn qr_report_bytes(notice:&str,logs:&[String])->Vec<u8>{
     let notice=match notice{QR_NOTICE_WAITING=>QR_NOTICE_WAITING,QR_NOTICE_SUCCESS=>QR_NOTICE_SUCCESS,QR_NOTICE_CANCELLED=>QR_NOTICE_CANCELLED,QR_NOTICE_TRANSPORT_UNCONFIRMED=>QR_NOTICE_TRANSPORT_UNCONFIRMED,QR_NOTICE_PAIRING_UNCONFIRMED=>QR_NOTICE_PAIRING_UNCONFIRMED,QR_NOTICE_EXPIRED=>QR_NOTICE_EXPIRED,_=>QR_NOTICE_FAILED};
     let logs=logs.iter().map(|line|sanitize_qr_log_line(line)).collect::<Vec<_>>().join("\n");
     format!("SUPRA PDA QR pairing\n{notice}\n\n{logs}\n").into_bytes()
-}
-fn set_endpoint(address:&str,ip:&mut String,port:&mut String){
-    if let Ok(a)=address.parse::<std::net::SocketAddr>(){*ip=a.ip().to_string();*port=a.port().to_string();}
 }
 fn choose_apk_folder(current:&str)->Result<Option<String>,String>{
     use std::os::windows::process::CommandExt;
@@ -135,7 +186,7 @@ struct PlannedApk{path:PathBuf,info:ApkInfo,digest:[u8;32]}
 struct Input{adb:PathBuf,aapt:PathBuf,apk_root:PathBuf,operation:Operation}
 #[derive(Clone)]
 struct Preview{input:Input,plan:Vec<PlannedApk>,devices:Vec<Device>,verified:BTreeMap<String,TargetIdentity>,plan_error:Option<String>,plan_warnings:Vec<String>,endpoints:Vec<(String,String)>}
-enum Event{Scanned(Result<Preview,String>),Discovered(Result<Vec<(String,String)>,String>),Connection(Result<String,String>),QrConnection(Result<String,String>),Adb(Result<PathBuf,String>),QrLog(String),Progress(String,String),Row(String,String),Done}
+enum Event{Scanned(Result<Preview,String>),Discovered(Result<Vec<(String,String)>,String>),Manual(Result<Vec<ManualOutcome>,String>),QrConnection(Result<String,String>),Adb(Result<PathBuf,String>),QrLog(String),Progress(String,String),Row(String,String),Done}
 fn digest(path:&Path)->Result<[u8;32],String>{
     let mut f=std::fs::File::open(path).map_err(|e|e.to_string())?;
     let mut h=Sha256::new();let mut b=[0u8;65536];
@@ -255,7 +306,7 @@ fn installation(engine:&Engine,serial:&str,p:&Preview,cancel:&AtomicBool)->Resul
 pub(super) struct Panel{
     pub open:bool,
     pub handed_over:BTreeSet<String>,uninstall_otp_ok:bool,uninstall_proof:String,uninstall_last_step:u64,uninstall_failures:u8,uninstall_blocked:Option<std::time::Instant>,
-    adb:String,aapt:String,apk:String,pair_ip:String,pair_port:String,pair_code:String,connect_ip:String,connect_port:String,preview:Option<Preview>,selected:BTreeSet<String>,
+    adb:String,aapt:String,apk:String,manual_rows:Vec<ManualRow>,manual_next_id:u64,manual_target:u64,manual_results:BTreeMap<u64,String>,preview:Option<Preview>,selected:BTreeSet<String>,
     advanced:bool,operation:Operation,keyboard:String,restore:String,export_package:String,
     rescan_pending:bool,discard_worker_output:bool,progress:Vec<(String,String)>,
     discovery:Vec<(String,String)>,
@@ -264,7 +315,7 @@ pub(super) struct Panel{
     #[cfg(all(debug_assertions,feature="ui-preview"))]
     ui_preview:bool,
 }
-impl Drop for Panel{fn drop(&mut self){self.stop();self.pair_code.zeroize();self.uninstall_proof.zeroize();}}
+impl Drop for Panel{fn drop(&mut self){self.stop();for row in &mut self.manual_rows{row.code.zeroize();}self.uninstall_proof.zeroize();}}
 impl Panel{
     // Screenshot-only fixture: no ADB discovery, worker, real APK, credentials
     // or writable report path. Production uses the same layout.
@@ -303,7 +354,7 @@ impl Panel{
     pub fn busy(&self)->bool{self.rx.is_some()}
     pub fn stop(&self){if let Some(flag)=&self.cancel{flag.store(true,Ordering::Relaxed);}}
     fn invalidate(&mut self){self.preview=None;self.selected.clear();self.confirm=false;}
-    fn ends_worker(event:&Event)->bool{matches!(event,Event::Scanned(_)|Event::Discovered(_)|Event::Connection(_)|Event::QrConnection(_)|Event::Adb(_)|Event::Done)}
+    fn ends_worker(event:&Event)->bool{matches!(event,Event::Scanned(_)|Event::Discovered(_)|Event::Manual(_)|Event::QrConnection(_)|Event::Adb(_)|Event::Done)}
     fn poll(&mut self){
         let mut messages=Vec::new();let mut disconnected=false;
         if let Some(rx)=&self.rx{loop{match rx.try_recv(){Ok(e)=>messages.push(e),Err(mpsc::TryRecvError::Empty)=>break,Err(mpsc::TryRecvError::Disconnected)=>{disconnected=true;break}}}}
@@ -320,7 +371,12 @@ impl Panel{
             Event::Scanned(Ok(p))=>{self.preview=Some(p);self.status="Đã kiểm tra; chọn đúng PDA trước khi thực thi".into();finished=true;}
             Event::Scanned(Err(e))=>{self.status=e;finished=true;}
             Event::Discovered(result)=>{match result{Ok(endpoints)=>{self.discovery=endpoints;self.status=format!("mDNS: {} điểm kết nối phát hiện; chưa xác minh quyền",self.discovery.len());},Err(e)=>{self.discovery.clear();self.status=format!("mDNS chưa xác nhận: {e}");}}finished=true;}
-            Event::Connection(result)=>{self.rescan_pending=result.is_ok();self.status=result.unwrap_or_else(|e|e);finished=true;}
+            Event::Manual(result)=>{match result{
+                Ok(outcomes)=>{
+                    for outcome in &outcomes{if outcome.pair_result.as_ref().is_some_and(|result|result.is_ok()){if let Some(row)=self.manual_rows.iter_mut().find(|row|row.id==outcome.id){row.pair.clear();row.code.zeroize();}}}
+                    self.manual_results.clear();let mut connected=0usize;for outcome in outcomes{let line=manual_outcome_line(&outcome);if matches!(outcome.connect_result,Some(Ok(()))){connected+=1;}self.progress.push((outcome.label.clone(),line.clone()));self.manual_results.insert(outcome.id,line);}self.rescan_pending=connected>0;self.status=if connected>0{format!("Đã xác nhận {connected} PDA online; kiểm tra và chọn đúng thiết bị.")}else{"Chưa xác nhận kết nối PDA nào; xem lỗi từng hàng rồi quét lại.".into()};}
+                Err(e)=>self.status=e,
+            }finished=true;}
             Event::QrConnection(result)=>{self.qr_notice=qr_result_notice(&result);self.rescan_pending=result.is_ok();self.status=self.qr_notice.to_owned();finished=true;}
             Event::Adb(result)=>{match result{Ok(p)=>{self.adb=p.to_string_lossy().into_owned();self.status=format!("Đã tìm thấy ADB: {}",self.adb);},Err(e)=>self.status=e}finished=true;}
             Event::QrLog(line)=>self.qr_log.push(sanitize_qr_log_line(&line)),
@@ -338,20 +394,39 @@ impl Panel{
         if cancel.is_some_and(|flag|flag.load(Ordering::Acquire)){return Err("ADB command cancelled; rescan before retry".into())}
         if path.is_file(){Ok(path)}else{ensure_adb_with_cancel(cancel)}
     }
-    fn wireless(&mut self,ctx:egui::Context,pair:bool){
+    fn add_manual_row(&mut self){
+        if self.manual_rows.len()>=3{return}
+        let id=self.manual_next_id;self.manual_next_id=self.manual_next_id.wrapping_add(1);
+        self.manual_rows.push(ManualRow::new(id));
+        if self.manual_rows.len()==1{self.manual_target=id;}
+    }
+    fn remove_manual_row(&mut self,id:u64){
+        let Some(index)=self.manual_rows.iter().position(|row|row.id==id)else{return};
+        self.manual_rows.remove(index);self.manual_results.remove(&id);
+        if self.manual_rows.is_empty(){self.add_manual_row();}
+        if !self.manual_rows.iter().any(|row|row.id==self.manual_target){self.manual_target=self.manual_rows[0].id;}
+    }
+    fn apply_discovered_endpoint(&mut self,kind:&str,address:&str){
+        let Some(address)=endpoint_text(address)else{self.status="Địa chỉ mDNS không hợp lệ".into();return};
+        let index=self.manual_rows.iter().position(|row|row.id==self.manual_target).or_else(||(!self.manual_rows.is_empty()).then_some(0));
+        if let Some(row)=index.and_then(|index|self.manual_rows.get_mut(index)){
+            if kind=="PAIRING"{row.pair=address}else{row.connect=address}
+        }
+    }
+    fn manual_connect(&mut self,ctx:egui::Context){
         if self.busy(){return}
-        let pair_address=endpoint(&self.pair_ip,&self.pair_port).unwrap_or_default();
-        let target=if pair{endpoint(&self.pair_ip,&self.pair_port)}else{endpoint(&self.connect_ip,&self.connect_port).and_then(|v|connect_address(&pair_address,&v))};
-        let Some(address)=target else{self.status="Kiểm tra địa chỉ IP và cổng; cổng kết nối phải khác cổng ghép nối".into();return};
-        let code=Zeroizing::new(std::mem::take(&mut self.pair_code));
-        let adb=self.adb_path();
-        self.invalidate();self.status="Đang xử lý kết nối ADB…".into();
+        let devices=match manual_devices(&self.manual_rows){Ok(devices)=>devices,Err(error)=>{self.status=error;return}};
+        // The worker owns the only copy of a pairing code. The visible field is
+        // cleared at once, just like the previous single-row pairing flow.
+        for row in &mut self.manual_rows{row.code.zeroize();}
+        let adb=self.adb_path();self.invalidate();self.manual_results.clear();self.status="Đang ghép nối tất cả PDA rồi kết nối…".into();
         let (tx,rx)=mpsc::channel();self.rx=Some(rx);
         let cancel=Arc::new(AtomicBool::new(false));self.cancel=Some(cancel.clone());
         thread::spawn(move||{
-            let result=Self::ensure_adb_or_existing(adb,Some(&cancel)).and_then(|adb|if pair{Engine::pair_with_cancel(&adb,&address,&code,Some(&cancel)).map(|_|"Đã ghép nối. Nhập cổng CONNECT trên màn hình Wireless debugging chính.".into())}
-                else{Engine::connect_with_cancel(&adb,&address,Some(&cancel)).map(|_|"Đã xác nhận ADB online. Kiểm tra và chọn đúng thiết bị.".into())});
-            let _=tx.send(Event::Connection(result));ctx.request_repaint();
+            let result=Self::ensure_adb_or_existing(adb,Some(&cancel)).map(|adb|run_manual_devices(devices,
+                |address,code|Engine::pair_with_cancel(&adb,address,code,Some(&cancel)),
+                |address|Engine::connect_with_cancel(&adb,address,Some(&cancel))));
+            let _=tx.send(Event::Manual(result));ctx.request_repaint();
         });
     }
     fn wireless_qr(&mut self,ctx:egui::Context){
@@ -369,7 +444,7 @@ impl Panel{
         self.qr_texture=Some(ctx.load_texture("adb-session-qr",egui::ColorImage::from_rgba_unmultiplied([side,side],&rgba),egui::TextureOptions::NEAREST));
         self.qr_log.clear();
         self.qr_notice=QR_NOTICE_WAITING;
-        let adb=self.adb_path();self.invalidate();self.pair_code.zeroize();
+        let adb=self.adb_path();self.invalidate();for row in &mut self.manual_rows{row.code.zeroize();}
         self.status="Chờ PDA quét QR • thời gian tìm thiết bị 90 giây".into();
         let (tx,rx)=mpsc::channel();self.rx=Some(rx);
         let cancel=Arc::new(AtomicBool::new(false));self.cancel=Some(cancel.clone());
@@ -662,7 +737,7 @@ impl Panel{
     pub fn poll_and_authorize(&mut self,allowed:bool){
         if !allowed&&!self.review{
             self.stop();self.discard_worker_output|=self.rx.is_some();self.rescan_pending=false;
-            self.confirm=false;self.selected.clear();self.preview=None;self.discovery.clear();self.rows.clear();self.progress.clear();self.pair_code.zeroize();self.uninstall_proof.zeroize();self.uninstall_otp_ok=false;self.qr_texture=None;
+        self.confirm=false;self.selected.clear();self.preview=None;self.discovery.clear();self.rows.clear();self.progress.clear();for row in &mut self.manual_rows{row.code.zeroize();}self.uninstall_proof.zeroize();self.uninstall_otp_ok=false;self.qr_texture=None;
             self.status="Chưa có quyền thao tác ADB; cần xác minh lại".into();
         }
         self.poll();
@@ -808,41 +883,62 @@ impl Panel{
                     
                     if ui.add_enabled(ready&&!self.adb_path().as_os_str().is_empty(),egui::Button::new("Kết nối bằng QR (ưu tiên)")).clicked(){self.wireless_qr(ctx.clone());}
                     
-                    ui.label("Ghép nối lần đầu");
+                    ui.label("Kết nối thủ công (1–3 PDA)");
+                    ui.small("Mỗi hàng: IP:Port Connect, rồi IP:Port Pair + mã 6 số. Ghép nối tất cả trước, kết nối tất cả sau.");
+                    if self.manual_rows.is_empty(){self.add_manual_row();}
+                    let mut add_row=false;let mut remove_row=None;let mut run_manual=false;let mut discover=false;
                     ui.add_enabled_ui(ready,|ui|{
-                        ui.horizontal(|ui|{
-                            let w=(ui.available_width()-74.0).max(48.0);
-                            ui.add_sized([w,28.0],egui::TextEdit::singleline(&mut self.pair_ip).vertical_align(egui::Align::Center).hint_text("Địa chỉ IP"));
-                            ui.add_sized([90.0,28.0],egui::TextEdit::singleline(&mut self.pair_port).vertical_align(egui::Align::Center).hint_text("Cổng"));
-                        });
-                        ui.horizontal(|ui|{
-                            ui.add_sized([90.0,28.0],egui::TextEdit::singleline(&mut self.pair_code).vertical_align(egui::Align::Center).password(true).hint_text("Mã 6 số"));
-                            if ui.add_enabled(endpoint(&self.pair_ip,&self.pair_port).is_some()&&valid_pair_code(&self.pair_code),egui::Button::new("Ghép nối")).clicked(){self.wireless(ctx.clone(),true);}
-                        });
+                        let manual_results=self.manual_results.clone();
+                        let can_remove=self.manual_rows.len()>1;
+                        for (index,row) in self.manual_rows.iter_mut().enumerate(){
+                            egui::Frame::new().fill(ui.visuals().faint_bg_color).corner_radius(5).inner_margin(egui::Margin::symmetric(8,5)).show(ui,|ui|{
+                                ui.horizontal(|ui|{
+                                    ui.strong(format!("PDA {}",index+1));
+                                    if ui.add_enabled(can_remove,egui::Button::new("Xóa hàng")).clicked(){remove_row=Some(row.id);}
+                                });
+                                ui.horizontal(|ui|{
+                                    ui.label("Connect");
+                                    let width=ui.available_width().max(80.0);
+                                    ui.add_sized([width,28.0],egui::TextEdit::singleline(&mut row.connect).vertical_align(egui::Align::Center).hint_text("IP:Port Connect"));
+                                });
+                                ui.horizontal(|ui|{
+                                    ui.label("Pair");
+                                    let code_width=96.0;
+                                    let width=(ui.available_width()-code_width-8.0).max(80.0);
+                                    ui.add_sized([width,28.0],egui::TextEdit::singleline(&mut row.pair).vertical_align(egui::Align::Center).hint_text("IP:Port Pair (tùy chọn)"));
+                                    ui.add_sized([code_width,28.0],egui::TextEdit::singleline(&mut *row.code).vertical_align(egui::Align::Center).password(true).char_limit(6).hint_text("Mã 6 số"));
+                                });
+                                if let Some(result)=manual_results.get(&row.id){ui.small(result);}
+                            });
+                        }
+                        if ui.add_enabled(self.manual_rows.len()<3,egui::Button::new("+ Thêm PDA (tối đa 3)")).clicked(){add_row=true;}
                     });
-                    ui.label("Kết nối thiết bị");
-                    ui.add_enabled_ui(ready,|ui|{
-                        ui.horizontal(|ui|{
-                            let w=(ui.available_width()-74.0).max(48.0);
-                            ui.add_sized([w,28.0],egui::TextEdit::singleline(&mut self.connect_ip).vertical_align(egui::Align::Center).hint_text("Địa chỉ IP"));
-                            ui.add_sized([90.0,28.0],egui::TextEdit::singleline(&mut self.connect_port).vertical_align(egui::Align::Center).hint_text("Cổng"));
-                        });
-                        ui.horizontal_wrapped(|ui|{
-                            let pair=endpoint(&self.pair_ip,&self.pair_port).unwrap_or_default();
-                            let valid=endpoint(&self.connect_ip,&self.connect_port).and_then(|v|connect_address(&pair,&v)).is_some();
-                            if ui.add_enabled(valid,egui::Button::new("Kết nối")).clicked(){self.wireless(ctx.clone(),false);}
-                            if ui.add_enabled(!self.review&&!self.adb_path().as_os_str().is_empty(),egui::Button::new("Tìm PDA qua mDNS")).clicked(){self.discover_wireless(ctx.clone());}
-                        });
+                    if let Some(id)=remove_row{self.remove_manual_row(id);}
+                    if add_row{self.add_manual_row();}
+                    let validation=manual_devices(&self.manual_rows);
+                    let has_input=self.manual_rows.iter().any(|row|!row.connect.trim().is_empty()||!row.pair.trim().is_empty()||!row.code.trim().is_empty());
+                    if has_input{if let Err(error)=&validation{ui.colored_label(super::amber(),error);}}
+                    ui.horizontal_wrapped(|ui|{
+                        if ui.add_enabled(ready&&validation.is_ok(),egui::Button::new("Ghép nối & kết nối tất cả")).clicked(){run_manual=true;}
+                        if ui.add_enabled(ready&&!self.review&&!self.adb_path().as_os_str().is_empty(),egui::Button::new("Tìm PDA qua mDNS")).clicked(){discover=true;}
                     });
+                    if run_manual{self.manual_connect(ctx.clone());}
+                    if discover{self.discover_wireless(ctx.clone());}
                     if allowed&&!self.discovery.is_empty(){
                         ui.label("Chỉ là địa chỉ gợi ý, chưa cấp quyền ADB.");
+                        let targets=self.manual_rows.iter().enumerate().map(|(index,row)|(row.id,format!("Hàng {}",index+1))).collect::<Vec<_>>();
+                        let selected=self.manual_rows.iter().position(|row|row.id==self.manual_target).map(|index|format!("Hàng {}",index+1)).unwrap_or_else(||"Hàng 1".into());
+                        ui.horizontal(|ui|{
+                            ui.label("Điền mDNS vào:");
+                            egui::ComboBox::from_id_salt("manual-mdns-target").selected_text(selected).show_ui(ui,|ui|{
+                                for (id,label) in targets{ui.selectable_value(&mut self.manual_target,id,label);}
+                            });
+                        });
                         egui::ScrollArea::vertical().id_salt("independent-mdns").max_height(60.0).show(ui,|ui|{
-                            for (kind,address) in &self.discovery{
+                            for (kind,address) in self.discovery.clone(){
                                 ui.horizontal_wrapped(|ui|{
                                     ui.label(format!("{kind} • {address}"));
-                                    if ui.add_enabled(ready,egui::Button::new("Chọn")).clicked(){
-                                        if kind=="PAIRING"{set_endpoint(address,&mut self.pair_ip,&mut self.pair_port);}else{set_endpoint(address,&mut self.connect_ip,&mut self.connect_port);}
-                                    }
+                                    if ui.add_enabled(ready,egui::Button::new("Chọn")).clicked(){self.apply_discovered_endpoint(&kind,&address);}
                                 });
                             }
                         });
@@ -891,7 +987,7 @@ impl Panel{
                     if !p.endpoints.is_empty(){
                         ui.collapsing("PDA phát hiện qua mDNS (chưa xác minh quyền)",|ui|{
                             egui::ScrollArea::vertical().id_salt("mdns-endpoints").max_height(72.0).show(ui,|ui|{
-                                for (kind,address) in &p.endpoints{ui.horizontal(|ui|{ui.label(format!("{kind} • {address}"));if ui.add_enabled(ready,egui::Button::new("Chọn")).clicked(){if kind=="PAIRING"{set_endpoint(address,&mut self.pair_ip,&mut self.pair_port);}else{set_endpoint(address,&mut self.connect_ip,&mut self.connect_port);}}});}
+                                for (kind,address) in &p.endpoints{ui.horizontal(|ui|{ui.label(format!("{kind} • {address}"));if ui.add_enabled(ready,egui::Button::new("Chọn")).clicked(){self.apply_discovered_endpoint(kind,address);}});}
                             });
                         });
                     }
@@ -1021,7 +1117,10 @@ fn profile_fields(state:&str)->BTreeMap<String,String>{
     out
 }
 fn installation_failures(lines:&[String])->(bool,bool){
-    let failed=lines.iter().any(|l|l.starts_with("FAIL ")||l.starts_with("FAIL_INPUT:")||l.contains("CHƯA XÁC NHẬN Báo hàng"));
+    // Permission lines now carry explicit OK / Từ chối / Không hỗ trợ
+    // statuses. A denied or unsupported Báo hàng permission must still fail
+    // the Setup preflight; keep the legacy unconfirmed marker for old logs.
+    let failed=lines.iter().any(|l|l.starts_with("FAIL ")||l.starts_with("FAIL_INPUT:")||l.contains("CHƯA XÁC NHẬN Báo hàng")||l.contains("Từ chối • Báo hàng:")||l.contains("Không hỗ trợ • Báo hàng:"));
     let launcher_failed=lines.iter().any(|l|l.starts_with("FAIL vn.supra.pdalauncher:"));
     (failed,launcher_failed)
 }
@@ -1256,7 +1355,7 @@ mod tests{
     }
     #[test]fn qr_progress_does_not_end_discarded_worker(){
         assert!(!Panel::ends_worker(&Event::QrLog("progress".into())));
-        assert!(Panel::ends_worker(&Event::Connection(Ok("done".into()))));
+        assert!(Panel::ends_worker(&Event::Manual(Ok(Vec::new()))));
         assert!(Panel::ends_worker(&Event::QrConnection(Ok("done".into()))));
         assert!(Panel::ends_worker(&Event::Done));
     }
@@ -1265,6 +1364,9 @@ mod tests{
         assert_eq!(installation_failures(&rows),(true,false));
         assert_eq!(installation_failures(&["FAIL vn.supra.pdalauncher: blocked".into()]),(true,true));
         assert_eq!(installation_failures(&["FAIL_INPUT: invalid path".into()]),(true,false));
+        assert_eq!(installation_failures(&["Từ chối • Báo hàng: Chạy nền • exit 1".into()]),(true,false));
+        assert_eq!(installation_failures(&["Không hỗ trợ • Báo hàng: Chạy nền • DEFERRED_DEVICE".into()]),(true,false));
+        assert_eq!(installation_failures(&["OK • Báo hàng: Thông báo • exit 0".into()]),(false,false));
         let snapshot=format!("=== SETUP RESULT ===\n{}\nSETUP_STATUS: PARTIAL_APK_FAILED\n=== AFTER SETUP ===\nhome: vn.supra.pdalauncher/.MainActivity\nlauncher_version_code: 408\nauto_time: 1\nauto_time_zone: 1",rows.join("\n"));
         assert_eq!(setup_report_status(&snapshot),"PARTIAL_APK_FAILED");
         let results=setup_apk_results(&snapshot);
@@ -1284,16 +1386,80 @@ mod tests{
 #[cfg(test)]
 mod manual_endpoint_tests {
     use super::*;
+    fn row(id:u64,connect:&str,pair:&str,code:&str)->ManualRow{
+        ManualRow{id,connect:connect.into(),pair:pair.into(),code:Zeroizing::new(code.into())}
+    }
     #[test]
-    fn manual_ip_port_compose_and_validate() {
-        assert_eq!(endpoint("192.168.1.20","45001").as_deref(),Some("192.168.1.20:45001"));
-        assert_eq!(endpoint("2001:db8::1","45002").as_deref(),Some("[2001:db8::1]:45002"));
-        for (ip,port) in [("phone.local","45001"),("192.168.1.20:45001","45002"),("192.168.1.20","0"),("192.168.1.20","65536"),("0.0.0.0","45001")] {
-            assert!(endpoint(ip,port).is_none());
+    fn manual_ip_port_text_parses_and_validates() {
+        assert_eq!(endpoint_text("192.168.1.20:45001").as_deref(),Some("192.168.1.20:45001"));
+        assert_eq!(endpoint_text(" [2001:db8::1]:45002 ").as_deref(),Some("[2001:db8::1]:45002"));
+        for value in ["phone.local:45001","192.168.1.20:0","192.168.1.20:65536","192.168.1.20","0.0.0.0:45001","192.168.1.20:45001:1"] {
+            assert!(endpoint_text(value).is_none(),"{value}");
         }
-        let (mut ip,mut port)=(String::new(),String::new());
-        set_endpoint("[2001:db8::1]:45002",&mut ip,&mut port);
-        assert_eq!(endpoint(&ip,&port).as_deref(),Some("[2001:db8::1]:45002"));
         assert!(connect_address("192.168.1.20:45001","192.168.1.20:45001").is_none());
+    }
+    #[test]
+    fn manual_rows_keep_stable_ids_and_cap_at_three(){
+        let mut panel=Panel::default();
+        panel.add_manual_row();panel.add_manual_row();panel.add_manual_row();panel.add_manual_row();
+        assert_eq!(panel.manual_rows.iter().map(|row|row.id).collect::<Vec<_>>(),vec![0,1,2]);
+        panel.manual_target=1;panel.remove_manual_row(0);
+        assert_eq!(panel.manual_rows.iter().map(|row|row.id).collect::<Vec<_>>(),vec![1,2]);
+        assert_eq!(panel.manual_target,1);
+        panel.remove_manual_row(1);
+        assert_eq!(panel.manual_rows.iter().map(|row|row.id).collect::<Vec<_>>(),vec![2]);
+        assert_eq!(panel.manual_target,2);
+        panel.remove_manual_row(2);
+        assert_eq!(panel.manual_rows.iter().map(|row|row.id).collect::<Vec<_>>(),vec![3]);
+        assert_eq!(panel.manual_target,3);
+        panel.add_manual_row();
+        assert_eq!(panel.manual_rows.iter().map(|row|row.id).collect::<Vec<_>>(),vec![3,4]);
+    }
+    #[test]
+    fn manual_plan_requires_connect_valid_pair_code_and_distinct_port(){
+        assert!(manual_devices(&[]).is_err());
+        assert!(manual_devices(&[row(1,"192.168.1.20:45001","","")]).is_ok());
+        let devices=manual_devices(&[
+            row(7,"192.168.1.20:45001","192.168.1.20:37000","123456"),
+            row(8,"","",""),
+            row(9,"192.168.1.21:45001","",""),
+        ]).unwrap();
+        assert_eq!(devices.len(),2);assert_eq!(devices[0].id,7);assert_eq!(devices[1].id,9);
+        assert_eq!(devices[0].pair.as_ref().unwrap().0,"192.168.1.20:37000");
+        assert!(manual_devices(&[row(1,"192.168.1.20:45001","192.168.1.20:37000","12345")]).is_err());
+        assert!(manual_devices(&[row(1,"192.168.1.20:37000","192.168.1.20:37000","123456")]).is_err());
+        assert!(manual_devices(&[row(1,"192.168.1.20:45001","","123456")]).is_err());
+        assert!(manual_devices(&[row(1,"","192.168.1.20:37000","123456")]).is_err());
+    }
+    fn device(id:u64,connect:&str,pair:Option<(&str,&str)>)->ManualDevice{
+        ManualDevice{id,label:format!("Hàng {id}"),connect:connect.into(),pair:pair.map(|(address,code)|(address.into(),Zeroizing::new(code.into())))}
+    }
+    #[test]
+    fn manual_run_pairs_every_row_before_connecting_and_isolates_pair_failure(){
+        let devices=vec![
+            device(1,"192.168.1.20:45001",Some(("192.168.1.20:37000","111111"))),
+            device(2,"192.168.1.21:45001",Some(("192.168.1.21:37000","222222"))),
+            device(3,"192.168.1.22:45001",None),
+        ];
+        let events=std::cell::RefCell::new(Vec::new());
+        let outcomes=run_manual_devices(devices,
+            |address,_code|{events.borrow_mut().push(format!("P:{address}"));if address=="192.168.1.21:37000"{Err("pair failed".into())}else{Ok(())}},
+            |address|{events.borrow_mut().push(format!("C:{address}"));Ok(())});
+        assert_eq!(events.into_inner(),vec!["P:192.168.1.20:37000","P:192.168.1.21:37000","C:192.168.1.20:45001","C:192.168.1.22:45001"]);
+        assert!(outcomes[0].pair_result.as_ref().unwrap().is_ok());assert!(outcomes[0].connect_result.as_ref().unwrap().is_ok());
+        assert!(outcomes[1].pair_result.as_ref().unwrap().is_err());assert!(outcomes[1].connect_result.is_none());
+        assert!(outcomes[2].pair_result.is_none());assert!(outcomes[2].connect_result.as_ref().unwrap().is_ok());
+        let failed=manual_outcome_line(&outcomes[1]);
+        assert!(failed.contains("Ghép nối: LỖI"));assert!(failed.contains("Kết nối: BỎ QUA"));
+        assert!(!failed.contains("222222"));
+    }
+    #[test]
+    fn manual_run_connect_failure_does_not_hide_other_row_success(){
+        let devices=vec![device(4,"192.168.1.30:45001",Some(("192.168.1.30:37000","333333"))),device(5,"192.168.1.31:45001",Some(("192.168.1.31:37000","444444")))];
+        let outcomes=run_manual_devices(devices,
+            |_,_|Ok(()),
+            |address|if address=="192.168.1.30:45001"{Err("connect failed".into())}else{Ok(())});
+        assert!(outcomes[0].connect_result.as_ref().unwrap().is_err());
+        assert!(outcomes[1].connect_result.as_ref().unwrap().is_ok());
     }
 }

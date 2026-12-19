@@ -7,6 +7,7 @@ mod model;
 mod adb_panel;
 use model::{AppRow,AppState,apps_for,stage,identity,pending};
 use egui::{Color32 as C,RichText as T,Vec2,Align,Layout,Stroke,Sense};
+use crate::lock::{AttemptResult,UnlockMethod};
 
 std::thread_local!{static LIGHT_UI:std::cell::Cell<bool>=const{std::cell::Cell::new(true)};}
 fn is_light()->bool{LIGHT_UI.with(|v|v.get())}
@@ -33,6 +34,19 @@ impl UiMode{
     fn load()->Self{use winreg::{RegKey,enums::HKEY_CURRENT_USER};let value=RegKey::predef(HKEY_CURRENT_USER).open_subkey("Software\\SUPRA\\PDA Manager").and_then(|k|k.get_value::<String,_>("UiMode")).unwrap_or_default();match value.as_str(){"dark"=>Self::Dark,"contrast"|"auto"=>Self::Auto,_=>Self::Light}}
     fn save(self)->std::io::Result<()>{use winreg::{RegKey,enums::HKEY_CURRENT_USER};let (key,_)=RegKey::predef(HKEY_CURRENT_USER).create_subkey("Software\\SUPRA\\PDA Manager")?;key.set_value("UiMode",&self.name())}
 }
+
+const IDLE_LOCK_VALUE:&str="IdleLockSeconds";
+fn load_idle_lock_seconds()->u32{
+    use winreg::{RegKey,enums::HKEY_CURRENT_USER};
+    let value=RegKey::predef(HKEY_CURRENT_USER).open_subkey("Software\\SUPRA\\PDA Manager").and_then(|k|k.get_value::<u32,_>(IDLE_LOCK_VALUE)).unwrap_or(crate::lock::DEFAULT_IDLE_SECONDS);
+    crate::lock::clamp_idle_seconds(value)
+}
+fn save_idle_lock_seconds(seconds:u32)->std::io::Result<()>{
+    use winreg::{RegKey,enums::HKEY_CURRENT_USER};
+    let (key,_)=RegKey::predef(HKEY_CURRENT_USER).create_subkey("Software\\SUPRA\\PDA Manager")?;
+    key.set_value(IDLE_LOCK_VALUE,&crate::lock::clamp_idle_seconds(seconds))
+}
+fn lock_retry_text(ms:i64)->String{let seconds=((ms.max(0)+999)/1000) as u64;format!("{} phút {:02} giây",seconds/60,seconds%60)}
 
 // One classification drives display, filtering and sorting. Use one clock snapshot per list.
 fn device_status(r:&Value,at:i64)->(u8,&'static str,C){
@@ -244,7 +258,7 @@ struct Dashboard{
     tray:Option<crate::desktop::Tray>,hidden:bool,initial_hide:bool,exiting:bool,startup:bool,
     ui_mode:UiMode,ota_open:bool,
     auth_open:Option<bool>,auth_seed:Option<(bool,Zeroizing<[u8;32]>)>,auth_proof:String,auth_code:String,fleet_auth:bool,
-    locked:bool,lock_code:String,lock_error:String,admin_menu:Option<String>,export_result:Option<PathBuf>,
+    locked:bool,lock_code:String,lock_password:String,lock_error:String,lock_method:UnlockMethod,lock_pending:bool,lock_pending_reason:&'static str,local_store:Option<Store>,idle_seconds:u32,last_activity:Instant,admin_menu:Option<String>,export_result:Option<PathBuf>,
     capture:Option<PathBuf>,capture_requested:bool,capture_start:Instant,lifecycle_marker:Option<PathBuf>,lifecycle_frames:u64,
     #[cfg(test)] approval_bounds:Option<(egui::Rect,egui::Rect)>,
 }
@@ -258,9 +272,10 @@ fn app_policy_summary(selected:usize,applied:usize,count:usize)->(bool,String){
     }
 }
 impl Dashboard{
-    fn empty()->Self{Self{auth_open:None,auth_seed:None,auth_proof:String::new(),auth_code:String::new(),fleet_auth:false,locked:false,lock_code:String::new(),lock_error:String::new(),admin_menu:None,export_result:None,apk_panel:RemotePanel::default(),ota_rx:None,ota_candidate:None,ota_staged:None,ota_status:String::new(),ota_checked:None,tx:None,rx:None,fleet:Arc::new(Mutex::new(None)),rows:Vec::new(),stats:None,history:Vec::new(),history_offset:0,history_query:String::new(),history_from:String::new(),history_to:String::new(),history_condition:0,history_sort:(4,false),condition_target:None,condition_broken:false,condition_damaged:false,condition_proof:String::new(),approval_broken:false,approval_damaged:false,selected:BTreeSet::new(),app_selected:BTreeSet::new(),focused_device:None,focused_app:None,device_sort:(0,true),app_sort:(0,true),apps:Vec::new(),drafts:BTreeMap::new(),draft_rev:None,revision:-1,online:false,authenticated:false,busy:false,common_only:true,active_only:false,filter_status:0,page:Page::Pda,user:String::new(),proof:String::new(),search:String::new(),app_search:String::new(),status:"Chưa đăng nhập".into(),latency:None,last_sync:None,challenge:String::new(),recovery:String::new(),confirm:None,global_scope:false,review:false,maintenance_proof:String::new(),maintenance_results:BTreeMap::new(),lock_targets:Vec::new(),lock_minutes:15,reapproval_target:None,reapproval_batch:Vec::new(),delete_target:None,delete_proof:String::new(),maintenance_target:None,row_action:None,approval_target:None,return_targets:Vec::new(),panel_fraction:0.60,adb_panel:adb_panel::Panel::default(),notice_targets:Vec::new(),notice_text:String::new(),notice_id:String::new(),notice_ttl:60,notice_result:None,notice_open:false,notice_sent:false,notice_attempted:false,tray:None,hidden:false,initial_hide:false,exiting:false,startup:false,ui_mode:UiMode::Light,ota_open:false,capture:None,capture_requested:false,capture_start:Instant::now(),lifecycle_marker:None,lifecycle_frames:0,#[cfg(test)] approval_bounds:None}}
+    fn empty()->Self{Self{auth_open:None,auth_seed:None,auth_proof:String::new(),auth_code:String::new(),fleet_auth:false,locked:false,lock_code:String::new(),lock_password:String::new(),lock_error:String::new(),lock_method:UnlockMethod::OfflineAuthenticator,lock_pending:false,lock_pending_reason:"idle",local_store:None,idle_seconds:crate::lock::DEFAULT_IDLE_SECONDS,last_activity:Instant::now(),admin_menu:None,export_result:None,apk_panel:RemotePanel::default(),ota_rx:None,ota_candidate:None,ota_staged:None,ota_status:String::new(),ota_checked:None,tx:None,rx:None,fleet:Arc::new(Mutex::new(None)),rows:Vec::new(),stats:None,history:Vec::new(),history_offset:0,history_query:String::new(),history_from:String::new(),history_to:String::new(),history_condition:0,history_sort:(4,false),condition_target:None,condition_broken:false,condition_damaged:false,condition_proof:String::new(),approval_broken:false,approval_damaged:false,selected:BTreeSet::new(),app_selected:BTreeSet::new(),focused_device:None,focused_app:None,device_sort:(0,true),app_sort:(0,true),apps:Vec::new(),drafts:BTreeMap::new(),draft_rev:None,revision:-1,online:false,authenticated:false,busy:false,common_only:true,active_only:false,filter_status:0,page:Page::Pda,user:String::new(),proof:String::new(),search:String::new(),app_search:String::new(),status:"Chưa đăng nhập".into(),latency:None,last_sync:None,challenge:String::new(),recovery:String::new(),confirm:None,global_scope:false,review:false,maintenance_proof:String::new(),maintenance_results:BTreeMap::new(),lock_targets:Vec::new(),lock_minutes:15,reapproval_target:None,reapproval_batch:Vec::new(),delete_target:None,delete_proof:String::new(),maintenance_target:None,row_action:None,approval_target:None,return_targets:Vec::new(),panel_fraction:0.60,adb_panel:adb_panel::Panel::default(),notice_targets:Vec::new(),notice_text:String::new(),notice_id:String::new(),notice_ttl:60,notice_result:None,notice_open:false,notice_sent:false,notice_attempted:false,tray:None,hidden:false,initial_hide:false,exiting:false,startup:false,ui_mode:UiMode::Light,ota_open:false,capture:None,capture_requested:false,capture_start:Instant::now(),lifecycle_marker:None,lifecycle_frames:0,#[cfg(test)] approval_bounds:None}}
     fn production(ctx:&egui::Context,path:PathBuf)->Self{
-        let mut d=Self::empty();d.ui_mode=UiMode::load();let (tx,rx)=mpsc::channel();let (out,updates)=mpsc::channel();let fleet=d.fleet.clone();let ctx=ctx.clone();
+        let mut d=Self::empty();d.ui_mode=UiMode::load();d.idle_seconds=load_idle_lock_seconds();d.local_store=Store::open(&path).ok();
+        let (tx,rx)=mpsc::channel();let (out,updates)=mpsc::channel();let fleet=d.fleet.clone();let ctx=ctx.clone();
         let wake=tx.clone();thread::spawn(move||worker(path,rx,out,ctx,fleet,wake));d.tx=Some(tx);d.rx=Some(updates);d
     }
     fn fixture()->Self{
@@ -311,39 +326,145 @@ impl Dashboard{
     fn send(&mut self,cmd:Cmd){
         if self.review||self.busy{return;}
         if self.locked&&!matches!(cmd,Cmd::RefreshState){return;}
+        if self.lock_pending{
+            if !matches!(cmd,Cmd::RefreshState){self.status="Đang chờ lệnh hiện tại hoàn tất để khóa".into();return;}
+        }
         if self.tx.as_ref().is_some_and(|t|t.send(cmd).is_ok()){self.busy=true;self.status="Đang xử lý…".into();}else{self.status="Không kết nối được luồng xử lý".into();}
     }
+    fn lock_actor(&self)->&str{let name=self.user.trim();if name.is_empty(){"local"}else{name}}
+    fn command_running(&self)->bool{self.busy||self.adb_panel.busy()}
+    fn audit_lock(&self,event:&str,detail:&str)->Result<(),String>{
+        let store=self.local_store.as_ref().ok_or("Không mở được kho dữ liệu local để ghi audit khóa")?;
+        crate::lock::record_lock_event(store,now(),self.lock_actor(),event,detail)
+    }
+    fn request_lock(&mut self,reason:&'static str){
+        if self.locked{return;}
+        self.lock_code.zeroize();self.lock_password.zeroize();self.lock_error.clear();self.lock_method=UnlockMethod::OfflineAuthenticator;
+        if self.command_running(){
+            if !self.lock_pending{
+                self.lock_pending=true;self.lock_pending_reason=reason;self.status="Đang chờ lệnh Setup hiện tại hoàn tất để khóa giao diện".into();
+                if let Err(e)=self.audit_lock("lock_deferred",reason){self.status=format!("{} | {e}",self.status);}
+            }
+            return;
+        }
+        self.lock_now(reason);
+    }
+    fn lock_now(&mut self,reason:&'static str){
+        if self.locked{return;}
+        self.lock_pending=false;self.locked=true;self.lock_code.zeroize();self.lock_password.zeroize();self.lock_method=UnlockMethod::OfflineAuthenticator;self.lock_error.clear();self.last_activity=Instant::now();
+        if let Err(e)=self.audit_lock("screen_locked",reason){self.lock_error=e;}
+    }
+    fn note_activity(&mut self,ctx:&egui::Context){
+        if self.locked||self.lock_pending||self.review{return;}
+        let active=ctx.input(|i|i.events.iter().any(|e|matches!(e,
+            egui::Event::PointerMoved(_)|egui::Event::PointerButton{..}|egui::Event::Key{..}|egui::Event::Text(_)|egui::Event::MouseWheel{..}|egui::Event::Zoom(_)|egui::Event::Copy|egui::Event::Cut|egui::Event::Paste(_))));
+        if active{self.last_activity=Instant::now();}
+    }
+    fn tick_lock(&mut self){
+        if self.locked||self.review{return;}
+        if self.lock_pending{
+            if !self.command_running(){self.lock_now(self.lock_pending_reason);}
+            return;
+        }
+        if !(self.online||self.authenticated){return;}
+        if crate::lock::idle_expired(self.last_activity.elapsed().as_millis(),self.idle_seconds){self.request_lock("idle");}
+    }
     fn lock_screen(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
+        let has_admin=self.local_store.as_ref().is_some_and(crate::lock::admin_verifier_available);
+        let retry_ms=self.local_store.as_ref().map(|s|crate::lock::remaining_lockout_ms(s,now())).unwrap_or(0);
+        let locked_out=retry_ms>0;
+        if self.lock_method==UnlockMethod::ManagerAdminPassword&&!has_admin{
+            self.lock_method=UnlockMethod::OfflineAuthenticator;
+            if self.lock_error.is_empty(){self.lock_error="Chưa có xác minh mật khẩu quản trị trên máy này; hãy đăng nhập bằng mật khẩu một lần.".into();}
+        }
+        if self.lock_method==UnlockMethod::BackendLoginOtp&&!crate::lock::backend_login_otp_supported(){self.lock_method=UnlockMethod::OfflineAuthenticator;}
+        let ready=match self.lock_method{
+            UnlockMethod::OfflineAuthenticator=>self.lock_code.len()==6&&self.lock_code.bytes().all(|b|b.is_ascii_digit()),
+            UnlockMethod::ManagerAdminPassword=>!self.lock_password.is_empty(),
+            UnlockMethod::BackendLoginOtp=>false,
+        };
         ui.add_space(36.0);
         ui.vertical_centered(|ui|{
             ui.label(bold_text("SUPRA PDA Manager").size(26.0).color(white()));
-            ui.label(T::new("Giao diện đang khóa").size(14.0).color(amber()));
+            ui.label(T::new("Giao diện và Setup CMD đang khóa").size(14.0).color(amber()));
             ui.add_space(18.0);
             card(panel()).show(ui,|ui|{
-                ui.set_min_width(360.0);
-                ui.label(T::new("Nhập mã OTP nghiệp vụ 6 số để mở khóa giao diện.").color(white()));
-                let response=ui.add(egui::TextEdit::singleline(&mut self.lock_code).password(true).char_limit(6).hint_text("OTP 6 số").desired_width(360.0).vertical_align(Align::Center));
-                if response.lost_focus()&&ui.input(|i|i.key_pressed(egui::Key::Enter)){self.try_unlock();}
-                if button(ui,"Mở khóa",true,true){self.try_unlock();}
+                ui.set_min_width(400.0);
+                ui.label(T::new("Chọn cách mở khóa").color(white()));
+                let before_method=self.lock_method;
+                ui.horizontal_wrapped(|ui|{
+                    ui.selectable_value(&mut self.lock_method,UnlockMethod::OfflineAuthenticator,"Authenticator TOTP (ngoại tuyến)");
+                    let admin=ui.add_enabled_ui(has_admin,|ui|ui.selectable_value(&mut self.lock_method,UnlockMethod::ManagerAdminPassword,"Mật khẩu quản trị Manager")).inner;
+                    if !has_admin{admin.on_hover_text("Chưa có xác minh mật khẩu trên máy; hãy đăng nhập bằng mật khẩu một lần");}
+                    ui.add_enabled(false,egui::Button::new("OTP đăng nhập backend (chưa hỗ trợ)")).on_hover_text("Chưa có API xác minh OTP đăng nhập từ máy chủ; không dùng OTP nghiệp vụ");
+                });
+                if self.lock_method!=before_method{self.lock_code.zeroize();self.lock_password.zeroize();self.lock_error.clear();}
+                ui.add_space(6.0);
+                match self.lock_method{
+                    UnlockMethod::OfflineAuthenticator=>{
+                        ui.label(T::new("Nhập mã 6 số từ Authenticator đã đồng bộ cho Manager.").color(white()));
+                        let response=ui.add_enabled(!locked_out,egui::TextEdit::singleline(&mut self.lock_code).password(true).char_limit(6).hint_text("TOTP 6 số").desired_width(380.0).vertical_align(Align::Center));
+                        if response.lost_focus()&&ui.input(|i|i.key_pressed(egui::Key::Enter))&&ready&&!locked_out{self.try_unlock();}
+                    }
+                    UnlockMethod::ManagerAdminPassword=>{
+                        ui.label(T::new("Nhập mật khẩu quản trị Manager đã dùng để đăng nhập trên máy này.").color(white()));
+                        let response=ui.add_enabled(!locked_out,egui::TextEdit::singleline(&mut self.lock_password).password(true).char_limit(1024).hint_text("Mật khẩu quản trị").desired_width(380.0).vertical_align(Align::Center));
+                        if response.lost_focus()&&ui.input(|i|i.key_pressed(egui::Key::Enter))&&ready&&!locked_out{self.try_unlock();}
+                    }
+                    UnlockMethod::BackendLoginOtp=>{}
+                }
+                if button(ui,"Mở khóa",ready&&!locked_out,true){self.try_unlock();}
+                if locked_out{ui.label(T::new(format!("Đang khóa tạm thời gian mở khóa. Thử lại sau {}.",lock_retry_text(retry_ms))).color(red()));}
                 if !self.lock_error.is_empty(){ui.label(T::new(self.lock_error.clone()).color(red()));}
                 ui.separator();
-                if button(ui,"Mở Setup CMD",true,false){self.adb_panel.open=true;}
-                muted(ui,"Đồng bộ nền, realtime và Setup CMD vẫn hoạt động khi giao diện khóa.");
-                muted(ui,"Nếu phiên OTP đã hết hạn, khởi động lại Manager để đăng nhập lại.");
+                muted(ui,"TOTP ngoại tuyến dùng khóa Authenticator đã đồng bộ trong phiên chạy hiện tại, không cần mạng.");
+                muted(ui,"Mật khẩu quản trị chỉ dùng được sau khi đã đăng nhập bằng mật khẩu trên máy này.");
+                muted(ui,"Sai 5 lần sẽ khóa tạm và ghi audit local. Setup CMD cũng bị khóa; lệnh Setup đang chạy sẽ hoàn tất trước khi khóa.");
             });
         });
         ctx.request_repaint_after(Duration::from_secs(1));
     }
     fn try_unlock(&mut self){
-        let code=Zeroizing::new(std::mem::take(&mut self.lock_code));
-        let valid=code.len()==6&&self.fleet.lock().ok().and_then(|f|f.as_ref().and_then(|c|c.verify_business_code(&code))).is_some();
-        if valid{self.locked=false;self.lock_error.clear();self.status="Đã mở khóa giao diện".into();}
-        else{self.lock_error="Mã OTP không đúng hoặc phiên OTP đã hết hạn. Khởi động lại Manager để đăng nhập lại.".into();}
+        if !self.locked{return;}
+        self.lock_error.clear();
+        let method=self.lock_method;
+        let input=match method{
+            UnlockMethod::OfflineAuthenticator=>{
+                if self.lock_code.len()!=6||!self.lock_code.bytes().all(|b|b.is_ascii_digit()){self.lock_error="Nhập đủ 6 số từ Authenticator.".into();return;}
+                Zeroizing::new(std::mem::take(&mut self.lock_code))
+            }
+            UnlockMethod::ManagerAdminPassword=>{
+                if self.lock_password.is_empty(){self.lock_error="Nhập mật khẩu quản trị Manager.".into();return;}
+                Zeroizing::new(std::mem::take(&mut self.lock_password))
+            }
+            UnlockMethod::BackendLoginOtp=>{self.lock_error="Chưa hỗ trợ OTP đăng nhập từ backend.".into();return;}
+        };
+        let Some(store)=self.local_store.as_ref() else{self.lock_error="Không mở được kho dữ liệu local để xác minh; chưa thể mở khóa.".into();return;};
+        let actor=self.lock_actor().to_owned();
+        let verified:Result<bool,String>=match method{
+            UnlockMethod::OfflineAuthenticator=>match self.fleet.lock(){
+                Ok(f)=>match f.as_ref(){
+                    Some(clock)=>Ok(clock.verify_authenticator_offline(input.as_str())),
+                    None=>Err("Chưa có khóa Authenticator trong phiên chạy này; hãy đăng nhập online hoặc dùng mật khẩu quản trị.".into()),
+                },
+                Err(_)=>Err("Không đọc được khóa Authenticator.".into()),
+            },
+            UnlockMethod::ManagerAdminPassword=>crate::lock::verify_admin_password(store,input.as_str()),
+            UnlockMethod::BackendLoginOtp=>crate::lock::verify_backend_login_otp(&actor,input.as_str()),
+        };
+        self.lock_code.zeroize();self.lock_password.zeroize();
+        match crate::lock::attempt_unlock(store,now(),method,&actor,||verified){
+            AttemptResult::Unlocked=>{self.locked=false;self.lock_pending=false;self.lock_error.clear();self.last_activity=Instant::now();self.status="Đã mở khóa giao diện và Setup CMD".into();}
+            AttemptResult::Invalid{remaining}=>{self.lock_error=format!("Thông tin mở khóa không đúng. Còn {remaining} lần thử trước khi khóa tạm.");}
+            AttemptResult::LockedOut{retry_in_ms}=>{self.lock_error=format!("Đã khóa tạm do sai quá {} lần. Thử lại sau {}.",crate::lock::MAX_FAILURES,lock_retry_text(retry_in_ms));}
+            AttemptResult::VerificationUnavailable(reason)=>self.lock_error=reason,
+            AttemptResult::StorageError(reason)=>self.lock_error=reason,
+        }
     }
     fn updates(&mut self){
         let mut updates=Vec::new();if let Some(rx)=&self.rx{while let Ok(u)=rx.try_recv(){updates.push(u);}}
         for u in updates{
-            if u.command_done{self.busy=false;self.apk_panel.inspect_cancel.take();}if let Some(seed)=u.authenticator{if self.auth_open==Some(seed.0){self.auth_seed=Some(seed);}}if let Some(name)=u.operator{self.user=name;}self.online=u.online;self.authenticated=u.authenticated;self.status=u.status;self.revision=u.policy_rev;
+            if u.command_done{self.busy=false;self.apk_panel.inspect_cancel.take();}if let Some(seed)=u.authenticator{if self.auth_open==Some(seed.0){self.auth_seed=Some(seed);}}if let Some(name)=u.operator{self.user=name;}let was_active=self.online||self.authenticated;self.online=u.online;self.authenticated=u.authenticated;if !was_active&&(self.online||self.authenticated){self.last_activity=Instant::now();}self.status=u.status;self.revision=u.policy_rev;
             if let Some(n)=u.latency{self.latency=Some(n);self.last_sync=Some(Instant::now());}
             if let Some(rows)=u.rows{self.rows=rows;let identities:BTreeSet<_>=self.rows.iter().map(identity).collect();self.selected.retain(|id|identities.contains(id));if self.focused_device.as_ref().is_some_and(|id|!identities.contains(id)){self.focused_device=None;}}
             if let Some(stats)=u.stats{self.stats=Some(stats);}
@@ -440,14 +561,20 @@ impl Dashboard{
                 for mode in [UiMode::Light,UiMode::Dark,UiMode::Auto]{
                     if theme_icon(ui,mode,self.ui_mode==mode)&&self.ui_mode!=mode{self.ui_mode=mode;if !self.review{if let Err(e)=self.ui_mode.save(){self.status=format!("Không lưu được giao diện: {e}");}}ctx.request_repaint();}
                 }
+                ui.add_space(4.0);
+                let idle=ui.add(egui::DragValue::new(&mut self.idle_seconds).range(crate::lock::MIN_IDLE_SECONDS..=crate::lock::MAX_IDLE_SECONDS).suffix("s").speed(1.0)).on_hover_text("Tự động khóa giao diện và Setup CMD sau thời gian không thao tác (15–300 giây)");
+                if idle.changed(){
+                    self.idle_seconds=crate::lock::clamp_idle_seconds(self.idle_seconds);
+                    if !self.review{if let Err(e)=save_idle_lock_seconds(self.idle_seconds){self.status=format!("Không lưu được thời gian tự khóa: {e}");}}
+                    ctx.request_repaint();
+                }
             });
             ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
                 ui.label(T::new(if ui_preview_mode(){"MẪU".into()}else{self.latency.map_or("—".into(),|n|format!("{n} ms"))}).size(12.0).color(if ui_preview_mode(){amber()}else if self.online{green()}else{ui_muted()}));
-                if icon_button(ui,"sync","Đồng bộ dữ liệu",(self.online||self.authenticated)&&!self.busy&&!self.locked){self.send(Cmd::RefreshState);}
-                if self.locked{
-                    if button(ui,"Mở khóa giao diện",true,!self.adb_panel.open){self.adb_panel.open=false;}
-                }else if icon_button(ui,"lock","Khóa giao diện bằng TOTP",(self.online||self.authenticated)&&!self.busy){self.locked=true;self.lock_code.clear();self.lock_error.clear();}
-                let status=if ui_preview_mode(){format!("UI PREVIEW • KHÔNG ĐĂNG NHẬP • {}{}",self.status,if self.drafts.is_empty(){String::new()}else{format!(" | {} thay đổi giả",self.drafts.len())})}else{format!("{} | {}{}",if self.online{"Đã đăng nhập"}else{"Chưa đăng nhập"},self.status,if self.drafts.is_empty(){String::new()}else{format!(" | {} chưa lưu",self.drafts.len())})};
+                if icon_button(ui,"sync","Đồng bộ dữ liệu",(self.online||self.authenticated)&&!self.busy&&!self.locked&&!self.lock_pending){self.send(Cmd::RefreshState);}
+                if icon_button(ui,"lock","Khóa giao diện và Setup CMD",self.online||self.authenticated){self.request_lock("manual");}
+                let pending=if self.lock_pending{" | Đang chờ lệnh hiện tại hoàn tất để khóa"}else{""};
+                let status=if ui_preview_mode(){format!("UI PREVIEW • KHÔNG ĐĂNG NHẬP • {}{}",self.status,if self.drafts.is_empty(){String::new()}else{format!(" | {} thay đổi giả",self.drafts.len())})}else{format!("{} | {}{}{}",if self.online{"Đã đăng nhập"}else{"Chưa đăng nhập"},self.status,if self.drafts.is_empty(){String::new()}else{format!(" | {} chưa lưu",self.drafts.len())},pending)};
                 let width=ui.available_width().max(1.0);
                 let (rect,response)=ui.allocate_exact_size(egui::vec2(width,28.0),Sense::hover());
                 let p=ui.painter().with_clip_rect(rect);let color=if ui_preview_mode(){amber()}else if self.online{green()}else{ui_muted()};
@@ -1165,32 +1292,41 @@ impl Dashboard{
     }
     fn render(&mut self,ctx:&egui::Context){
         #[cfg(test)] {self.approval_bounds=None;}
-        self.adb_panel.poll_and_authorize(self.online&&!self.review);
-        if self.locked&&!self.adb_panel.open{
+        self.adb_panel.poll_and_authorize((self.online||self.lock_pending)&&!self.review&&!self.locked);
+        if self.lock_pending&&!self.command_running(){self.lock_now(self.lock_pending_reason);}
+        if self.locked{
             egui::CentralPanel::default().frame(egui::Frame::default().fill(bg()).inner_margin(8)).show(ctx,|ui|{self.lock_screen(ui,ctx);});
             return;
         }
         egui::CentralPanel::default().frame(egui::Frame::default().fill(bg()).inner_margin(8)).show(ctx,|ui|{
             if self.adb_panel.open{
-                if !self.locked{self.top(ui,ctx);ui.separator();}
+                if self.locked{self.lock_screen(ui,ctx);return;}
+                self.top(ui,ctx);ui.separator();
+                if self.locked{self.lock_screen(ui,ctx);return;}
                 if self.adb_panel.open{
                     self.adb_panel.handed_over=if self.online&&self.user.eq_ignore_ascii_case("tamnv2"){
                         self.rows.iter().filter(|r|!pending(r)&&string(r,"session").is_empty()&&number(r,"return_pending")==0&&string(r,"conflict_session").is_empty()&&r.get("repair_v2").is_some_and(|m|string(m,"status")=="REVOKE_PASS")).map(|r|string(r,"serial").trim().to_ascii_uppercase()).filter(|s|!s.is_empty()).collect()
                     }else{BTreeSet::new()};
-                    self.adb_panel.show_embedded(ui,ctx,self.online&&!self.review,&self.fleet);
+                    self.adb_panel.show_embedded(ui,ctx,self.online&&!self.review&&!self.lock_pending,&self.fleet);
                 }
             }else if ui.available_width()<950.0{
                 egui::ScrollArea::vertical().id_salt("compact-dashboard").auto_shrink([false,false]).show(ui,|ui|{
-                    self.top(ui,ctx);ui.add_space(3.0);
+                    if self.locked{self.lock_screen(ui,ctx);return;}
+                    self.top(ui,ctx);
+                    if self.locked{self.lock_screen(ui,ctx);return;}
+                    ui.add_space(3.0);
                     self.main_panels(ui);
                 });
             }else{
-                self.top(ui,ctx);ui.add_space(3.0);
+                if self.locked{self.lock_screen(ui,ctx);return;}
+                self.top(ui,ctx);
+                if self.locked{self.lock_screen(ui,ctx);return;}
+                ui.add_space(3.0);
                 self.main_panels(ui);
             }
         });
-        // G9: when locked, keep the running Setup panel visible but hide every
-        // administrative dialog until the screen is explicitly unlocked.
+        // Locking also hides Setup CMD and every administrative dialog. The render
+        // above returns before this point while locked.
         if self.locked{return;}
         if let Some((key,serial,revision))=self.condition_target.clone(){
             let mut open=true;let mut close=false;
@@ -1384,11 +1520,11 @@ impl Dashboard{
         }
     }
 }
-impl Drop for Dashboard{fn drop(&mut self){if let Some(tx)=&self.tx{let _=tx.send(Cmd::Exit);}self.proof.zeroize();self.recovery.zeroize();self.maintenance_proof.zeroize();self.delete_proof.zeroize();self.auth_proof.zeroize();self.auth_code.zeroize();self.condition_proof.zeroize();self.lock_code.zeroize();}}
+impl Drop for Dashboard{fn drop(&mut self){if let Some(tx)=&self.tx{let _=tx.send(Cmd::Exit);}self.proof.zeroize();self.recovery.zeroize();self.maintenance_proof.zeroize();self.delete_proof.zeroize();self.auth_proof.zeroize();self.auth_code.zeroize();self.condition_proof.zeroize();self.lock_code.zeroize();self.lock_password.zeroize();}}
 use zeroize::Zeroize;
 impl eframe::App for Dashboard{
     fn update(&mut self,ctx:&egui::Context,_frame:&mut eframe::Frame){
-        self.updates();self.ota_poll();
+        self.updates();self.note_activity(ctx);self.tick_lock();self.ota_poll();
         if self.tray.is_some(){
             let actions=self.tray.as_ref().unwrap().actions();
             for action in actions{match action{
@@ -1413,7 +1549,7 @@ impl eframe::App for Dashboard{
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             return;
         }
-        if self.online{ctx.request_repaint_after(Duration::from_secs(1));}else if self.ui_mode==UiMode::Auto{ctx.request_repaint_after(Duration::from_secs(60));}
+        if self.locked||self.lock_pending||self.online||self.authenticated{ctx.request_repaint_after(Duration::from_secs(1));}else if self.ui_mode==UiMode::Auto{ctx.request_repaint_after(Duration::from_secs(60));}
         if let Some(path)=self.capture.clone(){
             if !self.capture_requested&&self.capture_start.elapsed()>Duration::from_millis(800){
                 self.capture_requested=true;ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
@@ -1559,7 +1695,7 @@ mod dashboard_tests{
             }
         }
     }
-    #[test]fn locked_setup_hides_admin_dialogs(){
+    #[test]fn locked_hides_setup_and_admin_dialogs(){
         let ctx=egui::Context::default();configure(&ctx);
         let input=egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1600.0,900.0))),..Default::default()};
         let mut locked=Dashboard::fixture();locked.locked=true;
@@ -1567,8 +1703,49 @@ mod dashboard_tests{
         let mut d=Dashboard::fixture();
         d.locked=true;d.adb_panel.open=true;d.admin_menu=Some("synthetic-admin-menu".into());
         let setup_shapes=ctx.run(input,|ctx|d.render(ctx)).shapes.len();
-        assert!(setup_shapes>locked_shapes,"Setup must remain visible while locked");
-        assert_eq!(d.admin_menu.as_deref(),Some("synthetic-admin-menu"),"locked Setup must not render admin dialogs");
+        assert_eq!(setup_shapes,locked_shapes,"locked window must hide Setup CMD and every admin dialog");
+        assert_eq!(d.admin_menu.as_deref(),Some("synthetic-admin-menu"),"closing is deferred until unlock; no dialog is rendered while locked");
+    }
+    #[test]fn lock_waits_for_running_command_then_locks_immediately_with_audit(){
+        let mut d=Dashboard::fixture();d.review=false;d.online=true;d.authenticated=true;d.user="tester".into();
+        d.local_store=Some(Store::open(":memory:").unwrap());
+        d.busy=true;d.last_activity=Instant::now()-Duration::from_secs(16);d.idle_seconds=15;
+        d.tick_lock();
+        assert!(d.lock_pending&&!d.locked,"running command must defer locking");
+        assert!(d.idle_seconds>=15&&d.idle_seconds<=300);
+        d.busy=false;d.tick_lock();
+        assert!(d.locked&&!d.lock_pending,"lock must happen immediately after the command finishes");
+        let entries=d.local_store.as_ref().unwrap().lock_audit_entries(20).unwrap();
+        assert!(entries.iter().any(|e|e.1=="lock_deferred"&&e.4=="idle"));
+        assert!(entries.iter().any(|e|e.1=="screen_locked"&&e.4=="idle"));
+    }
+    #[test]fn fresh_activity_prevents_idle_lock(){
+        let mut d=Dashboard::fixture();d.review=false;d.online=true;d.authenticated=true;d.local_store=Some(Store::open(":memory:").unwrap());
+        d.idle_seconds=15;d.last_activity=Instant::now();d.tick_lock();
+        assert!(!d.locked&&!d.lock_pending);
+    }
+    #[test]fn manual_admin_password_unlock_succeeds_without_network(){
+        let store=Store::open(":memory:").unwrap();crate::lock::cache_admin_password(&store,"synthetic-admin-password-1291").unwrap();
+        let mut d=Dashboard::fixture();d.review=false;d.online=false;d.authenticated=false;d.user="tester".into();d.local_store=Some(store);
+        d.locked=true;d.lock_method=UnlockMethod::ManagerAdminPassword;d.lock_password="synthetic-admin-password-1291".into();
+        d.try_unlock();
+        assert!(!d.locked,"admin password must unlock offline");
+        assert!(d.lock_password.is_empty(),"password must be zeroized/cleared");
+        let entries=d.local_store.as_ref().unwrap().lock_audit_entries(10).unwrap();
+        assert!(entries.iter().any(|e|e.1=="unlock_success"&&e.3=="manager_admin_password"&&e.2=="tester"));
+        assert!(entries.iter().all(|e|!e.4.contains("synthetic")));
+    }
+    #[test]fn offline_authenticator_rescue_ignores_expired_business_session(){
+        let key=zeroize::Zeroizing::new([7u8;32]);
+        let epoch_ms=1_700_000_000_000u64;let anchor=Instant::now();let deadline=Instant::now()-Duration::from_secs(1);
+        let clock=FleetClock{key:key.clone(),epoch_ms,anchor,deadline};
+        let t=(epoch_ms+clock.anchor.elapsed().as_millis() as u64)/30_000;
+        let seed=supra_pda_manager_core::authenticator_fleet_seed(&clock.key);
+        let code=supra_pda_manager_core::authenticator_totp(seed.as_ref(),t);
+        assert!(clock.verify_authenticator_offline(&code));
+        assert!(clock.verify_business_code(&code).is_none(),"expired business sessions must still reject business OTP");
+        let old=fleet_totp(&clock.key,t);
+        if old!=code{assert!(!clock.verify_authenticator_offline(&old),"business OTP must never be accepted for rescue");}
     }
     #[test]fn pending_approval_and_confirmation_are_inside_visible_clip(){
         for (w,h) in [(1600.0,900.0),(1280.0,800.0),(1200.0,720.0)]{

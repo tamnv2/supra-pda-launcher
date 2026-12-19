@@ -96,6 +96,17 @@ impl FleetClock{
             [old,new].iter().any(|v|v.bytes().zip(code.bytes()).fold(0u8,|d,(a,b)|d|(a^b))==0)
         })
     }
+    /// Offline recovery for the locked window. It intentionally ignores the
+    /// business-session deadline while still using only the authenticator seed
+    /// (`authenticator_fleet_seed`), never the business OTP seed.
+    fn verify_authenticator_offline(&self,code:&str)->bool{
+        if code.len()!=6||!code.bytes().all(|b|b.is_ascii_digit()){return false;}
+        let t=(self.epoch_ms+self.anchor.elapsed().as_millis() as u64)/30_000;
+        let seed=Zeroizing::new(supra_pda_manager_core::authenticator_fleet_seed(&self.key));
+        [t.saturating_sub(1),t,t.saturating_add(1)].into_iter().any(|step|{
+            supra_pda_manager_core::authenticator_totp(seed.as_ref(),step).bytes().zip(code.bytes()).fold(0u8,|d,(a,b)|d|(a^b))==0
+        })
+    }
     fn display(&self,authenticator:bool)->Option<(String,f32)>{
         if Instant::now()>=self.deadline{return None;}
         let t=self.epoch_ms+self.anchor.elapsed().as_millis() as u64;
@@ -238,7 +249,9 @@ impl Worker{
                 if let Some(c)=self.apk_session.take(){c.logout();}
                 if let Some(saved)=crate::vault::remembered_session(&self.store).ok().flatten(){RelayClient::forget_remembered(&saved["session"]);}
                 crate::vault::forget_session(&self.store)?;
-                self.relay=None;self.state_ready=false;self.pending.clear();self.stats=None;*self.fleet.lock().map_err(|_|"Lỗi OTP")?=None;
+                // Keep the previous in-memory rescue key until a new session replaces it. Failed
+                // re-authentication (for example while offline) must not remove offline unlock.
+                self.relay=None;self.state_ready=false;self.pending.clear();self.stats=None;
                 let id=self.client_id_for(&name)?;
                 let mut client=if is_totp{RelayClient::login_authenticator(&name,&proof,id)}else{RelayClient::login_privileged(&name,&proof,id)}.map_err(|e|format!("Xác thực: {}",err(e)))?;
                 let registration=match client.register(&self.store){
@@ -261,7 +274,11 @@ impl Worker{
                 self.relay=Some(client);
                 self.sync()?;
                 out.rows=Some(self.devices()?);
-                Ok("Đã đăng nhập và đồng bộ".into())
+                let mut message="Đã đăng nhập và đồng bộ";
+                if !is_totp&&!crate::lock::looks_like_login_otp(&proof){
+                    if crate::lock::cache_admin_password(&self.store,&proof).is_err(){message="Đã đăng nhập và đồng bộ; chưa lưu được xác minh mật khẩu quản trị";}
+                }
+                Ok(message.into())
             }
             Cmd::RequestCode(name)=>{RelayClient::request_code(&name).map_err(|e|format!("Gửi OTP: {}",err(e)))?;Ok("Đã yêu cầu gửi OTP Email".into())}
             Cmd::Logout=>{self.auth_pending=None;self.state_ready=false;self.stats=None;if let Some(c)=self.apk_session.take(){c.logout();}let saved=crate::vault::remembered_session(&self.store).ok().flatten();crate::vault::forget_session(&self.store)?;if let Some(saved)=saved{RelayClient::forget_remembered(&saved["session"]);}if let Some((_,relay))=self.maintenance_session.take(){relay.logout();}*self.fleet.lock().map_err(|_|"Lỗi OTP")?=None;self.pending.clear();if let Some(relay)=self.relay.take(){relay.logout();}out.rows=Some(Vec::new());Ok("Đã đăng xuất".into())}
@@ -555,7 +572,10 @@ fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,ctx:egui::
         if u.online&&net&&worker.store.history_incomplete().unwrap_or(true){u.status.push_str(" | Lịch sử mượn/trả chưa đầy đủ");}
         if u.online&&!worker.discovery_available{u.status.push_str(" | Relay chưa hỗ trợ tự đăng ký.");}
         if let Some(rows)=u.rows.as_ref(){known_idle=u.online&&worker.discovery_available&&night_fleet_idle(rows,now());}
-        if !u.online{known_idle=false;u.rows=Some(Vec::new());}if !u.authenticated{if let Ok(mut f)=fleet.lock(){*f=None;}worker.stats=None;u.stats=None;}
+        // Never wipe the fleet key just because the business session expired: the
+        // offline Authenticator rescue needs it. Logout and a successful new login
+        // are the only places that replace/clear this in-memory key.
+        if !u.online{known_idle=false;u.rows=Some(Vec::new());}if !u.authenticated{worker.stats=None;u.stats=None;}
         if tx.send(u).is_err(){break;}ctx.request_repaint();
     }
     if let Ok(mut f)=fleet.lock(){*f=None;}

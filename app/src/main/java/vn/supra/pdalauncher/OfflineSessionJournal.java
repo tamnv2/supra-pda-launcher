@@ -104,7 +104,8 @@ final class OfflineSessionJournal {
                         .setDigests(KeyProperties.DIGEST_SHA256).build());
             JSONObject record=new JSONObject();
             record.put("pending",new JSONArray()).put("policy",policy)
-                .put("approved",new JSONArray(approved)).put("policy_rev",revision).put("loan_rev",0);
+                .put("approved",new JSONArray(approved)).put("policy_rev",revision).put("loan_rev",0)
+                .put("session_revision",initial.optLong("session_revision",0L));
             save(c,record,OfflineSessionState.empty(device));
         } catch(Exception failure) {
             try { ks.deleteEntry(ALIAS); } catch(Exception cleanup) {failure.addSuppressed(cleanup);}
@@ -352,7 +353,57 @@ final class OfflineSessionJournal {
         if(!session.equals(j.optString("discard_ack")))throw new IllegalStateException("Conflict ACK mismatch");
         j.remove("discard_ack");save(c,j,state(j));
     }
+    static synchronized long sessionRevision(Context c)throws Exception{
+        return read(c).optLong("session_revision",0L);
+    }
+    /**
+     * A newer server session_revision invalidates every journal entry from the
+     * previous generation (pending offline borrows, return/discard ACKs, conflict
+     * flags) so an old session can never be replayed after a forced completion,
+     * deletion or server-side session change. Returns true when the stored
+     * generation advanced.
+     */
+    static synchronized boolean applyServerRevision(Context c,JSONObject remote)throws Exception{
+        if(remote==null||!remote.has("session_revision"))return false;
+        long server=remote.optLong("session_revision",-1L);
+        if(server<0)return false;
+        JSONObject j=read(c);
+        if(server<=j.optLong("session_revision",0L))return false;
+        OfflineSessionState before=state(j);
+        boolean deleted=remote.optBoolean("deleted",false);
+        boolean full=remote.has("session")||deleted;
+        long loanRev=j.optLong("loan_rev",0L);
+        if(remote.has("loan_rev"))loanRev=Math.max(loanRev,remote.optLong("loan_rev",0L));
+        j.put("session_revision",server).put("loan_rev",loanRev);
+        JSONArray pending=j.optJSONArray("pending");
+        boolean staleWork=(pending!=null&&pending.length()>0)||j.has("return_ack")||
+            j.has("discard_ack")||j.has("discarded_wait")||j.optBoolean("conflict");
+        if(!full){
+            // Even without a full session snapshot, a newer generation must never
+            // replay pending offline work from the previous session.
+            if(staleWork){
+                j.put("pending",new JSONArray()).put("conflict",false);
+                j.remove("return_ack");j.remove("discard_ack");j.remove("discarded_wait");
+                save(c,j,before);return true;
+            }
+            save(c,j,before);return true;
+        }
+        String serverSession=deleted?"":remote.optString("session","");
+        if((before.active()&&!before.session.equals(serverSession))||deleted){
+            j.put("pending",new JSONArray()).put("conflict",false);
+            j.remove("return_ack");j.remove("discard_ack");j.remove("discarded_wait");
+            save(c,j,OfflineSessionState.empty(before.deviceKey));
+            return true;
+        }
+        if(staleWork){
+            j.put("pending",new JSONArray()).put("conflict",false);
+            j.remove("return_ack");j.remove("discard_ack");j.remove("discarded_wait");
+        }
+        save(c,j,before);
+        return true;
+    }
     static synchronized void applyServerSession(Context c,JSONObject remote)throws Exception{
+        applyServerRevision(c,remote);
         JSONObject j=read(c);OfflineSessionState before=state(j);
         String session=remote.getString("session"), employee=remote.optString("employee_code");
         long revision=remote.getLong("loan_rev");
