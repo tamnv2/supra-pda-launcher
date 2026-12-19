@@ -4,10 +4,21 @@ mod brand_icon;
 #[cfg(windows)]
 mod vault;
 #[cfg(windows)]
+mod lock;
+#[cfg(windows)]
 mod gui;
 #[cfg(windows)]
 mod desktop;
-#[cfg(windows)]
+#[cfg(all(windows,debug_assertions,feature="ui-preview"))]
+fn main(){
+    let _=env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).try_init();
+    if std::env::args_os().skip(1).any(|a|a!="--ui-preview"){
+        native_windows_gui::simple_message("SUPRA PDA Manager — UI Preview","Bản debug này chỉ mở UI Preview; các lệnh production bị vô hiệu hóa.");
+        std::process::exit(2);
+    }
+    if let Err(error)=gui::run_ui_preview(){native_windows_gui::simple_message("SUPRA PDA Manager — UI Preview",&error);std::process::exit(2);}
+}
+#[cfg(all(windows,not(all(debug_assertions,feature="ui-preview"))))]
 fn main(){
     let _=env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).try_init();
     let args:Vec<_>=std::env::args_os().collect();
@@ -23,6 +34,11 @@ fn main(){
     }
     if std::env::args().any(|a|a=="--self-test"){
         std::process::exit(if gui::self_test().is_ok(){0}else{1});
+    }
+    #[cfg(not(all(debug_assertions,feature="ui-preview")))]
+    if args.iter().any(|a|a=="--ui-preview"){
+        native_windows_gui::simple_message("SUPRA PDA Manager — UI Preview","UI Preview chỉ có trong bản debug build với Cargo feature ui-preview. Không có đăng nhập hoặc thao tác thật nào được bỏ qua.");
+        std::process::exit(2);
     }
     let _single=if gui::review_path().is_none(){match desktop::SingleInstance::acquire(){Ok(Some(lock))=>Some(lock),Ok(None)=>return,Err(e)=>{native_windows_gui::simple_message("SUPRA PDA Manager",&e);return;}}}else{None};
     if let Err(error)=gui::run(){

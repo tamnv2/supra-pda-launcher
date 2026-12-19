@@ -9,7 +9,7 @@ use std::{cell::RefCell,io::Read,time::{Duration,Instant}};
 const BASE:&str="https://inventory.supra.cc.cd";
 const MAX_BODY:u64=16*1024*1024;
 #[derive(Debug,PartialEq,Eq)]
-pub enum RelayError {Auth,AuthDetail(&'static str,u64),Transport,Http(u16),Malformed,LocalStorage,HistoryBootstrap}
+pub enum RelayError {Auth,AuthDetail(&'static str,u64,Option<String>),Transport,Http(u16),Malformed,LocalStorage,HistoryBootstrap}
 fn client()->Result<Client,RelayError>{
     Client::builder().https_only(true).redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5)).timeout(Duration::from_secs(15))
@@ -33,9 +33,36 @@ fn decode(r:reqwest::blocking::Response)->Result<Value,RelayError>{
                     "PDA_ACTIVE_LOAN_CANNOT_DAMAGE"=>Some("PDA_ACTIVE_LOAN_CANNOT_DAMAGE"),
                     "PDA_DAMAGED"=>Some("PDA_DAMAGED"),
                     "PRIVILEGED_AUTH_UNAVAILABLE"=>Some("PRIVILEGED_AUTH_UNAVAILABLE"),
+                    "IDEMPOTENCY_KEY_REQUIRED"=>Some("IDEMPOTENCY_KEY_REQUIRED"),
+                    "IDEMPOTENCY_CONFLICT"=>Some("IDEMPOTENCY_CONFLICT"),
+                    "REASON_REQUIRED"=>Some("REASON_REQUIRED"),
+                    "INVALID_REASON"=>Some("INVALID_REASON"),
+                    "PDA_STATE_CHANGED"=>Some("PDA_STATE_CHANGED"),
+                    "PDA_NOT_REGISTERED"=>Some("PDA_NOT_REGISTERED"),
+                    "PDA_REAPPROVAL_PENDING"=>Some("PDA_REAPPROVAL_PENDING"),
+                    "PDA_DELETE_PENDING"=>Some("PDA_DELETE_PENDING"),
+                    "PDA_NOT_IDLE"=>Some("PDA_NOT_IDLE"),
+                    "APK_DEVICE_BUSY"=>Some("APK_DEVICE_BUSY"),
+                    "ACTIVE_LOAN"=>Some("ACTIVE_LOAN"),
+                    "INVALID_SERIAL"=>Some("INVALID_SERIAL"),
+                    "INVALID_CONDITION"=>Some("INVALID_CONDITION"),
+                    "SERIAL_ALREADY_ENROLLED"=>Some("SERIAL_ALREADY_ENROLLED"),
+                    "INVALID_POLICY"=>Some("INVALID_POLICY"),
+                    "INVALID_STATE_CURSOR"=>Some("INVALID_STATE_CURSOR"),
+                    "PDA_MANAGER_UPGRADE_REQUIRED"=>Some("PDA_MANAGER_UPGRADE_REQUIRED"),
+                    "PDA_MANAGER_AUTH_REQUIRED"=>Some("PDA_MANAGER_AUTH_REQUIRED"),
+                    "PDA_MANAGER_OPERATOR_REQUIRED"=>Some("PDA_MANAGER_OPERATOR_REQUIRED"),
+                    "OWNER_REQUIRED"=>Some("OWNER_REQUIRED"),
+                    "AUTH_DENIED"=>Some("AUTH_DENIED"),
+                    "AUTH_REQUIRED"=>Some("AUTH_REQUIRED"),
                     _=>None,
                 };
-                if let Some(code)=known{return Err(RelayError::AuthDetail(code,retry));}
+                if let Some(code)=known{
+                    let correlation=v.get("correlation_id").and_then(Value::as_str)
+                        .map(|value|value.chars().take(128).collect::<String>())
+                        .filter(|value|!value.is_empty());
+                    return Err(RelayError::AuthDetail(code,retry,correlation));
+                }
             }
         }
         if status==401||status==403{return Err(RelayError::Auth);}
@@ -67,7 +94,18 @@ struct WireLoan {
     name:String,contractor:String,at:i64,returned:bool,
 }
 #[derive(Deserialize)]
-struct SyncPage {#[serde(default)] archive:Option<Vec<Value>>,events:Vec<WireEvent>,devices:Vec<Value>,state_cursor:i64,policy_rev:i64,policy:Option<Vec<Value>>,history_floor:i64,history_gap:bool,more:bool,stats:Option<Value>,pending_repair:Option<Value>}
+struct SyncPage {#[serde(default)] archive:Option<Vec<Value>>,events:Vec<WireEvent>,devices:Vec<Value>,state_cursor:i64,policy_rev:i64,policy:Option<Vec<Value>>,history_floor:i64,history_gap:bool,more:bool,stats:Option<Value>,pending_repair:Option<Value>,
+    #[serde(default)] kpi_snapshot:Option<Value>,#[serde(default)] connectivity:Option<Value>,
+    #[serde(default)] policy_exceptions:Option<Value>,#[serde(default)] manual_assets:Option<Value>}
+const KPI_KEYS:[&str;8]=["available","borrowed","broken","damaged","locked","pending_approval","pending_repair","total"];
+/// The KPI snapshot is a readback assertion: only trust it when it describes
+/// exactly the cursor this sync page returned. Anything else is a legacy or
+/// partial page and the UI falls back to the original stats fields.
+fn valid_kpi_snapshot(v:&Value,state_cursor:i64)->bool{
+    v.get("revision").and_then(Value::as_i64)==Some(state_cursor)
+        &&v.get("as_of").and_then(Value::as_i64).is_some()
+        &&KPI_KEYS.iter().all(|k|v.pointer(&format!("/values/{k}")).and_then(Value::as_i64).is_some_and(|n|n>=0))
+}
 pub fn cached_policy(store:&Store)->Result<(i64,Vec<Value>),RelayError>{
     match store.setting("relay_policy_v1").map_err(|_|RelayError::LocalStorage)?{
         None=>Ok((-1,Vec::new())),
@@ -137,9 +175,11 @@ impl RelayClient{
     pub fn realtime_token(&self)->Option<String>{if self.session_valid(){Some(self.session.borrow().bearer.clone())}else{None}}
     pub fn session_valid(&self)->bool{Instant::now()<self.session.borrow().expires}
     pub fn session_deadline(&self)->Instant{self.session.borrow().expires}
-    pub fn request_code(username:&str)->Result<(),RelayError>{
-        decode(client()?.post(format!("{BASE}/api/pda-manager/auth/code")).header("Content-Type","application/json").body(json!({"username":username}).to_string()).send().map_err(|_|RelayError::Transport)?)?;
-        Ok(())
+    pub fn request_code(username:&str)->Result<Value,RelayError>{
+        decode(client()?.post(format!("{BASE}/api/pda-manager/auth/code")).header("Content-Type","application/json").body(json!({"username":username}).to_string()).send().map_err(|_|RelayError::Transport)?)
+    }
+    pub fn resend_code(username:&str)->Result<Value,RelayError>{
+        decode(client()?.post(format!("{BASE}/api/pda-manager/auth/resend")).header("Content-Type","application/json").body(json!({"username":username}).to_string()).send().map_err(|_|RelayError::Transport)?)
     }
     pub fn logout(&self){
         let _=self.http.post(format!("{BASE}/api/pda-manager/auth/logout")).bearer_auth(&self.session.borrow().bearer).body("{}").send();
@@ -219,6 +259,63 @@ impl RelayClient{
     pub fn resolve_conflict(&self,device_key:&str,session:&str,expected_revision:i64)->Result<Value,RelayError>{
         self.call("resolve-conflict",json!({"device_key":device_key,"session":session,"expected_revision":expected_revision}))
     }
+    pub fn manual_assets(&self)->Result<Value,RelayError>{self.call("manual-assets",json!({}))}
+    pub fn add_asset(&self,serial:&str,condition_state:&str,note:&str)->Result<Value,RelayError>{
+        self.call("add-asset",json!({"serial":serial,"condition_state":condition_state,"note":note}))
+    }
+    pub fn policy_preview(&self,package_name:&str,cert_hash:&str)->Result<Value,RelayError>{
+        self.call("policy-preview",json!({"package_name":package_name,"cert_hash":cert_hash}))
+    }
+    pub fn condition_review(&self,device_key:&str,expected_revision:i64,condition_state:&str,review_required:bool,reason:&str)->Result<Value,RelayError>{
+        self.call("condition-review",json!({"device_key":device_key,"expected_revision":expected_revision,"condition_state":condition_state,"review_required":review_required,"reason":reason}))
+    }
+    fn forced(&self,operation:&str,device_key:&str,expected_revision:i64,reason:&str,idempotency_key:&str,extra:Value)->Result<Value,RelayError>{
+        let mut body=json!({"device_key":device_key,"expected_revision":expected_revision,"reason":reason,"idempotency_key":idempotency_key});
+        if let (Some(target),Some(extra))= (body.as_object_mut(),extra.as_object()){
+            for (k,v) in extra{target.insert(k.clone(),v.clone());}
+        }
+        self.call(operation,body)
+    }
+    pub fn force_return(&self,device_key:&str,expected_revision:i64,reason:&str,idempotency_key:&str)->Result<Value,RelayError>{
+        self.forced("force-return",device_key,expected_revision,reason,idempotency_key,json!({}))
+    }
+    pub fn force_recall(&self,device_key:&str,expected_revision:i64,reason:&str,idempotency_key:&str)->Result<Value,RelayError>{
+        self.forced("force-recall",device_key,expected_revision,reason,idempotency_key,json!({}))
+    }
+    pub fn soft_delete(&self,device_key:&str,expected_revision:i64,reason:&str,idempotency_key:&str)->Result<Value,RelayError>{
+        self.forced("soft-delete",device_key,expected_revision,reason,idempotency_key,json!({}))
+    }
+    pub fn launcher_handover(&self,device_key:&str,serial:&str,model:&str,to_actor:&str,expected_revision:i64,reason:&str,idempotency_key:&str)->Result<Value,RelayError>{
+        self.forced("launcher-handover",device_key,expected_revision,reason,idempotency_key,json!({"serial":serial,"model":model,"to_actor":to_actor}))
+    }
+    pub fn launcher_revoke(&self,device_key:&str,serial:&str,model:&str,expected_revision:i64,reason:&str,idempotency_key:&str)->Result<Value,RelayError>{
+        self.forced("launcher-revoke",device_key,expected_revision,reason,idempotency_key,json!({"serial":serial,"model":model}))
+    }
+    pub fn audit_list(&self)->Result<Value,RelayError>{self.call("audit-list",json!({}))}
+    /// Launcher password recovery is an unauthenticated, device-scoped surface
+    /// (contract section 13). It returns the raw bounded body and HTTP status so
+    /// the lock screen can distinguish valid:false from cooldown/lockout replies
+    /// without ever receiving the four-digit code.
+    fn launcher_password(method:&str,path:&str,body:Option<Value>)->Result<(u16,Value),RelayError>{
+        let http=client()?;
+        let mut request=match method{"GET"=>http.get(format!("{BASE}{path}")),"POST"=>http.post(format!("{BASE}{path}")),_=>return Err(RelayError::Malformed)};
+        if let Some(b)=body{request=request.header("Content-Type","application/json").body(b.to_string());}
+        let response=request.send().map_err(|_|RelayError::Transport)?;
+        let status=response.status().as_u16();
+        let mut bytes=Vec::new();response.take(8193).read_to_end(&mut bytes).map_err(|_|RelayError::Transport)?;
+        if bytes.len()>8192{return Err(RelayError::Malformed);}
+        let value=if bytes.is_empty(){Value::Null}else{serde_json::from_slice(&bytes).map_err(|_|RelayError::Malformed)?};
+        Ok((status,value))
+    }
+    pub fn launcher_password_status(device_key:&str)->Result<(u16,Value),RelayError>{
+        Self::launcher_password("GET",&format!("/api/launcher/password/status?device_key={device_key}"),None)
+    }
+    pub fn launcher_password_verify(device_key:&str,code:&str)->Result<(u16,Value),RelayError>{
+        Self::launcher_password("POST","/api/launcher/password/verify",Some(json!({"device_key":device_key,"code":code})))
+    }
+    pub fn launcher_password_reset(device_key:&str)->Result<(u16,Value),RelayError>{
+        Self::launcher_password("POST","/api/launcher/password/reset",Some(json!({"device_key":device_key})))
+    }
     /// Maintenance replies expose only a bounded protocol status; no secret or
     /// arbitrary server response is copied into the Manager status bar.
     fn maintenance_call(&self,operation:&str,mut body:Value)->Result<Value,String>{
@@ -276,7 +373,19 @@ impl RelayClient{
         let (archive_cursor,archive_after_session)=store.archive_cursor().map_err(|_|RelayError::LocalStorage)?;
         let page:SyncPage=serde_json::from_value(self.call("sync",json!({"state_cursor":cursor,"policy_rev":policy_rev,"delete_v1":true,"archive_cursor":archive_cursor,"archive_after_session":archive_after_session}))?).map_err(|_|RelayError::Malformed)?;
         if page.events.len()>100||page.devices.len()>100||page.state_cursor<cursor||page.policy_rev<policy_rev{return Err(RelayError::Malformed);}
-        let stats=if page.stats.is_some()||page.pending_repair.is_some(){Some(json!({"stats":page.stats,"pending_repair":page.pending_repair}))}else{None};
+        let kpi=page.kpi_snapshot.as_ref().filter(|k|valid_kpi_snapshot(k,page.state_cursor)).cloned();
+        let connectivity=page.connectivity.as_ref().map(|c|json!({
+            "as_of":c.get("as_of").cloned().unwrap_or(Value::Null),
+            "threshold_ms":c.get("threshold_ms").cloned().unwrap_or(Value::Null),
+            "online":c.get("online").cloned().unwrap_or(Value::Null),
+            "offline":c.get("offline").cloned().unwrap_or(Value::Null),
+            "truncated":c.get("truncated").cloned().unwrap_or(Value::Null),
+        }));
+        let stats=if page.stats.is_some()||page.pending_repair.is_some()||kpi.is_some()||connectivity.is_some()
+            ||page.policy_exceptions.is_some()||page.manual_assets.is_some(){
+            Some(json!({"stats":page.stats,"pending_repair":page.pending_repair,"kpi_snapshot":kpi,
+                "connectivity":connectivity,"policy_exceptions":page.policy_exceptions,"manual_assets":page.manual_assets}))
+        }else{None};
         if let Some(archive)=&page.archive{if archive.len()>100{return Err(RelayError::Malformed);}store.apply_archive(archive).map_err(|_|RelayError::LocalStorage)?;}
         if let Some(rules)=&page.policy{
             if !validate_rules(rules){return Err(RelayError::Malformed);}

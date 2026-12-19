@@ -231,6 +231,7 @@ public class MainActivity extends Activity {
         syncEnterprisePolicy();
         loadAllowedApps();
         refreshManagedSession();
+        ChargeEvents.initialize(this);
         ManagedSync.schedule(this);
         syncManaged(false);
         refreshTimeState();

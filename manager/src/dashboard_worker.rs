@@ -3,14 +3,14 @@ use std::collections::{BTreeMap,BTreeSet};
 use supra_pda_manager_core::{fleet_totp,admin_recovery,relay::{RelayClient,RelayError,cached_policy},store::Store};
 use crate::vault::{Vault,unhex32};
 use serde_json::Value;
-use std::{path::PathBuf,sync::{mpsc,Arc,Mutex},time::{Duration,Instant,SystemTime,UNIX_EPOCH},thread};
+use std::{path::PathBuf,sync::{atomic::AtomicBool,mpsc,Arc,Mutex},time::{Duration,Instant,SystemTime,UNIX_EPOCH},thread};
 use zeroize::Zeroizing;
 
 fn now()->i64{SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis().min(i64::MAX as u128) as i64}
 fn err(e:RelayError)->String{match e{
     RelayError::Auth=>"Cần xác thực lại tài khoản quản trị".into(),
     RelayError::HistoryBootstrap=>"Thiếu lịch sử đồng bộ; cần phục hồi dữ liệu quản lý".into(),
-    RelayError::AuthDetail(code,retry)=>match code{
+    RelayError::AuthDetail(code,retry,_)=>match code{
         "INVALID_CREDENTIALS"=>"Mã xác thực không hợp lệ, đã dùng hoặc tài khoản chưa đủ quyền".into(),
         "PRIVILEGED_CODE_EMAIL_FAILED"=>"Service không gửi được email OTP".into(),
         "PRIVILEGED_AUTH_RATE_LIMITED"|"PRIVILEGED_CODE_COOLDOWN"=>format!("Giới hạn xác thực / gửi mã; thử lại sau {retry} giây"),
@@ -19,6 +19,34 @@ fn err(e:RelayError)->String{match e{
         "CODE_PENDING_UNTIL_CONSUMED"=>"Mã OTP đã gửi; hãy nhập mã hiện tại trước khi yêu cầu mã mới".into(),
         "PDA_ACTIVE_LOAN_CANNOT_DAMAGE"=>"PDA đang cho mượn; cần trả máy trước khi đánh dấu hư hỏng".into(),
         "PDA_DAMAGED"=>"PDA đã được đánh dấu hư hỏng và không thể cho mượn".into(),
+        "IDEMPOTENCY_KEY_REQUIRED"=>"Yêu cầu thiếu mã chống trùng; thử lại".into(),
+        "IDEMPOTENCY_CONFLICT"=>"Mã chống trùng đã dùng cho nội dung khác; đồng bộ lại rồi thử lại".into(),
+        "REASON_REQUIRED"=>"Cần nhập lý do".into(),
+        "INVALID_REASON"=>"Lý do không hợp lệ".into(),
+        "PDA_STATE_CHANGED"=>"Trạng thái PDA đã thay đổi; đồng bộ lại rồi thử lại".into(),
+        "PDA_NOT_REGISTERED"=>"PDA chưa được đăng ký hoặc đã bị xóa".into(),
+        "PDA_REAPPROVAL_PENDING"=>"PDA đang chờ duyệt lại".into(),
+        "PDA_DELETE_PENDING"=>"PDA đang chờ xóa".into(),
+        "PDA_NOT_IDLE"=>"PDA chưa ở trạng thái rảnh".into(),
+        "APK_DEVICE_BUSY"=>"PDA đang bận cài hoặc gỡ APP".into(),
+        "ACTIVE_LOAN"=>"PDA đang có phiên mượn; cần trả máy trước".into(),
+        "INVALID_SERIAL"=>"Serial không hợp lệ".into(),
+        "INVALID_CONDITION"=>"Tình trạng máy không hợp lệ".into(),
+        "SERIAL_ALREADY_ENROLLED"=>"Serial đã được đăng ký".into(),
+        "INVALID_POLICY"=>"Chính sách không hợp lệ".into(),
+        "INVALID_STATE_CURSOR"=>"Con trỏ trạng thái không hợp lệ; đồng bộ lại".into(),
+        "PDA_MANAGER_UPGRADE_REQUIRED"=>"Manager cần nâng cấp để dùng thao tác này".into(),
+        "PDA_MANAGER_AUTH_REQUIRED"=>"Cần xác thực tài khoản quản trị".into(),
+        "PDA_MANAGER_OPERATOR_REQUIRED"=>"Thiếu tài khoản quản trị".into(),
+        "OWNER_REQUIRED"=>"Chỉ OWNER (tamnv2) được thực hiện thao tác này".into(),
+        "AUTH_DENIED"=>"Tài khoản không đủ quyền cho thao tác này".into(),
+        "AUTH_REQUIRED"=>"Cần đăng nhập quản trị".into(),
+        "DEVICE_MISMATCH"=>"Thông tin PDA không khớp; đồng bộ lại rồi thử lại".into(),
+        "MAINTENANCE_ALREADY_PENDING"=>"PDA đã có yêu cầu bàn giao đang chờ".into(),
+        "POLICY_REVISION_CONFLICT"=>"Chính sách đã thay đổi; đồng bộ lại rồi thử lại".into(),
+        "UNSUPPORTED"=>"PDA hoặc service không hỗ trợ thao tác này".into(),
+        "OFFLINE"=>"PDA đang ngoại tuyến; thao tác này cần PDA trực tuyến".into(),
+        "ACTION_NOT_FOUND"=>"Không tìm thấy yêu cầu".into(),
         _=>format!("Xác thực chưa thành công ({code})"),
     },
     RelayError::Http(n)=>format!("Service từ chối (HTTP {n})"),
@@ -34,6 +62,37 @@ fn data_path()->Result<PathBuf,String>{
 }
 fn string<'a>(v:&'a Value,key:&str)->&'a str{v.get(key).and_then(Value::as_str).unwrap_or("")}
 fn number(v:&Value,key:&str)->i64{v.get(key).and_then(Value::as_i64).unwrap_or(0)}
+fn valid_device_key(key:&str)->bool{key.len()==64&&key.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase())}
+fn valid_reason(reason:&str)->Result<String,String>{
+    let value=reason.trim();
+    if value.is_empty(){return Err("Cần nhập lý do".into());}
+    if value.encode_utf16().count()>500{return Err("Lý do tối đa 500 ký tự".into());}
+    if value.chars().any(|c|matches!(c as u32,0..=8|11|12|14..=31|127)){return Err("Lý do chứa ký tự không hợp lệ".into());}
+    Ok(value.to_owned())
+}
+fn split_extra(extra:&str)->Result<(String,String),String>{
+    let values:Vec<String>=serde_json::from_str(extra).map_err(|_|"Thông tin PDA không hợp lệ".to_string())?;
+    if values.len()!=2||values.iter().any(|v|v.is_empty()||v.encode_utf16().count()>256){return Err("Thông tin PDA không hợp lệ; đóng và chọn lại".into());}
+    Ok((values[0].clone(),values[1].clone()))
+}
+fn split_handover(extra:&str)->Result<(String,String,String),String>{
+    let values:Vec<String>=serde_json::from_str(extra).map_err(|_|"Thông tin PDA không hợp lệ".to_string())?;
+    if values.len()!=3||values[0].is_empty()||values[1].is_empty()||values[0].encode_utf16().count()>256||values[1].encode_utf16().count()>256||values[2].encode_utf16().count()>120{return Err("Thông tin PDA không hợp lệ; đóng và chọn lại".into());}
+    Ok((values[0].clone(),values[1].clone(),values[2].clone()))
+}
+fn delivery_view(body:&Value)->Value{
+    let delivery=body.get("delivery");
+    serde_json::json!({
+        "status":body.get("status").cloned().unwrap_or(Value::Null),
+        "delivery_status":body.get("delivery_status").cloned().unwrap_or(Value::Null),
+        "channel":delivery.and_then(|d|d.get("channel")).cloned().unwrap_or(Value::Null),
+        "channel_status":delivery.and_then(|d|d.get("status")).cloned().unwrap_or(Value::Null),
+        "expires_at":body.get("expires_at").cloned().unwrap_or(Value::Null),
+        "cooldown_seconds":body.get("cooldown_seconds").cloned().unwrap_or(Value::Null),
+        "resend":body.get("resend").cloned().unwrap_or(Value::Null),
+        "correlation_id":body.get("correlation_id").cloned().unwrap_or(Value::Null),
+    })
+}
 // Site 1291 uses fixed UTC+07:00, independent of the Windows time zone.
 fn night_hours(at:i64)->bool{at.saturating_add(7*60*60_000).rem_euclid(24*60*60_000)<5*60*60_000}
 fn repair_blocks_availability(r:&Value)->bool{
@@ -65,17 +124,18 @@ fn night_fleet_idle(rows:&[Value],at:i64)->bool{
 }
 fn valid_apk_job_id(id:&str)->bool{uuid::Uuid::parse_str(id).is_ok_and(|u|u.to_string()==id)}
 enum Cmd{
-    Login(String,Zeroizing<String>),Resume,ResumeOtp(String,Zeroizing<String>),BeginAuthenticator(bool,Zeroizing<String>),ConfirmAuthenticator(Zeroizing<String>),CancelAuthenticator,RequestCode(String),Logout,Sync,RefreshState,RealtimeWake,
+    Login(String,Zeroizing<String>),Resume,ResumeOtp(String,Zeroizing<String>),BeginAuthenticator(bool,Zeroizing<String>),ConfirmAuthenticator(Zeroizing<String>),CancelAuthenticator,RequestCode(String),ResendCode(String),Logout,Sync,RefreshState,RealtimeWake,
     Otp(String,String),TimedLock(Vec<String>,u32),Return(Vec<(String,String,i64)>),Save(Vec<Edit>,i64),History(u32),
     NoticeSend(String,Vec<String>,String,u32),NoticeStatus(String),
     ApkRemove(String,String,String,u64,String,u32,Zeroizing<String>),
-    ApkInspect(PathBuf,PathBuf,PathBuf,PathBuf),ApkSend(String,Vec<String>,u32,supra_pda_manager_core::remote_apk::Manifest,PathBuf,Zeroizing<String>),ApkStatus(String,bool,Zeroizing<String>),
+    ApkInspect(PathBuf,PathBuf,PathBuf,PathBuf,Arc<AtomicBool>),ApkSend(String,Vec<String>,u32,supra_pda_manager_core::remote_apk::Manifest,PathBuf,Zeroizing<String>),ApkStatus(String,bool,Zeroizing<String>),
     Approve(String,String,bool,i64,bool,bool),Condition(String,String,i64,bool,bool,Zeroizing<String>),ResetDeviceApproval(String,i64),ResetDeviceApprovalBatch(Vec<(String,i64)>),DeleteDevice(String,String,i64,Zeroizing<String>),ResolveConflict(String,String,i64),MaintenanceRequest(String,String,String,Zeroizing<String>),MaintenanceCancel(String,String,Zeroizing<String>),MaintenanceStatus(String),Exit,
+    ManualAssets,AddAsset(String,String,String),PolicyPreview(String,String),ConditionReview(String,i64,String,bool,String),ForceReturn(String,i64,String),ForceRecall(String,i64,String),SoftDelete(String,i64,String),LauncherHandover(String,String,String,String,i64,String),LauncherRevoke(String,String,String,i64,String),AuditList,LauncherStatus(String),LauncherVerify(String,Zeroizing<String>),LauncherReset(String),
 }
 struct Update{
     authenticator:Option<(bool,Zeroizing<[u8;32]>)>,
     operator:Option<String>,status:String, rows:Option<Vec<Value>>,
-    stats:Option<Value>,
+    stats:Option<Value>,auth_delivery:Option<Value>,policy_preview:Option<Value>,manual_assets:Option<Value>,audit:Option<Value>,launcher_password:Option<Value>,
     output:Option<String>,online:bool,authenticated:bool,policy_rev:i64,history:Option<Vec<Value>>,saved:Vec<RuleKey>,saved_rev:Option<i64>,latency:Option<u128>,command_done:bool,maintenance:Option<(String,Value)>,notice:Option<Value>,apk:Option<Value>,apk_manifest:Option<supra_pda_manager_core::remote_apk::Manifest>,apk_last_id:Option<String>,
 }
 type RuleKey=(String,String,String);
@@ -96,6 +156,17 @@ impl FleetClock{
             [old,new].iter().any(|v|v.bytes().zip(code.bytes()).fold(0u8,|d,(a,b)|d|(a^b))==0)
         })
     }
+    /// Offline recovery for the locked window. It intentionally ignores the
+    /// business-session deadline while still using only the authenticator seed
+    /// (`authenticator_fleet_seed`), never the business OTP seed.
+    fn verify_authenticator_offline(&self,code:&str)->bool{
+        if code.len()!=6||!code.bytes().all(|b|b.is_ascii_digit()){return false;}
+        let t=(self.epoch_ms+self.anchor.elapsed().as_millis() as u64)/30_000;
+        let seed=Zeroizing::new(supra_pda_manager_core::authenticator_fleet_seed(&self.key));
+        [t.saturating_sub(1),t,t.saturating_add(1)].into_iter().any(|step|{
+            supra_pda_manager_core::authenticator_totp(seed.as_ref(),step).bytes().zip(code.bytes()).fold(0u8,|d,(a,b)|d|(a^b))==0
+        })
+    }
     fn display(&self,authenticator:bool)->Option<(String,f32)>{
         if Instant::now()>=self.deadline{return None;}
         let t=self.epoch_ms+self.anchor.elapsed().as_millis() as u64;
@@ -103,7 +174,7 @@ impl FleetClock{
     }
 }
 type FleetState=Arc<Mutex<Option<FleetClock>>>;
-struct Worker{auth_pending:Option<(String,bool,Zeroizing<[u8;32]>,Instant)>,store:Store,legacy_client_id:String,relay:Option<RelayClient>,state_ready:bool,policy_rev:i64,fleet:FleetState,pending:Vec<Value>,discovery_available:bool,maintenance_session:Option<(String,RelayClient)>,apk_session:Option<RelayClient>,stats:Option<Value>}
+struct Worker{auth_pending:Option<(String,bool,Zeroizing<[u8;32]>,Instant)>,store:Store,legacy_client_id:String,relay:Option<RelayClient>,state_ready:bool,policy_rev:i64,fleet:FleetState,pending:Vec<Value>,discovery_available:bool,maintenance_session:Option<(String,RelayClient)>,apk_session:Option<RelayClient>,stats:Option<Value>,forced_pending:Option<(String,String)>}
 impl Worker{
     fn open(path:PathBuf,fleet:FleetState)->Result<Self,String>{
         let store=Store::open(path).map_err(|_|"Không mở được dữ liệu local")?;
@@ -111,7 +182,7 @@ impl Worker{
             Some(x)=>String::from_utf8(x).map_err(|_|"Manager ID lỗi")?,
             None=>{let id=uuid::Uuid::new_v4().to_string();store.save_setting("manager_id",id.as_bytes()).map_err(|_|"Lỗi SQLite")?;id}
         };
-        Ok(Self{auth_pending:None,store,legacy_client_id:id,relay:None,state_ready:false,policy_rev:0,fleet,pending:Vec::new(),discovery_available:false,maintenance_session:None,apk_session:None,stats:None})
+        Ok(Self{auth_pending:None,store,legacy_client_id:id,relay:None,state_ready:false,policy_rev:0,fleet,pending:Vec::new(),discovery_available:false,maintenance_session:None,apk_session:None,stats:None,forced_pending:None})
     }
     fn client_id_for(&self,username:&str)->Result<String,String>{
         let login=username.trim().to_ascii_lowercase();
@@ -188,8 +259,61 @@ impl Worker{
         }
         self.apk_session.as_ref().filter(|c|c.session_valid()).ok_or("Nhập OTP OWNER mới".into())
     }
+    fn owner_name(&self)->Result<String,String>{
+        let saved=crate::vault::remembered_session(&self.store)?.ok_or("Cần phiên OWNER")?;
+        let name=string(&saved,"username").to_owned();
+        if !name.eq_ignore_ascii_case("tamnv2"){return Err("Chỉ OWNER (tamnv2) được thực hiện thao tác này".into());}
+        Ok(name)
+    }
+    fn send_code(&mut self,name:&str,resend:bool,out:&mut Update)->Result<String,String>{
+        let login=name.trim();
+        if login.is_empty()||login.len()>64||!login.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'.'|b'_'|b'-')){return Err("Tên tài khoản không hợp lệ".into());}
+        let result=if resend{RelayClient::resend_code(login)}else{RelayClient::request_code(login)};
+        match result{
+            Ok(body)=>{
+                if body.get("status").and_then(Value::as_str)!=Some("code_sent"){return Err("Service chưa xác nhận gửi mã".into());}
+                let delivery=delivery_view(&body);out.auth_delivery=Some(delivery.clone());
+                let cooldown=delivery.get("cooldown_seconds").and_then(Value::as_u64).unwrap_or(60);
+                let channel=match delivery.get("channel").and_then(Value::as_str){Some("cloudflare_email")|Some("gmail")|Some("email")=>"email",Some("totp")=>"ứng dụng xác thực",_=>"kênh đã đăng ký"};
+                Ok(format!("Đã gửi mã tới {channel}; có thể gửi lại sau {cooldown} giây"))
+            }
+            Err(RelayError::AuthDetail("PRIVILEGED_CODE_COOLDOWN",retry,correlation))=>{
+                out.auth_delivery=Some(serde_json::json!({"error":"ISSUE_COOLDOWN","cooldown_seconds":retry,"retry_after_seconds":retry,"correlation_id":correlation}));
+                Err(format!("Đã gửi mã gần đây; thử lại sau {retry} giây"))
+            }
+            Err(RelayError::AuthDetail("PRIVILEGED_CODE_EMAIL_FAILED",_,correlation))=>{
+                out.auth_delivery=Some(serde_json::json!({"error":"PRIVILEGED_CODE_EMAIL_FAILED","delivery_status":"failed","correlation_id":correlation}));
+                Err("Không gửi được email OTP; thử lại sau".into())
+            }
+            Err(e)=>Err(format!("Gửi mã: {}",err(e))),
+        }
+    }
+    fn forced_operation(&mut self,operation:&str,device:&str,revision:i64,reason:&str,extra:&str)->Result<Value,String>{
+        if !valid_device_key(device){return Err("Thiếu PDA hợp lệ".into());}
+        if revision<0{return Err("Revision PDA không hợp lệ; đồng bộ lại".into());}
+        let reason=valid_reason(reason)?;
+        let fp=format!("{operation}|{device}|{revision}|{reason}|{extra}");
+        let key=match self.forced_pending.as_ref(){Some((f,k)) if f==&fp=>k.clone(),_=>{let k=uuid::Uuid::new_v4().to_string();self.forced_pending=Some((fp.clone(),k.clone()));k}};
+        let relay=self.relay.as_ref().ok_or("Cần đăng nhập quản trị online")?;
+        let result=match operation{
+            "force-return"=>relay.force_return(device,revision,&reason,&key),
+            "force-recall"=>relay.force_recall(device,revision,&reason,&key),
+            "soft-delete"=>relay.soft_delete(device,revision,&reason,&key),
+            "launcher-revoke"=>{
+                let (serial,model)=split_extra(extra)?;
+                relay.launcher_revoke(device,&serial,&model,revision,&reason,&key)
+            }
+            "launcher-handover"=>{
+                let (serial,model,to_actor)=split_handover(extra)?;
+                relay.launcher_handover(device,&serial,&model,&to_actor,revision,&reason,&key)
+            }
+            _=>return Err("Thao tác không được hỗ trợ".into()),
+        };
+        if result.is_ok()||!matches!(&result,Err(RelayError::Transport)){self.forced_pending=None;}
+        result.map_err(err)
+    }
     fn action(&mut self,cmd:Cmd,out:&mut Update)->Result<String,String>{
-        if !self.state_ready&&!matches!(&cmd,Cmd::History(..)|Cmd::Login(..)|Cmd::Resume|Cmd::ResumeOtp(..)|Cmd::RequestCode(..)|Cmd::Logout|Cmd::Sync|Cmd::RefreshState|Cmd::RealtimeWake|Cmd::Exit){return Err("Đã xác thực nhưng chưa xác minh trạng thái PDA; vui lòng đồng bộ".into());}
+        if !self.state_ready&&!matches!(&cmd,Cmd::History(..)|Cmd::Login(..)|Cmd::Resume|Cmd::ResumeOtp(..)|Cmd::RequestCode(..)|Cmd::ResendCode(..)|Cmd::Logout|Cmd::Sync|Cmd::RefreshState|Cmd::RealtimeWake|Cmd::LauncherStatus(..)|Cmd::LauncherVerify(..)|Cmd::LauncherReset(..)|Cmd::Exit){return Err("Đã xác thực nhưng chưa xác minh trạng thái PDA; vui lòng đồng bộ".into());}
         let is_totp=matches!(&cmd,Cmd::ResumeOtp(..));
         match cmd{
             Cmd::BeginAuthenticator(fleet,proof)=>{
@@ -238,11 +362,13 @@ impl Worker{
                 if let Some(c)=self.apk_session.take(){c.logout();}
                 if let Some(saved)=crate::vault::remembered_session(&self.store).ok().flatten(){RelayClient::forget_remembered(&saved["session"]);}
                 crate::vault::forget_session(&self.store)?;
-                self.relay=None;self.state_ready=false;self.pending.clear();self.stats=None;*self.fleet.lock().map_err(|_|"Lỗi OTP")?=None;
+                // Keep the previous in-memory rescue key until a new session replaces it. Failed
+                // re-authentication (for example while offline) must not remove offline unlock.
+                self.relay=None;self.state_ready=false;self.pending.clear();self.stats=None;self.forced_pending=None;
                 let id=self.client_id_for(&name)?;
                 let mut client=if is_totp{RelayClient::login_authenticator(&name,&proof,id)}else{RelayClient::login_privileged(&name,&proof,id)}.map_err(|e|format!("Xác thực: {}",err(e)))?;
                 let registration=match client.register(&self.store){
-                    Err(RelayError::AuthDetail("MANAGER_ID_CONFLICT",_))=>{
+                    Err(RelayError::AuthDetail("MANAGER_ID_CONFLICT",_,_))=>{
                         // Legacy installations may have been registered by a different operator.
                         // Reuse this verified session; do not consume a second email OTP.
                         let id=uuid::Uuid::new_v4().to_string();
@@ -261,10 +387,15 @@ impl Worker{
                 self.relay=Some(client);
                 self.sync()?;
                 out.rows=Some(self.devices()?);
-                Ok("Đã đăng nhập và đồng bộ".into())
+                let mut message="Đã đăng nhập và đồng bộ";
+                if !is_totp&&!crate::lock::looks_like_login_otp(&proof){
+                    if crate::lock::cache_admin_password(&self.store,&proof).is_err(){message="Đã đăng nhập và đồng bộ; chưa lưu được xác minh mật khẩu quản trị";}
+                }
+                Ok(message.into())
             }
-            Cmd::RequestCode(name)=>{RelayClient::request_code(&name).map_err(|e|format!("Gửi OTP: {}",err(e)))?;Ok("Đã yêu cầu gửi OTP Email".into())}
-            Cmd::Logout=>{self.auth_pending=None;self.state_ready=false;self.stats=None;if let Some(c)=self.apk_session.take(){c.logout();}let saved=crate::vault::remembered_session(&self.store).ok().flatten();crate::vault::forget_session(&self.store)?;if let Some(saved)=saved{RelayClient::forget_remembered(&saved["session"]);}if let Some((_,relay))=self.maintenance_session.take(){relay.logout();}*self.fleet.lock().map_err(|_|"Lỗi OTP")?=None;self.pending.clear();if let Some(relay)=self.relay.take(){relay.logout();}out.rows=Some(Vec::new());Ok("Đã đăng xuất".into())}
+            Cmd::RequestCode(name)=>self.send_code(&name,false,out),
+            Cmd::ResendCode(name)=>self.send_code(&name,true,out),
+            Cmd::Logout=>{self.auth_pending=None;self.state_ready=false;self.stats=None;self.forced_pending=None;if let Some(c)=self.apk_session.take(){c.logout();}let saved=crate::vault::remembered_session(&self.store).ok().flatten();crate::vault::forget_session(&self.store)?;if let Some(saved)=saved{RelayClient::forget_remembered(&saved["session"]);}if let Some((_,relay))=self.maintenance_session.take(){relay.logout();}*self.fleet.lock().map_err(|_|"Lỗi OTP")?=None;self.pending.clear();if let Some(relay)=self.relay.take(){relay.logout();}out.rows=Some(Vec::new());Ok("Đã đăng xuất".into())}
             Cmd::Sync=>{self.sync()?;out.rows=Some(self.devices()?);let relay=self.relay()?;let fleet=relay.fleet_key().map_err(err)?;let next=FleetClock::from_reply(&fleet,relay.session_deadline())?;*self.fleet.lock().map_err(|_|"Lỗi OTP")?=Some(next);Ok("Đã đồng bộ".into())}
             Cmd::RefreshState|Cmd::RealtimeWake=>{self.sync()?;out.rows=Some(self.devices()?);Ok("Đã làm mới trạng thái PDA".into())}
             Cmd::ResetDeviceApproval(device,rev)=>{
@@ -307,6 +438,101 @@ impl Worker{
                 self.relay()?.set_condition(&key,&serial,revision,broken,damaged,&proof).map_err(err)?;
                 self.sync()?;out.rows=Some(self.devices()?);Ok("Đã lưu tình trạng máy".into())
             }
+            Cmd::ManualAssets=>{
+                let reply=self.relay()?.manual_assets().map_err(err)?;
+                if reply.get("assets").and_then(Value::as_array).is_none(){return Err("Phản hồi danh sách tài sản không hợp lệ".into());}
+                out.manual_assets=Some(reply);Ok("Đã tải danh sách tài sản nhập tay".into())
+            }
+            Cmd::AddAsset(serial,condition,note)=>{
+                let serial=serial.trim();
+                if serial.is_empty()||serial.encode_utf16().count()>128{return Err("Serial không hợp lệ".into());}
+                if !matches!(condition.as_str(),"INTACT"|"SCREEN_BROKEN"|"DAMAGED"){return Err("Tình trạng máy không hợp lệ".into());}
+                let note=note.trim();
+                if note.encode_utf16().count()>500{return Err("Ghi chú tối đa 500 ký tự".into());}
+                if note.chars().any(|c|matches!(c as u32,0..=8|11|12|14..=31|127)){return Err("Ghi chú chứa ký tự không hợp lệ".into());}
+                let reply=self.relay()?.add_asset(serial,&condition,note).map_err(err)?;
+                let created=reply.get("created").and_then(Value::as_bool).ok_or("Service chưa xác nhận đã thêm tài sản")?;
+                let asset=reply.get("asset").filter(|a|a.is_object()).ok_or("Phản hồi tài sản nhập tay không hợp lệ")?;
+                if !string(asset,"device_key").is_empty(){return Err("Service đã gán device_key cho tài sản chưa ghép".into());}
+                let list=self.relay()?.manual_assets().map_err(err)?;
+                if list.get("assets").and_then(Value::as_array).is_none(){return Err("Đã lưu nhưng chưa tải lại được danh sách".into());}
+                out.manual_assets=Some(list);Ok(format!("Đã {} serial {serial} trong tài sản nhập tay; chưa có device_key",if created{"thêm"}else{"cập nhật"}))
+            }
+            Cmd::PolicyPreview(package_name,cert_hash)=>{
+                if package_name.is_empty()||package_name.encode_utf16().count()>256||cert_hash.len()!=64||!cert_hash.bytes().all(|b|b.is_ascii_hexdigit()){return Err("Thiếu hoặc sai package/cert để xem trước chính sách".into());}
+                let reply=self.relay()?.policy_preview(&package_name,&cert_hash).map_err(err)?;
+                if reply.get("total_devices").and_then(Value::as_u64).is_none()||reply.get("affected_count").and_then(Value::as_u64).is_none()||reply.get("exceptions").and_then(Value::as_array).is_none()||string(&reply,"package_name")!=package_name||string(&reply,"cert_hash")!=cert_hash{return Err("Phản hồi xem trước chính sách không hợp lệ".into());}
+                out.policy_preview=Some(reply);Ok("Đã xem trước ảnh hưởng chính sách".into())
+            }
+            Cmd::ConditionReview(device,revision,condition,review_required,reason)=>{
+                if !valid_device_key(&device)||revision<0{return Err("Thiếu PDA hợp lệ".into());}
+                if !matches!(condition.as_str(),"INTACT"|"SCREEN_BROKEN"|"DAMAGED"){return Err("Tình trạng máy không hợp lệ".into());}
+                let reason=reason.trim();
+                if reason.encode_utf16().count()>500||reason.chars().any(|c|matches!(c as u32,0..=8|11|12|14..=31|127)){return Err("Lý do không hợp lệ".into());}
+                let reply=self.relay()?.condition_review(&device,revision,&condition,review_required,reason).map_err(err)?;
+                if reply.get("updated").and_then(Value::as_bool)!=Some(true)||reply.get("state_rev").and_then(Value::as_i64).is_none(){return Err("Service chưa xác nhận cập nhật tình trạng".into());}
+                self.sync()?;out.rows=Some(self.devices()?);Ok("Đã cập nhật tình trạng máy không cần OTP".into())
+            }
+            Cmd::ForceReturn(device,revision,reason)=>{
+                let reply=self.forced_operation("force-return",&device,revision,&reason,"")?;
+                if reply.get("returned").and_then(Value::as_bool)!=Some(true)&&reply.get("already_idle").and_then(Value::as_bool)!=Some(true){return Err("Service chưa xác nhận buộc trả".into());}
+                let idle=reply.get("already_idle").and_then(Value::as_bool)==Some(true);
+                self.sync()?;out.rows=Some(self.devices()?);
+                Ok(if idle{"PDA đã ở trạng thái rảnh; không cần buộc trả".into()}else{"Đã buộc trả PDA và ghi nhận lý do".into()})
+            }
+            Cmd::ForceRecall(device,revision,reason)=>{
+                let reply=self.forced_operation("force-recall",&device,revision,&reason,"")?;
+                if reply.get("recalled").and_then(Value::as_bool)!=Some(true){return Err("Service chưa xác nhận gọi PDA về chờ duyệt".into());}
+                self.sync()?;out.rows=Some(self.devices()?);Ok("Đã gọi PDA về chờ duyệt lại".into())
+            }
+            Cmd::SoftDelete(device,revision,reason)=>{
+                self.owner_name()?;
+                let reply=self.forced_operation("soft-delete",&device,revision,&reason,"")?;
+                if reply.get("deleted").and_then(Value::as_bool)!=Some(true){return Err("Service chưa xác nhận xóa PDA".into());}
+                self.sync()?;out.rows=Some(self.devices()?);Ok("Đã xóa PDA thành tombstone và thu hồi credential cũ".into())
+            }
+            Cmd::LauncherHandover(device,serial,model,to_actor,revision,reason)=>{
+                self.owner_name()?;
+                let row=self.devices()?.into_iter().find(|r|string(r,"device_key")==device&&r.get("pending").and_then(Value::as_bool)!=Some(true)).ok_or("PDA không còn trong danh sách")?;
+                if string(&row,"serial")!=serial||string(&row,"model")!=model{return Err("Thông tin PDA đã thay đổi; đóng và chọn lại.".into());}
+                let extra=serde_json::json!([serial,model,to_actor.trim()]).to_string();
+                let reply=self.forced_operation("launcher-handover",&device,revision,&reason,&extra)?;
+                if string(&reply,"device_key")!=device||reply.get("session_revision").and_then(Value::as_i64).is_none(){return Err("Service chưa xác nhận bàn giao Launcher".into());}
+                self.sync()?;out.rows=Some(self.devices()?);Ok("Đã bàn giao Launcher; PDA sẽ nhận yêu cầu thu hồi".into())
+            }
+            Cmd::LauncherRevoke(device,serial,model,revision,reason)=>{
+                self.owner_name()?;
+                let row=self.devices()?.into_iter().find(|r|string(r,"device_key")==device&&r.get("pending").and_then(Value::as_bool)!=Some(true)).ok_or("PDA không còn trong danh sách")?;
+                if string(&row,"serial")!=serial||string(&row,"model")!=model{return Err("Thông tin PDA đã thay đổi; đóng và chọn lại.".into());}
+                let extra=serde_json::json!([serial,model]).to_string();
+                let reply=self.forced_operation("launcher-revoke",&device,revision,&reason,&extra)?;
+                if reply.get("revoked").and_then(Value::as_bool)!=Some(true){return Err("Service chưa xác nhận thu hồi Launcher".into());}
+                self.sync()?;out.rows=Some(self.devices()?);Ok("Đã thu hồi Launcher; PDA sẽ nhận yêu cầu".into())
+            }
+            Cmd::AuditList=>{
+                let reply=self.relay()?.audit_list().map_err(err)?;
+                if reply.get("audit").and_then(Value::as_array).is_none(){return Err("Phản hồi nhật ký quản trị không hợp lệ".into());}
+                out.audit=Some(reply);Ok("Đã tải nhật ký thao tác quản trị".into())
+            }
+            Cmd::LauncherStatus(device)=>{
+                if !valid_device_key(&device){return Err("Cần chọn PDA đã đăng ký".into());}
+                let (http,body)=RelayClient::launcher_password_status(&device).map_err(err)?;
+                out.launcher_password=Some(serde_json::json!({"action":"status","device_key":device,"http":http,"body":body}));
+                Ok(if http==200{"Đã tải trạng thái mã quản trị Launcher".into()}else{"Không lấy được trạng thái mã quản trị Launcher".into()})
+            }
+            Cmd::LauncherVerify(device,code)=>{
+                if !valid_device_key(&device){return Err("Cần chọn PDA đã đăng ký".into());}
+                if code.len()!=4||!code.bytes().all(|b|b.is_ascii_digit()){return Err("Nhập đủ 4 số của mã quản trị Launcher".into());}
+                let (http,body)=RelayClient::launcher_password_verify(&device,&code).map_err(err)?;
+                out.launcher_password=Some(serde_json::json!({"action":"verify","device_key":device,"http":http,"body":body}));
+                Ok(match http{200 if body.get("valid").and_then(Value::as_bool)==Some(true)=>"Mã quản trị Launcher hợp lệ".into(),200=>"Mã quản trị Launcher không đúng".into(),_=>format!("Xác minh mã quản trị Launcher chưa thành công (HTTP {http})")})
+            }
+            Cmd::LauncherReset(device)=>{
+                if !valid_device_key(&device){return Err("Cần chọn PDA đã đăng ký".into());}
+                let (http,body)=RelayClient::launcher_password_reset(&device).map_err(err)?;
+                out.launcher_password=Some(serde_json::json!({"action":"reset","device_key":device,"http":http,"body":body}));
+                Ok(match http{200=>"Đã gửi mã quản trị Launcher mới".into(),_=>format!("Gửi mã quản trị Launcher chưa thành công (HTTP {http})")})
+            }
             Cmd::Otp(device,challenge)=>{
                 if !self.relay.as_ref().is_some_and(|r|r.session_valid()){return Err("Cần đăng nhập quản trị".into());}
                 let fleet=self.fleet.lock().map_err(|_|"Lỗi OTP")?;
@@ -315,8 +541,8 @@ impl Worker{
                 out.output=Some(response);
                 Ok("Mã khôi phục riêng cho PDA, không phụ thuộc giờ máy".into())
             }
-            Cmd::ApkInspect(aapt,java,jar,path)=>{
-                out.apk_manifest=Some(supra_pda_manager_core::remote_apk::inspect(&aapt,&java,&jar,&path)?);
+            Cmd::ApkInspect(aapt,java,jar,path,cancel)=>{
+                out.apk_manifest=Some(supra_pda_manager_core::remote_apk::inspect_with_cancel(&aapt,&java,&jar,&path,Some(cancel.as_ref()))?);
                 Ok("APK đã kiểm tra chữ ký và SHA-256".into())
             }
             Cmd::ApkSend(id,keys,ttl,manifest,path,proof)=>{
@@ -511,9 +737,9 @@ impl EventWatch{
 impl Drop for EventWatch{fn drop(&mut self){self.stop.store(true,std::sync::atomic::Ordering::Release);}}
 fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,ctx:egui::Context,fleet:FleetState,wake:mpsc::Sender<Cmd>){
     let mut worker=match Worker::open(path,fleet.clone()){
-        Ok(w)=>w,Err(e)=>{let _=tx.send(Update{authenticator:None,operator:None,status:e,rows:None,stats:None,output:None,online:false,authenticated:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None,notice:None,apk:None,apk_manifest:None,apk_last_id:None});ctx.request_repaint();return;}
+        Ok(w)=>w,Err(e)=>{let _=tx.send(Update{authenticator:None,operator:None,status:e,rows:None,stats:None,auth_delivery:None,policy_preview:None,manual_assets:None,audit:None,launcher_password:None,output:None,online:false,authenticated:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None,notice:None,apk:None,apk_manifest:None,apk_last_id:None});ctx.request_repaint();return;}
     };
-    let _=tx.send(Update{authenticator:None,operator:None,status:"Chưa đăng nhập".into(),rows:Some(Vec::new()),stats:None,output:None,online:false,authenticated:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None,notice:None,apk:None,apk_manifest:None,apk_last_id:None});ctx.request_repaint();
+    let _=tx.send(Update{authenticator:None,operator:None,status:"Chưa đăng nhập".into(),rows:Some(Vec::new()),stats:None,auth_delivery:None,policy_preview:None,manual_assets:None,audit:None,launcher_password:None,output:None,online:false,authenticated:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None,notice:None,apk:None,apk_manifest:None,apk_last_id:None});ctx.request_repaint();
     let mut last_sync=Instant::now();let mut last_key=Instant::now();let mut delay=Duration::from_secs(3);let mut events:Option<EventWatch>=None;
     use std::sync::atomic::Ordering;
     let _=wake.send(Cmd::Resume);
@@ -538,7 +764,7 @@ fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,ctx:egui::
                 (if last_key.elapsed()>=Duration::from_secs(120){last_key=Instant::now();Cmd::Sync}else{Cmd::RefreshState},false)}
             }
         };
-        let mut u=Update{authenticator:None,operator:None,status:String::new(),rows:None,stats:None,output:None,online:false,authenticated:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None,notice:None,apk:None,apk_manifest:None,apk_last_id:None};
+        let mut u=Update{authenticator:None,operator:None,status:String::new(),rows:None,stats:None,auth_delivery:None,policy_preview:None,manual_assets:None,audit:None,launcher_password:None,output:None,online:false,authenticated:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None,notice:None,apk:None,apk_manifest:None,apk_last_id:None};
         u.command_done=manual;
         let started=Instant::now();let login=matches!(&cmd,Cmd::Login(..)|Cmd::Resume|Cmd::ResumeOtp(..));let logout=matches!(&cmd,Cmd::Logout);if login||logout{events.take();}
         let net=matches!(&cmd,Cmd::Sync|Cmd::RefreshState|Cmd::RealtimeWake|Cmd::Login(..)|Cmd::Resume|Cmd::ResumeOtp(..));
@@ -555,7 +781,10 @@ fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,ctx:egui::
         if u.online&&net&&worker.store.history_incomplete().unwrap_or(true){u.status.push_str(" | Lịch sử mượn/trả chưa đầy đủ");}
         if u.online&&!worker.discovery_available{u.status.push_str(" | Relay chưa hỗ trợ tự đăng ký.");}
         if let Some(rows)=u.rows.as_ref(){known_idle=u.online&&worker.discovery_available&&night_fleet_idle(rows,now());}
-        if !u.online{known_idle=false;u.rows=Some(Vec::new());}if !u.authenticated{if let Ok(mut f)=fleet.lock(){*f=None;}worker.stats=None;u.stats=None;}
+        // Never wipe the fleet key just because the business session expired: the
+        // offline Authenticator rescue needs it. Logout and a successful new login
+        // are the only places that replace/clear this in-memory key.
+        if !u.online{known_idle=false;u.rows=Some(Vec::new());}if !u.authenticated{worker.stats=None;u.stats=None;}
         if tx.send(u).is_err(){break;}ctx.request_repaint();
     }
     if let Ok(mut f)=fleet.lock(){*f=None;}
@@ -566,7 +795,7 @@ mod account_id_tests{
     use super::*;
     #[test]fn separate_stable_operator_ids(){
         let store=Store::open(":memory:").unwrap();
-        let worker=Worker{auth_pending:None,store,legacy_client_id:uuid::Uuid::new_v4().to_string(),relay:None,state_ready:false,policy_rev:0,fleet:Arc::new(Mutex::new(None)),pending:Vec::new(),discovery_available:false,maintenance_session:None,apk_session:None,stats:None};
+        let worker=Worker{auth_pending:None,store,legacy_client_id:uuid::Uuid::new_v4().to_string(),relay:None,state_ready:false,policy_rev:0,fleet:Arc::new(Mutex::new(None)),pending:Vec::new(),discovery_available:false,maintenance_session:None,apk_session:None,stats:None,forced_pending:None};
         let owner=worker.client_id_for("tamnv2").unwrap();let admin=worker.client_id_for("admin").unwrap();
         assert_eq!(owner,worker.legacy_client_id);assert_ne!(owner,admin);assert_eq!(admin,worker.client_id_for(" ADMIN ").unwrap());assert_ne!(admin,worker.client_id_for("vps").unwrap());assert_ne!(admin,worker.client_id_for("dienhx").unwrap());assert_eq!(worker.client_id_for("dienhx").unwrap(),worker.client_id_for("DIENHX").unwrap());assert!(worker.client_id_for("invalid user").is_err());
     }

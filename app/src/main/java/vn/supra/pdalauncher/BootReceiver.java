@@ -10,6 +10,7 @@ public class BootReceiver extends BroadcastReceiver {
         try {
             LauncherDiagnostics.onSystemClockOrBoot(context);
             if(OfflineSessionJournal.revoked(context))return;
+            ChargeEvents.initialize(context);
             if(OfflineSessionJournal.maintenanceLocked(context))return;
             if(EnterprisePolicy.isOwner(context)&&!EnterprisePolicy.isDefaultHome(context))
                 EnterprisePolicy.recoverHomeAfterUpdate(context);

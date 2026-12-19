@@ -2,21 +2,30 @@
 use crate::{adb_engine::Engine,relay::{RelayClient,RelayError}};
 use serde_json::{json,Value};
 use sha2::{Digest,Sha256};
-use std::{path::Path,io::Read};
+use std::{path::Path,io::Read,sync::atomic::{AtomicBool,Ordering}};
 pub const CHUNK:usize=96*1024;
 pub const MAX:usize=64*1024*1024;
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct Manifest{pub package:String,pub version:u64,pub hash:String,pub cert:String,pub bytes:usize}
 fn hex(b:&[u8])->String{b.iter().map(|v|format!("{v:02x}")).collect()}
-fn load(path:&Path)->Result<Vec<u8>,String>{
-    let mut b=Vec::new();std::fs::File::open(path).map_err(|e|e.to_string())?.take((MAX+1) as u64).read_to_end(&mut b).map_err(|e|e.to_string())?;
+fn load(path:&Path)->Result<Vec<u8>,String>{load_with_cancel(path,None)}
+fn load_with_cancel(path:&Path,cancel:Option<&AtomicBool>)->Result<Vec<u8>,String>{
+    let mut file=std::fs::File::open(path).map_err(|e|e.to_string())?;let mut b=Vec::new();let mut chunk=[0;16*1024];
+    loop{
+        if cancel.is_some_and(|flag|flag.load(Ordering::Acquire)){return Err("APK inspection cancelled".into())}
+        match file.read(&mut chunk){Ok(0)=>break,Ok(n)=>b.extend_from_slice(&chunk[..n]),Err(e)=>return Err(e.to_string())}
+        if b.len()>MAX{return Err("APK must be between 1 byte and 64 MiB".into())}
+    }
     if b.is_empty()||b.len()>MAX{return Err("APK must be between 1 byte and 64 MiB".into())}Ok(b)
 }
 pub fn inspect(aapt:&Path,java:&Path,jar:&Path,path:&Path)->Result<Manifest,String>{
-    let b=load(path)?;let hash=hex(&Sha256::digest(&b));let info=Engine::inspect_apk_with(aapt,path)?;
+    inspect_with_cancel(aapt,java,jar,path,None)
+}
+pub fn inspect_with_cancel(aapt:&Path,java:&Path,jar:&Path,path:&Path,cancel:Option<&AtomicBool>)->Result<Manifest,String>{
+    let b=load_with_cancel(path,cancel)?;let hash=hex(&Sha256::digest(&b));let info=Engine::inspect_apk_with_cancel(aapt,path,cancel)?;
     if info.package=="vn.supra.pdalauncher"{return Err("Launcher upgrade uses the separate release gate".into())}
-    let cert=Engine::inspect_signer(java,jar,path)?;
-    if hex(&Sha256::digest(load(path)?))!=hash{return Err("APK changed during verification".into())}
+    let cert=Engine::inspect_signer_with_cancel(java,jar,path,cancel)?;
+    if hex(&Sha256::digest(load_with_cancel(path,cancel)?))!=hash{return Err("APK changed during verification".into())}
     Ok(Manifest{package:info.package,version:info.version,hash,cert,bytes:b.len()})
 }
 pub fn encode(data:&[u8])->String{

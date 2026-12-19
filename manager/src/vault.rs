@@ -37,6 +37,11 @@ pub fn remembered_session(store:&Store)->Result<Option<serde_json::Value>,String
 }
 pub fn forget_session(store:&Store)->Result<(),String>{store.save_setting("remembered_session_v1",b"").map_err(|_|"Không xóa được phiên".into())}
 pub fn random32()->[u8;32]{let mut a=[0;32];OsRng.fill_bytes(&mut a);a}
+/// Protect small local-management metadata for the current Windows user. The
+/// blob is DPAPI-encrypted and can only be unwrapped by the same user profile;
+/// it must never hold a raw password or OTP secret.
+pub fn protect_local(plain:&[u8])->Result<Vec<u8>,String>{dpapi(plain,true)}
+pub fn unprotect_local(blob:&[u8])->Result<Vec<u8>,String>{dpapi(blob,false)}
 pub fn hex(bytes:&[u8])->String{bytes.iter().map(|b|format!("{b:02x}")).collect()}
 pub fn unhex32(s:&str)->Result<[u8;32],String>{
     if s.len()!=64||!s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){return Err("Khóa không hợp lệ".into());}

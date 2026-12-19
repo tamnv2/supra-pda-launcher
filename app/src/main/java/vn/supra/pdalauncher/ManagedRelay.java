@@ -57,14 +57,19 @@ final class ManagedRelay {
             int code=conn.getResponseCode();
             if(code!=200){
                 String reason=errorCode(conn);
-                if(code==401&&"PDA_CREDENTIAL_REVOKED".equals(reason))revokeQuietly(c);
+                if((code==401||code==409)&&"PDA_CREDENTIAL_REVOKED".equals(reason))revokeQuietly(c);
                 throw new Rejected(code,reason);
             }
             ManagedNetworkPolicy.observeManifest(c,conn,started);
             try(InputStream in=conn.getInputStream();ByteArrayOutputStream out=new ByteArrayOutputStream()){
                 byte[] buf=new byte[8192];int n;
                 while((n=in.read(buf))!=-1){if(out.size()+n>MAX)throw new IllegalStateException("Response too large");out.write(buf,0,n);}
-                return new JSONObject(new String(out.toByteArray(),StandardCharsets.UTF_8));
+                JSONObject result=new JSONObject(new String(out.toByteArray(),StandardCharsets.UTF_8));
+                if(syncRevoked(result)){
+                    revokeQuietly(c);
+                    throw new Rejected(401,"PDA_CREDENTIAL_REVOKED");
+                }
+                return result;
             }
         }finally{conn.disconnect();}
     }
@@ -84,7 +89,7 @@ final class ManagedRelay {
         if(!deletionLocalIdle(c))throw new IllegalStateException("Deletion cleanup not idle");
         ManagedEvents.stop();
         ManagedCredential.clearForDeletion(c);AdminOtp.clearForDeletion(c);
-        for(String name:new String[]{"managed_relay_sync","managed_timed_lock","managed_notice_v1","remote_apk_v1"}){
+        for(String name:new String[]{"managed_relay_sync","managed_timed_lock","managed_notice_v1","remote_apk_v1","managed_charge_v1"}){
             if(!c.getSharedPreferences(name,Context.MODE_PRIVATE).edit().clear().commit())throw new IllegalStateException("Deletion cache cleanup failed");
         }
         Prefs.resetRegistryForDeletion(c);
@@ -101,7 +106,7 @@ final class ManagedRelay {
         ManagedSync.cancelRetired(c);
         ManagedCredential.clearForDeletion(c);
         AdminOtp.clearForDeletion(c);
-        for(String name:new String[]{"managed_relay_sync","managed_timed_lock","managed_notice_v1","remote_apk_v1"}){
+        for(String name:new String[]{"managed_relay_sync","managed_timed_lock","managed_notice_v1","remote_apk_v1","managed_charge_v1"}){
             c.getSharedPreferences(name,Context.MODE_PRIVATE).edit().clear().apply();
         }
         Prefs.resetRegistryForDeletion(c);
@@ -158,7 +163,14 @@ final class ManagedRelay {
             if(maintenance==null||!maintenance.optBoolean("repair_v2")||!maintenance.getString("requestId").equals(value.optString("request_id")))throw new IllegalStateException("Repair receipt mismatch");
             return value;
         }
-        if(value.optBoolean("deleted"))acceptDeletionReceipt(c,value);
+        if(value.optBoolean("deleted")){
+            // The deletion receipt may arrive with stale local work; drop the old
+            // generation first so the durable local gate can accept it.
+            OfflineSessionJournal.applyServerRevision(c,value);
+            acceptDeletionReceipt(c,value);
+        }
+        OfflineSessionJournal.applyServerRevision(c,value);
+        ChargeEvents.acceptReadback(c,value);
         if(value.optBoolean("reapproval_pending")){
             long revision=value.getLong("reapproval_revision");
             if(revision<=0)throw new IllegalStateException("Invalid reapproval revision");
@@ -167,10 +179,13 @@ final class ManagedRelay {
             boolean deleting=value.optBoolean("delete_pending");
             boolean idle=deleting?deletionLocalIdle(c):OfflineSessionJournal.reapprovalLocalIdle(c);
             if(!idle&&deleting){
-                call(c,"sync",new JSONObject().put("reapproval_v1",true).put("delete_v1",true).put("reapproval_local_idle",false));
+                JSONObject cancelled=call(c,"sync",new JSONObject().put("reapproval_v1",true).put("delete_v1",true).put("reapproval_local_idle",false));
+                if(!local.getString("device").equals(cancelled.getString("device_key")))throw new IllegalStateException("Wrong reapproval cancel");
+                OfflineSessionJournal.applyServerRevision(c,cancelled);
             }else if(idle&&ManagedAccess.enforcementReady(c)){
                 JSONObject ack=call(c,"sync",new JSONObject().put("reapproval_v1",true).put("delete_v1",true).put("delete_local_idle",deleting).put("reapproval_local_idle",true).put("reapproval_ack",revision));
                 if(!local.getString("device").equals(ack.getString("device_key")))throw new IllegalStateException("Wrong reapproval ACK");
+                OfflineSessionJournal.applyServerRevision(c,ack);
                 if(ack.optBoolean("deleted"))acceptDeletionReceipt(c,ack);
                 // Reapproval may race with an earlier ACK. Reconcile full state next sync.
             }
@@ -328,6 +343,15 @@ final class ManagedRelay {
         }finally{java.util.Arrays.fill(key,(byte)0);}
     }
     private static final class ReapprovalPending extends Exception {}
+    private static void flushChargeEvents(Context c)throws Exception{
+        try{ChargeEvents.flush(c,(op,body)->call(c,op,body));}
+        catch(Rejected rejected){
+            if((rejected.status==401||rejected.status==409)&&"PDA_CREDENTIAL_REVOKED".equals(rejected.code))throw rejected;
+            LauncherDiagnostics.recordOperationalEvent(c,"managed_charge","retry_required");
+        }catch(Exception failure){
+            LauncherDiagnostics.recordOperationalEvent(c,"managed_charge","retry_required");
+        }
+    }
     static synchronized void sync(Context c)throws Exception{
         if(OfflineSessionJournal.revoked(c))return;
         try{resumeDeletionReset(c);syncApproved(c);}catch(ReapprovalPending pending){/* durable local gate; normal sync retries */}
@@ -337,6 +361,7 @@ final class ManagedRelay {
         if(OwnerMaintenance.finishLocalReceipt(c)||OwnerMaintenance.receiptConfirmed(c))return;
         JSONObject server=remote(c);
         if(OwnerMaintenance.process(c,server,(op,body)->call(c,op,body)))return;
+        flushChargeEvents(c);
         try{NoticeInbox.flush(c,(op,body)->call(c,op,body));}catch(Exception ignored){LauncherDiagnostics.recordOperationalEvent(c,"managed_notice","receipt_pending");}
         JSONArray apps=ManagedApps.syncSnapshot(c);
         OfflineSessionJournal.applyPolicy(c,server,apps);
@@ -361,9 +386,12 @@ final class ManagedRelay {
             OfflineSessionJournal.acknowledgeDiscard(c,discard);
             server=remote(c);
         }
-        JSONArray pending=OfflineSessionJournal.pending(c);
-        for(int i=0;i<pending.length();i++){
-            JSONObject event=pending.getJSONObject(i);
+        for(int count=0;count<100;count++){
+            // Re-read each round: remote() may have advanced session_revision and
+            // invalidated the previous generation while this loop was running.
+            JSONArray pending=OfflineSessionJournal.pending(c);
+            if(pending.length()==0)break;
+            JSONObject event=pending.getJSONObject(0);
             String session=event.getString("session"), employee=event.getString("employee_code");
             JSONObject answer;
             try{
@@ -420,6 +448,8 @@ final class ManagedRelay {
         JSONObject result=call(c,"sync",request);JSONObject ack=result.optJSONObject("timed_lock");
         if(ack==null||ack.optLong("received_revision",-1)<revision||(applied&&ack.optLong("applied_revision",-1)<revision))
             throw new IllegalStateException("Lock receipt mismatch");
+        OfflineSessionJournal.applyServerRevision(c,result);
+        ChargeEvents.acceptReadback(c,result);
         TimedLock.accept(c,ack);AdminOtp.observe(c,result);
     }
     private static void reportPolicyReceipt(Context c,JSONObject server)throws Exception{
@@ -443,6 +473,8 @@ final class ManagedRelay {
                 ||reply.optLong("policy_received_rev",-1)<rev
                 ||(ready&&reply.optLong("policy_applied_rev",-1)<rev))
             throw new IllegalStateException("Policy receipt mismatch");
+        OfflineSessionJournal.applyServerRevision(c,reply);
+        ChargeEvents.acceptReadback(c,reply);
         AdminOtp.observe(c,reply);
         // A newer policy can arrive concurrently; the journal is intentionally
         // not advanced here. The next normal sync will receive it again.

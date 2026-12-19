@@ -48,6 +48,12 @@
             </intent-filter>
         </receiver>
         <receiver android:name=".SelfUpdateResultReceiver" android:exported="false" />
+        <receiver android:name=".ChargeEventReceiver" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.ACTION_POWER_CONNECTED" />
+                <action android:name="android.intent.action.ACTION_POWER_DISCONNECTED" />
+            </intent-filter>
+        </receiver>
         <receiver android:name=".LauncherLogAlarmReceiver"
                   android:exported="false" />
         <service android:name=".ManagedSyncJob" android:permission="android.permission.BIND_JOB_SERVICE" android:exported="false" />

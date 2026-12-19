@@ -58,6 +58,11 @@ impl Store {
           CREATE TABLE IF NOT EXISTS device_policy(
             device TEXT NOT NULL, package TEXT NOT NULL,
             allowed INTEGER NOT NULL CHECK(allowed IN (0,1)), PRIMARY KEY(device, package));
+          CREATE TABLE IF NOT EXISTS manager_lock_audit(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL,
+            event TEXT NOT NULL, actor TEXT NOT NULL, method TEXT NOT NULL,
+            detail TEXT NOT NULL);
+          CREATE INDEX IF NOT EXISTS manager_lock_audit_at ON manager_lock_audit(at DESC);
         ")?;
         Ok(Self(conn))
     }
@@ -118,6 +123,19 @@ impl Store {
     pub fn save_setting(&self,key:&str,value:&[u8])->rusqlite::Result<()>{
         self.0.execute("INSERT INTO local_settings VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![key,value])?;
         Ok(())
+    }
+    /// Durable, secret-free audit trail for screen-lock events. The caller must
+    /// pass only a fixed event/method identifier and a non-sensitive detail.
+    pub fn append_lock_audit(&self,at:i64,event:&str,actor:&str,method:&str,detail:&str)->rusqlite::Result<()>{
+        let clean=|value:&str,limit:usize|value.chars().filter(|c|!c.is_control()).take(limit).collect::<String>();
+        self.0.execute("INSERT INTO manager_lock_audit(at,event,actor,method,detail) VALUES(?1,?2,?3,?4,?5)",params![at,clean(event,64),clean(actor,128),clean(method,32),clean(detail,256)])?;
+        Ok(())
+    }
+    /// Bounded read used by tests and local diagnostics; never exports secrets.
+    pub fn lock_audit_entries(&self,limit:u32)->rusqlite::Result<Vec<(i64,String,String,String,String)>>{
+        let mut stmt=self.0.prepare("SELECT at,event,actor,method,detail FROM manager_lock_audit ORDER BY id DESC LIMIT ?1")?;
+        let rows=stmt.query_map([limit.min(500)],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
+        rows.collect()
     }
     pub fn cache_employee(&self,e:&crate::directory::Employee,at:i64)->rusqlite::Result<()>{
         self.0.execute("INSERT INTO employee_cache VALUES(?1,?2,?3,?4) ON CONFLICT(code) DO UPDATE SET name=excluded.name,contractor=excluded.contractor,verified_at=excluded.verified_at",params![e.code.to_ascii_lowercase(),e.name,e.contractor,at])?;
