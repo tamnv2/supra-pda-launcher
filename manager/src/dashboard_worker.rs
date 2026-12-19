@@ -3,7 +3,7 @@ use std::collections::{BTreeMap,BTreeSet};
 use supra_pda_manager_core::{fleet_totp,admin_recovery,relay::{RelayClient,RelayError,cached_policy},store::Store};
 use crate::vault::{Vault,unhex32};
 use serde_json::Value;
-use std::{path::PathBuf,sync::{mpsc,Arc,Mutex},time::{Duration,Instant,SystemTime,UNIX_EPOCH},thread};
+use std::{path::PathBuf,sync::{atomic::AtomicBool,mpsc,Arc,Mutex},time::{Duration,Instant,SystemTime,UNIX_EPOCH},thread};
 use zeroize::Zeroizing;
 
 fn now()->i64{SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis().min(i64::MAX as u128) as i64}
@@ -69,7 +69,7 @@ enum Cmd{
     Otp(String,String),TimedLock(Vec<String>,u32),Return(Vec<(String,String,i64)>),Save(Vec<Edit>,i64),History(u32),
     NoticeSend(String,Vec<String>,String,u32),NoticeStatus(String),
     ApkRemove(String,String,String,u64,String,u32,Zeroizing<String>),
-    ApkInspect(PathBuf,PathBuf,PathBuf,PathBuf),ApkSend(String,Vec<String>,u32,supra_pda_manager_core::remote_apk::Manifest,PathBuf,Zeroizing<String>),ApkStatus(String,bool,Zeroizing<String>),
+    ApkInspect(PathBuf,PathBuf,PathBuf,PathBuf,Arc<AtomicBool>),ApkSend(String,Vec<String>,u32,supra_pda_manager_core::remote_apk::Manifest,PathBuf,Zeroizing<String>),ApkStatus(String,bool,Zeroizing<String>),
     Approve(String,String,bool,i64,bool,bool),Condition(String,String,i64,bool,bool,Zeroizing<String>),ResetDeviceApproval(String,i64),ResetDeviceApprovalBatch(Vec<(String,i64)>),DeleteDevice(String,String,i64,Zeroizing<String>),ResolveConflict(String,String,i64),MaintenanceRequest(String,String,String,Zeroizing<String>),MaintenanceCancel(String,String,Zeroizing<String>),MaintenanceStatus(String),Exit,
 }
 struct Update{
@@ -315,8 +315,8 @@ impl Worker{
                 out.output=Some(response);
                 Ok("Mã khôi phục riêng cho PDA, không phụ thuộc giờ máy".into())
             }
-            Cmd::ApkInspect(aapt,java,jar,path)=>{
-                out.apk_manifest=Some(supra_pda_manager_core::remote_apk::inspect(&aapt,&java,&jar,&path)?);
+            Cmd::ApkInspect(aapt,java,jar,path,cancel)=>{
+                out.apk_manifest=Some(supra_pda_manager_core::remote_apk::inspect_with_cancel(&aapt,&java,&jar,&path,Some(cancel.as_ref()))?);
                 Ok("APK đã kiểm tra chữ ký và SHA-256".into())
             }
             Cmd::ApkSend(id,keys,ttl,manifest,path,proof)=>{

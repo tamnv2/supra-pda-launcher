@@ -1,6 +1,86 @@
 //! Native ADB command core. The caller must select an authorized device and
 //! run these blocking operations on a worker thread, not the UI thread.
-use std::{ffi::{OsStr,OsString},path::{Path,PathBuf},process::{Command,Stdio},io::{Read,Write},thread,time::{Duration,Instant}};
+use std::{ffi::{OsStr,OsString},path::{Path,PathBuf},process::{Child,Command,Stdio},io::{self,Read,Write},thread,time::{Duration,Instant}};
+use std::sync::{atomic::{AtomicBool,AtomicUsize,Ordering},Arc};
+const MAX_COMMAND_OUTPUT_BYTES:usize=8*1024*1024;
+const OUTPUT_READ_CHUNK:usize=8192;
+const OUTPUT_DRAIN_GRACE:Duration=Duration::from_millis(250);
+const OUTPUT_CANCEL_GRACE:Duration=Duration::from_secs(1);
+const CHILD_REAP_GRACE:Duration=Duration::from_secs(2);
+fn output_cancelled(cancel:Option<&AtomicBool>)->bool{cancel.is_some_and(|flag|flag.load(Ordering::Acquire))}
+fn reserve_output_bytes(total:&AtomicUsize,requested:usize)->usize{
+    let mut used=total.load(Ordering::Relaxed);
+    loop{
+        let allowed=MAX_COMMAND_OUTPUT_BYTES.saturating_sub(used).min(requested);
+        match total.compare_exchange_weak(used,used+allowed,Ordering::Relaxed,Ordering::Relaxed){
+            Ok(_)=>return allowed,Err(actual)=>used=actual
+        }
+    }
+}
+fn read_bounded(mut reader:Box<dyn Read+Send>,total:Arc<AtomicUsize>,overflow:Arc<AtomicBool>)->io::Result<Vec<u8>>{
+    let mut output=Vec::new();let mut chunk=[0;OUTPUT_READ_CHUNK];
+    loop{
+        let read=reader.read(&mut chunk)?;if read==0{break}
+        let allowed=reserve_output_bytes(&total,read);output.extend_from_slice(&chunk[..allowed]);
+        if allowed<read{overflow.store(true,Ordering::Release);}
+        // Keep draining after reaching the shared cap so the child cannot block
+        // on a full pipe; bytes beyond the retained budget are discarded.
+    }
+    Ok(output)
+}
+fn kill_direct_child(child:&mut Child)->Result<(),String>{
+    if let Err(kill_error)=child.kill(){
+        return match child.try_wait(){
+            Ok(Some(_))=>Ok(()),
+            Ok(None)=>Err(format!("Could not kill ADB child: {kill_error}; process may remain running and its handle will be detached")),
+            Err(wait_error)=>Err(format!("Could not kill or inspect ADB child: {kill_error}; {wait_error}; process may remain running and its handle will be detached")),
+        }
+    }
+    let deadline=Instant::now()+CHILD_REAP_GRACE;
+    loop{
+        match child.try_wait(){
+            Ok(Some(_))=>return Ok(()),
+            Ok(None) if Instant::now()<deadline=>thread::sleep(Duration::from_millis(5)),
+            Ok(None)=>return Err("ADB child did not exit within the bounded cleanup window after kill; process may remain running and its handle will be detached".into()),
+            Err(error)=>return Err(format!("Could not reap ADB child after kill: {error}; process may remain running and its handle will be detached")),
+        }
+    }
+}
+fn join_output_readers(out:thread::JoinHandle<io::Result<Vec<u8>>>,err:thread::JoinHandle<io::Result<Vec<u8>>>)->Result<(Vec<u8>,Vec<u8>),String>{
+    let grace=Instant::now()+OUTPUT_DRAIN_GRACE;
+    while (!out.is_finished()||!err.is_finished())&&Instant::now()<grace{thread::sleep(Duration::from_millis(5));}
+    let out_cancel=if out.is_finished(){Ok(())}else{cancel_reader_io(&out)};
+    let err_cancel=if err.is_finished(){Ok(())}else{cancel_reader_io(&err)};
+    let out=match out_cancel{
+        Ok(())=>match out.join(){Ok(Ok(bytes))=>Ok(bytes),Ok(Err(e))=>Err(format!("ADB stdout read failed: {e}")),Err(_)=>Err("ADB stdout reader panicked".into())},
+        // Dropping a failed-to-cancel handle detaches it; the returned error names the leak explicitly.
+        Err(error)=>{drop(out);Err(format!("stdout reader thread was detached/leaked after cancellation failed: {error}"))}
+    };
+    let err=match err_cancel{
+        Ok(())=>match err.join(){Ok(Ok(bytes))=>Ok(bytes),Ok(Err(e))=>Err(format!("ADB stderr read failed: {e}")),Err(_)=>Err("ADB stderr reader panicked".into())},
+        Err(error)=>{drop(err);Err(format!("stderr reader thread was detached/leaked after cancellation failed: {error}"))}
+    };
+    match(out,err){(Ok(out),Ok(err))=>Ok((out,err)),(Err(out),Err(err))=>Err(format!("ADB output reader cleanup failed: {out}; {err}")),(Err(error),_)|(_,Err(error))=>Err(format!("ADB output reader cleanup failed: {error}"))}
+}
+#[cfg(windows)]
+fn cancel_reader_io(reader:&thread::JoinHandle<io::Result<Vec<u8>>>)->Result<(),String>{
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{GetLastError,ERROR_NOT_FOUND};
+    #[link(name="kernel32")]
+    unsafe extern "system"{fn CancelSynchronousIo(thread_handle:*mut std::ffi::c_void)->i32;}
+    let handle=reader.as_raw_handle();
+    let deadline=Instant::now()+OUTPUT_CANCEL_GRACE;
+    while !reader.is_finished(){
+        let cancelled=unsafe{CancelSynchronousIo(handle as _)};
+        if cancelled==0{let error=unsafe{GetLastError()};if error!=ERROR_NOT_FOUND{return Err(format!("CancelSynchronousIo failed with Windows error {error}"));}}
+        if reader.is_finished(){return Ok(())}
+        if Instant::now()>=deadline{return Err(format!("CancelSynchronousIo did not finish the output reader within {:?}; reader may be detached/leaked",OUTPUT_CANCEL_GRACE));}
+        thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+#[cfg(not(windows))]
+fn cancel_reader_io(_reader:&thread::JoinHandle<io::Result<Vec<u8>>>)->Result<(),String>{Err("synchronous pipe cancellation is unsupported on this platform".into())}
 
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct Device { pub serial:String, pub state:String }
@@ -203,15 +283,13 @@ pub fn discover_adb()->Option<PathBuf>{
     paths.into_iter().find(|p|p.is_absolute()&&p.is_file())
 }
 #[cfg(windows)]
-fn verify_adb_signature(adb:&Path)->Result<(),String>{
-    use std::os::windows::process::CommandExt;
+fn verify_adb_signature_with_cancel(adb:&Path,cancel:Option<&AtomicBool>)->Result<(),String>{
     let root=std::env::var_os("SystemRoot").ok_or("Windows SystemRoot unavailable")?;
     let ps=PathBuf::from(root).join("System32").join("WindowsPowerShell").join("v1.0").join("powershell.exe");
     let script="$s=(Get-AuthenticodeSignature -LiteralPath $env:SUPRA_ADB_PATH).Status; $c=(Get-AuthenticodeSignature -LiteralPath $env:SUPRA_ADB_PATH).SignerCertificate.Subject; Write-Output $s; Write-Output $c";
-    let out=std::process::Command::new(ps).args(["-NoLogo","-NoProfile","-NonInteractive","-Command",script]).env("SUPRA_ADB_PATH",adb)
-        .creation_flags(0x08000000).output().map_err(|e|e.to_string())?;
-    let text=String::from_utf8_lossy(&out.stdout);
-    if !out.status.success()||!text.lines().any(|l|l.trim()=="Valid")||!text.to_ascii_lowercase().contains("google"){
+    let args=["-NoLogo","-NoProfile","-NonInteractive","-Command",script].map(OsString::from);
+    let (success,text)=Engine::output_with_wait(&ps,&args,None,Some(("SUPRA_ADB_PATH",adb.as_os_str())),None,cancel)?;
+    if !success||!text.lines().any(|l|l.trim()=="Valid")||!text.to_ascii_lowercase().contains("google"){
         return Err("ADB tải về không có chữ ký Authenticode hợp lệ của Google".into())
     }
     Ok(())
@@ -222,12 +300,13 @@ fn verify_adb_signature(adb:&Path)->Result<(),String>{
 struct StagingDir<'a>{path:&'a Path}
 #[cfg(windows)]
 impl Drop for StagingDir<'_>{fn drop(&mut self){let _=std::fs::remove_dir_all(self.path);}}
-pub fn ensure_adb()->Result<PathBuf,String>{
-    if let Some(p)=discover_adb(){return Ok(p)}
+pub fn ensure_adb()->Result<PathBuf,String>{ensure_adb_with_cancel(None)}
+pub fn ensure_adb_with_cancel(cancel:Option<&AtomicBool>)->Result<PathBuf,String>{
+    if output_cancelled(cancel){return Err("ADB bootstrap cancelled; rescan before retry".into())}
+        if let Some(p)=discover_adb(){return if output_cancelled(cancel){Err("ADB bootstrap cancelled; rescan before retry".into())}else{Ok(p)}}
     #[cfg(not(windows))]{return Err("Tự động tải Platform-Tools chỉ hỗ trợ Windows; hãy cài ADB thủ công".into())}
     #[cfg(windows)]{
         use std::io::Read as _;
-        use std::os::windows::process::CommandExt;
         let local=std::env::var_os("LOCALAPPDATA").map(PathBuf::from).ok_or("Thiếu LOCALAPPDATA để lưu Platform-Tools")?;
         let base=local.join("SUPRA-PDA-Manager");std::fs::create_dir_all(&base).map_err(|e|e.to_string())?;
         let stamp=uuid::Uuid::new_v4().to_string();
@@ -236,23 +315,40 @@ pub fn ensure_adb()->Result<PathBuf,String>{
         let zip=staging.join("platform-tools.zip");
         let client=reqwest::blocking::Client::builder().https_only(true).connect_timeout(Duration::from_secs(15)).timeout(Duration::from_secs(180))
             .redirect(reqwest::redirect::Policy::limited(5)).user_agent("SUPRA-PDA-Manager-Setup").build().map_err(|e|e.to_string())?;
-        let response=client.get("https://dl.google.com/android/repository/platform-tools-latest-windows.zip").send().map_err(|e|format!("Không tải được Platform-Tools: {e}"))?;
+        if output_cancelled(cancel){return Err("ADB bootstrap cancelled; rescan before retry".into())}
+        let request_deadline=Instant::now()+Duration::from_secs(180);
+        let response=loop{
+            if output_cancelled(cancel){return Err("ADB bootstrap cancelled; rescan before retry".into())}
+            match client.get("https://dl.google.com/android/repository/platform-tools-latest-windows.zip").send(){
+                Ok(response)=>break response,
+                Err(error) if error.is_timeout()&&Instant::now()<request_deadline=>thread::sleep(Duration::from_millis(100)),
+                Err(error)=>return Err(format!("Không tải được Platform-Tools: {error}"))
+            }
+        };
         if response.status()!=reqwest::StatusCode::OK{return Err(format!("Nguồn Platform-Tools trả về HTTP {}",response.status()))}
         const LIMIT:u64=128*1024*1024;
         if response.content_length().is_some_and(|n|n>LIMIT){return Err("Gói Platform-Tools vượt giới hạn".into())}
-        let mut data=Vec::new();response.take(LIMIT+1).read_to_end(&mut data).map_err(|e|e.to_string())?;
+        let mut response=response.take(LIMIT+1);let mut data=Vec::new();let mut chunk=[0;16*1024];
+        loop{
+            if output_cancelled(cancel){return Err("ADB bootstrap cancelled; rescan before retry".into())}
+            if Instant::now()>=request_deadline{return Err("Platform-Tools download timed out".into())}
+            match response.read(&mut chunk){Ok(0)=>break,Ok(n)=>data.extend_from_slice(&chunk[..n]),Err(error) if error.kind()==std::io::ErrorKind::TimedOut&&!output_cancelled(cancel)&&Instant::now()<request_deadline=>continue,Err(error)=>return Err(error.to_string())}
+        }
         if data.len() as u64>LIMIT{return Err("Gói Platform-Tools vượt giới hạn".into())}
+        if output_cancelled(cancel){return Err("ADB bootstrap cancelled; rescan before retry".into())}
         std::fs::write(&zip,&data).map_err(|e|e.to_string())?;
         let extract=staging.join("extract");std::fs::create_dir_all(&extract).map_err(|e|e.to_string())?;
         let root=std::env::var_os("SystemRoot").ok_or("Windows SystemRoot unavailable")?;
         let ps=PathBuf::from(root).join("System32").join("WindowsPowerShell").join("v1.0").join("powershell.exe");
-        let status=std::process::Command::new(&ps).args(["-NoLogo","-NoProfile","-NonInteractive","-Command","Expand-Archive -LiteralPath $env:SUPRA_ADB_ZIP -DestinationPath $env:SUPRA_ADB_EXTRACT -Force"])
-            .env("SUPRA_ADB_ZIP",&zip).env("SUPRA_ADB_EXTRACT",&extract).creation_flags(0x08000000).status().map_err(|e|e.to_string())?;
-        if !status.success(){return Err("Không giải nén được Platform-Tools chính thức".into())}
+        let args=["-NoLogo","-NoProfile","-NonInteractive","-Command","$root=$env:SUPRA_ADB_STAGE; Expand-Archive -LiteralPath (Join-Path $root platform-tools.zip) -DestinationPath (Join-Path $root extract) -Force"].map(OsString::from);
+        let (success,_)=Engine::output_with_wait(&ps,&args,None,Some(("SUPRA_ADB_STAGE",staging.as_os_str())),None,cancel)?;
+        if !success{return Err("Không giải nén được Platform-Tools chính thức".into())}
         let downloaded=extract.join("platform-tools");let adb=downloaded.join("adb.exe");
         if !adb.is_file(){return Err("Gói Platform-Tools thiếu adb.exe".into())}
-        verify_adb_signature(&adb)?;
+        if output_cancelled(cancel){return Err("ADB bootstrap cancelled; rescan before retry".into())}
+        verify_adb_signature_with_cancel(&adb,cancel)?;
         let final_dir=base.join("platform-tools");
+        if output_cancelled(cancel){return Err("ADB bootstrap cancelled; rescan before retry".into())}
         if final_dir.exists(){
             let old=base.join(format!("platform-tools-old-{stamp}"));
             std::fs::rename(&final_dir,&old).map_err(|e|e.to_string())?;
@@ -486,79 +582,99 @@ fn account_summary(raw:&str)->(Vec<u32>,std::collections::BTreeSet<String>){
 }
 type Progress=std::sync::Arc<dyn Fn(&str,&str)+Send+Sync>;
 #[derive(Clone)]
-pub struct Engine { adb:PathBuf, aapt:PathBuf, progress:Option<Progress> }
+pub struct Engine { adb:PathBuf, aapt:PathBuf, progress:Option<Progress>, cancel:Option<Arc<AtomicBool>> }
 impl Engine {
     pub fn new(adb:PathBuf,aapt:PathBuf)->Result<Self,String>{
         if !adb.is_absolute()||!adb.is_file(){return Err("Select an absolute path to existing ADB".into())}
         if !aapt.as_os_str().is_empty()&&(!aapt.is_absolute()||!aapt.is_file()){return Err("Invalid optional AAPT path".into())}
-        Ok(Self{adb,aapt,progress:None})
+        Ok(Self{adb,aapt,progress:None,cancel:None})
     }
     pub fn with_progress(mut self,progress:impl Fn(&str,&str)+Send+Sync+'static)->Self{self.progress=Some(std::sync::Arc::new(progress));self}
+    pub fn with_cancel(mut self,cancel:Arc<AtomicBool>)->Self{self.cancel=Some(cancel);self}
     pub fn emit_progress(&self,serial:&str,message:&str){if let Some(p)=&self.progress{p(serial,message);}}
-    fn output(exe:&Path,args:&[OsString])->Result<(bool,String),String>{
-        Self::output_with_input(exe,args,None)
+    pub fn cancellation_requested(&self)->bool{output_cancelled(self.cancel.as_deref())}
+    fn output_with_wait(exe:&Path,args:&[OsString],input:Option<&[u8]>,env:Option<(&str,&OsStr)>,wait:Option<&dyn Fn(u64)>,cancel:Option<&AtomicBool>)->Result<(bool,String),String>{
+        Self::output_with_wait_timeout(exe,args,input,env,wait,cancel,None)
     }
-    fn output_with_input(exe:&Path,args:&[OsString],input:Option<&[u8]>)->Result<(bool,String),String>{
-        Self::output_with_env(exe,args,input,None)
-    }
-    fn output_with_env(exe:&Path,args:&[OsString],input:Option<&[u8]>,env:Option<(&str,&OsStr)>)->Result<(bool,String),String>{
-        Self::output_with_wait(exe,args,input,env,None)
-    }
-    fn output_with_wait(exe:&Path,args:&[OsString],input:Option<&[u8]>,env:Option<(&str,&OsStr)>,wait:Option<&dyn Fn(u64)>)->Result<(bool,String),String>{
+    fn output_with_wait_timeout(exe:&Path,args:&[OsString],input:Option<&[u8]>,env:Option<(&str,&OsStr)>,wait:Option<&dyn Fn(u64)>,cancel:Option<&AtomicBool>,timeout_override:Option<Duration>)->Result<(bool,String),String>{
+        let mut command_log=crate::adb_log::CommandLog::new(exe,args);
+        if output_cancelled(cancel){command_log.cancelled();return Err("ADB command cancelled before start; rescan before retry".into())}
         let mut cmd=Command::new(exe);
         cmd.args(args);
         if let Some((k,v))=env{cmd.env(k,v);}
         #[cfg(windows)] {use std::os::windows::process::CommandExt;cmd.creation_flags(0x08000000);}
         let is_install=args.iter().any(|a|a==OsStr::new("install"));
-        let timeout=if is_install{Duration::from_secs(180)}else{Duration::from_secs(45)};
+        let is_bootstrap=args.iter().any(|arg|arg.to_string_lossy().contains("Expand-Archive"));
+        let timeout=timeout_override.unwrap_or_else(||if is_install||is_bootstrap{Duration::from_secs(180)}else{Duration::from_secs(45)});
         cmd.stdin(if input.is_some(){Stdio::piped()}else{Stdio::null()}).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child=cmd.spawn().map_err(|e|e.to_string())?;
         if let Some(data)=input{
             let result=child.stdin.take().ok_or("Missing ADB stdin").and_then(|mut pipe|pipe.write_all(data).and_then(|_|pipe.write_all(b"\n")).map_err(|_|"ADB pairing input failed"));
-            if let Err(e)=result{let _=child.kill();let _=child.wait();return Err(e.into())}
+            if let Err(e)=result{return match kill_direct_child(&mut child){Ok(())=>Err(e.into()),Err(cleanup)=>Err(format!("{e}; child cleanup failed: {cleanup}"))}}
         }
         let stdout=child.stdout.take().expect("piped stdout");
         let stderr=child.stderr.take().expect("piped stderr");
-        // Drain both streams concurrently so a verbose adb process cannot block on a pipe.
-        let read=|mut r:Box<dyn Read+Send>|{
-            let mut bytes=Vec::new();r.read_to_end(&mut bytes).map(|_|bytes)
-        };
-        let out=thread::spawn(move||read(Box::new(stdout)));
-        let err=thread::spawn(move||read(Box::new(stderr)));
+        // Drain both streams concurrently, with one shared per-command memory cap.
+        let total=Arc::new(AtomicUsize::new(0));let overflow=Arc::new(AtomicBool::new(false));
+        let out_total=total.clone();let out_overflow=overflow.clone();
+        let err_total=total;let err_overflow=overflow.clone();
+        let out=thread::spawn(move||read_bounded(Box::new(stdout),out_total,out_overflow));
+        let err=thread::spawn(move||read_bounded(Box::new(stderr),err_total,err_overflow));
         let started=Instant::now();let deadline=started+timeout;
-        let mut next_notice=10;
-        let status=loop{
+        let mut next_notice=10;let mut failure=None;let mut status=None;let mut child_cleanup_error=None;
+        loop{
+            if output_cancelled(cancel){command_log.cancelled();failure=Some("ADB command cancelled; device result may be unconfirmed; rescan before retry".to_owned());break}
+            if overflow.load(Ordering::Acquire){command_log.finish(false);failure=Some("ADB/SDK output exceeded the 8 MiB command limit; result unconfirmed, rescan before retry".to_owned());break}
             let elapsed=started.elapsed().as_secs();
             if elapsed>=next_notice{if let Some(report)=wait{report(elapsed);}next_notice=elapsed+10;}
             match child.try_wait(){
-                Ok(Some(status))=>break status,
+                Ok(Some(done))=>{status=Some(done);break},
                 Ok(None) if Instant::now()<deadline=>thread::sleep(Duration::from_millis(50)),
-                Ok(None)=>{let _=child.kill();let _=child.wait();return Err(if is_install{"INSTALL_TIMEOUT: chưa xác nhận kết quả; kiểm tra cảnh báo trên PDA, không tự thử lại".into()}else{"ADB/SDK command timed out; device result unconfirmed, rescan before retry".into()})},
-                Err(e)=>{let _=child.kill();let _=child.wait();return Err(e.to_string())}
+                Ok(None)=>{command_log.timed_out();failure=Some(if is_install{"INSTALL_TIMEOUT: chưa xác nhận kết quả; kiểm tra cảnh báo trên PDA, không tự thử lại".to_owned()}else{"ADB/SDK command timed out; device result unconfirmed, rescan before retry".to_owned()});break},
+                Err(error)=>{failure=Some(format!("ADB process wait failed: {error}"));break}
             }
-        };
-        // A spawned daemon can retain a pipe even after the command exits.
-        while !out.is_finished()||!err.is_finished(){
-            if Instant::now()>=deadline{return Err("ADB/SDK output timed out; device result unconfirmed".into())}
-            thread::sleep(Duration::from_millis(20));
         }
-        let out=out.join().map_err(|_|"ADB stdout reader failed")?.map_err(|e|e.to_string())?;
-        let err=err.join().map_err(|_|"ADB stderr reader failed")?.map_err(|e|e.to_string())?;
+        if failure.is_some()&&status.is_none(){if let Err(error)=kill_direct_child(&mut child){child_cleanup_error=Some(error);}}
+        if status.is_some(){
+            let drain_deadline=Instant::now()+OUTPUT_DRAIN_GRACE;
+            while !out.is_finished()||!err.is_finished(){
+                if output_cancelled(cancel){command_log.cancelled();failure=Some("ADB command cancelled while draining output; rescan before retry".into());break}
+                if overflow.load(Ordering::Acquire){command_log.finish(false);failure=Some("ADB/SDK output exceeded the 8 MiB command limit; result unconfirmed, rescan before retry".into());break}
+                if Instant::now()>=drain_deadline{command_log.finish(false);failure=Some("ADB/SDK output stream remained open after process exit; result unconfirmed, rescan before retry".into());break}
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let readers=join_output_readers(out,err);
+        if let Some(mut error)=failure{
+            if let Some(cleanup)=child_cleanup_error{error.push_str(&format!("; child cleanup failed: {cleanup}"));}
+            return match readers{Ok(_)=>Err(error),Err(cleanup)=>Err(format!("{error}; output cleanup failed: {cleanup}"))}
+        }
+        let (out,err)=match readers{Ok(readers)=>readers,Err(error)=>{command_log.finish(false);return Err(error)}};
+        if overflow.load(Ordering::Acquire){command_log.finish(false);return Err("ADB/SDK output exceeded the 8 MiB command limit; result unconfirmed, rescan before retry".into())}
+        let status=status.ok_or_else(||"ADB process ended without a status".to_owned())?;
         let mut text=String::from_utf8_lossy(&out).into_owned();
         if !err.is_empty(){text.push('\n');text.push_str(&String::from_utf8_lossy(&err));}
+        command_log.finish(status.success());
         Ok((status.success(),text))
     }
     fn adb(&self,args:&[&str])->Result<(bool,String),String>{
-        Self::output(&self.adb,&args.iter().map(|s|OsString::from(*s)).collect::<Vec<_>>())
+        self.adb_with_cancel(args,self.cancel.as_deref())
+    }
+    fn adb_with_cancel(&self,args:&[&str],cancel:Option<&AtomicBool>)->Result<(bool,String),String>{
+        Self::output_with_wait(&self.adb,&args.iter().map(|s|OsString::from(*s)).collect::<Vec<_>>(),None,None,None,cancel)
     }
     pub fn pair(adb:&Path,address:&str,code:&str)->Result<(),String>{
+        Self::pair_with_cancel(adb,address,code,None)
+    }
+    pub fn pair_with_cancel(adb:&Path,address:&str,code:&str,cancel:Option<&AtomicBool>)->Result<(),String>{
         if !adb.is_absolute()||!adb.is_file(){return Err("Select an existing absolute adb path".into())}
         if !valid_debug_address(address)||!valid_pair_code(code){return Err("Invalid pairing address or six-digit code".into())}
         // Pass the pairing code only through stdin; never put it in arguments,
         // logs, saved settings, or returned errors.
-        let result=Self::output_with_input(adb,&["pair".into(),address.into()],Some(code.as_bytes()));
+        let result=Self::output_with_wait(adb,&["pair".into(),address.into()],Some(code.as_bytes()),None,None,cancel);
         match result{
             Ok((true,text)) if qr_paired_guid(&text).is_some()=>Ok(()),
+            Err(error) if error.starts_with("ADB command cancelled")=>Err(error),
             _=>Err("ADB pairing not confirmed. Keep the PDA pairing dialog open and retry with its current code/port.".into())
         }
     }
@@ -574,7 +690,7 @@ impl Engine {
             return Err("QR session or ADB path invalid".into())
         }
         let engine=Self::new(adb.to_path_buf(),PathBuf::new())?;
-        let (ok,version)=engine.adb(&["version"])?;
+        let (ok,version)=engine.adb_with_cancel(&["version"],Some(cancel))?;
         if !ok{return Err("ADB version unavailable; check platform-tools or use manual pairing.".into())}
         note(format!("adb version: {}",version.lines().next().unwrap_or("(không có)").trim()));
         let find_deadline=started+Duration::from_secs(90);
@@ -582,7 +698,7 @@ impl Engine {
         let address=loop{
             if cancel.load(Ordering::Relaxed){return Err("QR pairing cancelled".into())}
             if Instant::now()>=find_deadline{return Err("QR expired: no matching mDNS pairing service within 90 seconds. Check Wi-Fi/mDNS or use manual pairing.".into())}
-            let (ok,raw)=engine.adb(&["mdns","services"])?;
+            let (ok,raw)=engine.adb_with_cancel(&["mdns","services"],Some(cancel))?;
             if !ok{return Err("ADB mDNS unavailable; check platform-tools or use manual pairing.".into())}
             let summary=raw.lines().map(str::trim).filter(|line|!line.is_empty()).collect::<Vec<_>>().join(" | ");
             if summary!=last_mdns{
@@ -596,7 +712,7 @@ impl Engine {
         };
         if cancel.load(Ordering::Relaxed)||Instant::now()>=find_deadline{return Err("QR session ended".into())}
         note("Đang gửi mã ghép nối TLS qua stdin (không ghi mã vào nhật ký)".into());
-        let (ok,raw)=Self::output_with_input(adb,&["pair".into(),address.into()],Some(secret.as_bytes()))?;
+        let (ok,raw)=Self::output_with_wait(adb,&["pair".into(),address.into()],Some(secret.as_bytes()),None,None,Some(cancel))?;
         let guid=if ok{qr_paired_guid(&raw)}else{None}.ok_or("QR TLS pairing not confirmed; create a new QR.")?;
         note(format!("Kết quả pair: {} • GUID {guid}",if ok{"ADB báo thành công"}else{"ADB báo thất bại"}));
         let transport=format!("{guid}._adb-tls-connect._tcp");
@@ -605,7 +721,7 @@ impl Engine {
         loop{
             if cancel.load(Ordering::Relaxed){return Err("QR cancelled; pairing may already exist, verify on PDA.".into())}
             if Instant::now()>=connect_deadline{return Err("QR paired, but exact ADB transport not confirmed online within 120 seconds total. Check authorization on PDA, Wireless debugging, Wi-Fi/NAT, or try manual CONNECT.".into())}
-            let devices=engine.devices()?;
+            let devices=engine.devices_with_cancel(Some(cancel))?;
             let summary=devices.iter().map(|d|format!("{} {}",d.serial,d.state)).collect::<Vec<_>>().join(" | ");
             if summary!=last_devices{
                 note(format!("adb devices -l: {}",if summary.is_empty(){"(chưa có thiết bị)"}else{summary.as_str()}));
@@ -613,12 +729,12 @@ impl Engine {
             }
             let candidate=devices.iter().find(|d|d.state=="device"&&(d.serial==transport||d.serial==format!("{transport}.")||attempted.contains(&d.serial)));
             if let Some(device)=candidate{
-                let hardware=engine.shell(&device.serial,&["getprop","ro.serialno"]).map(|v|v.trim().to_owned()).unwrap_or_default();
+                let hardware=engine.adb_with_cancel(&["-s",&device.serial,"shell","getprop","ro.serialno"],Some(cancel)).and_then(|(ok,text)|if ok{Ok(text)}else{Err(text)}).map(|value|value.trim().to_owned()).unwrap_or_default();
                 if hardware.is_empty(){note(format!("Transport {} ở trạng thái device nhưng chưa đọc được getprop ro.serialno; chưa xác nhận serial",device.serial));return Err("ADB transport online nhưng chưa xác minh được serial PDA. Kiểm tra lại kết nối; chưa coi là thành công.".into())}
                 note(format!("Đã xác nhận ADB online: transport {} state=device, serial thiết bị {}",device.serial,hardware));
                 return Ok(())
             }
-            let (ok,mdns)=engine.adb(&["mdns","services"])?;
+            let (ok,mdns)=engine.adb_with_cancel(&["mdns","services"],Some(cancel))?;
             if ok{
                 let connect_addresses=qr_connect_endpoints(&mdns,&guid);
                 let relevant=mdns.clone();
@@ -630,7 +746,7 @@ impl Engine {
                 if let Some(endpoint)=connect_addresses.into_iter().next(){
                     if attempted.insert(endpoint.clone()){
                         note(format!("Thấy endpoint _adb-tls-connect._tcp cho GUID: {endpoint}; gọi adb connect"));
-                        let (connected,raw)=engine.adb(&["connect",endpoint.as_str()])?;
+                        let (connected,raw)=engine.adb_with_cancel(&["connect",endpoint.as_str()],Some(cancel))?;
                         note(format!("Kết quả adb connect {endpoint}: {}",raw.lines().map(str::trim).find(|l|!l.is_empty()).unwrap_or("(không có phản hồi)").chars().take(300).collect::<String>()));
                         if !connected{note("adb connect báo lỗi; tiếp tục theo dõi transport cho tới hết thời gian".into());}
                     }
@@ -639,28 +755,33 @@ impl Engine {
             thread::sleep(Duration::from_millis(750));
         }
     }
-    pub fn connect(adb:&Path,address:&str)->Result<(),String>{
+    pub fn connect(adb:&Path,address:&str)->Result<(),String>{Self::connect_with_cancel(adb,address,None)}
+    pub fn connect_with_cancel(adb:&Path,address:&str,cancel:Option<&AtomicBool>)->Result<(),String>{
         if !adb.is_absolute()||!adb.is_file()||!valid_debug_address(address){return Err("Invalid adb path or debug address".into())}
         let find=||->Result<Option<String>,String>{
-            let (ok,raw)=Self::output(adb,&["devices".into(),"-l".into()])?;
+            let (ok,raw)=Self::output_with_wait(adb,&["devices".into(),"-l".into()],None,None,None,cancel)?;
             if !ok{return Err("Cannot read ADB transports".into())}
             let devices=parse_devices(&raw);
             if let Some(serial)=online_endpoint(address,&devices,""){return Ok(Some(serial))}
-            let mdns=Self::output(adb,&["mdns".into(),"services".into()]).ok().filter(|r|r.0).map(|r|r.1).unwrap_or_default();
+            let mdns=Self::output_with_wait(adb,&["mdns".into(),"services".into()],None,None,None,cancel).ok().filter(|r|r.0).map(|r|r.1).unwrap_or_default();
             Ok(online_endpoint(address,&devices,&mdns))
         };
         if find()?.is_some(){return Ok(())}
-        let _=Self::output(adb,&["connect".into(),address.into()])?;
+        let _=Self::output_with_wait(adb,&["connect".into(),address.into()],None,None,None,cancel)?;
         for _ in 0..6{
+            if cancel.is_some_and(|flag|flag.load(Ordering::Relaxed)){return Err("ADB connection cancelled; rescan before retry".into())}
             if find()?.is_some(){return Ok(())}
-            thread::sleep(Duration::from_millis(500));
+            thread::sleep(Duration::from_millis(50));
         }
         let ep=address.parse::<std::net::SocketAddr>().map_err(|_|"Invalid CONNECT endpoint")?;
         let tcp=match std::net::TcpStream::connect_timeout(&ep,Duration::from_secs(3)){Ok(_)=>"REACHABLE".into(),Err(e)=>format!("{:?}",e.kind())};
         Err(format!("Connection not confirmed (TCP {tcp}); check current CONNECT port, pairing, Wi-Fi/NAT and authorization. No other PDA selected."))
     }
     pub fn devices(&self)->Result<Vec<Device>,String>{
-        let (ok,text)=self.adb(&["devices","-l"])?;
+        self.devices_with_cancel(self.cancel.as_deref())
+    }
+    fn devices_with_cancel(&self,cancel:Option<&AtomicBool>)->Result<Vec<Device>,String>{
+        let (ok,text)=self.adb_with_cancel(&["devices","-l"],cancel)?;
         if !ok{return Err(text)}
         Ok(parse_devices(&text))
     }
@@ -675,13 +796,18 @@ impl Engine {
         Ok(())
     }
     pub fn inspect_apk(&self,path:&Path)->Result<ApkInfo,String>{
-        if self.aapt.as_os_str().is_empty(){Self::inspect_r7_manifest(path)}
-        else{Self::inspect_apk_with(&self.aapt,path)}
+        if self.aapt.as_os_str().is_empty(){Self::inspect_r7_manifest_with_cancel(path,self.cancel.as_deref())}
+        else{Self::inspect_apk_with_cancel(&self.aapt,path,self.cancel.as_deref())}
     }
+    #[cfg(test)]
+    fn inspect_r7_manifest(path:&Path)->Result<ApkInfo,String>{Self::inspect_r7_manifest_with_cancel(path,None)}
     #[cfg(not(windows))]
-    fn inspect_r7_manifest(_path:&Path)->Result<ApkInfo,String>{Err("R7 manifest reader requires Windows PowerShell; supply AAPT on other platforms".into())}
+    fn inspect_r7_manifest_with_cancel(_path:&Path,cancel:Option<&AtomicBool>)->Result<ApkInfo,String>{
+        if output_cancelled(cancel){Err("APK inspection cancelled".into())}else{Err("R7 manifest reader requires Windows PowerShell; supply AAPT on other platforms".into())}
+    }
     #[cfg(windows)]
-    fn inspect_r7_manifest(path:&Path)->Result<ApkInfo,String>{
+    fn inspect_r7_manifest_with_cancel(path:&Path,cancel:Option<&AtomicBool>)->Result<ApkInfo,String>{
+        if output_cancelled(cancel){return Err("APK inspection cancelled".into())}
         if !path.is_absolute()||!path.is_file()||!path.extension().and_then(OsStr::to_str).is_some_and(|s|s.eq_ignore_ascii_case("apk")){return Err("Select an existing absolute APK path".into())}
         let root=std::env::var_os("SystemRoot").ok_or("Windows SystemRoot unavailable")?;
         let ps=PathBuf::from(root).join("System32").join("WindowsPowerShell").join("v1.0").join("powershell.exe");
@@ -697,7 +823,7 @@ impl Engine {
             encoded.push(if chunk.len()>2{B64[c&63] as char}else{'='});
         }
         let args=["-NoLogo".into(),"-NoProfile".into(),"-NonInteractive".into(),"-EncodedCommand".into(),OsString::from(encoded)];
-        let (ok,out)=Self::output_with_env(&ps,&args,None,Some(("SUPRA_R7_APK_PATH",path.as_os_str())))?;
+        let (ok,out)=Self::output_with_wait(&ps,&args,None,Some(("SUPRA_R7_APK_PATH",path.as_os_str())),None,cancel)?;
         if !ok{return Err("R7 could not read APK manifest; malformed/split APK or unsupported metadata".into())}
         let mut rows=out.lines().filter_map(|l|l.trim().strip_prefix("SUPRA_R7_MANIFEST="));
         let raw=rows.next().ok_or("Missing R7 manifest result")?;
@@ -708,15 +834,25 @@ impl Engine {
         Ok(ApkInfo{package:package.to_owned(),version})
     }
     pub fn inspect_apk_with(aapt:&Path,path:&Path)->Result<ApkInfo,String>{
+        Self::inspect_apk_with_cancel(aapt,path,None)
+    }
+    pub fn inspect_apk_with_cancel(aapt:&Path,path:&Path,cancel:Option<&AtomicBool>)->Result<ApkInfo,String>{
+        if output_cancelled(cancel){return Err("APK inspection cancelled".into())}
         if !aapt.is_absolute()||!aapt.is_file(){return Err("Invalid aapt path".into())}
         if !path.is_absolute()||!path.is_file()||!path.extension().and_then(OsStr::to_str).is_some_and(|s|s.eq_ignore_ascii_case("apk")){return Err("Select an existing absolute APK path".into())}
-        let (ok,text)=Self::output(aapt,&["dump".into(),"badging".into(),path.as_os_str().to_owned()])?;
+        let args=["dump".into(),"badging".into(),path.as_os_str().to_owned()];
+        let (ok,text)=Self::output_with_wait(aapt,&args,None,None,None,cancel)?;
         if !ok{return Err(text)}
         parse_badging(&text)
     }
     pub fn inspect_signer(java:&Path,jar:&Path,path:&Path)->Result<String,String>{
+        Self::inspect_signer_with_cancel(java,jar,path,None)
+    }
+    pub fn inspect_signer_with_cancel(java:&Path,jar:&Path,path:&Path,cancel:Option<&AtomicBool>)->Result<String,String>{
+        if output_cancelled(cancel){return Err("APK inspection cancelled".into())}
         if !java.is_absolute()||!java.is_file()||!jar.is_absolute()||!jar.is_file(){return Err("Select java.exe and Android SDK apksigner.jar".into())}
-        let (ok,out)=Self::output(java,&["-jar".into(),jar.as_os_str().to_owned(),"verify".into(),"--print-certs".into(),path.as_os_str().to_owned()])?;
+        let args=["-jar".into(),jar.as_os_str().to_owned(),"verify".into(),"--print-certs".into(),path.as_os_str().to_owned()];
+        let (ok,out)=Self::output_with_wait(java,&args,None,None,None,cancel)?;
         if !ok{return Err("APK signature verification failed".into())}
         parse_signer(&out)
     }
@@ -808,7 +944,7 @@ impl Engine {
         if self.inspect_apk(apk)?.package!=PKG||file_sha256(apk)?!=expected{return Err("APK Báo hàng chưa xác minh".into());}
         let java=find_java()?;
         let jar=find_apksigner_jar()?;
-        if Self::inspect_signer(&java,&jar,apk)?!=CERT{return Err("Chữ ký Báo hàng khác chữ ký được phép; không cấp quyền".into());}
+        if Self::inspect_signer_with_cancel(&java,&jar,apk,self.cancel.as_deref())?!=CERT{return Err("Chữ ký Báo hàng khác chữ ký được phép; không cấp quyền".into());}
         let paths=self.installed_apk_paths(serial,PKG)?;
         if paths.len()!=1||self.installed_file_sha256(serial,&paths[0])?!=expected||self.target_identity(serial)?!=identity{return Err("APK Báo hàng đang cài không khớp SHA256".into());}
         let verify=||->Result<(),String>{
@@ -1343,7 +1479,7 @@ impl Engine {
                 let filename=format!("{:02}-{}",idx+1,p.rsplit('/').next().ok_or("Invalid APK path")?);
                 let file=dir.join(&filename);
                 let expected=self.installed_file_sha256(serial,p)?;
-                let (ok,_)=Self::output(&self.adb,&["-s".into(),serial.into(),"pull".into(),p.as_str().into(),file.as_os_str().to_owned()])?;
+                let (ok,_)=Self::output_with_wait(&self.adb,&["-s".into(),serial.into(),"pull".into(),p.as_str().into(),file.as_os_str().to_owned()],None,None,None,self.cancel.as_deref())?;
                 if !ok||!file.is_file()||file_sha256(&file)?!=expected{return Err("APK export digest not confirmed".into())}
                 if self.installed_file_sha256(serial,p)?!=expected{return Err("APK changed during export".into())}
                 lines.push(format!("PASS {filename} | SHA256 {expected}"));
@@ -1366,12 +1502,12 @@ impl Engine {
         if installed>info.version{return Err("PDA có versionCode mới hơn; không hạ cấp".into())}
         let java=find_java()?;
         let jar=find_apksigner_jar()?;
-        let signer=Self::inspect_signer(&java,&jar,path)?;
+        let signer=Self::inspect_signer_with_cancel(&java,&jar,path,self.cancel.as_deref())?;
         self.export_apk(serial,PKG,export_dir)?;
         let old_paths=self.installed_apk_paths(serial,PKG)?;
         if old_paths.len()!=1{return Err("Launcher split APK chưa được hỗ trợ".into())}
         let old=export_dir.join(format!("01-{}",old_paths[0].rsplit('/').next().ok_or("Invalid APK path")?));
-        if Self::inspect_signer(&java,&jar,&old)?!=signer{return Err("Chữ ký Launcher không khớp; từ chối cập nhật".into())}
+        if Self::inspect_signer_with_cancel(&java,&jar,&old,self.cancel.as_deref())?!=signer{return Err("Chữ ký Launcher không khớp; từ chối cập nhật".into())}
         if &self.target_identity(serial)?!=expected_identity||self.installed(serial,PKG)?!=Some(installed)||self.installed_file_sha256(serial,&old_paths[0])?!=file_sha256(&old)?{return Err("PDA/APK thay đổi sau khi xác minh".into())}
         if cancel.load(std::sync::atomic::Ordering::Relaxed){return Err("Đã dừng trước khi cài".into())}
         let (result,notice)=self.install_prepared_report(serial,path,&info,expected_sha)?;
@@ -1417,7 +1553,7 @@ impl Engine {
         self.emit_progress(serial,&format!("RUN install {} versionCode {} • nếu Android/Play Protect hỏi, xem và xác nhận trực tiếp trên PDA (chờ tối đa 180s)",info.package,info.version));
         let waiting=|seconds|self.emit_progress(serial,&format!("WAIT {} • {seconds}s • nếu PDA đang hỏi xác nhận, xử lý trên PDA; không tự bỏ qua bảo mật",info.package));
         // Standard install; no verifier changes, silent acceptance or auto-click.
-        let result=Self::output_with_wait(&self.adb,&["-s".into(),serial.into(),"install".into(),"-r".into(),"--user".into(),"0".into(),path.as_os_str().to_owned()],None,None,Some(&waiting));
+        let result=Self::output_with_wait(&self.adb,&["-s".into(),serial.into(),"install".into(),"-r".into(),"--user".into(),"0".into(),path.as_os_str().to_owned()],None,None,Some(&waiting),self.cancel.as_deref());
         self.emit_progress(serial,&format!("{} install {}",if result.as_ref().is_ok_and(|(ok,text)|*ok&&text.lines().any(|l|l.trim()=="Success")){"ADB SUCCESS • verifying installed version"}else{"FAIL / BLOCKED"},info.package));
         let (ok,text)=result?;
         let lower=text.to_ascii_lowercase();
@@ -1684,5 +1820,64 @@ mod tests{
         assert_eq!(parse_installed("package:vn.supra.test.other versionCode:88\npackage:vn.supra.test versionCode:19","vn.supra.test").unwrap(),Some(19));
         assert_eq!(parse_installed("package:vn.supra.test.other versionCode:88","vn.supra.test").unwrap(),None);
         assert!(parse_installed("package:vn.supra.test","vn.supra.test").is_err());
+    }
+    fn output_child_args()->Vec<OsString>{["--exact","adb_engine::tests::output_capture_child_helper","--nocapture"].into_iter().map(OsString::from).collect()}
+    #[test]fn output_capture_child_helper(){
+        let Ok(mode)=std::env::var("SUPRA_OUTPUT_CAPTURE_TEST_MODE")else{return};
+        match mode.as_str(){
+            "write"=>{print!("OUT-CANARY");eprint!("ERR-CANARY");},
+            "sleep"=>thread::sleep(Duration::from_secs(2)),
+            "spawn-pipe-holder"=>{
+                let exe=std::env::current_exe().unwrap();
+                let _child=Command::new(exe).args(output_child_args()).env("SUPRA_OUTPUT_CAPTURE_TEST_MODE","sleep").stdin(Stdio::null()).stdout(Stdio::inherit()).stderr(Stdio::inherit()).spawn().unwrap();
+                println!("direct child exited; descendant retains captured pipes");
+            }
+            _=>panic!("unknown output capture helper mode"),
+        }
+    }
+    #[test]fn stdout_and_stderr_share_the_eight_mib_cap(){
+        let total=Arc::new(AtomicUsize::new(0));let overflow=Arc::new(AtomicBool::new(false));
+        let out=read_bounded(Box::new(std::io::repeat(0).take((MAX_COMMAND_OUTPUT_BYTES/2) as u64)),total.clone(),overflow.clone()).unwrap();
+        let err=read_bounded(Box::new(std::io::repeat(0).take((MAX_COMMAND_OUTPUT_BYTES/2+1) as u64)),total,overflow.clone()).unwrap();
+        assert_eq!(out.len()+err.len(),MAX_COMMAND_OUTPUT_BYTES);assert!(overflow.load(Ordering::Acquire));
+    }
+    #[test]fn bounded_reader_drains_bytes_after_capture_limit(){
+        struct CountedReader{remaining:usize,read:Arc<AtomicUsize>}
+        impl Read for CountedReader{
+            fn read(&mut self,buffer:&mut [u8])->io::Result<usize>{
+                let count=self.remaining.min(buffer.len());buffer[..count].fill(b'x');self.remaining-=count;
+                self.read.fetch_add(count,Ordering::Relaxed);Ok(count)
+            }
+        }
+        let consumed=Arc::new(AtomicUsize::new(0));let overflow=Arc::new(AtomicBool::new(false));
+        let output=read_bounded(Box::new(CountedReader{remaining:MAX_COMMAND_OUTPUT_BYTES+OUTPUT_READ_CHUNK,read:consumed.clone()}),Arc::new(AtomicUsize::new(0)),overflow.clone()).unwrap();
+        assert_eq!(output.len(),MAX_COMMAND_OUTPUT_BYTES);
+        assert_eq!(consumed.load(Ordering::Relaxed),MAX_COMMAND_OUTPUT_BYTES+OUTPUT_READ_CHUNK);
+        assert!(overflow.load(Ordering::Acquire));
+    }
+    #[test]fn command_timeout_kills_direct_child_and_joins_readers(){
+        let exe=std::env::current_exe().unwrap();let args=output_child_args();let started=Instant::now();
+        let result=Engine::output_with_wait_timeout(&exe,&args,None,Some(("SUPRA_OUTPUT_CAPTURE_TEST_MODE",OsStr::new("sleep"))),None,None,Some(Duration::from_millis(100)));
+        assert!(result.unwrap_err().contains("timed out"));assert!(started.elapsed()<Duration::from_secs(3));
+    }
+    #[test]fn command_cancellation_kills_direct_child_and_joins_readers(){
+        let exe=std::env::current_exe().unwrap();let args=output_child_args();let cancel=Arc::new(AtomicBool::new(false));let worker_cancel=cancel.clone();
+        let started=Instant::now();let worker=thread::spawn(move||Engine::output_with_wait_timeout(&exe,&args,None,Some(("SUPRA_OUTPUT_CAPTURE_TEST_MODE",OsStr::new("sleep"))),None,Some(worker_cancel.as_ref()),Some(Duration::from_secs(5))));
+        thread::sleep(Duration::from_millis(300));cancel.store(true,Ordering::Release);
+        assert!(worker.join().unwrap().unwrap_err().contains("cancelled"));assert!(started.elapsed()<Duration::from_secs(3));
+    }
+    #[cfg(windows)]
+    #[test]fn inherited_pipe_does_not_block_indefinitely_and_reports_cleanup_result(){
+        let exe=std::env::current_exe().unwrap();let args=output_child_args();let started=Instant::now();
+        let result=Engine::output_with_wait_timeout(&exe,&args,None,Some(("SUPRA_OUTPUT_CAPTURE_TEST_MODE",OsStr::new("spawn-pipe-holder"))),None,None,Some(Duration::from_secs(5)));
+        assert!(started.elapsed()<Duration::from_secs(3));
+        let error=result.unwrap_err();assert!(error.contains("stream remained open")||error.contains("detached/leaked"),"{error}");
+    }
+    #[cfg(not(windows))]
+    #[test]fn unsupported_pipe_cancel_returns_bounded_explicit_leak_error(){
+        let out=thread::spawn(||{thread::sleep(Duration::from_secs(2));Ok::<Vec<u8>,io::Error>(Vec::new())});
+        let err=thread::spawn(||{thread::sleep(Duration::from_secs(2));Ok::<Vec<u8>,io::Error>(Vec::new())});let started=Instant::now();
+        let error=join_output_readers(out,err).unwrap_err();
+        assert!(error.contains("detached/leaked"),"{error}");assert!(started.elapsed()<Duration::from_secs(1));
     }
 }
