@@ -41,7 +41,7 @@ public class NoticeOverlayService extends Service {
     static void refresh(Context context){
         if(context==null)return;
         Context c=context.getApplicationContext();
-        if(OfflineSessionJournal.revoked(c)||LockController.locked(c)||OfflineSessionJournal.maintenanceLocked(c))return;
+        if(OfflineSessionJournal.revoked(c)||LockController.gate(c)||OfflineSessionJournal.maintenanceLocked(c))return;
         if(NoticeInbox.next(c)==null)return;
         try{
             Intent intent=new Intent(c,NoticeOverlayService.class);

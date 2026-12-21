@@ -206,26 +206,30 @@ final class OfflineSessionJournal {
      * admission is provisional and reconciled against the central limit later. */
     static synchronized OfflineSessionState borrowLocal(Context c,String employee) throws Exception {
         if(RemoteApkInstall.removalInProgress(c))throw new IllegalStateException("APK removal in progress");
+        if(LockController.gate(c))throw new IllegalStateException("PDA đang bị khóa");
         if(reapprovalPending(c)||maintenanceLocked(c))throw new IllegalStateException("Maintenance locked");
         JSONObject j=read(c);
         if(j.optBoolean("conflict")||j.has("return_ack")||j.has("discard_ack")||j.optLong("policy_rev",-1)<0)
             throw new IllegalStateException("Synchronization required");
-        if(journal(j).length()!=0)throw new IllegalStateException("Offline journal must be synchronized");
         OfflineSessionState before=state(j);
         if(before.active())throw new IllegalStateException("Already borrowed");
         JSONArray pending=j.getJSONArray("pending");
-        if(pending.length()!=0)throw new IllegalStateException("Pending events must be synchronized");
+        if(pending.length()>=MAX_PENDING)throw new IllegalStateException("Pending events must be synchronized");
         String canonical=ManagedCredential.localEmployee(c,before.deviceKey,employee);
         if(canonical==null)throw new IllegalArgumentException("Employee not in local directory");
         OfflineSessionState after=new OfflineSessionState(before.deviceKey,canonical,"",
             "offline:"+OfflineUnlockCode.newChallenge(),0,0,SystemClock.elapsedRealtime());
+        long expected=nextPendingRevision(j,pending);
+        // Chain A -> B -> C even while previous EXIT/borrow events are not yet
+        // acknowledged: append the new borrow after them in the same atomic save.
         pending.put(new JSONObject().put("session",after.session).put("employee_code",canonical)
-            .put("expected_revision",j.getLong("loan_rev")).put("kind","OFFLINE_BORROW"));
+            .put("expected_revision",expected).put("kind","OFFLINE_BORROW"));
         save(c,j,after);
         return after;
     }
     static synchronized OfflineSessionState request(Context c,String employee) throws Exception {
         if(RemoteApkInstall.removalInProgress(c))throw new IllegalStateException("APK removal in progress");
+        if(LockController.gate(c))throw new IllegalStateException("PDA đang bị khóa");
         if(reapprovalPending(c)||maintenanceLocked(c))throw new IllegalStateException("Maintenance locked");
         JSONObject j=read(c);
         if(j.optBoolean("conflict")||j.has("return_ack")||j.optLong("policy_rev",-1)<0)throw new IllegalStateException("Synchronization required");
@@ -235,6 +239,7 @@ final class OfflineSessionJournal {
     }
     static synchronized OfflineSessionState verify(Context c,String response) throws Exception {
         if(RemoteApkInstall.removalInProgress(c))throw new IllegalStateException("APK removal in progress");
+        if(LockController.gate(c))throw new IllegalStateException("PDA đang bị khóa");
         if(reapprovalPending(c)||maintenanceLocked(c))throw new IllegalStateException("Maintenance locked");
         JSONObject j=read(c);
         if(j.optBoolean("conflict")||j.has("return_ack")||j.optLong("policy_rev",-1)<0)throw new IllegalStateException("Synchronization required");
@@ -246,8 +251,9 @@ final class OfflineSessionJournal {
         if(key==null)throw new IllegalStateException("Missing device key");
         OfflineSessionState after=before.verify(key,response,SystemClock.elapsedRealtime());
         if(!before.active()&&after.active()) {
+            long expected=nextPendingRevision(j,pending);
             pending.put(new JSONObject().put("session",after.session)
-                .put("employee_code",after.employee).put("expected_revision",j.getLong("loan_rev")).put("kind","OFFLINE_BORROW"));
+                .put("employee_code",after.employee).put("expected_revision",expected).put("kind","OFFLINE_BORROW"));
         }
         // One synchronous commit consumes challenge and creates event/session.
         save(c,j,after);
@@ -460,6 +466,16 @@ final class OfflineSessionJournal {
     static synchronized JSONArray pending(Context c) throws Exception {
         return new JSONArray(read(c).getJSONArray("pending").toString());
     }
+    /** Next revision in an offline chain A -> B -> C; pending events must be
+     * acknowledged sequentially (expected_revision, then +1 for each event). */
+    private static long nextPendingRevision(JSONObject j,JSONArray pending){
+        long revision=j.optLong("loan_rev",0L);
+        for(int i=0;i<pending.length();i++){
+            JSONObject event=pending.optJSONObject(i);
+            if(event!=null)revision=Math.max(revision,event.optLong("expected_revision",0L)+1L);
+        }
+        return revision;
+    }
     static synchronized void acknowledgeVerified(Context c,String session,long revision) throws Exception {
         JSONObject j=read(c);
         JSONArray old=j.getJSONArray("pending"), next=new JSONArray();
@@ -527,7 +543,7 @@ final class OfflineSessionJournal {
     }
     /** Prepare the one-time nonce, bound to the active loan session and holder. */
     static synchronized String exitChallenge(Context c)throws Exception{
-        if(reapprovalPending(c)||maintenanceLocked(c)||LockController.locked(c))throw new IllegalStateException("Exit not allowed");
+        if(reapprovalPending(c)||maintenanceLocked(c)||LockController.gate(c))throw new IllegalStateException("Exit not allowed");
         JSONObject j=read(c);
         if(j.optBoolean("conflict")||j.has("return_ack"))throw new IllegalStateException("Synchronization required");
         OfflineSessionState s=state(j);
@@ -544,7 +560,7 @@ final class OfflineSessionJournal {
     /** Verify a 6-digit Authenticator TOTP or an 8-digit EXE response, then commit
      *  the EXIT journal entry and used_otps together with clearing the loan. */
     static synchronized boolean confirmOfflineExit(Context c,String supplied)throws Exception{
-        if(reapprovalPending(c)||maintenanceLocked(c)||LockController.locked(c))throw new IllegalStateException("Exit not allowed");
+        if(reapprovalPending(c)||maintenanceLocked(c)||LockController.gate(c))throw new IllegalStateException("Exit not allowed");
         JSONObject j=read(c);
         if(j.optBoolean("conflict")||j.has("return_ack"))throw new IllegalStateException("Synchronization required");
         OfflineSessionState s=state(j);
@@ -578,7 +594,10 @@ final class OfflineSessionJournal {
             return false;
         }
         JSONArray pendingJournal=journal(j);
-        long seq=j.optLong("journal_seq",0L)+1L;
+        long seq=j.optLong("journal_seq",0L);
+        for(int i=0;i<pendingJournal.length();i++)
+            seq=Math.max(seq,pendingJournal.getJSONObject(i).optLong("sequence",0L));
+        seq++;
         pendingJournal.put(new JSONObject().put("entry_id",java.util.UUID.randomUUID().toString())
             .put("entry_type","EXIT").put("sequence",seq).put("at",System.currentTimeMillis())
             .put("session",s.session).put("employee_code",s.employee));

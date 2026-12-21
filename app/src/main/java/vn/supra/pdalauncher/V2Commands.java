@@ -85,13 +85,11 @@ final class V2Commands {
             LauncherDiagnostics.recordSecurityEvent(c,"command_condition_mismatch",false);
             return;
         }
-        // A duplicate ACK means this device already acknowledged the command
-        // (for example its RESULT was lost). The server checked the condition
-        // on the first ACK, so do not re-check it against post-execution state.
-        boolean duplicate=ackAnswer.optBoolean("duplicate",false);
-        // Re-check locally before mutating session/lock state. This is the
-        // expected_session gate for REASSIGN_REVOKE_LOCK and avoids stale revokes.
-        if(!security&&!duplicate&&!conditionMatches(command,observed)){
+        // Re-check locally before mutating session/lock state on every delivery,
+        // including duplicate ACKs/commands (for example when RESULT was lost).
+        // A duplicate must never bypass expected_loan_session_id/revision and
+        // revoke or lock a newer MNV session.
+        if(!security&&!conditionMatches(command,observed)){
             finish(transport,id,false,"CONDITION_MISMATCH",LockController.FAILED,observed);
             return;
         }
@@ -109,7 +107,7 @@ final class V2Commands {
                 layer=LockController.unlock(c);
             }else if("REASSIGN_REVOKE_LOCK".equals(type)){
                 boolean revoked=OfflineSessionJournal.revokeSessionIfMatches(c,observedSession,observedRevision);
-                if(!revoked&&!(duplicate&&!OfflineSessionJournal.current(c).active())){
+                if(!revoked){
                     executed=false;error="CONDITION_MISMATCH";layer=LockController.FAILED;
                 }else{
                     layer=LockController.lock(c,false,id,reason(command));
@@ -142,6 +140,16 @@ final class V2Commands {
             .put("result",new JSONObject().put("lock_level",layer));
         if(!executed&&error!=null&&!error.isEmpty())result.put("error_code",error);
         transport.call("command-ack",result);
+    }
+    /** True when the server snapshot carries a command of the given canonical type. */
+    static boolean hasCommand(JSONObject server,String target){
+        JSONArray commands=server==null?null:server.optJSONArray("commands");
+        if(commands==null)return false;
+        for(int i=0;i<commands.length();i++){
+            JSONObject command=commands.optJSONObject(i);
+            if(command!=null&&target.equals(type(command)))return true;
+        }
+        return false;
     }
     private static String reason(JSONObject command){
         JSONObject payload=command.optJSONObject("payload");

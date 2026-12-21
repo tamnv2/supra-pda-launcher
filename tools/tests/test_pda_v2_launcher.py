@@ -130,6 +130,77 @@ class PdaV2LauncherTests(unittest.TestCase):
         self.assertIn("DeviceCondition.accept(c,value)", relay)
         self.assertIn("updateDeviceConditionUi()", activity)
 
+    def test_p0_duplicate_command_never_skips_condition_gate(self):
+        commands = (JAVA / "V2Commands.java").read_text()
+        execute = commands[commands.index("private static void execute"):commands.index("private static void finish")]
+        self.assertIn("if(!security&&!conditionMatches(command,observed))", execute)
+        self.assertNotIn("boolean duplicate", execute)
+        self.assertNotIn("!duplicate", execute)
+        self.assertLess(execute.index("!conditionMatches"), execute.index("revokeSessionIfMatches"))
+        # The duplicate RESULT path must go through revokeSessionIfMatches,
+        # not an unconditional revoke/lock shortcut.
+        self.assertIn("if(!revoked){", execute)
+        self.assertIn("revokeSessionIfMatches(c,observedSession,observedRevision)", execute)
+
+    def test_p0_reassign_revoke_lock_keeps_old_session_until_command_runs(self):
+        relay = (JAVA / "ManagedRelay.java").read_text()
+        remote = relay[relay.index("private static JSONObject remote(Context c)"):relay.index("static String discoveryFingerprint")]
+        self.assertRegex(remote, r'if\(!V2Commands\.hasCommand\(value,"REASSIGN_REVOKE_LOCK"\)\)\s*OfflineSessionJournal\.applyServerRevision\(c,value\);')
+        process = relay[relay.index("private static JSONObject processV2Commands"):relay.index("private static void syncApproved")]
+        self.assertLess(process.index("V2Commands.processPending(c,server,transport)"),
+                        process.index('if(V2Commands.hasCommand(server,"REASSIGN_REVOKE_LOCK"))'))
+        self.assertIn("OfflineSessionJournal.applyServerRevision(c,server);", process)
+        self.assertIn("static boolean hasCommand(JSONObject server,String target)", (JAVA / "V2Commands.java").read_text())
+
+    def test_p0_lock_reports_success_only_after_verified_two_layers(self):
+        lock = (JAVA / "LockController.java").read_text()
+        self.assertIn("getLockTaskModeState", lock)
+        self.assertIn("private static boolean verified(", lock)
+        self.assertIn("lockTaskRunning(c)&&LockActivity.isActive()&&LockOverlayService.isActive()", lock)
+        self.assertIn("startOverlay(c,reason);", lock)
+        self.assertIn("waitFor(()->LockOverlayService.isActive())", lock)
+        self.assertNotRegex(lock, r'c\.startActivity\(intent\);\s*return FULL_DO;')
+        overlay = (JAVA / "LockOverlayService.java").read_text()
+        self.assertIn("windowManager.addView(root,params);", overlay)
+        self.assertLess(overlay.index("windowManager.addView(root,params);"), overlay.rindex("active=true;"))
+        self.assertNotIn("onCreate(){super.onCreate();active=true;}", overlay)
+
+    def test_p0_security_lock_failure_keeps_gate_and_self_heals(self):
+        lock = (JAVA / "LockController.java").read_text()
+        self.assertIn('static boolean securityLocked(Context c){return prefs(c).getBoolean("security",false);}', lock)
+        self.assertNotIn('getBoolean("security",false)&&locked(c)', lock)
+        self.assertIn("static boolean gate(Context c){return locked(c)||securityLocked(c);}", lock)
+        self.assertIn('boolean securityRequired=security||prefs(app).getBoolean("security",false);', lock)
+        self.assertIn('putBoolean("security",securityRequired)', lock)
+        reconcile = lock[lock.index("static synchronized void reconcile"):]
+        self.assertIn("if(!securityLocked(c)&&!locked(c))return;", reconcile)
+        self.assertIn("if(!verified(c,existing))", reconcile)
+        self.assertIn("lock(c,securityLocked(c),commandId,reason);", reconcile)
+        guard = (JAVA / "GuardService.java").read_text()
+        self.assertIn("LockController.reconcile(GuardService.this)", guard)
+        activity = (JAVA / "MainActivity.java").read_text()
+        self.assertIn("LockController.reconcile(this)", activity)
+        self.assertIn("LockController.gate(this)", activity)
+        journal = (JAVA / "OfflineSessionJournal.java").read_text()
+        self.assertIn("LockController.gate(c)", journal)
+
+    def test_p0_offline_chain_ab_c_journals_and_revisions(self):
+        journal = (JAVA / "OfflineSessionJournal.java").read_text()
+        borrow = journal[journal.index("static synchronized OfflineSessionState borrowLocal"):journal.index("static synchronized OfflineSessionState request")]
+        self.assertNotIn("journal(j).length()!=0", borrow)
+        self.assertNotIn("pending.length()!=0", borrow)
+        self.assertIn("pending.length()>=MAX_PENDING", borrow)
+        self.assertIn("long expected=nextPendingRevision(j,pending);", borrow)
+        self.assertLess(borrow.index("pending.put("), borrow.index("save(c,j,after);"))
+        helper = journal[journal.index("private static long nextPendingRevision"):journal.index("static synchronized void acknowledgeVerified")]
+        self.assertIn('event.optLong("expected_revision",0L)+1L', helper)
+        exit_block = journal[journal.index("static synchronized boolean confirmOfflineExit"):journal.index("static synchronized boolean revokeSessionIfMatches")]
+        self.assertIn('seq=Math.max(seq,pendingJournal.getJSONObject(i).optLong("sequence",0L));', exit_block)
+        self.assertIn('.put("entry_type","EXIT")', exit_block)
+        self.assertIn('j.put("v2_journal",pendingJournal).put("journal_seq",seq).put("used_otps",used);', exit_block)
+        self.assertIn("save(c,j,OfflineSessionState.empty(s.deviceKey));", exit_block)
+        self.assertNotIn('j.put("pending",new JSONArray())', exit_block)
+
 
 if __name__ == "__main__":
     unittest.main()

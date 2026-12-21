@@ -161,10 +161,16 @@ final class ManagedRelay {
         if(value.optBoolean("deleted")){
             // The deletion receipt may arrive with stale local work; drop the old
             // generation first so the durable local gate can accept it.
-            OfflineSessionJournal.applyServerRevision(c,value);
+            if(!V2Commands.hasCommand(value,"REASSIGN_REVOKE_LOCK"))
+                OfflineSessionJournal.applyServerRevision(c,value);
             acceptDeletionReceipt(c,value);
         }
-        OfflineSessionJournal.applyServerRevision(c,value);
+        // Keep the previous local session/revision intact while a conditional
+        // REASSIGN_REVOKE_LOCK is pending. V2Commands must compare its
+        // expected_loan_session_id/revision against the old state first; the
+        // server revision is applied only after the command is processed.
+        if(!V2Commands.hasCommand(value,"REASSIGN_REVOKE_LOCK"))
+            OfflineSessionJournal.applyServerRevision(c,value);
         ChargeEvents.acceptReadback(c,value);
         if(value.optBoolean("reapproval_pending")){
             long revision=value.getLong("reapproval_revision");
@@ -368,6 +374,8 @@ final class ManagedRelay {
         }
         if(OfflineSessionJournal.offlineJournalPending(c)||OfflineSessionJournal.pending(c).length()>0)return server;
         V2Commands.processPending(c,server,transport);
+        if(V2Commands.hasCommand(server,"REASSIGN_REVOKE_LOCK"))
+            OfflineSessionJournal.applyServerRevision(c,server);
         return server;
     }
     private static void syncApproved(Context c)throws Exception{
@@ -525,6 +533,7 @@ final class ManagedRelay {
     }
     static synchronized boolean borrow(Context c,String code)throws Exception{
         if(OfflineSessionJournal.revoked(c))throw new IllegalStateException("PDA đã bị thu hồi");
+        if(LockController.gate(c))throw new IllegalStateException("PDA đang bị khóa");
         if(RemoteApkInstall.removalInProgress(c))throw new IllegalStateException("APK removal in progress");
         if(OfflineSessionJournal.reapprovalPending(c)||OfflineSessionJournal.maintenanceLocked(c)||!ManagedAccess.enforcementReady(c))throw new IllegalStateException("Managed Home/guard not active");
         if(!code.matches("[A-Za-z0-9._-]{1,64}"))throw new IllegalArgumentException("Invalid employee");

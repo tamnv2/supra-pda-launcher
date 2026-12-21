@@ -22,7 +22,7 @@ public class LockOverlayService extends Service {
     private static final String CHANNEL="pda_lock_overlay";
     private WindowManager windowManager;
     private View overlay;
-    @Override public void onCreate(){super.onCreate();active=true;}
+    @Override public void onCreate(){super.onCreate();active=false;}
     @Override public int onStartCommand(Intent intent,int flags,int startId){
         try{show(intent==null?"":intent.getStringExtra("reason"));}catch(RuntimeException e){stopSelf();return START_NOT_STICKY;}
         return START_STICKY;
@@ -37,7 +37,7 @@ public class LockOverlayService extends Service {
         builder.setSmallIcon(android.R.drawable.ic_lock_lock).setContentTitle("PDA đang bị khóa")
             .setContentText("Lớp phủ khóa đang hiển thị").setOngoing(true);
         startForeground(9911,builder.build());
-        if(overlay!=null)return;
+        if(overlay!=null){active=true;return;}
         windowManager=(WindowManager)getSystemService(Context.WINDOW_SERVICE);
         if(windowManager==null)throw new IllegalStateException("No window manager");
         LinearLayout root=new LinearLayout(this);root.setOrientation(LinearLayout.VERTICAL);root.setGravity(Gravity.CENTER);
@@ -59,6 +59,8 @@ public class LockOverlayService extends Service {
         params.gravity=Gravity.CENTER;
         windowManager.addView(root,params);
         overlay=root;
+        // Only report active after WindowManager really attached the view.
+        active=true;
     }
     @Override public void onDestroy(){
         active=false;
@@ -67,6 +69,7 @@ public class LockOverlayService extends Service {
     }
     @Override public IBinder onBind(Intent intent){return null;}
     static void stop(Context c){
+        active=false;
         try{c.getApplicationContext().stopService(new Intent(c.getApplicationContext(),LockOverlayService.class));}catch(RuntimeException ignored){ }
     }
     static boolean isActive(){return active;}

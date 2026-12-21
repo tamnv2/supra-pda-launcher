@@ -781,6 +781,11 @@ public class MainActivity extends Activity {
         handler.removeCallbacks(lockUiTick);
         managedSessionButton.setVisibility(View.VISIBLE);managedEmployeeInfo.setVisibility(View.GONE);
         managedExitButton.setVisibility(View.GONE);
+        if(LockController.gate(this)){
+            managedEmployeeRow.setVisibility(View.VISIBLE);setManagedInputVisible(false);
+            managedSessionButton.setEnabled(false);managedSessionButton.setText("PDA đang bị khóa");
+            return;
+        }
         if(TimedLock.active(this)&&!OfflineSessionJournal.maintenanceLocked(this)){
             managedEmployeeRow.setVisibility(View.GONE);setManagedInputVisible(false);
             long rev=TimedLock.revision(this);
@@ -894,6 +899,7 @@ public class MainActivity extends Activity {
     }
     private void submitManagedEmployee(){
         if(OfflineSessionJournal.revoked(this)){showRevokedScreen();return;}
+        if(LockController.gate(this)){Toast.makeText(this,"PDA đang bị khóa",Toast.LENGTH_LONG).show();return;}
         if(!OfflineSessionJournal.enrolled(this)){discoverIfNeeded(true);refreshManagedSession();return;}
         if(managedBusy||OfflineSessionJournal.reapprovalPending(this))return;
         try{
@@ -930,6 +936,7 @@ public class MainActivity extends Activity {
         });
     }
     private void confirmManagedBorrow(final String code){
+        if(LockController.gate(this)){managedBusy=false;refreshManagedSession();return;}
         MANAGED_IO.execute(()->{
             try{
                 boolean offline=ManagedRelay.borrow(getApplicationContext(),code);
