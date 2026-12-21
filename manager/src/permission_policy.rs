@@ -166,23 +166,25 @@ mod tests{
         let packages=set.packages().collect::<Vec<_>>();
         for expected in EXPECTED_PACKAGES{assert!(packages.contains(&expected),"missing {expected}")}
         for package in &packages{assert!(EXPECTED_PACKAGES.contains(package),"unexpected {package}")}
-        for policy in ["cd.cc.supra.inventory.beta","com.ov.sft_rural.prod","com.supra.fulfillment.prod"]{
-            let app=set.app(policy).unwrap();
-            assert!(app.signing_cert_sha256.as_deref().is_some_and(|v|v.len()==64&&v.bytes().all(|b|b.is_ascii_hexdigit())));
+        let pinned=set.app("cd.cc.supra.inventory.beta").unwrap();
+        assert!(pinned.signing_cert_sha256.as_deref().is_some_and(|v|v.len()==64&&v.bytes().all(|b|b.is_ascii_hexdigit())));
+        for policy in ["vn.supra.pdalauncher","com.ov.ov_sunday_wms_flow_through.prod","com.ov.sft_rural.prod","com.supra.fulfillment.prod"]{
+            assert_eq!(set.app(policy).unwrap().signing_cert_sha256,None,"unverified cert must stay unpinned, never fabricated");
         }
-        for policy in ["vn.supra.pdalauncher","com.ov.ov_sunday_wms_flow_through.prod"]{
-            assert_eq!(set.app(policy).unwrap().signing_cert_sha256,None,"unknown cert must stay unpinned, never fabricated");
+        for package in EXPECTED_PACKAGES{
+            let mes=set.app(package).unwrap().oem_profiles.get("MT90").expect("MT90 profile required");
+            assert_eq!(mes.strategy,OEM_STRATEGY_WHITELIST_PREFERRED);
+            assert!(!mes.disable_vendor_packages);
+            for vendor in ["com.mediatek.duraspeed","com.nlscan.mt90powersave","com.nlscan.android.whitelist"]{
+                assert!(mes.vendor_packages.iter().any(|p|p==vendor),"{package} missing {vendor}");
+            }
         }
         let launcher=set.app("vn.supra.pdalauncher").unwrap();
         assert!(launcher.appops.iter().any(|op|op=="RUN_ANY_IN_BACKGROUND"));
         assert!(launcher.appops.iter().any(|op|op=="RUN_IN_BACKGROUND"));
         assert!(launcher.battery_exemption);
-        let mt90=launcher.oem_profiles.get("MT90").unwrap();
-        assert_eq!(mt90.strategy,OEM_STRATEGY_WHITELIST_PREFERRED);
-        assert!(!mt90.disable_vendor_packages);
-        assert!(mt90.vendor_packages.iter().any(|p|p=="com.mediatek.duraspeed"));
-        assert!(mt90.vendor_packages.iter().any(|p|p=="com.nlscan.mt90powersave"));
         assert!(protected_oem_packages().contains("com.mediatek.duraspeed"));
+        assert!(protected_oem_packages().contains("com.nlscan.android.whitelist"));
     }
 
     #[test]

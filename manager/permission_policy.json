@@ -19,7 +19,8 @@
           "strategy": "WHITELIST_PREFERRED",
           "vendor_packages": [
             "com.mediatek.duraspeed",
-            "com.nlscan.mt90powersave"
+            "com.nlscan.mt90powersave",
+            "com.nlscan.android.whitelist"
           ],
           "disable_vendor_packages": false
         }
@@ -46,7 +47,8 @@
           "strategy": "WHITELIST_PREFERRED",
           "vendor_packages": [
             "com.mediatek.duraspeed",
-            "com.nlscan.mt90powersave"
+            "com.nlscan.mt90powersave",
+            "com.nlscan.android.whitelist"
           ],
           "disable_vendor_packages": false
         }
@@ -71,7 +73,8 @@
           "strategy": "WHITELIST_PREFERRED",
           "vendor_packages": [
             "com.mediatek.duraspeed",
-            "com.nlscan.mt90powersave"
+            "com.nlscan.mt90powersave",
+            "com.nlscan.android.whitelist"
           ],
           "disable_vendor_packages": false
         }
@@ -80,7 +83,7 @@
     {
       "schema_version": 1,
       "package_name": "com.ov.sft_rural.prod",
-      "signing_cert_sha256": "0c0fba12123f6f1b4974336050c6820902cd7dd61fc358ae825b16a4c023a509",
+      "signing_cert_sha256": null,
       "min_sdk": 29,
       "permissions": [
         "android.permission.POST_NOTIFICATIONS"
@@ -96,7 +99,8 @@
           "strategy": "WHITELIST_PREFERRED",
           "vendor_packages": [
             "com.mediatek.duraspeed",
-            "com.nlscan.mt90powersave"
+            "com.nlscan.mt90powersave",
+            "com.nlscan.android.whitelist"
           ],
           "disable_vendor_packages": false
         }
@@ -105,7 +109,7 @@
     {
       "schema_version": 1,
       "package_name": "com.supra.fulfillment.prod",
-      "signing_cert_sha256": "91dc66cfe45d1bd8713a29601ccd72c37a089a009505783c42ea8f90ed8dd03c",
+      "signing_cert_sha256": null,
       "min_sdk": 29,
       "permissions": [
         "android.permission.POST_NOTIFICATIONS"
@@ -121,7 +125,8 @@
           "strategy": "WHITELIST_PREFERRED",
           "vendor_packages": [
             "com.mediatek.duraspeed",
-            "com.nlscan.mt90powersave"
+            "com.nlscan.mt90powersave",
+            "com.nlscan.android.whitelist"
           ],
           "disable_vendor_packages": false
         }

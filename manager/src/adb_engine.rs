@@ -656,6 +656,21 @@ fn verify_cert_pin(pinned:Option<&str>,actual:&str)->Result<(),String>{
         None=>Ok(()),
     }
 }
+fn verify_policy_apk_signature(policy:&crate::permission_policy::AppPermissionPolicy,signer:&str,sdk:u32)->Result<(),String>{
+    verify_cert_pin(policy.signing_cert_sha256.as_deref(),signer).map_err(|e|format!("Package {}: {e}",policy.package_name))?;
+    if sdk<policy.min_sdk{return Err(format!("PDA SDK {sdk} thấp hơn min_sdk {} của {}",policy.min_sdk,policy.package_name));}
+    Ok(())
+}
+/// A policy permission is failed only when its structured row is FAILED.
+/// UNSUPPORTED_BY_ADB, USER_ACTION_REQUIRED and GRANTED are not errors here.
+pub fn permission_failure(lines:&[String])->bool{
+    lines.iter().any(|line|{
+        let mut parts=line.split(" • ");
+        if parts.next()!=Some("FAILED"){return false}
+        let Some(package)=parts.next() else{return false};
+        !package.is_empty()&&package.len()<=160&&package.contains('.')&&package.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'.'||b==b'_')
+    })
+}
 fn cert_unpinned_line(package:&str,actual:&str)->String{
     format!("CERT_UNPINNED • {package} • signer={actual}")
 }
@@ -1061,8 +1076,7 @@ impl Engine {
         let java=find_java()?;
         let jar=find_apksigner_jar()?;
         let signer=Self::inspect_signer_with_cancel(&java,&jar,apk,self.cancel.as_deref())?;
-        verify_cert_pin(policy.signing_cert_sha256.as_deref(),&signer).map_err(|e|format!("Package {}: {e}",info.package))?;
-        if identity.sdk<policy.min_sdk{return Err(format!("PDA SDK {} thấp hơn min_sdk {} của {}",identity.sdk,policy.min_sdk,info.package));}
+        verify_policy_apk_signature(policy,&signer,identity.sdk)?;
         let paths=self.installed_apk_paths(serial,&info.package)?;
         if paths.len()!=1||self.installed_file_sha256(serial,&paths[0])?!=expected||self.target_identity(serial)?!=identity{return Err(format!("APK {} đang cài không khớp SHA256",info.package));}
         let verify=||->Result<(),String>{
@@ -1070,40 +1084,81 @@ impl Engine {
         };
         let mut lines=Vec::new();
         if policy.signing_cert_sha256.is_none(){lines.push(cert_unpinned_line(&info.package,&signer));}
+        lines.extend(self.apply_app_permission_policy(serial,policy,&identity,&verify)?);
+        Ok(lines)
+    }
+    /// Apply the versioned Permission Policy to an already installed package.
+    /// The installed APK is extracted and its signer verified before any
+    /// mutation; a pinned certificate mismatch fails closed. Used when the PDA
+    /// already holds a newer version than setup-apk (no downgrade) and when
+    /// configuring an existing Launcher without a local APK.
+    pub fn configure_installed_apk_permissions(&self,serial:&str,package:&str)->Result<Vec<String>,String>{
+        if !valid_package(package){return Err("Invalid package name".into())}
+        let policies=crate::permission_policy::builtin().map_err(|e|format!("Permission Policy không hợp lệ: {e}"))?;
+        let policy=policies.app(package).ok_or_else(||format!("APK {package} không có trong Permission Policy; không cấp quyền"))?;
+        let identity=self.target_identity(serial)?;
+        let version=self.installed(serial,package)?.ok_or_else(||format!("APK {package} chưa được cài; không cấp quyền"))?;
+        if identity.sdk<policy.min_sdk{return Err(format!("PDA SDK {} thấp hơn min_sdk {} của {}",identity.sdk,policy.min_sdk,package));}
+        let paths=self.installed_apk_paths(serial,package)?;
+        if paths.len()!=1{return Err(format!("APK {package} đang cài không xác minh được (split APK)"));}
+        let expected=self.installed_file_sha256(serial,&paths[0])?;
+        let export_dir=std::env::temp_dir().join(format!("supra-permission-{}",uuid::Uuid::new_v4()));
+        let signer=(||->Result<String,String>{
+            self.export_apk(serial,package,&export_dir)?;
+            let file=export_dir.join(format!("01-{}",paths[0].rsplit('/').next().ok_or("Invalid APK path")?));
+            if !file.is_file(){return Err(format!("Không trích xuất được APK đang cài của {package}"))}
+            let java=find_java()?;
+            let jar=find_apksigner_jar()?;
+            Self::inspect_signer_with_cancel(&java,&jar,&file,self.cancel.as_deref())
+        })();
+        let _=std::fs::remove_dir_all(&export_dir);
+        let signer=signer?;
+        verify_policy_apk_signature(policy,&signer,identity.sdk)?;
+        let verify=||->Result<(),String>{
+            if self.target_identity(serial)?!=identity||self.installed(serial,package)?!=Some(version)||self.installed_apk_paths(serial,package)?!=paths||self.installed_file_sha256(serial,&paths[0])?!=expected{return Err(format!("Thiết bị hoặc APK {package} đã thay đổi"));}Ok(())
+        };
+        let mut lines=Vec::new();
+        if policy.signing_cert_sha256.is_none(){lines.push(cert_unpinned_line(package,&signer));}
+        lines.extend(self.apply_app_permission_policy(serial,policy,&identity,&verify)?);
+        Ok(lines)
+    }
+    fn apply_app_permission_policy(&self,serial:&str,policy:&crate::permission_policy::AppPermissionPolicy,identity:&TargetIdentity,verify:&dyn Fn()->Result<(),String>)->Result<Vec<String>,String>{
+        let package=&policy.package_name;
+        let mut lines=Vec::new();
         for op in &policy.appops{
             verify()?;
             let (label,set_code,set_out,get_code,get_out,marker,verified)=if op=="NOTIFICATION_ALLOW_DND"{
-                let (set_code,set_out)=self.shell_probe_or_error(serial,&["cmd","notification","allow_dnd",&info.package]);
+                let (set_code,set_out)=self.shell_probe_or_error(serial,&["cmd","notification","allow_dnd",package]);
                 let (read_code,read_out)=self.shell_probe_or_error(serial,&["settings","--user","0","get","secure","enabled_notification_policy_access_packages"]);
-                let verified=read_out.split(':').any(|p|p==info.package);
-                ("Không làm phiền".to_owned(),set_code,set_out,read_code,read_out,info.package.clone(),verified)
+                let verified=read_out.split(':').any(|p|p==package.as_str());
+                ("Không làm phiền".to_owned(),set_code,set_out,read_code,read_out,package.clone(),verified)
             }else{
-                let (set_code,set_out)=self.shell_probe_or_error(serial,&["cmd","appops","set","--user","0",&info.package,op,"allow"]);
-                let (get_code,get_out)=self.shell_probe_or_error(serial,&["cmd","appops","get","--user","0",&info.package,op]);
+                let (set_code,set_out)=self.shell_probe_or_error(serial,&["cmd","appops","set","--user","0",package,op,"allow"]);
+                let (get_code,get_out)=self.shell_probe_or_error(serial,&["cmd","appops","get","--user","0",package,op]);
                 let marker=format!("{op}:");
                 let verified=get_out.lines().any(|l|l.trim_start().starts_with(&format!("{op}: allow")));
                 (format!("appop {op}"),set_code,set_out,get_code,get_out,marker,verified)
             };
-            lines.push(permission_line(&format!("{} • {}",info.package,label),set_code,&set_out,get_code,&get_out,&marker,verified));
+            lines.push(permission_line(&format!("{} • {}",package,label),set_code,&set_out,get_code,&get_out,&marker,verified));
         }
         if policy.battery_exemption{
             verify()?;
-            let battery_arg=format!("+{}",info.package);
+            let battery_arg=format!("+{package}");
             let (battery_code,battery_out)=self.shell_probe_or_error(serial,&["cmd","deviceidle","whitelist",&battery_arg]);
             let (battery_read_code,battery_read_out)=self.shell_probe_or_error(serial,&["dumpsys","deviceidle","whitelist"]);
-            let battery_verified=battery_read_out.lines().any(|l|l.split(',').any(|p|p==info.package));
-            lines.push(permission_line(&format!("{} • Không tối ưu pin",info.package),battery_code,&battery_out,battery_read_code,&battery_read_out,&info.package,battery_verified));
+            let battery_verified=battery_read_out.lines().any(|l|l.split(',').any(|p|p==package.as_str()));
+            lines.push(permission_line(&format!("{} • Không tối ưu pin",package),battery_code,&battery_out,battery_read_code,&battery_read_out,package,battery_verified));
         }
         for permission in &policy.permissions{
             verify()?;
             if !permission_applicable_sdk(permission,identity.sdk){
-                lines.push(unsupported_permission_line(&info.package,permission,&format!("Android SDK {} < 33",identity.sdk)));
+                lines.push(unsupported_permission_line(package,permission,&format!("Android SDK {} < 33",identity.sdk)));
                 continue;
             }
-            let (grant_code,grant_out)=self.shell_probe_or_error(serial,&["pm","grant","--user","0",&info.package,permission]);
-            let (read_code,read_out)=self.shell_probe_or_error(serial,&["dumpsys","package",&info.package]);
+            let (grant_code,grant_out)=self.shell_probe_or_error(serial,&["pm","grant","--user","0",package,permission]);
+            let (read_code,read_out)=self.shell_probe_or_error(serial,&["dumpsys","package",package]);
             let granted=read_out.lines().any(|l|l.trim_start().starts_with(&format!("{permission}: granted=true")));
-            lines.push(permission_line(&format!("{} • {}",info.package,permission),grant_code,&grant_out,read_code,&read_out,&format!("{permission}: granted="),granted));
+            lines.push(permission_line(&format!("{} • {}",package,permission),grant_code,&grant_out,read_code,&read_out,&format!("{permission}: granted="),granted));
         }
         if let Ok(model)=self.shell(serial,&["getprop","ro.product.model"]){
             for (profile,oem) in &policy.oem_profiles{
@@ -1112,7 +1167,7 @@ impl Engine {
                     verify()?;
                     let state=self.shell(serial,&["dumpsys","package",vendor]).ok().and_then(|raw|package_enabled_state(&raw,vendor).ok());
                     let label=match state{Some(0)|Some(1)=>"ENABLED",Some(3)=>"DISABLED_UNCHANGED",Some(_)=>"STATE_UNCONFIRMED",None=>"NOT_INSTALLED_OR_UNCONFIRMED"};
-                    lines.push(format!("OEM_PROFILE {profile} {} • {} • {vendor} {label} • vendor packages are never disabled",oem.strategy,info.package));
+                    lines.push(format!("OEM_PROFILE {profile} {} • {} • {vendor} {label} • vendor packages are never disabled",oem.strategy,package));
                 }
             }
         }
@@ -1126,7 +1181,7 @@ impl Engine {
     pub fn configure_existing_launcher(&self,serial:&str,keyboard:Option<&str>,optimize:bool,battery:bool,restore:&Path,business_packages:&std::collections::BTreeSet<String>)->Result<Vec<String>,String>{
         self.configure_launcher(serial,None,keyboard,optimize,battery,restore,business_packages)
     }
-    fn configure_launcher(&self,serial:&str,path:Option<&Path>,keyboard:Option<&str>,optimize:bool,battery:bool,restore:&Path,business_packages:&std::collections::BTreeSet<String>)->Result<Vec<String>,String>{
+    fn configure_launcher(&self,serial:&str,path:Option<&Path>,keyboard:Option<&str>,optimize:bool,_battery:bool,restore:&Path,business_packages:&std::collections::BTreeSet<String>)->Result<Vec<String>,String>{
         const PKG:&str="vn.supra.pdalauncher";
         const ADMIN:&str="vn.supra.pdalauncher/.LauncherAdminReceiver";
         const HOME:&str="vn.supra.pdalauncher/.MainActivity";
@@ -1199,12 +1254,11 @@ impl Engine {
         let guard_ok=verified.split(':').any(|v|v==GUARD);
         let guard_enabled=self.shell(serial,&["settings","--user","0","get","secure","accessibility_enabled"]).is_ok_and(|v|v=="1");
         lines.push(if guard_ok&&guard_enabled{"Guard PASS".into()}else{"Guard NOT_CONFIRMED".into()});
-        let (permission_code,permission_out)=self.shell_probe_or_error(serial,&["pm","grant","--user","0",PKG,"android.permission.READ_PHONE_STATE"]);
-        let permission_ok=permission_code==0&&!shell_error_output(&permission_out);
-        let (phone_read_code,phone_read_out)=self.shell_probe_or_error(serial,&["dumpsys","package",PKG]);
-        let phone_perm="android.permission.READ_PHONE_STATE";
-        let phone_verified=phone_read_out.lines().any(|l|l.trim_start().starts_with(&format!("{phone_perm}: granted=true")));
-        lines.push(permission_line(&format!("{PKG} • READ_PHONE_STATE"),permission_code,&permission_out,phone_read_code,&phone_read_out,&format!("{phone_perm}: granted="),phone_verified));
+        // Launcher permissions and battery exemption always come from the
+        // Permission Policy after verifying the installed APK signature.
+        let policy_lines=self.configure_installed_apk_permissions(serial,PKG)?;
+        let permission_ok=!permission_failure(&policy_lines);
+        lines.extend(policy_lines);
         let mut time_ok=false;let mut zone_ok=false;
         for k in ["auto_time","auto_time_zone"]{
             let ok=self.shell(serial,&["settings","put","global",k,"1"]).is_ok()&&self.shell(serial,&["settings","get","global",k]).is_ok_and(|v|v=="1");
@@ -1222,12 +1276,6 @@ impl Engine {
                 keyboard_ok=self.shell(serial,&["ime","enable",ime]).is_ok()&&self.shell(serial,&["ime","set",ime]).is_ok()&&self.shell(serial,&["settings","--user","0","get","secure","default_input_method"]).is_ok_and(|v|v==ime);
                 lines.push(format!("Keyboard {}",if keyboard_ok{"PASS"}else{"NOT_CONFIRMED"}));
             }
-        }
-        if battery{
-            let (battery_code,battery_out)=self.shell_probe_or_error(serial,&["cmd","deviceidle","whitelist","+vn.supra.pdalauncher"]);
-            let (battery_read_code,battery_read_out)=self.shell_probe_or_error(serial,&["dumpsys","deviceidle","whitelist"]);
-            let battery_verified=battery_read_out.lines().any(|l|l.split(',').any(|p|p==PKG));
-            lines.push(permission_line(&format!("{PKG} • Không tối ưu pin"),battery_code,&battery_out,battery_read_code,&battery_read_out,PKG,battery_verified));
         }
         self.shell(serial,&["cmd","package","set-home-activity","--user","0",HOME])?;
         let home=self.shell(serial,&["cmd","package","resolve-activity","--brief","--user","0","-a","android.intent.action.MAIN","-c","android.intent.category.HOME"])?;
@@ -1961,6 +2009,31 @@ mod tests{
         assert!(permission_applicable_sdk("android.permission.READ_PHONE_STATE",30));
         let sdk30=unsupported_permission_line("cd.cc.supra.inventory.beta","android.permission.POST_NOTIFICATIONS","Android SDK 30 < 33");
         assert!(sdk30.starts_with("UNSUPPORTED_BY_ADB • cd.cc.supra.inventory.beta • android.permission.POST_NOTIFICATIONS"),"{sdk30}");
+    }
+    #[test]fn launcher_policy_requires_signature_gate_before_grants(){
+        let set=crate::permission_policy::builtin().expect("policy");
+        let launcher=set.app("vn.supra.pdalauncher").expect("launcher policy");
+        assert!(launcher.permissions.iter().any(|p|p=="android.permission.READ_PHONE_STATE"));
+        assert!(launcher.battery_exemption);
+        let actual="a".repeat(64);
+        let mut pinned=launcher.clone();
+        pinned.signing_cert_sha256=Some("b".repeat(64));
+        assert!(verify_policy_apk_signature(&pinned,&actual,29).is_err());
+        pinned.signing_cert_sha256=Some(actual.clone());
+        assert!(verify_policy_apk_signature(&pinned,&actual,29).is_ok());
+        assert!(verify_policy_apk_signature(&pinned,&actual,28).is_err());
+        assert!(verify_policy_apk_signature(launcher,&actual,29).is_ok());
+    }
+    #[test]fn permission_failure_accepts_only_failed_rows(){
+        let failed=vec!["FAILED • cd.cc.supra.inventory.beta • Thông báo • exit 1 • grant: denied".to_owned()];
+        let unsupported=vec!["UNSUPPORTED_BY_ADB • cd.cc.supra.inventory.beta • android.permission.POST_NOTIFICATIONS • Android SDK 30 < 33".to_owned()];
+        let granted=vec!["GRANTED • cd.cc.supra.inventory.beta • Thông báo • exit 0".to_owned()];
+        let user=vec!["USER_ACTION_REQUIRED • cd.cc.supra.inventory.beta • Thông báo • exit 0".to_owned()];
+        assert!(permission_failure(&failed));
+        assert!(!permission_failure(&unsupported));
+        assert!(!permission_failure(&granted));
+        assert!(!permission_failure(&user));
+        assert!(!permission_failure(&["FAILED • not a package • x".to_owned()]));
     }
     #[test]fn optional_google_allowlist_covers_every_app_and_protects_core_packages(){
         assert_eq!(OPTIONAL_GOOGLE.len(),17);
