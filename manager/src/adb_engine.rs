@@ -691,6 +691,16 @@ fn run_launcher_privileged_phases(
     let permissions=permissions()?;
     Ok((owner,guard,guard_ok,guard_enabled,permissions))
 }
+/// A retained installed Launcher was not replaced by the local setup APK, so
+/// its signer must be verified from the device before any privileged phase.
+fn launcher_signature_after_install(
+    source_signature:Result<(),String>,
+    retained_installed:bool,
+    verify_installed:impl FnOnce()->Result<(),String>,
+)->Result<(),String>{
+    source_signature?;
+    if retained_installed{verify_installed()}else{Ok(())}
+}
 fn cert_unpinned_line(package:&str,actual:&str)->String{
     format!("CERT_UNPINNED • {package} • signer={actual}")
 }
@@ -1236,16 +1246,22 @@ impl Engine {
         let sdk=self.shell(serial,&["getprop","ro.build.version.sdk"])?;
         let sdk_value=sdk.parse::<u32>().unwrap_or(0);
         if sdk_value<29{return Err("Setup requires Android 10+".into())}
-        let signature=self.verify_launcher_apk_signature(serial,path,sdk_value);
-        if let Err(error)=&signature{return Err(error.clone())}
+        let source_signature=self.verify_launcher_apk_signature(serial,path,sdk_value);
+        if let Err(error)=&source_signature{return Err(error.clone())}
         let mut lines=vec![format!("Serial {hardware} • {model} • API {sdk}")];
+        let mut retained_installed=false;
         if let Some(path)=path{
             match self.install(serial,path)?{
                 InstallResult::Installed{version}=>lines.push(format!("Launcher installed {version}")),
-                InstallResult::Skipped{installed}=>lines.push(format!("Launcher retained {installed}")),
+                InstallResult::Skipped{installed}=>{retained_installed=true;lines.push(format!("Launcher retained {installed}"));},
                 InstallResult::Blocked{reason}|InstallResult::Failed{reason}=>return Err(reason)
             }
         }
+        // When the newer installed Launcher is retained, the local APK signer
+        // check does not cover the code left on the PDA; verify the installed
+        // APK before Device Owner, Guard or permission changes.
+        let signature=launcher_signature_after_install(source_signature,retained_installed,||self.verify_launcher_apk_signature(serial,None,sdk_value));
+        if let Err(error)=&signature{return Err(error.clone())}
         // R7 preserves a verified stock HOME before changing Launcher.
         let homes=self.shell(serial,&["cmd","package","query-activities","--brief","--components","--user","0","-a","android.intent.action.MAIN","-c","android.intent.category.HOME"])?;
         let system=self.shell(serial,&["pm","list","packages","-s","--user","0"])?;
@@ -2107,6 +2123,28 @@ mod tests{
         );
         assert!(allowed.is_ok());
         assert_eq!(*events.borrow(),vec!["owner","guard","permissions"]);
+    }
+    #[test]fn newer_installed_launcher_with_wrong_signature_blocks_before_owner_and_guard(){
+        // The local setup APK itself can be signed correctly (source Ok), but
+        // when the newer Launcher already on the PDA is retained, its installed
+        // signer must be checked against the Permission Policy. A mismatch must
+        // stop before Device Owner, Guard and permission grants.
+        let source=Ok(());
+        let retained_installed=true;
+        let signature=launcher_signature_after_install(source,retained_installed,
+            ||Err("Chữ ký APK khác signing_cert_sha256 trong Permission Policy; không cấp quyền".into()));
+        assert!(signature.is_err(),"retained newer Launcher with a wrong signer must fail closed");
+        let events=std::cell::RefCell::new(Vec::new());
+        let blocked=run_launcher_privileged_phases(
+            signature,
+            ||{events.borrow_mut().push("owner");Ok(Vec::new())},
+            ||{events.borrow_mut().push("guard");Ok((Vec::new(),true,true))},
+            ||{events.borrow_mut().push("permissions");Ok(Vec::new())},
+        );
+        assert!(blocked.is_err());
+        assert!(events.borrow().is_empty(),"retained newer Launcher with a wrong signer must be blocked before Owner/Guard/permissions");
+        let verified=launcher_signature_after_install(Ok(()),true,||Ok(()));
+        assert!(verified.is_ok(),"matching installed signer allows later phases");
     }
     #[test]fn optional_google_allowlist_covers_every_app_and_protects_core_packages(){
         assert_eq!(OPTIONAL_GOOGLE.len(),17);

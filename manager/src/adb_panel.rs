@@ -321,6 +321,13 @@ fn installation(engine:&Engine,serial:&str,p:&Preview,cancel:&AtomicBool)->Resul
                     let one_line=safe.lines().map(str::trim).filter(|line|!line.is_empty()).collect::<Vec<_>>().join(" | ");
                     let bounded=one_line.chars().take(240).collect::<String>();
                     lines.push(format!("FAILED • {} • permission policy • {bounded}",apk.info.package));
+                    // A retained installed Launcher was not replaced by the
+                    // local APK; a failed device-side signature/policy gate
+                    // must stop before any further permission, Guard or Owner
+                    // operation on this or any other package.
+                    if apk.info.package==LAUNCHER&&apply_mode==PermissionApply::InstalledApk{
+                        return Err(format!("Không xác minh được Launcher đang cài theo Permission Policy; dừng trước khi cấp quyền: {bounded}"));
+                    }
                 }
             }
         }
