@@ -4,6 +4,7 @@ pub mod store;
 pub mod directory;
 pub mod relay;
 pub mod adb_engine;
+pub mod permission_policy;
 pub mod adb_log;
 pub mod remote_apk;
 pub mod manager_ota;

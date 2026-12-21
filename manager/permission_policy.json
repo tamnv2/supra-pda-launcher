@@ -1,0 +1,131 @@
+{
+  "schema_version": 1,
+  "apps": [
+    {
+      "schema_version": 1,
+      "package_name": "vn.supra.pdalauncher",
+      "signing_cert_sha256": null,
+      "min_sdk": 29,
+      "permissions": [
+        "android.permission.READ_PHONE_STATE"
+      ],
+      "appops": [
+        "RUN_ANY_IN_BACKGROUND",
+        "RUN_IN_BACKGROUND"
+      ],
+      "battery_exemption": true,
+      "oem_profiles": {
+        "MT90": {
+          "strategy": "WHITELIST_PREFERRED",
+          "vendor_packages": [
+            "com.mediatek.duraspeed",
+            "com.nlscan.mt90powersave"
+          ],
+          "disable_vendor_packages": false
+        }
+      }
+    },
+    {
+      "schema_version": 1,
+      "package_name": "cd.cc.supra.inventory.beta",
+      "signing_cert_sha256": "cd428e9a816eb5ba2f10d4ef4d1d415a3d04cdc2f88362be7a316290c3a3992b",
+      "min_sdk": 29,
+      "permissions": [
+        "android.permission.POST_NOTIFICATIONS"
+      ],
+      "appops": [
+        "SYSTEM_ALERT_WINDOW",
+        "POST_NOTIFICATION",
+        "RUN_IN_BACKGROUND",
+        "RUN_ANY_IN_BACKGROUND",
+        "NOTIFICATION_ALLOW_DND"
+      ],
+      "battery_exemption": true,
+      "oem_profiles": {
+        "MT90": {
+          "strategy": "WHITELIST_PREFERRED",
+          "vendor_packages": [
+            "com.mediatek.duraspeed",
+            "com.nlscan.mt90powersave"
+          ],
+          "disable_vendor_packages": false
+        }
+      }
+    },
+    {
+      "schema_version": 1,
+      "package_name": "com.ov.ov_sunday_wms_flow_through.prod",
+      "signing_cert_sha256": null,
+      "min_sdk": 29,
+      "permissions": [
+        "android.permission.POST_NOTIFICATIONS"
+      ],
+      "appops": [
+        "POST_NOTIFICATION",
+        "RUN_IN_BACKGROUND",
+        "RUN_ANY_IN_BACKGROUND"
+      ],
+      "battery_exemption": true,
+      "oem_profiles": {
+        "MT90": {
+          "strategy": "WHITELIST_PREFERRED",
+          "vendor_packages": [
+            "com.mediatek.duraspeed",
+            "com.nlscan.mt90powersave"
+          ],
+          "disable_vendor_packages": false
+        }
+      }
+    },
+    {
+      "schema_version": 1,
+      "package_name": "com.ov.sft_rural.prod",
+      "signing_cert_sha256": "0c0fba12123f6f1b4974336050c6820902cd7dd61fc358ae825b16a4c023a509",
+      "min_sdk": 29,
+      "permissions": [
+        "android.permission.POST_NOTIFICATIONS"
+      ],
+      "appops": [
+        "POST_NOTIFICATION",
+        "RUN_IN_BACKGROUND",
+        "RUN_ANY_IN_BACKGROUND"
+      ],
+      "battery_exemption": true,
+      "oem_profiles": {
+        "MT90": {
+          "strategy": "WHITELIST_PREFERRED",
+          "vendor_packages": [
+            "com.mediatek.duraspeed",
+            "com.nlscan.mt90powersave"
+          ],
+          "disable_vendor_packages": false
+        }
+      }
+    },
+    {
+      "schema_version": 1,
+      "package_name": "com.supra.fulfillment.prod",
+      "signing_cert_sha256": "91dc66cfe45d1bd8713a29601ccd72c37a089a009505783c42ea8f90ed8dd03c",
+      "min_sdk": 29,
+      "permissions": [
+        "android.permission.POST_NOTIFICATIONS"
+      ],
+      "appops": [
+        "POST_NOTIFICATION",
+        "RUN_IN_BACKGROUND",
+        "RUN_ANY_IN_BACKGROUND"
+      ],
+      "battery_exemption": true,
+      "oem_profiles": {
+        "MT90": {
+          "strategy": "WHITELIST_PREFERRED",
+          "vendor_packages": [
+            "com.mediatek.duraspeed",
+            "com.nlscan.mt90powersave"
+          ],
+          "disable_vendor_packages": false
+        }
+      }
+    }
+  ]
+}

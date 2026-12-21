@@ -28,7 +28,7 @@
 
 ## Tiến độ
 - [ ] B0: Nạp Spec & Xác minh
-- [ ] B1: Setup ADB + Contract v2 + Ẩn UI APK từ xa
+- [ ] B1: Setup ADB + Contract v2 + Ẩn UI APK từ xa — Manager đã xong Permission Policy v1 (5 APK, kiểm tra chữ ký, 4 trạng thái GRANTED/UNSUPPORTED_BY_ADB/USER_ACTION_REQUIRED/FAILED), disable đủ 17 app Google (bảo vệ gms/gsf/vending/webview/LatinIME), sửa parser storage, ẩn UI APK từ xa (giữ route cũ); còn Contract v2 và nhánh DO setPermissionGrantState (Launcher/Device Owner).
 - [ ] B2: Backend Realtime, WS Hibernation, ACK, Chuyển máy nguyên tử
 - [ ] B3: Launcher Android
 - [ ] B4: Manager EXE
