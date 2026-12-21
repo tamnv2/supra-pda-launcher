@@ -53,6 +53,7 @@ final class ChargeEvents {
     /** Debounce a power/battery broadcast; done runs after the state settles. */
     static void observeIntent(Context context,Intent intent,Runnable done){
         if(context==null||intent==null){finish(done);return;}
+        try{BatteryTelemetry.observeIntent(context,intent);}catch(RuntimeException ignored){/* telemetry must not block charge queue */}
         String action=intent.getAction(),source;boolean charging;
         if(Intent.ACTION_POWER_CONNECTED.equals(action)){source="power_connected";charging=true;}
         else if(Intent.ACTION_POWER_DISCONNECTED.equals(action)){source="power_disconnected";charging=false;}
