@@ -190,7 +190,16 @@ pub fn parse_signer(s:&str)->Result<String,String>{
 }
 // Exact UI package allowlists from the supplied Unified R7. No providers, sync adapters or security packages.
 const OPTIONAL_GOOGLE:[&str;17]=["com.google.android.youtube","com.google.android.music","com.google.android.videos","com.google.android.play.games","com.google.android.apps.youtube.music","com.google.android.apps.books","com.google.android.apps.magazines","com.google.android.apps.podcasts","com.google.android.apps.tv","com.google.android.contacts","com.android.contacts","com.google.android.apps.docs","com.google.android.googlequicksearchbox","com.google.android.apps.googleassistant","com.google.android.apps.photos","com.google.android.calendar","com.android.calendar"];
-const CORE_OPTIONAL_COUNT:usize=9;
+// Never disable these packages even if a future allowlist edit mentions them.
+// HOME and IME packages are resolved dynamically in optimize_optional.
+const PROTECTED_GOOGLE_PACKAGES:[&str;7]=[
+    "com.google.android.gms","com.google.android.gsf","com.android.vending",
+    "com.google.android.webview","com.android.webview",
+    "com.google.android.inputmethod.latin","com.android.inputmethod.latin",
+];
+fn protected_google_package(pkg:&str)->bool{
+    PROTECTED_GOOGLE_PACKAGES.iter().any(|protected|pkg==*protected||pkg.strip_prefix(protected).is_some_and(|tail|tail.starts_with('.')))
+}
 const R7_BATTERY:[(&str,&str,&str);10]=[
     ("global","window_animation_scale","0.5"),("global","transition_animation_scale","0.5"),
     ("global","animator_duration_scale","0.5"),("system","screen_off_timeout","60000"),
@@ -268,7 +277,7 @@ fn scanner_package_evidence(candidates:&[String],versions:Option<&str>,enabled:O
     }).collect::<Vec<_>>().join("; ")
 }
 fn optional_reason(pkg:&str,all:&std::collections::BTreeSet<&str>,disabled:&std::collections::BTreeSet<&str>,protected:&std::collections::BTreeSet<String>)->&'static str{
-    if protected.contains(pkg){"PROTECTED"}
+    if protected.contains(pkg)||protected_google_package(pkg){"PROTECTED"}
     else if !all.contains(pkg){"NOT_INSTALLED"}
     else if disabled.contains(pkg){"ALREADY_DISABLED"}
     else{"CANDIDATE"}
@@ -583,9 +592,9 @@ fn account_summary(raw:&str)->(Vec<u32>,std::collections::BTreeSet<String>){
 const NO_EXIT_CODE:i32=-1;
 const PERMISSION_EVIDENCE_LIMIT:usize=180;
 #[derive(Clone,Copy,PartialEq,Eq,Debug)]
-enum PermissionStatus{Ok,Denied,Unsupported}
+enum PermissionStatus{Granted,Unsupported,UserActionRequired,Failed}
 impl PermissionStatus{
-    fn as_str(self)->&'static str{match self{Self::Ok=>"OK",Self::Denied=>"Từ chối",Self::Unsupported=>"Không hỗ trợ"}}
+    fn as_str(self)->&'static str{match self{Self::Granted=>"GRANTED",Self::Unsupported=>"UNSUPPORTED_BY_ADB",Self::UserActionRequired=>"USER_ACTION_REQUIRED",Self::Failed=>"FAILED"}}
 }
 fn shell_detail(args:&[&str])->String{
     let label=args.first().copied().unwrap_or("shell");
@@ -610,12 +619,12 @@ fn permission_denied(text:&str)->bool{
         .iter().any(|marker|lower.contains(marker))
 }
 fn permission_status(grant_exit:i32,grant_out:&str,readback_exit:i32,readback_out:&str,verified:bool)->PermissionStatus{
-    if verified&&grant_exit==0&&readback_exit==0&&!shell_error_output(grant_out)&&!shell_error_output(readback_out){return PermissionStatus::Ok}
+    if verified&&grant_exit==0&&readback_exit==0&&!shell_error_output(grant_out)&&!shell_error_output(readback_out){return PermissionStatus::Granted}
     let combined=format!("{grant_out}\n{readback_out}");
     if permission_unsupported(&combined){PermissionStatus::Unsupported}
     else if grant_exit==NO_EXIT_CODE||readback_exit==NO_EXIT_CODE{PermissionStatus::Unsupported}
-    else if permission_denied(&combined)||grant_exit!=0||readback_exit!=0{PermissionStatus::Denied}
-    else{PermissionStatus::Unsupported}
+    else if permission_denied(&combined)||grant_exit!=0||readback_exit!=0{PermissionStatus::Failed}
+    else{PermissionStatus::UserActionRequired}
 }
 // Evidence is single-line, secret-redacted and bounded so it is safe in UI/log rows.
 fn permission_evidence(raw:&str,marker:&str)->String{
@@ -632,13 +641,77 @@ fn permission_evidence(raw:&str,marker:&str)->String{
 fn permission_line(scope:&str,grant_exit:i32,grant_out:&str,readback_exit:i32,readback_out:&str,marker:&str,verified:bool)->String{
     let status=permission_status(grant_exit,grant_out,readback_exit,readback_out,verified);
     let mut parts=vec![status.as_str().to_owned(),scope.to_owned(),format!("exit {grant_exit}")];
-    if status!=PermissionStatus::Ok{
+    if status!=PermissionStatus::Granted{
         let grant=permission_evidence(grant_out,"");
         if grant!="(không có)"{parts.push(format!("grant: {grant}"));}
     }
     parts.push(format!("readback(exit {readback_exit}): {}",permission_evidence(readback_out,marker)));
-    if status==PermissionStatus::Unsupported{parts.push("DEFERRED_DEVICE".into());}
+    if status==PermissionStatus::UserActionRequired{parts.push("DEFERRED_DEVICE".into());}
     parts.join(" • ")
+}
+fn verify_cert_pin(pinned:Option<&str>,actual:&str)->Result<(),String>{
+    match pinned{
+        Some(pin) if pin==actual=>Ok(()),
+        Some(_)=>Err("Chữ ký APK khác signing_cert_sha256 trong Permission Policy; không cấp quyền".into()),
+        None=>Ok(()),
+    }
+}
+fn verify_policy_apk_signature(policy:&crate::permission_policy::AppPermissionPolicy,signer:&str,sdk:u32)->Result<(),String>{
+    verify_cert_pin(policy.signing_cert_sha256.as_deref(),signer).map_err(|e|format!("Package {}: {e}",policy.package_name))?;
+    if sdk<policy.min_sdk{return Err(format!("PDA SDK {sdk} thấp hơn min_sdk {} của {}",policy.min_sdk,policy.package_name));}
+    Ok(())
+}
+/// A policy permission is failed only when its structured row is FAILED.
+/// UNSUPPORTED_BY_ADB, USER_ACTION_REQUIRED and GRANTED are not errors here.
+pub fn permission_failure(lines:&[String])->bool{
+    lines.iter().any(|line|{
+        let mut parts=line.split(" • ");
+        if parts.next()!=Some("FAILED"){return false}
+        let Some(package)=parts.next() else{return false};
+        !package.is_empty()&&package.len()<=160&&package.contains('.')&&package.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'.'||b==b'_')
+    })
+}
+struct VerifiedInstalledApk{
+    version:u64,
+    paths:Vec<String>,
+    expected:String,
+    signer:String,
+}
+/// Run the launcher privilege phases only after the APK signature gate has
+/// passed. Owner, Guard and permission failures stop later phases.
+fn run_launcher_privileged_phases(
+    signature:Result<(),String>,
+    device_owner:impl FnOnce()->Result<Vec<String>,String>,
+    guard:impl FnOnce()->Result<(Vec<String>,bool,bool),String>,
+    permissions:impl FnOnce()->Result<Vec<String>,String>,
+)->Result<(Vec<String>,Vec<String>,bool,bool,Vec<String>),String>{
+    signature?;
+    let owner=device_owner()?;
+    let (guard,guard_ok,guard_enabled)=guard()?;
+    let permissions=permissions()?;
+    Ok((owner,guard,guard_ok,guard_enabled,permissions))
+}
+/// A retained installed Launcher was not replaced by the local setup APK, so
+/// its signer must be verified from the device before any privileged phase.
+fn launcher_signature_after_install(
+    source_signature:Result<(),String>,
+    retained_installed:bool,
+    verify_installed:impl FnOnce()->Result<(),String>,
+)->Result<(),String>{
+    source_signature?;
+    if retained_installed{verify_installed()}else{Ok(())}
+}
+fn cert_unpinned_line(package:&str,actual:&str)->String{
+    format!("CERT_UNPINNED • {package} • signer={actual}")
+}
+fn unsupported_permission_line(package:&str,permission:&str,reason:&str)->String{
+    format!("UNSUPPORTED_BY_ADB • {package} • {permission} • {reason}")
+}
+fn permission_applicable_sdk(permission:&str,sdk:u32)->bool{
+    !(permission=="android.permission.POST_NOTIFICATIONS"&&sdk<33)
+}
+fn oem_profile_matches(profile:&str,model:&str)->bool{
+    !profile.is_empty()&&model.split(|c:char|!c.is_ascii_alphanumeric()).any(|part|part.eq_ignore_ascii_case(profile))
 }
 type Progress=std::sync::Arc<dyn Fn(&str,&str)+Send+Sync>;
 #[derive(Clone)]
@@ -1014,51 +1087,125 @@ impl Engine {
         Ok(vec![format!("PASS • Home Android: {home}"),"PASS • Launcher đã gỡ cho user 0".into()])
     }
 
-    /// Only the pinned production Báo hàng signer can receive these permissions.
-    /// The installed code hash must match the source APK verified by apksigner.
+    /// Compatibility wrapper for the Báo hàng package. All five managed APKs
+    /// now use the same versioned Permission Policy path.
     pub fn configure_bao_hang(&self,serial:&str,apk:&Path,expected:&str)->Result<Vec<String>,String>{
-        const PKG:&str="cd.cc.supra.inventory.beta";
-        const CERT:&str="cd428e9a816eb5ba2f10d4ef4d1d415a3d04cdc2f88362be7a316290c3a3992b";
+        self.configure_apk_permissions(serial,apk,expected)
+    }
+    /// Apply the versioned Permission Policy to one installed APK. The source
+    /// APK signature and the installed code hash are verified before any
+    /// mutation; a pinned signing certificate mismatch fails closed. When the
+    /// policy deliberately leaves the certificate unpinned, the actual signer
+    /// digest is reported with CERT_UNPINNED rather than a fabricated hash.
+    pub fn configure_apk_permissions(&self,serial:&str,apk:&Path,expected:&str)->Result<Vec<String>,String>{
+        let policies=crate::permission_policy::builtin().map_err(|e|format!("Permission Policy không hợp lệ: {e}"))?;
         let identity=self.target_identity(serial)?;
-        if self.inspect_apk(apk)?.package!=PKG||file_sha256(apk)?!=expected{return Err("APK Báo hàng chưa xác minh".into());}
+        let info=self.inspect_apk(apk)?;
+        let policy=policies.app(&info.package).ok_or_else(||format!("APK {} không có trong Permission Policy; không cấp quyền",info.package))?;
+        if file_sha256(apk)?!=expected{return Err("APK nguồn không khớp SHA256 đã xác minh; không cấp quyền".into());}
         let java=find_java()?;
         let jar=find_apksigner_jar()?;
-        if Self::inspect_signer_with_cancel(&java,&jar,apk,self.cancel.as_deref())?!=CERT{return Err("Chữ ký Báo hàng khác chữ ký được phép; không cấp quyền".into());}
-        let paths=self.installed_apk_paths(serial,PKG)?;
-        if paths.len()!=1||self.installed_file_sha256(serial,&paths[0])?!=expected||self.target_identity(serial)?!=identity{return Err("APK Báo hàng đang cài không khớp SHA256".into());}
+        let signer=Self::inspect_signer_with_cancel(&java,&jar,apk,self.cancel.as_deref())?;
+        verify_policy_apk_signature(policy,&signer,identity.sdk)?;
+        let paths=self.installed_apk_paths(serial,&info.package)?;
+        if paths.len()!=1||self.installed_file_sha256(serial,&paths[0])?!=expected||self.target_identity(serial)?!=identity{return Err(format!("APK {} đang cài không khớp SHA256",info.package));}
         let verify=||->Result<(),String>{
-            if self.target_identity(serial)?!=identity||self.installed_apk_paths(serial,PKG)?!=paths||self.installed_file_sha256(serial,&paths[0])?!=expected{return Err("Thiết bị hoặc APK Báo hàng đã thay đổi".into());}Ok(())
+            if self.target_identity(serial)?!=identity||self.installed_apk_paths(serial,&info.package)?!=paths||self.installed_file_sha256(serial,&paths[0])?!=expected{return Err(format!("Thiết bị hoặc APK {} đã thay đổi",info.package));}Ok(())
         };
         let mut lines=Vec::new();
-        let mut appop=|op:&str,label:&str|->Result<(),String>{
-            verify()?;
-            let (set_code,set_out)=self.shell_probe_or_error(serial,&["cmd","appops","set","--user","0",PKG,op,"allow"]);
-            let (get_code,get_out)=self.shell_probe_or_error(serial,&["cmd","appops","get","--user","0",PKG,op]);
-            let verified=get_out.lines().any(|l|l.trim_start().starts_with(&format!("{op}: allow")));
-            lines.push(permission_line(&format!("Báo hàng: {label}"),set_code,&set_out,get_code,&get_out,&format!("{op}:"),verified));Ok(())
+        if policy.signing_cert_sha256.is_none(){lines.push(cert_unpinned_line(&info.package,&signer));}
+        lines.extend(self.apply_app_permission_policy(serial,policy,&identity,&verify)?);
+        Ok(lines)
+    }
+    /// Apply the versioned Permission Policy to an already installed package.
+    /// The installed APK is extracted and its signer verified before any
+    /// mutation; a pinned certificate mismatch fails closed. Used when the PDA
+    /// already holds a newer version than setup-apk (no downgrade) and when
+    /// configuring an existing Launcher without a local APK.
+    fn verify_installed_apk_signature(&self,serial:&str,package:&str,policy:&crate::permission_policy::AppPermissionPolicy,sdk:u32)->Result<VerifiedInstalledApk,String>{
+        let version=self.installed(serial,package)?.ok_or_else(||format!("APK {package} chưa được cài; không cấp quyền"))?;
+        if sdk<policy.min_sdk{return Err(format!("PDA SDK {sdk} thấp hơn min_sdk {} của {}",policy.min_sdk,package));}
+        let paths=self.installed_apk_paths(serial,package)?;
+        if paths.len()!=1{return Err(format!("APK {package} đang cài không xác minh được (split APK)"));}
+        let expected=self.installed_file_sha256(serial,&paths[0])?;
+        let export_dir=std::env::temp_dir().join(format!("supra-permission-{}",uuid::Uuid::new_v4()));
+        let signer=(||->Result<String,String>{
+            self.export_apk(serial,package,&export_dir)?;
+            let file=export_dir.join(format!("01-{}",paths[0].rsplit('/').next().ok_or("Invalid APK path")?));
+            if !file.is_file(){return Err(format!("Không trích xuất được APK đang cài của {package}"))}
+            let java=find_java()?;
+            let jar=find_apksigner_jar()?;
+            Self::inspect_signer_with_cancel(&java,&jar,&file,self.cancel.as_deref())
+        })();
+        let _=std::fs::remove_dir_all(&export_dir);
+        let signer=signer?;
+        verify_policy_apk_signature(policy,&signer,sdk)?;
+        Ok(VerifiedInstalledApk{version,paths,expected,signer})
+    }
+    pub fn configure_installed_apk_permissions(&self,serial:&str,package:&str)->Result<Vec<String>,String>{
+        if !valid_package(package){return Err("Invalid package name".into())}
+        let policies=crate::permission_policy::builtin().map_err(|e|format!("Permission Policy không hợp lệ: {e}"))?;
+        let policy=policies.app(package).ok_or_else(||format!("APK {package} không có trong Permission Policy; không cấp quyền"))?;
+        let identity=self.target_identity(serial)?;
+        let verified=self.verify_installed_apk_signature(serial,package,policy,identity.sdk)?;
+        let verify=||->Result<(),String>{
+            if self.target_identity(serial)?!=identity||self.installed(serial,package)?!=Some(verified.version)||self.installed_apk_paths(serial,package)?!=verified.paths||self.installed_file_sha256(serial,&verified.paths[0])?!=verified.expected{return Err(format!("Thiết bị hoặc APK {package} đã thay đổi"));}Ok(())
         };
-        appop("SYSTEM_ALERT_WINDOW","Hiển thị trên ứng dụng khác")?;
-        appop("POST_NOTIFICATION","Thông báo")?;
-        appop("RUN_IN_BACKGROUND","Chạy nền")?;
-        appop("RUN_ANY_IN_BACKGROUND","Chạy nền không hạn chế")?;
-        drop(appop);
-        verify()?;
-        let (dnd_code,dnd_out)=self.shell_probe_or_error(serial,&["cmd","notification","allow_dnd",PKG]);
-        let (dnd_read_code,dnd_read_out)=self.shell_probe_or_error(serial,&["settings","--user","0","get","secure","enabled_notification_policy_access_packages"]);
-        let dnd_verified=dnd_read_out.split(':').any(|p|p==PKG);
-        lines.push(permission_line("Báo hàng: Không làm phiền",dnd_code,&dnd_out,dnd_read_code,&dnd_read_out,PKG,dnd_verified));
-        verify()?;
-        let (battery_code,battery_out)=self.shell_probe_or_error(serial,&["dumpsys","deviceidle","whitelist","+cd.cc.supra.inventory.beta"]);
-        let (battery_read_code,battery_read_out)=self.shell_probe_or_error(serial,&["dumpsys","deviceidle","whitelist"]);
-        let battery_verified=battery_read_out.lines().any(|l|l.split(',').any(|p|p==PKG));
-        lines.push(permission_line("Báo hàng: Không tối ưu pin",battery_code,&battery_out,battery_read_code,&battery_read_out,PKG,battery_verified));
-        if identity.sdk>=33{
-            verify()?;let perm="android.permission.POST_NOTIFICATIONS";
-            let (grant_code,grant_out)=self.shell_probe_or_error(serial,&["pm","grant","--user","0",PKG,perm]);
-            let (read_code,read_out)=self.shell_probe_or_error(serial,&["dumpsys","package",PKG]);
-            let granted=read_out.lines().any(|l|l.trim_start().starts_with(&format!("{perm}: granted=true")));
-            lines.push(permission_line("Báo hàng: Quyền thông báo Android",grant_code,&grant_out,read_code,&read_out,&format!("{perm}: granted="),granted));
+        let mut lines=Vec::new();
+        if policy.signing_cert_sha256.is_none(){lines.push(cert_unpinned_line(package,&verified.signer));}
+        lines.extend(self.apply_app_permission_policy(serial,policy,&identity,&verify)?);
+        Ok(lines)
+    }
+    fn apply_app_permission_policy(&self,serial:&str,policy:&crate::permission_policy::AppPermissionPolicy,identity:&TargetIdentity,verify:&dyn Fn()->Result<(),String>)->Result<Vec<String>,String>{
+        let package=&policy.package_name;
+        let mut lines=Vec::new();
+        for op in &policy.appops{
+            verify()?;
+            let (label,set_code,set_out,get_code,get_out,marker,verified)=if op=="NOTIFICATION_ALLOW_DND"{
+                let (set_code,set_out)=self.shell_probe_or_error(serial,&["cmd","notification","allow_dnd",package]);
+                let (read_code,read_out)=self.shell_probe_or_error(serial,&["settings","--user","0","get","secure","enabled_notification_policy_access_packages"]);
+                let verified=read_out.split(':').any(|p|p==package.as_str());
+                ("Không làm phiền".to_owned(),set_code,set_out,read_code,read_out,package.clone(),verified)
+            }else{
+                let (set_code,set_out)=self.shell_probe_or_error(serial,&["cmd","appops","set","--user","0",package,op,"allow"]);
+                let (get_code,get_out)=self.shell_probe_or_error(serial,&["cmd","appops","get","--user","0",package,op]);
+                let marker=format!("{op}:");
+                let verified=get_out.lines().any(|l|l.trim_start().starts_with(&format!("{op}: allow")));
+                (format!("appop {op}"),set_code,set_out,get_code,get_out,marker,verified)
+            };
+            lines.push(permission_line(&format!("{} • {}",package,label),set_code,&set_out,get_code,&get_out,&marker,verified));
         }
+        if policy.battery_exemption{
+            verify()?;
+            let battery_arg=format!("+{package}");
+            let (battery_code,battery_out)=self.shell_probe_or_error(serial,&["cmd","deviceidle","whitelist",&battery_arg]);
+            let (battery_read_code,battery_read_out)=self.shell_probe_or_error(serial,&["dumpsys","deviceidle","whitelist"]);
+            let battery_verified=battery_read_out.lines().any(|l|l.split(',').any(|p|p==package.as_str()));
+            lines.push(permission_line(&format!("{} • Không tối ưu pin",package),battery_code,&battery_out,battery_read_code,&battery_read_out,package,battery_verified));
+        }
+        for permission in &policy.permissions{
+            verify()?;
+            if !permission_applicable_sdk(permission,identity.sdk){
+                lines.push(unsupported_permission_line(package,permission,&format!("Android SDK {} < 33",identity.sdk)));
+                continue;
+            }
+            let (grant_code,grant_out)=self.shell_probe_or_error(serial,&["pm","grant","--user","0",package,permission]);
+            let (read_code,read_out)=self.shell_probe_or_error(serial,&["dumpsys","package",package]);
+            let granted=read_out.lines().any(|l|l.trim_start().starts_with(&format!("{permission}: granted=true")));
+            lines.push(permission_line(&format!("{} • {}",package,permission),grant_code,&grant_out,read_code,&read_out,&format!("{permission}: granted="),granted));
+        }
+        if let Ok(model)=self.shell(serial,&["getprop","ro.product.model"]){
+            for (profile,oem) in &policy.oem_profiles{
+                if !oem_profile_matches(profile,&model){continue}
+                for vendor in &oem.vendor_packages{
+                    verify()?;
+                    let state=self.shell(serial,&["dumpsys","package",vendor]).ok().and_then(|raw|package_enabled_state(&raw,vendor).ok());
+                    let label=match state{Some(0)|Some(1)=>"ENABLED",Some(3)=>"DISABLED_UNCHANGED",Some(_)=>"STATE_UNCONFIRMED",None=>"NOT_INSTALLED_OR_UNCONFIRMED"};
+                    lines.push(format!("OEM_PROFILE {profile} {} • {} • {vendor} {label} • vendor packages are never disabled",oem.strategy,package));
+                }
+            }
+        }
+        verify()?;
         Ok(lines)
     }
 
@@ -1068,7 +1215,23 @@ impl Engine {
     pub fn configure_existing_launcher(&self,serial:&str,keyboard:Option<&str>,optimize:bool,battery:bool,restore:&Path,business_packages:&std::collections::BTreeSet<String>)->Result<Vec<String>,String>{
         self.configure_launcher(serial,None,keyboard,optimize,battery,restore,business_packages)
     }
-    fn configure_launcher(&self,serial:&str,path:Option<&Path>,keyboard:Option<&str>,optimize:bool,battery:bool,restore:&Path,business_packages:&std::collections::BTreeSet<String>)->Result<Vec<String>,String>{
+    /// Verify the Launcher APK signer before any Device Owner, Guard or
+    /// permission mutation. A local setup APK is checked before install; an
+    /// existing installation is extracted and checked before configuration.
+    fn verify_launcher_apk_signature(&self,serial:&str,path:Option<&Path>,sdk:u32)->Result<(),String>{
+        const PKG:&str="vn.supra.pdalauncher";
+        let policies=crate::permission_policy::builtin().map_err(|e|format!("Permission Policy không hợp lệ: {e}"))?;
+        let policy=policies.app(PKG).ok_or_else(||format!("APK {PKG} không có trong Permission Policy; không cấp quyền"))?;
+        if let Some(path)=path{
+            let java=find_java()?;
+            let jar=find_apksigner_jar()?;
+            let signer=Self::inspect_signer_with_cancel(&java,&jar,path,self.cancel.as_deref())?;
+            verify_policy_apk_signature(policy,&signer,sdk)
+        }else{
+            self.verify_installed_apk_signature(serial,PKG,policy,sdk).map(|_|())
+        }
+    }
+    fn configure_launcher(&self,serial:&str,path:Option<&Path>,keyboard:Option<&str>,optimize:bool,_battery:bool,restore:&Path,business_packages:&std::collections::BTreeSet<String>)->Result<Vec<String>,String>{
         const PKG:&str="vn.supra.pdalauncher";
         const ADMIN:&str="vn.supra.pdalauncher/.LauncherAdminReceiver";
         const HOME:&str="vn.supra.pdalauncher/.MainActivity";
@@ -1081,15 +1244,24 @@ impl Engine {
         if optimize&&(!restore.is_absolute()||restore.is_dir()){return Err("Choose an absolute restore log path before setup".into())}
         let model=self.shell(serial,&["getprop","ro.product.model"])?;
         let sdk=self.shell(serial,&["getprop","ro.build.version.sdk"])?;
-        if sdk.parse::<u32>().unwrap_or(0)<29{return Err("Setup requires Android 10+".into())}
+        let sdk_value=sdk.parse::<u32>().unwrap_or(0);
+        if sdk_value<29{return Err("Setup requires Android 10+".into())}
+        let source_signature=self.verify_launcher_apk_signature(serial,path,sdk_value);
+        if let Err(error)=&source_signature{return Err(error.clone())}
         let mut lines=vec![format!("Serial {hardware} • {model} • API {sdk}")];
+        let mut retained_installed=false;
         if let Some(path)=path{
             match self.install(serial,path)?{
                 InstallResult::Installed{version}=>lines.push(format!("Launcher installed {version}")),
-                InstallResult::Skipped{installed}=>lines.push(format!("Launcher retained {installed}")),
+                InstallResult::Skipped{installed}=>{retained_installed=true;lines.push(format!("Launcher retained {installed}"));},
                 InstallResult::Blocked{reason}|InstallResult::Failed{reason}=>return Err(reason)
             }
         }
+        // When the newer installed Launcher is retained, the local APK signer
+        // check does not cover the code left on the PDA; verify the installed
+        // APK before Device Owner, Guard or permission changes.
+        let signature=launcher_signature_after_install(source_signature,retained_installed,||self.verify_launcher_apk_signature(serial,None,sdk_value));
+        if let Err(error)=&signature{return Err(error.clone())}
         // R7 preserves a verified stock HOME before changing Launcher.
         let homes=self.shell(serial,&["cmd","package","query-activities","--brief","--components","--user","0","-a","android.intent.action.MAIN","-c","android.intent.category.HOME"])?;
         let system=self.shell(serial,&["pm","list","packages","-s","--user","0"])?;
@@ -1116,37 +1288,47 @@ impl Engine {
         let preflight=owner_preflight(&owners,&users);
         lines.push(format!("Owner preflight: {preflight}"));
         if matches!(preflight,"OTHER_OWNER"|"UNKNOWN_POLICY"){return Err("Other or unconfirmed Android management policy; configuration stopped".into())}
-        if preflight=="ELIGIBLE_TO_TRY"{
-            let command=self.shell(serial,&["dpm","set-device-owner","--user","0",ADMIN]);
-            if command.as_ref().err().is_some_and(|e|{let s=e.to_ascii_lowercase();s.contains("unknown option")||s.contains("invalid option")||s.contains("unknown command")||s.contains("usage:")}){
-                if let Err(e)=self.shell(serial,&["dpm","set-device-owner",ADMIN]){lines.push(format!("Owner compatibility result: {e}"));}
-            }else if let Err(e)=command{lines.push(format!("Owner request result: {e}"));}
-        }
-        let owner=has_launcher_owner(&self.shell(serial,&["dumpsys","device_policy"])?);
-        lines.push(if owner{"Device Owner PASS".into()}else{"Device Owner NOT_CONFIRMED • Standard fallback; no reset/account removal".into()});
-        if !owner{
-            if let Ok(raw)=self.shell(serial,&["dumpsys","account"]){
-                let (counts,types)=account_summary(&raw);
-                lines.push(format!("Owner diagnostics • account counts {counts:?} • types {types:?} (no account names)"));
-            }
-        }
-        let current=self.shell(serial,&["settings","--user","0","get","secure","enabled_accessibility_services"])?;
-        let mut services:Vec<&str>=current.split(':').filter(|s|!s.is_empty()&&*s!="null").collect();
-        if services.iter().any(|s|!valid_component(s)){return Err("Existing accessibility component malformed; preserved".into())}
-        if !services.contains(&GUARD){services.push(GUARD);}
-        let combined=services.join(":");
-        self.shell(serial,&["settings","--user","0","put","secure","enabled_accessibility_services",&combined])?;
-        self.shell(serial,&["settings","--user","0","put","secure","accessibility_enabled","1"])?;
-        let verified=self.shell(serial,&["settings","--user","0","get","secure","enabled_accessibility_services"])?;
-        let guard_ok=verified.split(':').any(|v|v==GUARD);
-        let guard_enabled=self.shell(serial,&["settings","--user","0","get","secure","accessibility_enabled"]).is_ok_and(|v|v=="1");
-        lines.push(if guard_ok&&guard_enabled{"Guard PASS".into()}else{"Guard NOT_CONFIRMED".into()});
-        let (permission_code,permission_out)=self.shell_probe_or_error(serial,&["pm","grant","--user","0",PKG,"android.permission.READ_PHONE_STATE"]);
-        let permission_ok=permission_code==0&&!shell_error_output(&permission_out);
-        let (phone_read_code,phone_read_out)=self.shell_probe_or_error(serial,&["dumpsys","package",PKG]);
-        let phone_perm="android.permission.READ_PHONE_STATE";
-        let phone_verified=phone_read_out.lines().any(|l|l.trim_start().starts_with(&format!("{phone_perm}: granted=true")));
-        lines.push(permission_line("Launcher: READ_PHONE_STATE",permission_code,&permission_out,phone_read_code,&phone_read_out,&format!("{phone_perm}: granted="),phone_verified));
+        let (owner_lines,guard_lines,guard_ok,guard_enabled,policy_lines)=run_launcher_privileged_phases(
+            signature,
+            ||{
+                let mut owner_lines=Vec::new();
+                if preflight=="ELIGIBLE_TO_TRY"{
+                    let command=self.shell(serial,&["dpm","set-device-owner","--user","0",ADMIN]);
+                    if command.as_ref().err().is_some_and(|e|{let s=e.to_ascii_lowercase();s.contains("unknown option")||s.contains("invalid option")||s.contains("unknown command")||s.contains("usage:")}){
+                        if let Err(e)=self.shell(serial,&["dpm","set-device-owner",ADMIN]){owner_lines.push(format!("Owner compatibility result: {e}"));}
+                    }else if let Err(e)=command{owner_lines.push(format!("Owner request result: {e}"));}
+                }
+                let owner=has_launcher_owner(&self.shell(serial,&["dumpsys","device_policy"])?);
+                owner_lines.push(if owner{"Device Owner PASS".into()}else{"Device Owner NOT_CONFIRMED • Standard fallback; no reset/account removal".into()});
+                if !owner{
+                    if let Ok(raw)=self.shell(serial,&["dumpsys","account"]){
+                        let (counts,types)=account_summary(&raw);
+                        owner_lines.push(format!("Owner diagnostics • account counts {counts:?} • types {types:?} (no account names)"));
+                    }
+                }
+                Ok(owner_lines)
+            },
+            ||{
+                let mut guard_lines=Vec::new();
+                let current=self.shell(serial,&["settings","--user","0","get","secure","enabled_accessibility_services"])?;
+                let mut services:Vec<&str>=current.split(':').filter(|s|!s.is_empty()&&*s!="null").collect();
+                if services.iter().any(|s|!valid_component(s)){return Err("Existing accessibility component malformed; preserved".into())}
+                if !services.contains(&GUARD){services.push(GUARD);}
+                let combined=services.join(":");
+                self.shell(serial,&["settings","--user","0","put","secure","enabled_accessibility_services",&combined])?;
+                self.shell(serial,&["settings","--user","0","put","secure","accessibility_enabled","1"])?;
+                let verified=self.shell(serial,&["settings","--user","0","get","secure","enabled_accessibility_services"])?;
+                let guard_ok=verified.split(':').any(|v|v==GUARD);
+                let guard_enabled=self.shell(serial,&["settings","--user","0","get","secure","accessibility_enabled"]).is_ok_and(|v|v=="1");
+                guard_lines.push(if guard_ok&&guard_enabled{"Guard PASS".into()}else{"Guard NOT_CONFIRMED".into()});
+                Ok((guard_lines,guard_ok,guard_enabled))
+            },
+            ||self.configure_installed_apk_permissions(serial,PKG),
+        )?;
+        lines.extend(owner_lines);
+        lines.extend(guard_lines);
+        let permission_ok=!permission_failure(&policy_lines);
+        lines.extend(policy_lines);
         let mut time_ok=false;let mut zone_ok=false;
         for k in ["auto_time","auto_time_zone"]{
             let ok=self.shell(serial,&["settings","put","global",k,"1"]).is_ok()&&self.shell(serial,&["settings","get","global",k]).is_ok_and(|v|v=="1");
@@ -1164,12 +1346,6 @@ impl Engine {
                 keyboard_ok=self.shell(serial,&["ime","enable",ime]).is_ok()&&self.shell(serial,&["ime","set",ime]).is_ok()&&self.shell(serial,&["settings","--user","0","get","secure","default_input_method"]).is_ok_and(|v|v==ime);
                 lines.push(format!("Keyboard {}",if keyboard_ok{"PASS"}else{"NOT_CONFIRMED"}));
             }
-        }
-        if battery{
-            let (battery_code,battery_out)=self.shell_probe_or_error(serial,&["dumpsys","deviceidle","whitelist","+vn.supra.pdalauncher"]);
-            let (battery_read_code,battery_read_out)=self.shell_probe_or_error(serial,&["dumpsys","deviceidle","whitelist"]);
-            let battery_verified=battery_read_out.lines().any(|l|l.split(',').any(|p|p==PKG));
-            lines.push(permission_line("Launcher: Không tối ưu pin",battery_code,&battery_out,battery_read_code,&battery_read_out,PKG,battery_verified));
         }
         self.shell(serial,&["cmd","package","set-home-activity","--user","0",HOME])?;
         let home=self.shell(serial,&["cmd","package","resolve-activity","--brief","--user","0","-a","android.intent.action.MAIN","-c","android.intent.category.HOME"])?;
@@ -1190,7 +1366,6 @@ impl Engine {
         const PKG:&str="vn.supra.pdalauncher";
         if !restore.is_absolute()||restore.is_dir(){return Err("Choose an absolute backup file path".into())}
         let hardware=self.optimizer_identity(serial)?;
-        let model=self.shell(serial,&["getprop","ro.product.model"])?;
         let sdk=self.shell(serial,&["getprop","ro.build.version.sdk"])?;
         if sdk.parse::<u32>().unwrap_or(0)<26{return Err("Optimizer requires Android 8 or later".into())}
         let mut lines=Vec::new();
@@ -1200,6 +1375,8 @@ impl Engine {
         if all.is_empty(){return Err("OPTIMIZER_NOT_CONFIRMED: empty package inventory; no packages changed".into())}
         let mut protected=business_packages.clone();
         protected.insert(PKG.into());
+        for pkg in PROTECTED_GOOGLE_PACKAGES{protected.insert(pkg.into());}
+        protected.extend(crate::permission_policy::protected_oem_packages());
         let home=self.shell(serial,&["cmd","package","query-activities","--brief","--components","--user","0","-a","android.intent.action.MAIN","-c","android.intent.category.HOME"])?;
         let imes=self.shell(serial,&["ime","list","-a","-s"])?;
         if !home.lines().any(|l|valid_component(l.trim()))||!imes.lines().any(|l|valid_component(l.trim())){return Err("HOME/IME inventory not verified; no optimizer mutation".into())}
@@ -1212,10 +1389,10 @@ impl Engine {
         }
         let fingerprint_raw=self.shell(serial,&["getprop","ro.build.fingerprint"])?;
         let fingerprint=backup_fingerprint(&fingerprint_raw)?;
-        let warehouse=warehouse_model(&model)||serial.strip_prefix("emulator-").is_some_and(|v|!v.is_empty()&&v.bytes().all(|b|b.is_ascii_digit()));
         let mut candidates=0;let mut verified=0;
-        for (index,pkg) in OPTIONAL_GOOGLE.into_iter().enumerate(){
-            if index>=CORE_OPTIONAL_COUNT&&!warehouse{lines.push(format!("OPTIMIZER_SKIP {pkg} KEEP_USER_CHOICE"));continue;}
+        // Full setup runs the complete 17-package allowlist on every model.
+        // Existence, protection and enabled state are verified before any disable.
+        for pkg in OPTIONAL_GOOGLE{
             let reason=optional_reason(pkg,&all,&disabled,&protected);
             if reason!="CANDIDATE"{lines.push(format!("OPTIMIZER_SKIP {pkg} {reason}"));continue}
             candidates+=1;
@@ -1225,6 +1402,7 @@ impl Engine {
                 Ok(v)=>v,Err(e)=>{lines.push(format!("OPTIMIZER_NOT_CONFIRMED {pkg}: {e}; no change"));continue}
             };
             if !matches!(state,0|1){lines.push(format!("OPTIMIZER_SKIP {pkg} ORIGINAL_DISABLED_STATE"));candidates-=1;continue}
+            if self.installed(serial,pkg)?.is_none(){lines.push(format!("OPTIMIZER_SKIP {pkg} NOT_INSTALLED_BEFORE_DISABLE"));candidates-=1;continue}
             if self.shell(serial,&["getprop","ro.build.fingerprint"])?!=fingerprint{return Err("Firmware changed; stop optimizer".into())}
             let _backup_guard=BACKUP_LOG_LOCK.lock().unwrap_or_else(|p|p.into_inner());
             let prior=if restore.exists(){std::fs::read_to_string(restore).map_err(|e|e.to_string())?}else{String::new()};
@@ -1744,6 +1922,13 @@ $m=Read-Manifest $env:SUPRA_R7_APK_PATH
 #[cfg(test)]
 mod tests{
     use super::*;
+    fn test_temp_dir(name:&str)->PathBuf{
+        let primary=std::env::temp_dir().join(format!("{name}-{}",uuid::Uuid::new_v4()));
+        if std::fs::create_dir_all(&primary).is_ok(){return primary}
+        let fallback=std::env::current_dir().expect("test working directory").join(".tmp").join(format!("{name}-{}",uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&fallback).expect("create test fallback directory");
+        fallback
+    }
     #[test]fn discovery_keeps_authorization_state(){
         let ds=parse_devices("List of devices attached\nABC device product:x\n192.168.1.5:5555 unauthorized\nXYZ offline\n");
         assert_eq!(ds.len(),3);assert_eq!(ds[1].state,"unauthorized");assert!(!valid_serial("-s"));
@@ -1827,10 +2012,10 @@ mod tests{
         // Minimal synthetic ZIP/AXML metadata fixture; not an installable APK.
         let hex="504b0304140000000800aeba8d5dfa464ab48f000000e400000013000000416e64726f69644d616e69666573742e786d6c4d8d410ec22010453f4553123624eace03b86a5c7901d7de41a2d4a0111a681b171ed77be8a093d44f7e667803f325145e0004d678529d8325802d2669f28abc21efc84add6df0adcb3deabab3a79bbd38183386260f5db24deb1ffd901cb41e5dca3e867d3c7f1f4cb783bdc6547657c2e0f88bc49b55f8928ee4fcc2cabc2ad980ac9849aec4cc82fbd91f2b7f3e504b01021403140000000800aeba8d5dfa464ab48f000000e4000000130000000000000000000000800100000000416e64726f69644d616e69666573742e786d6c504b0506000000000100010041000000c00000000000";
         let bytes:Vec<u8>=(0..hex.len()).step_by(2).map(|i|u8::from_str_radix(&hex[i..i+2],16).unwrap()).collect();
-        let file=std::env::temp_dir().join(format!("supra-r7-{}.apk",uuid::Uuid::new_v4()));
+        let root=test_temp_dir("supra-r7");let file=root.join("fixture.apk");
         std::fs::write(&file,bytes).unwrap();
         let result=Engine::inspect_r7_manifest(&file);
-        let _=std::fs::remove_file(file);
+        let _=std::fs::remove_dir_all(root);
         assert_eq!(result.unwrap(),ApkInfo{package:"vn.supra.fixture".into(),version:4294967315});
     }
     #[test]fn r7_configuration_must_be_verified_before_optimizer(){
@@ -1839,23 +2024,26 @@ mod tests{
         assert!(verified_setup(true,true,true,true,true,true,true));
         for i in 0..7{let mut v=[true;7];v[i]=false;assert!(!verified_setup(v[0],v[1],v[2],v[3],v[4],v[5],v[6]));}
     }
-    #[test]fn permission_reporting_ok_denied_unsupported(){
-        let ok=permission_line("Báo hàng: Thông báo",0,"",0,"  SYSTEM_ALERT_WINDOW: allow; time=+1s  \n","SYSTEM_ALERT_WINDOW:",true);
-        assert_eq!(ok,"OK • Báo hàng: Thông báo • exit 0 • readback(exit 0): SYSTEM_ALERT_WINDOW: allow; time=+1s");
-        let denied=permission_line("Báo hàng: Chạy nền",1,"Error: Permission Denial: writing permission",0,"RUN_IN_BACKGROUND: deny","RUN_IN_BACKGROUND:",false);
-        assert!(denied.starts_with("Từ chối • Báo hàng: Chạy nền • exit 1 • "),"{denied}");
+    #[test]fn permission_reporting_has_four_explicit_states(){
+        let ok=permission_line("cd.cc.supra.inventory.beta • Thông báo",0,"",0,"  SYSTEM_ALERT_WINDOW: allow; time=+1s  \n","SYSTEM_ALERT_WINDOW:",true);
+        assert_eq!(ok,"GRANTED • cd.cc.supra.inventory.beta • Thông báo • exit 0 • readback(exit 0): SYSTEM_ALERT_WINDOW: allow; time=+1s");
+        let denied=permission_line("cd.cc.supra.inventory.beta • Chạy nền",1,"Error: Permission Denial: writing permission",0,"RUN_IN_BACKGROUND: deny","RUN_IN_BACKGROUND:",false);
+        assert!(denied.starts_with("FAILED • cd.cc.supra.inventory.beta • Chạy nền • exit 1 • "),"{denied}");
         assert!(denied.contains("grant: Error: Permission Denial: writing permission"),"{denied}");
         assert!(denied.contains("readback(exit 0): RUN_IN_BACKGROUND: deny"),"{denied}");
         assert!(!denied.contains("DEFERRED_DEVICE"),"{denied}");
-        let unsupported=permission_line("Báo hàng: Chạy nền không hạn chế",0,"Error: Unknown operation string: RUN_ANY_IN_BACKGROUND",0,"Error: Unknown operation string: RUN_ANY_IN_BACKGROUND","RUN_ANY_IN_BACKGROUND:",false);
-        assert!(unsupported.starts_with("Không hỗ trợ • Báo hàng: Chạy nền không hạn chế • exit 0 • "),"{unsupported}");
+        let unsupported=permission_line("cd.cc.supra.inventory.beta • Chạy nền không hạn chế",0,"Error: Unknown operation string: RUN_ANY_IN_BACKGROUND",0,"Error: Unknown operation string: RUN_ANY_IN_BACKGROUND","RUN_ANY_IN_BACKGROUND:",false);
+        assert!(unsupported.starts_with("UNSUPPORTED_BY_ADB • cd.cc.supra.inventory.beta • Chạy nền không hạn chế • exit 0 • "),"{unsupported}");
         assert!(unsupported.contains("grant: Error: Unknown operation string: RUN_ANY_IN_BACKGROUND"),"{unsupported}");
         assert!(unsupported.contains("readback(exit 0): Error: Unknown operation string: RUN_ANY_IN_BACKGROUND"),"{unsupported}");
-        assert!(unsupported.ends_with(" • DEFERRED_DEVICE"),"{unsupported}");
-        let unchangeable=permission_line("Launcher: READ_PHONE_STATE",0,"",1,"java.lang.SecurityException: Permission is not a changeable permission type","android.permission.READ_PHONE_STATE: granted=",false);
-        assert!(unchangeable.starts_with("Không hỗ trợ • Launcher: READ_PHONE_STATE • exit 0 • "),"{unchangeable}");
+        assert!(!unsupported.contains("DEFERRED_DEVICE"),"{unsupported}");
+        let unchangeable=permission_line("vn.supra.pdalauncher • READ_PHONE_STATE",0,"",1,"java.lang.SecurityException: Permission is not a changeable permission type","android.permission.READ_PHONE_STATE: granted=",false);
+        assert!(unchangeable.starts_with("UNSUPPORTED_BY_ADB • vn.supra.pdalauncher • READ_PHONE_STATE • exit 0 • "),"{unchangeable}");
         assert!(unchangeable.contains("readback(exit 1): java.lang.SecurityException: Permission is not a changeable permission type"),"{unchangeable}");
-        assert!(unchangeable.ends_with(" • DEFERRED_DEVICE"),"{unchangeable}");
+        assert!(!unchangeable.contains("DEFERRED_DEVICE"),"{unchangeable}");
+        let user_action=permission_line("cd.cc.supra.inventory.beta • Thông báo",0,"",0,"","",false);
+        assert!(user_action.starts_with("USER_ACTION_REQUIRED • "),"{user_action}");
+        assert!(user_action.ends_with(" • DEFERRED_DEVICE"),"{user_action}");
     }
     #[test]fn permission_evidence_extracts_sanitizes_and_bounds(){
         let raw="Uid mode: SYSTEM_ALERT_WINDOW: allow; time=+42s\nOther line\nSYSTEM_ALERT_WINDOW: allow";
@@ -1871,12 +2059,106 @@ mod tests{
         assert_eq!(permission_evidence("OK • fake",""),"OK | fake");
     }
     #[test]fn permission_ok_requires_matching_readback_and_clean_commands(){
-        assert_eq!(permission_status(0,"",0,"READ_PHONE_STATE: granted=false",false),PermissionStatus::Denied);
+        assert_eq!(permission_status(0,"",0,"READ_PHONE_STATE: granted=false",false),PermissionStatus::Failed);
         assert_eq!(permission_status(0,"Error: Unknown appop: FOO",0,"FOO: allow",true),PermissionStatus::Unsupported);
-        assert_eq!(permission_status(0,"",0,"READ_PHONE_STATE: granted=true",true),PermissionStatus::Ok);
-        assert_eq!(permission_status(1,"",1,"",false),PermissionStatus::Denied);
+        assert_eq!(permission_status(0,"",0,"READ_PHONE_STATE: granted=true",true),PermissionStatus::Granted);
+        assert_eq!(permission_status(1,"",1,"",false),PermissionStatus::Failed);
         assert_eq!(permission_status(-1,"ADB device not found",-1,"ADB device not found",false),PermissionStatus::Unsupported);
-        assert_eq!(permission_status(0,"",0,"",false),PermissionStatus::Unsupported,"unclassified clean command stays deferred");
+        assert_eq!(permission_status(0,"",0,"",false),PermissionStatus::UserActionRequired,"clean command without readback is reported for user action, not success");
+    }
+    #[test]fn certificate_pin_and_sdk_gate_are_fail_closed(){
+        let actual="a".repeat(64);
+        assert!(verify_cert_pin(Some(&actual),&actual).is_ok());
+        assert!(verify_cert_pin(Some(&"b".repeat(64)),&actual).is_err());
+        assert!(verify_cert_pin(None,&actual).is_ok());
+        let line=cert_unpinned_line("vn.supra.pdalauncher",&actual);
+        assert!(line.starts_with("CERT_UNPINNED • vn.supra.pdalauncher • signer="),"{line}");
+        assert!(line.contains(&actual),"{line}");
+        assert!(!permission_applicable_sdk("android.permission.POST_NOTIFICATIONS",30));
+        assert!(permission_applicable_sdk("android.permission.POST_NOTIFICATIONS",33));
+        assert!(permission_applicable_sdk("android.permission.READ_PHONE_STATE",30));
+        let sdk30=unsupported_permission_line("cd.cc.supra.inventory.beta","android.permission.POST_NOTIFICATIONS","Android SDK 30 < 33");
+        assert!(sdk30.starts_with("UNSUPPORTED_BY_ADB • cd.cc.supra.inventory.beta • android.permission.POST_NOTIFICATIONS"),"{sdk30}");
+    }
+    #[test]fn launcher_policy_requires_signature_gate_before_grants(){
+        let set=crate::permission_policy::builtin().expect("policy");
+        let launcher=set.app("vn.supra.pdalauncher").expect("launcher policy");
+        assert!(launcher.permissions.iter().any(|p|p=="android.permission.READ_PHONE_STATE"));
+        assert!(launcher.battery_exemption);
+        let actual="a".repeat(64);
+        let mut pinned=launcher.clone();
+        pinned.signing_cert_sha256=Some("b".repeat(64));
+        assert!(verify_policy_apk_signature(&pinned,&actual,29).is_err());
+        pinned.signing_cert_sha256=Some(actual.clone());
+        assert!(verify_policy_apk_signature(&pinned,&actual,29).is_ok());
+        assert!(verify_policy_apk_signature(&pinned,&actual,28).is_err());
+        assert!(verify_policy_apk_signature(launcher,&actual,29).is_ok());
+    }
+    #[test]fn permission_failure_accepts_only_failed_rows(){
+        let failed=vec!["FAILED • cd.cc.supra.inventory.beta • Thông báo • exit 1 • grant: denied".to_owned()];
+        let unsupported=vec!["UNSUPPORTED_BY_ADB • cd.cc.supra.inventory.beta • android.permission.POST_NOTIFICATIONS • Android SDK 30 < 33".to_owned()];
+        let granted=vec!["GRANTED • cd.cc.supra.inventory.beta • Thông báo • exit 0".to_owned()];
+        let user=vec!["USER_ACTION_REQUIRED • cd.cc.supra.inventory.beta • Thông báo • exit 0".to_owned()];
+        assert!(permission_failure(&failed));
+        assert!(!permission_failure(&unsupported));
+        assert!(!permission_failure(&granted));
+        assert!(!permission_failure(&user));
+        assert!(!permission_failure(&["FAILED • not a package • x".to_owned()]));
+    }
+    #[test]fn launcher_signature_gate_precedes_owner_guard_and_permissions(){
+        let events=std::cell::RefCell::new(Vec::new());
+        let blocked=run_launcher_privileged_phases(
+            Err("cert mismatch".into()),
+            ||{events.borrow_mut().push("owner");Ok(Vec::new())},
+            ||{events.borrow_mut().push("guard");Ok((Vec::new(),true,true))},
+            ||{events.borrow_mut().push("permissions");Ok(Vec::new())},
+        );
+        assert!(blocked.is_err());
+        assert!(events.borrow().is_empty(),"signature failure must stop before owner/guard/permissions");
+        let allowed=run_launcher_privileged_phases(
+            Ok(()),
+            ||{events.borrow_mut().push("owner");Ok(Vec::new())},
+            ||{events.borrow_mut().push("guard");Ok((Vec::new(),true,true))},
+            ||{events.borrow_mut().push("permissions");Ok(Vec::new())},
+        );
+        assert!(allowed.is_ok());
+        assert_eq!(*events.borrow(),vec!["owner","guard","permissions"]);
+    }
+    #[test]fn newer_installed_launcher_with_wrong_signature_blocks_before_owner_and_guard(){
+        // The local setup APK itself can be signed correctly (source Ok), but
+        // when the newer Launcher already on the PDA is retained, its installed
+        // signer must be checked against the Permission Policy. A mismatch must
+        // stop before Device Owner, Guard and permission grants.
+        let source=Ok(());
+        let retained_installed=true;
+        let signature=launcher_signature_after_install(source,retained_installed,
+            ||Err("Chữ ký APK khác signing_cert_sha256 trong Permission Policy; không cấp quyền".into()));
+        assert!(signature.is_err(),"retained newer Launcher with a wrong signer must fail closed");
+        let events=std::cell::RefCell::new(Vec::new());
+        let blocked=run_launcher_privileged_phases(
+            signature,
+            ||{events.borrow_mut().push("owner");Ok(Vec::new())},
+            ||{events.borrow_mut().push("guard");Ok((Vec::new(),true,true))},
+            ||{events.borrow_mut().push("permissions");Ok(Vec::new())},
+        );
+        assert!(blocked.is_err());
+        assert!(events.borrow().is_empty(),"retained newer Launcher with a wrong signer must be blocked before Owner/Guard/permissions");
+        let verified=launcher_signature_after_install(Ok(()),true,||Ok(()));
+        assert!(verified.is_ok(),"matching installed signer allows later phases");
+    }
+    #[test]fn optional_google_allowlist_covers_every_app_and_protects_core_packages(){
+        assert_eq!(OPTIONAL_GOOGLE.len(),17);
+        for protected in ["com.google.android.gms","com.google.android.gsf","com.android.vending","com.google.android.webview","com.google.android.inputmethod.latin"]{
+            assert!(protected_google_package(protected),"{protected}");
+        }
+        assert!(OPTIONAL_GOOGLE.iter().all(|pkg|!protected_google_package(pkg)));
+        let all:std::collections::BTreeSet<&str>=OPTIONAL_GOOGLE.iter().copied().chain(["com.google.android.gms","com.android.vending"]).collect();
+        let protected=std::collections::BTreeSet::new();
+        assert_eq!(optional_reason("com.google.android.gms",&all,&std::collections::BTreeSet::new(),&protected),"PROTECTED");
+        assert_eq!(optional_reason("com.android.vending",&all,&std::collections::BTreeSet::new(),&protected),"PROTECTED");
+        for pkg in OPTIONAL_GOOGLE{
+            assert_eq!(optional_reason(pkg,&all,&std::collections::BTreeSet::new(),&protected),"CANDIDATE","{pkg}");
+        }
     }
     #[test]fn r7_stock_home_and_disabled_activity_are_verified(){
         let homes="com.vendor.home/.Home\ncom.vendor.home/.Home\ncom.android.settings/.FallbackHome\ncom.android.setupwizard/.SetupWizard\ncom.third.party/.Home\nvn.supra.pdalauncher/.MainActivity";
@@ -1894,7 +2176,7 @@ mod tests{
         for invalid in ["","null","unknown","0000000000000000","123","0123456789abcdeg","0123456789abcdef\n"]{assert!(local_backup_id(invalid).is_none());}
     }
     #[test]fn parallel_backup_append_keeps_lines_intact(){
-        let path=std::env::temp_dir().join(format!("supra-backup-{}.tsv",uuid::Uuid::new_v4()));
+        let root=test_temp_dir("supra-backup");let path=root.join("backup.tsv");
         let mut handles=Vec::new();
         for worker in 0..4{
             let path=path.clone();
@@ -1908,13 +2190,13 @@ mod tests{
         }
         for handle in handles{handle.join().unwrap();}
         let text=std::fs::read_to_string(&path).unwrap();
-        let _=std::fs::remove_file(&path);
+        let _=std::fs::remove_dir_all(root);
         let lines=text.lines().collect::<Vec<_>>();
         assert_eq!(lines.len(),800);
         assert!(lines.iter().all(|line|{let f=line.split('\t').collect::<Vec<_>>();f.len()==3&&f[2].len()==64&&f[2].chars().all(|c|c=='x')}));
     }
     #[test]fn parallel_backup_check_and_append_deduplicates(){
-        let path=std::env::temp_dir().join(format!("supra-backup-once-{}.tsv",uuid::Uuid::new_v4()));
+        let root=test_temp_dir("supra-backup-once");let path=root.join("backup.tsv");
         let start=std::sync::Arc::new(std::sync::Barrier::new(3));
         let handles=(0..3).map(|_|{let path=path.clone();let start=start.clone();std::thread::spawn(move||{
             start.wait();
@@ -1926,12 +2208,12 @@ mod tests{
             }
         })}).collect::<Vec<_>>();
         for handle in handles{handle.join().unwrap();}
-        let text=std::fs::read_to_string(&path).unwrap();let _=std::fs::remove_file(&path);
+        let text=std::fs::read_to_string(&path).unwrap();let _=std::fs::remove_dir_all(root);
         assert_eq!(text.lines().count(),1);
     }
     #[cfg(windows)]
     #[test]fn java_discovery_probes_android_studio_jbr_directly(){
-        let root=std::env::temp_dir().join(format!("supra-java-{}",uuid::Uuid::new_v4()));
+        let root=test_temp_dir("supra-java");
         let bin=root.join("bin");std::fs::create_dir_all(&bin).unwrap();
         std::fs::write(bin.join("java.exe"),b"fixture").unwrap();
         let mut candidates=Vec::new();

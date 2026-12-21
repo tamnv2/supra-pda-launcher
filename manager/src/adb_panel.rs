@@ -1,7 +1,7 @@
 //! Integrated Unified R8 local setup. The supplied Unified R7 is the
 //! business reference; no Inventory ticket or remote APK transport here.
 use eframe::egui;
-use supra_pda_manager_core::adb_engine::{Engine,Device,TargetIdentity,ApkInfo,InstallResult,valid_debug_address,valid_pair_code,connect_address,discover_adb,ensure_adb_with_cancel};
+use supra_pda_manager_core::adb_engine::{Engine,Device,TargetIdentity,ApkInfo,InstallResult,valid_debug_address,valid_pair_code,connect_address,discover_adb,ensure_adb_with_cancel,permission_failure};
 use zeroize::{Zeroize,Zeroizing};
 use std::{collections::{BTreeMap,BTreeSet},path::{Path,PathBuf},sync::{mpsc,Arc,atomic::{AtomicBool,Ordering}},thread,io::{Read,Write}};
 use sha2::{Sha256,Digest};
@@ -263,8 +263,22 @@ fn default_backup()->PathBuf{
     let root=std::env::var_os("LOCALAPPDATA").map(PathBuf::from).or_else(||std::env::current_exe().ok().and_then(|p|p.parent().map(Path::to_path_buf))).unwrap_or_default();
     root.join("SUPRA").join("PDA Manager").join("setup-logs").join("optimizer.tsv")
 }
+#[derive(Clone,Copy,PartialEq,Eq,Debug)]
+enum PermissionApply{ None, SourceApk, InstalledApk }
+// A newer installed APK is retained, but its permission policy is still
+// applied by verifying the installed APK instead of the setup-apk file.
+fn permission_apply_mode(result:&Result<(InstallResult,Option<&'static str>),String>,policy_present:bool)->PermissionApply{
+    if !policy_present{return PermissionApply::None}
+    match result{
+        Ok((InstallResult::Installed{..},_))=>PermissionApply::SourceApk,
+        Ok((InstallResult::Skipped{..},Some("IDENTICAL_APK_SHA256")))=>PermissionApply::SourceApk,
+        Ok((InstallResult::Skipped{..},Some("NEWER_VERSION_NO_DOWNGRADE")))=>PermissionApply::InstalledApk,
+        _=>PermissionApply::None,
+    }
+}
 fn installation(engine:&Engine,serial:&str,p:&Preview,cancel:&AtomicBool)->Result<Vec<String>,String>{
     let full=p.input.operation==Operation::Setup;
+    let policy=supra_pda_manager_core::permission_policy::builtin();
     let mut lines=p.plan_warnings.iter().map(|v|format!("FAIL_INPUT: {v}")).collect::<Vec<_>>();
     if full&&!p.plan.iter().any(|x|x.info.package==LAUNCHER)&&engine.installed(serial,LAUNCHER)?.is_none(){
         lines.push(format!("FAIL {LAUNCHER}: thiếu APK Launcher"));
@@ -275,7 +289,8 @@ fn installation(engine:&Engine,serial:&str,p:&Preview,cancel:&AtomicBool)->Resul
         engine.emit_progress(serial,&format!("APK {} • versionCode {}",apk.info.package,apk.info.version));
         let expected=apk.digest.iter().map(|v|format!("{v:02x}")).collect::<Vec<_>>().join("");
         let result=engine.install_prepared_report(serial,&apk.path,&apk.info,&expected);
-        let permissions=apk.info.package=="cd.cc.supra.inventory.beta"&&matches!(&result,Ok((InstallResult::Installed{..},_))|Ok((InstallResult::Skipped{..},Some("IDENTICAL_APK_SHA256"))));
+        let policy_present=policy.as_ref().is_ok_and(|set|set.app(&apk.info.package).is_some());
+        let apply_mode=permission_apply_mode(&result,policy_present);
         require_preview_target(engine,serial,p)?;
         match result{
             Ok((InstallResult::Skipped{installed},reason))=>lines.push(format!("SKIP {}: versionCode {installed} | {}",apk.info.package,reason.unwrap_or("VERIFIED"))),
@@ -292,11 +307,28 @@ fn installation(engine:&Engine,serial:&str,p:&Preview,cancel:&AtomicBool)->Resul
             }
         }
         if let Some(last)=lines.last(){engine.emit_progress(serial,last);}
-        if permissions&&!cancel.load(Ordering::Relaxed){
+        if apply_mode!=PermissionApply::None&&!cancel.load(Ordering::Relaxed){
             require_preview_target(engine,serial,p)?;
-            match engine.configure_bao_hang(serial,&apk.path,&expected){
+            let applied=if apply_mode==PermissionApply::InstalledApk{
+                engine.configure_installed_apk_permissions(serial,&apk.info.package)
+            }else{
+                engine.configure_apk_permissions(serial,&apk.path,&expected)
+            };
+            match applied{
                 Ok(v)=>for line in v{engine.emit_progress(serial,&line);lines.push(line);},
-                Err(e)=>lines.push(format!("FAIL quyền Báo hàng: {e}")),
+                Err(e)=>{
+                    let safe=supra_pda_manager_core::adb_log::sanitize_record(&e);
+                    let one_line=safe.lines().map(str::trim).filter(|line|!line.is_empty()).collect::<Vec<_>>().join(" | ");
+                    let bounded=one_line.chars().take(240).collect::<String>();
+                    lines.push(format!("FAILED • {} • permission policy • {bounded}",apk.info.package));
+                    // A retained installed Launcher was not replaced by the
+                    // local APK; a failed device-side signature/policy gate
+                    // must stop before any further permission, Guard or Owner
+                    // operation on this or any other package.
+                    if apk.info.package==LAUNCHER&&apply_mode==PermissionApply::InstalledApk{
+                        return Err(format!("Không xác minh được Launcher đang cài theo Permission Policy; dừng trước khi cấp quyền: {bounded}"));
+                    }
+                }
             }
         }
     }
@@ -618,7 +650,7 @@ impl Panel{
                                 let configuration=e.configure_existing_launcher(&serial,ime,true,true,&restore,&protected)?;
                                 let confirmed=configuration.iter().any(|l|l.starts_with("LAUNCHER_CONFIGURATION_PASS"));
                                 lines.extend(configuration);
-                                if !confirmed{return Ok("CONFIGURATION_UNCONFIRMED")}
+                                if !confirmed{return Ok(configuration_failure_status(&lines))}
                                 if cancel.load(Ordering::Relaxed){return Ok("CANCELLED")}
                                 require_preview_target(e,&serial,&p)?;
                                 e.emit_progress(&serial,"STAGE 3 • Tối ưu pin/hệ thống và kiểm tra ảnh hưởng");
@@ -626,7 +658,7 @@ impl Panel{
                                     Ok(battery)=>{let ok=!battery.is_empty()&&battery.iter().all(|line|line.ends_with(" PASS"));lines.extend(battery);ok},
                                     Err(error)=>{lines.push(format!("BATTERY_CHƯA_HOÀN_TẤT: {error}"));false}
                                 };
-                                Ok(if !battery{"BATTERY_UNCONFIRMED"}else if failed{"PARTIAL_APK_FAILED"}else{"CONFIGURATION_VERIFIED"})
+                                Ok(setup_completion_status(battery,failed,permission_failure(&lines)))
                             })();
                             let status=match work{Ok(v)=>v,Err(error)=>{lines.push(format!("CHƯA HOÀN TẤT: {error}"));"EXECUTION_FAILED"}};
                             lines.push(format!("SETUP_STATUS: {status}"));
@@ -690,7 +722,11 @@ impl Panel{
                 // Export only the allowlisted inspector output; omit raw failure strings.
                 let entries=self.rows.iter().map(|(serial,state)|{
                     let fields=if self.operation==Operation::Setup{setup_snapshots(state).1}else{profile_fields(state)};
-                    serde_json::json!({"adb_transport":serial,"status":if fields.is_empty(){"UNCONFIRMED"}else{"COLLECTED"},"setup_status":if self.operation==Operation::Setup{Some(setup_report_status(state))}else{None},"apk_results":if self.operation==Operation::Setup{setup_apk_results(state)}else{Vec::new()},"fields":fields})
+                    let (install_status,permission_results,cert_unpinned)=if self.operation==Operation::Setup{
+                        (setup_apk_results(state),setup_permission_results(state),setup_cert_results(state))
+                    }else{(Vec::new(),Vec::new(),Vec::new())};
+                    let apk_results=install_status.clone();
+                    serde_json::json!({"adb_transport":serial,"status":if fields.is_empty(){"UNCONFIRMED"}else{"COLLECTED"},"setup_status":if self.operation==Operation::Setup{Some(setup_report_status(state))}else{None},"install_status":install_status,"apk_results":apk_results,"permission_results":permission_results,"cert_unpinned":cert_unpinned,"fields":fields})
                 }).collect::<Vec<_>>();
                 let report=serde_json::json!({"schema":"supra-pda-profile-v1","operation":self.operation.label(),"captured_at_unix_s":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs(),"devices":entries});
                 let json=serde_json::to_vec_pretty(&report).map_err(|e|e.to_string())?;
@@ -708,7 +744,9 @@ impl Panel{
                     if self.operation==Operation::Setup{
                         before.push(serde_json::json!({"adb_transport":serial,"fields":b}));
                         after.push(serde_json::json!({"adb_transport":serial,"fields":a}));
-                        changes.push(serde_json::json!({"adb_transport":serial,"setup_status":setup_report_status(state),"apk_results":setup_apk_results(state),"comparison":profile_changes(&b,&a)}));
+                        let install_status=setup_apk_results(state);
+                        let apk_results=install_status.clone();
+                        changes.push(serde_json::json!({"adb_transport":serial,"setup_status":setup_report_status(state),"install_status":install_status,"apk_results":apk_results,"permission_results":setup_permission_results(state),"cert_unpinned":setup_cert_results(state),"comparison":profile_changes(&b,&a)}));
                     }
                     if !a.is_empty(){evidence.push(compatibility_evidence(serial,&a));}
                 }
@@ -1101,6 +1139,17 @@ fn csv_cell(value:&str)->String{
     format!("\"{}\"",guarded.replace('"',"\"\""))
 }
 // Only explicitly supported fields are allowed in structured profile exports.
+// `df -k /data` emits a header row followed by the real usage row. Keep the
+// usage row (normalized) instead of exporting the "Filesystem ..." header.
+fn df_k_data_line(raw:&str)->Option<String>{
+    raw.lines().map(str::trim).find_map(|line|{
+        let columns:Vec<&str>=line.split_whitespace().collect();
+        if columns.len()<6||columns.last().copied()!=Some("/data"){return None}
+        let numeric=columns.get(1..4).is_some_and(|values|values.iter().all(|value|value.parse::<u64>().is_ok()));
+        let percent=columns.get(4).is_some_and(|value|value.strip_suffix('%').is_some_and(|number|number.parse::<u8>().is_ok()));
+        (numeric&&percent).then(||columns.join(" "))
+    })
+}
 fn profile_fields(state:&str)->BTreeMap<String,String>{
     if state.starts_with("CHƯA HOÀN TẤT:"){return BTreeMap::new()}
     const FIELDS:&[&str]=&["model","sdk","fingerprint","physical_serial","manufacturer","android","abi","security_patch","screen_size","screen_density","storage","battery","home","board","product","ram","uptime","timezone","locale","power_saver","user_id","package_versions","third_party_packages","hardware","build","kernel","auto_time","auto_time_zone","developer_options","adb_enabled","wireless_debugging","default_ime","verifier_adb","verifier_packages","wifi_enabled","network_ipv4","network_default_route","wifi_link","launcher_package","google_services","webview_provider","ime_list","scanner_candidates","scanner_package_evidence","scanner_config","packages","disabled_packages","system_packages","owner_preflight","android_users","launcher_version_code","launcher_memory","launcher_pid","launcher_exit_counts","raw_logcat"];
@@ -1108,7 +1157,14 @@ fn profile_fields(state:&str)->BTreeMap<String,String>{
     let mut previous=String::new();
     for line in state.lines(){
         if let Some((key,value))=line.split_once(": "){
-            if FIELDS.contains(&key){previous=key.to_owned();out.insert(previous.clone(),value.to_owned());continue;}
+            if FIELDS.contains(&key){
+                previous=key.to_owned();
+                let value=if key=="storage"{df_k_data_line(value).unwrap_or_else(||value.to_owned())}else{value.to_owned()};
+                out.insert(previous.clone(),value);continue;
+            }
+        }
+        if previous=="storage"{
+            if let Some(data)=df_k_data_line(line){out.insert("storage".into(),data);continue;}
         }
         if matches!(previous.as_str(),"package_versions"|"third_party_packages"|"packages"|"disabled_packages"|"system_packages")&&line.starts_with("package:")&&line.chars().all(|c|c.is_ascii_alphanumeric()||matches!(c,'.'|'_'|':'|' ')){
             if let Some(value)=out.get_mut(&previous){value.push('\n');value.push_str(line);}
@@ -1117,12 +1173,27 @@ fn profile_fields(state:&str)->BTreeMap<String,String>{
     out
 }
 fn installation_failures(lines:&[String])->(bool,bool){
-    // Permission lines now carry explicit OK / Từ chối / Không hỗ trợ
-    // statuses. A denied or unsupported Báo hàng permission must still fail
-    // the Setup preflight; keep the legacy unconfirmed marker for old logs.
-    let failed=lines.iter().any(|l|l.starts_with("FAIL ")||l.starts_with("FAIL_INPUT:")||l.contains("CHƯA XÁC NHẬN Báo hàng")||l.contains("Từ chối • Báo hàng:")||l.contains("Không hỗ trợ • Báo hàng:"));
+    // Only APK installation failures belong here. Permission results are
+    // reported separately (GRANTED / UNSUPPORTED_BY_ADB / USER_ACTION_REQUIRED
+    // / FAILED) and must never turn a successful install into APK_FAILED.
+    let apk_failure=|line:&str|{
+        if line.starts_with("FAIL_INPUT:"){return true}
+        let Some(tail)=line.strip_prefix("FAIL ")else{return false};
+        let Some((package,_))=tail.split_once(':')else{return false};
+        !package.is_empty()&&package.len()<=255&&package.contains('.')&&package.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'.'||b==b'_')
+    };
+    let failed=lines.iter().any(|line|apk_failure(line));
     let launcher_failed=lines.iter().any(|l|l.starts_with("FAIL vn.supra.pdalauncher:"));
     (failed,launcher_failed)
+}
+fn setup_completion_status(battery_ok:bool,apk_failed:bool,permission_failed:bool)->&'static str{
+    if permission_failed{"PERMISSION_FAILED"}
+    else if !battery_ok{"BATTERY_UNCONFIRMED"}
+    else if apk_failed{"PARTIAL_APK_FAILED"}
+    else{"CONFIGURATION_VERIFIED"}
+}
+fn configuration_failure_status(lines:&[String])->&'static str{
+    if permission_failure(lines){"PERMISSION_FAILED"}else{"CONFIGURATION_UNCONFIRMED"}
 }
 // Export only package names, audited status and bounded error codes. Raw ADB
 // output/local paths/account data never enter the diagnostic ZIP.
@@ -1146,13 +1217,44 @@ fn setup_apk_results(state:&str)->Vec<serde_json::Value>{
     }
     out
 }
+fn setup_permission_results(state:&str)->Vec<serde_json::Value>{
+    let result=state.split_once("=== SETUP RESULT ===\n").map(|(_,tail)|tail.split("\n=== AFTER SETUP ===").next().unwrap_or("")).unwrap_or("");
+    let mut out=Vec::new();
+    for line in result.lines(){
+        let mut parts=line.split(" • ");
+        let Some(status)=parts.next()else{continue};
+        if !matches!(status,"GRANTED"|"UNSUPPORTED_BY_ADB"|"USER_ACTION_REQUIRED"|"FAILED"){continue}
+        let Some(package)=parts.next()else{continue};
+        if package.len()>160||!package.contains('.')||!package.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'.'||b==b'_'){continue}
+        let scope=parts.next().unwrap_or("").chars().filter(|c|!c.is_control()).take(120).collect::<String>();
+        out.push(serde_json::json!({"package":package,"scope":scope,"status":status}));
+    }
+    out
+}
+fn setup_cert_results(state:&str)->Vec<serde_json::Value>{
+    let result=state.split_once("=== SETUP RESULT ===\n").map(|(_,tail)|tail.split("\n=== AFTER SETUP ===").next().unwrap_or("")).unwrap_or("");
+    let mut out=Vec::new();
+    for line in result.lines(){
+        let Some(tail)=line.strip_prefix("CERT_UNPINNED • ")else{continue};
+        let mut parts=tail.split(" • ");
+        let Some(package)=parts.next()else{continue};
+        let Some(signer)=parts.next().and_then(|value|value.strip_prefix("signer="))else{continue};
+        if package.len()>160||!package.contains('.')||!package.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'.'||b==b'_'){continue}
+        if signer.len()!=64||!signer.bytes().all(|b|b.is_ascii_hexdigit()){continue}
+        out.push(serde_json::json!({"package":package,"signer_sha256":signer,"flag":"CERT_UNPINNED"}));
+    }
+    out
+}
 fn setup_report_status(state:&str)->&'static str{
     let result=state.split_once("=== SETUP RESULT ===\n").map(|(_,tail)|tail.split("\n=== AFTER SETUP ===").next().unwrap_or("")).unwrap_or("");
+    let result_lines=result.lines().map(str::to_owned).collect::<Vec<_>>();
+    if permission_failure(&result_lines){return "PERMISSION_FAILED"}
     for line in result.lines(){
         match line{
             "SETUP_STATUS: CANCELLED"=>return "CANCELLED",
             "SETUP_STATUS: APK_FAILED"=>return "APK_FAILED",
             "SETUP_STATUS: PARTIAL_APK_FAILED"=>return if setup_readback_verified(&setup_snapshots(state).1){"PARTIAL_APK_FAILED"}else{"READBACK_UNCONFIRMED"},
+            "SETUP_STATUS: PERMISSION_FAILED"=>return if setup_readback_verified(&setup_snapshots(state).1){"PERMISSION_FAILED"}else{"READBACK_UNCONFIRMED"},
             "SETUP_STATUS: PREFLIGHT_BLOCKED"=>return "PREFLIGHT_BLOCKED",
             "SETUP_STATUS: EXECUTION_FAILED"=>return "EXECUTION_FAILED",
             "SETUP_STATUS: CONFIGURATION_UNCONFIRMED"=>return "CONFIGURATION_UNCONFIRMED",
@@ -1364,9 +1466,10 @@ mod tests{
         assert_eq!(installation_failures(&rows),(true,false));
         assert_eq!(installation_failures(&["FAIL vn.supra.pdalauncher: blocked".into()]),(true,true));
         assert_eq!(installation_failures(&["FAIL_INPUT: invalid path".into()]),(true,false));
-        assert_eq!(installation_failures(&["Từ chối • Báo hàng: Chạy nền • exit 1".into()]),(true,false));
-        assert_eq!(installation_failures(&["Không hỗ trợ • Báo hàng: Chạy nền • DEFERRED_DEVICE".into()]),(true,false));
-        assert_eq!(installation_failures(&["OK • Báo hàng: Thông báo • exit 0".into()]),(false,false));
+        assert_eq!(installation_failures(&["UNSUPPORTED_BY_ADB • cd.cc.supra.inventory.beta • android.permission.POST_NOTIFICATIONS • Android SDK 30 < 33".into()]),(false,false));
+        assert_eq!(installation_failures(&["USER_ACTION_REQUIRED • cd.cc.supra.inventory.beta • appop RUN_ANY_IN_BACKGROUND • exit 0".into()]),(false,false));
+        assert_eq!(installation_failures(&["FAILED • cd.cc.supra.inventory.beta • permission policy • Chữ ký APK khác policy".into()]),(false,false));
+        assert_eq!(installation_failures(&["GRANTED • cd.cc.supra.inventory.beta • Thông báo • exit 0".into()]),(false,false));
         let snapshot=format!("=== SETUP RESULT ===\n{}\nSETUP_STATUS: PARTIAL_APK_FAILED\n=== AFTER SETUP ===\nhome: vn.supra.pdalauncher/.MainActivity\nlauncher_version_code: 408\nauto_time: 1\nauto_time_zone: 1",rows.join("\n"));
         assert_eq!(setup_report_status(&snapshot),"PARTIAL_APK_FAILED");
         let results=setup_apk_results(&snapshot);
@@ -1374,6 +1477,85 @@ mod tests{
         assert_eq!(results[1]["code"],"INSTALL_FAILED_VERIFICATION_FAILURE");
         assert_eq!(install_error_code("Performing Streamed Install\nadb: Failure [INSTALL_FAILED_VERIFICATION_FAILURE: private]"),"INSTALL_FAILED_VERIFICATION_FAILURE");
         assert!(!format!("{results:?}").contains("private"));
+    }
+    #[test]fn sdk30_post_notifications_is_unsupported_not_apk_failure(){
+        let rows=vec![
+            "PASS cd.cc.supra.inventory.beta: versionCode 7".into(),
+            "GRANTED • cd.cc.supra.inventory.beta • appop RUN_IN_BACKGROUND • exit 0".into(),
+            "UNSUPPORTED_BY_ADB • cd.cc.supra.inventory.beta • android.permission.POST_NOTIFICATIONS • Android SDK 30 < 33".into(),
+        ];
+        assert_eq!(installation_failures(&rows),(false,false));
+        let result=rows.join("\n");
+        let snapshot=format!("=== SETUP RESULT ===\n{result}\nSETUP_STATUS: CONFIGURATION_VERIFIED\n=== AFTER SETUP ===\nhome: vn.supra.pdalauncher/.MainActivity\nlauncher_version_code: 408\nauto_time: 1\nauto_time_zone: 1");
+        assert_eq!(setup_report_status(&snapshot),"CONFIGURATION_VERIFIED_ENROLLMENT_SEPARATE");
+        let install=setup_apk_results(&snapshot);
+        assert_eq!(install.len(),1);
+        assert_eq!(install[0]["package"],"cd.cc.supra.inventory.beta");
+        let permissions=setup_permission_results(&snapshot);
+        assert_eq!(permissions.len(),2);
+        assert_eq!(permissions[1]["status"],"UNSUPPORTED_BY_ADB");
+        assert_eq!(permissions[1]["package"],"cd.cc.supra.inventory.beta");
+        assert_eq!(permissions[1]["scope"],"android.permission.POST_NOTIFICATIONS");
+    }
+    #[test]fn certificate_unpinned_and_pinned_are_reported_without_fabrication(){
+        let snapshot="=== SETUP RESULT ===\nCERT_UNPINNED • vn.supra.pdalauncher • signer=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n=== AFTER SETUP ===\n";
+        let certs=setup_cert_results(snapshot);
+        assert_eq!(certs.len(),1);
+        assert_eq!(certs[0]["package"],"vn.supra.pdalauncher");
+        assert_eq!(certs[0]["flag"],"CERT_UNPINNED");
+        assert_eq!(certs[0]["signer_sha256"],"a".repeat(64));
+        assert!(setup_cert_results("=== SETUP RESULT ===\nCERT_UNPINNED • vn.supra.pdalauncher • signer=short\n=== AFTER SETUP ===\n").is_empty());
+    }
+    #[test]fn newer_installed_apk_retains_version_and_still_applies_policy(){
+        let newer:Result<(InstallResult,Option<&'static str>),String>=Ok((InstallResult::Skipped{installed:409},Some("NEWER_VERSION_NO_DOWNGRADE")));
+        let identical:Result<(InstallResult,Option<&'static str>),String>=Ok((InstallResult::Skipped{installed:408},Some("IDENTICAL_APK_SHA256")));
+        let installed:Result<(InstallResult,Option<&'static str>),String>=Ok((InstallResult::Installed{version:408},None));
+        let blocked:Result<(InstallResult,Option<&'static str>),String>=Ok((InstallResult::Blocked{reason:"x".into()},None));
+        assert_eq!(permission_apply_mode(&newer,true),PermissionApply::InstalledApk);
+        assert_eq!(permission_apply_mode(&newer,false),PermissionApply::None);
+        assert_eq!(permission_apply_mode(&identical,true),PermissionApply::SourceApk);
+        assert_eq!(permission_apply_mode(&installed,true),PermissionApply::SourceApk);
+        assert_eq!(permission_apply_mode(&blocked,true),PermissionApply::None);
+    }
+    #[test]fn permission_failed_is_reported_separately_from_apk_failure(){
+        assert_eq!(setup_completion_status(true,false,true),"PERMISSION_FAILED");
+        assert_eq!(setup_completion_status(true,true,true),"PERMISSION_FAILED");
+        assert_eq!(setup_completion_status(true,true,false),"PARTIAL_APK_FAILED");
+        assert_eq!(setup_completion_status(false,false,false),"BATTERY_UNCONFIRMED");
+        assert_eq!(setup_completion_status(true,false,false),"CONFIGURATION_VERIFIED");
+        let failed="FAILED • cd.cc.supra.inventory.beta • Thông báo • exit 1 • grant: denied";
+        let unsupported="UNSUPPORTED_BY_ADB • cd.cc.supra.inventory.beta • android.permission.POST_NOTIFICATIONS • Android SDK 30 < 33";
+        assert!(permission_failure(&[failed.to_owned()]));
+        assert!(!permission_failure(&[unsupported.to_owned()]));
+        let after="home: vn.supra.pdalauncher/.MainActivity\nlauncher_version_code: 408\nauto_time: 1\nauto_time_zone: 1";
+        let snapshot=format!("=== SETUP RESULT ===\n{failed}\nSETUP_STATUS: PERMISSION_FAILED\n=== AFTER SETUP ===\n{after}");
+        assert_eq!(setup_report_status(&snapshot),"PERMISSION_FAILED");
+        let permissions=setup_permission_results(&snapshot);
+        assert_eq!(permissions.len(),1);
+        assert_eq!(permissions[0]["status"],"FAILED");
+        let unsupported_snapshot=format!("=== SETUP RESULT ===\n{unsupported}\nSETUP_STATUS: CONFIGURATION_VERIFIED\n=== AFTER SETUP ===\n{after}");
+        assert_eq!(setup_report_status(&unsupported_snapshot),"CONFIGURATION_VERIFIED_ENROLLMENT_SEPARATE");
+    }
+    #[test]fn launcher_failed_permission_forces_permission_failed_status(){
+        let failed="FAILED • vn.supra.pdalauncher • appop RUN_IN_BACKGROUND • exit 1 • grant: denied".to_owned();
+        assert_eq!(configuration_failure_status(&[failed.clone()]),"PERMISSION_FAILED");
+        let after="home: vn.supra.pdalauncher/.MainActivity\nlauncher_version_code: 408\nauto_time: 1\nauto_time_zone: 1";
+        for status in ["CONFIGURATION_UNCONFIRMED","CONFIGURATION_VERIFIED"]{
+            let snapshot=format!("=== SETUP RESULT ===\n{failed}\nSETUP_STATUS: {status}\n=== AFTER SETUP ===\n{after}");
+            assert_eq!(setup_report_status(&snapshot),"PERMISSION_FAILED","{status} must not mask a launcher permission failure");
+        }
+        let unsupported="UNSUPPORTED_BY_ADB • vn.supra.pdalauncher • android.permission.POST_NOTIFICATIONS • Android SDK 30 < 33".to_owned();
+        assert_eq!(configuration_failure_status(&[unsupported]),"CONFIGURATION_UNCONFIRMED");
+    }
+    #[test]fn df_storage_parser_keeps_usage_row_not_header(){
+        let df="Filesystem     1K-blocks     Used Available Use% Mounted on\n/dev/block/dm-5  11658712  4567890   7090822  40% /data";
+        assert_eq!(df_k_data_line(df).as_deref(),Some("/dev/block/dm-5 11658712 4567890 7090822 40% /data"));
+        let state="model: MT90\nstorage: Filesystem     1K-blocks     Used Available Use% Mounted on\n/dev/block/dm-5  11658712  4567890   7090822  40% /data\nbattery: level: 80\n";
+        let fields=profile_fields(state);
+        assert_eq!(fields.get("storage").map(String::as_str),Some("/dev/block/dm-5 11658712 4567890 7090822 40% /data"));
+        assert!(!fields.get("storage").unwrap().starts_with("Filesystem"));
+        assert_eq!(fields.get("battery").map(String::as_str),Some("level: 80"));
+        assert!(df_k_data_line("Filesystem 1K-blocks Used Available Use% Mounted on").is_none());
     }
     #[test]fn r9_plan_highest_version_launcher_first_and_conflicting_hash(){
         let plan=choose_versions(vec![apk(LAUNCHER,2,1),apk("zzz.business",3,2),apk("aaa.business",4,3),apk("zzz.business",7,4)]).unwrap();

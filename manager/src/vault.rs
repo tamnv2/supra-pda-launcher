@@ -143,7 +143,9 @@ mod tests{
     }
     #[test]fn encrypted_history_roundtrip(){
         let s=Store::open(":memory:").unwrap();
-        let path=std::env::temp_dir().join(format!("supra-history-test-{}.backup",uuid::Uuid::new_v4()));
+        let dir=std::env::current_dir().expect("test working directory").join(".tmp");
+        std::fs::create_dir_all(&dir).expect("create test fallback directory");
+        let path=dir.join(format!("supra-history-test-{}.backup",uuid::Uuid::new_v4()));
         export_history(&s,&path,"synthetic-backup-password").unwrap();
         let mut t=Store::open(":memory:").unwrap();
         assert!(import_history(&mut t,&path,"wrong-backup-password").is_err());

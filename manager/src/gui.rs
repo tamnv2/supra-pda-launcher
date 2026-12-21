@@ -5,6 +5,9 @@ include!("dashboard_worker.rs");
 mod model;
 #[path="adb_panel.rs"]
 mod adb_panel;
+// Spec Mục 12 Phase 1: hide remote APK install/remove UI while keeping the
+// signed-package module, routes and legacy commands compiled for compatibility.
+const REMOTE_APK_UI_ENABLED:bool=false;
 use model::{AppRow,AppState,apps_for,stage,identity,pending};
 use egui::{Color32 as C,RichText as T,Vec2,Align,Layout,Stroke,Sense};
 use crate::lock::{AttemptResult,UnlockMethod};
@@ -612,7 +615,7 @@ impl Dashboard{
             if let Some(m)=u.apk_manifest{self.apk_panel.manifest=Some(m);}
             if let Some(v)=u.apk{if string(&v,"job_id")==self.apk_panel.id{self.apk_panel.result=Some(v);}}
             if let Some(id)=u.apk_last_id{self.apk_panel.lookup_id=id;}
-            if !u.online||!self.user.eq_ignore_ascii_case("tamnv2"){self.apk_panel=RemotePanel::default();}
+            if !REMOTE_APK_UI_ENABLED||!u.online||!self.user.eq_ignore_ascii_case("tamnv2"){self.apk_panel=RemotePanel::default();}
             if let Some(value)=u.notice{if string(&value,"message_id")==self.notice_id{self.notice_sent=true;self.notice_result=Some(value);}}
             for k in u.saved{self.drafts.remove(&k);}
             if self.drafts.is_empty(){self.draft_rev=None;}else if u.saved_rev==Some(self.revision){self.draft_rev=Some(self.revision);}
@@ -1146,7 +1149,7 @@ impl Dashboard{
             ui.horizontal_wrapped(|ui|{
                 let targets=self.selected_rows().iter().filter(|r|!pending(r)).count();
                 muted(ui,format!("Đã chọn {targets} PDA"));
-                if button(ui,"Cài / cập nhật APK",owner&&targets>0&&targets==self.selected.len()&&self.drafts.is_empty(),false){
+                if REMOTE_APK_UI_ENABLED&&button(ui,"Cài / cập nhật APK",owner&&targets>0&&targets==self.selected.len()&&self.drafts.is_empty(),false){
                     if !self.apk_panel.attempted{
                         let chosen:Vec<(String,String)>=self.selected_rows().iter().filter(|r|!pending(r)).map(|r|(string(r,"device_key").to_owned(),string(r,"serial").to_owned())).collect();
                         self.apk_panel.targets=chosen.iter().map(|(key,_)|key.clone()).collect();
@@ -1188,6 +1191,7 @@ impl Dashboard{
                 ui.horizontal(|ui|{ui.label(T::new(connection).color(c));ui.label(T::new(battery).color(bc));});
                 if age>=0{muted(ui,format!("Liên lạc xác nhận gần nhất: {} phút trước",age/60_000));}
                 ui.label(format!("Số APP ghi nhận: {}",r.get("apps").and_then(Value::as_array).map_or(0,Vec::len)));
+                if REMOTE_APK_UI_ENABLED{
                 if let Some(apps)=r.get("apps").and_then(Value::as_array){
                     egui::CollapsingHeader::new("Gỡ APP từ xa • OWNER").id_salt("remove-apps").show(ui,|ui|{
                         muted(ui,"Chỉ gỡ đúng package, version và chữ ký trên PDA này; dữ liệu của APP có thể mất. PDA phải rảnh khi thực thi.");
@@ -1209,6 +1213,7 @@ impl Dashboard{
                             }
                         });
                     });
+                }
                 }
                 if let Some(repair)=r.get("repair_v2"){
                     let phase=string(repair,"phase");let status=string(repair,"status");
@@ -1733,7 +1738,7 @@ impl Dashboard{
             self.ota_open=open;
         }
         // Existing signed-package pipeline remains OWNER-only; no new auth path.
-        if self.apk_panel.open{
+        if REMOTE_APK_UI_ENABLED&&self.apk_panel.open{
             let ready=self.online&&!self.busy&&!self.review&&self.user.trim().eq_ignore_ascii_case("tamnv2")&&self.drafts.is_empty();
             if let Some(cmd)=self.apk_panel.show(ctx,ready){self.send(cmd);}
         }
@@ -2318,5 +2323,11 @@ mod telemetry_tests {
         assert_eq!(telemetry_contact(&serde_json::json!({}),1_100_000,true).0,"—");
         assert_eq!(telemetry_battery(&r,true).0,"⚡ 86%");
         assert_eq!(telemetry_battery(&serde_json::json!({"telemetry_v1":{"battery_pct":101}}),true).0,"—");
+    }
+    #[test]
+    fn remote_apk_ui_is_hidden_while_legacy_module_stays_compiled(){
+        assert!(!REMOTE_APK_UI_ENABLED,"Mục 12 Phase 1 must keep remote APK UI hidden");
+        assert!(!RemotePanel::default().open);
+        let _legacy:Option<Cmd>=Some(Cmd::ApkInspect(PathBuf::new(),PathBuf::new(),PathBuf::new(),PathBuf::new(),Arc::new(AtomicBool::new(false))));
     }
 }
