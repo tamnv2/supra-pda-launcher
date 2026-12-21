@@ -643,7 +643,7 @@ impl Panel{
                                 let configuration=e.configure_existing_launcher(&serial,ime,true,true,&restore,&protected)?;
                                 let confirmed=configuration.iter().any(|l|l.starts_with("LAUNCHER_CONFIGURATION_PASS"));
                                 lines.extend(configuration);
-                                if !confirmed{return Ok("CONFIGURATION_UNCONFIRMED")}
+                                if !confirmed{return Ok(configuration_failure_status(&lines))}
                                 if cancel.load(Ordering::Relaxed){return Ok("CANCELLED")}
                                 require_preview_target(e,&serial,&p)?;
                                 e.emit_progress(&serial,"STAGE 3 • Tối ưu pin/hệ thống và kiểm tra ảnh hưởng");
@@ -1185,6 +1185,9 @@ fn setup_completion_status(battery_ok:bool,apk_failed:bool,permission_failed:boo
     else if apk_failed{"PARTIAL_APK_FAILED"}
     else{"CONFIGURATION_VERIFIED"}
 }
+fn configuration_failure_status(lines:&[String])->&'static str{
+    if permission_failure(lines){"PERMISSION_FAILED"}else{"CONFIGURATION_UNCONFIRMED"}
+}
 // Export only package names, audited status and bounded error codes. Raw ADB
 // output/local paths/account data never enter the diagnostic ZIP.
 fn install_error_code(reason:&str)->&str{
@@ -1237,6 +1240,8 @@ fn setup_cert_results(state:&str)->Vec<serde_json::Value>{
 }
 fn setup_report_status(state:&str)->&'static str{
     let result=state.split_once("=== SETUP RESULT ===\n").map(|(_,tail)|tail.split("\n=== AFTER SETUP ===").next().unwrap_or("")).unwrap_or("");
+    let result_lines=result.lines().map(str::to_owned).collect::<Vec<_>>();
+    if permission_failure(&result_lines){return "PERMISSION_FAILED"}
     for line in result.lines(){
         match line{
             "SETUP_STATUS: CANCELLED"=>return "CANCELLED",
@@ -1523,6 +1528,17 @@ mod tests{
         assert_eq!(permissions[0]["status"],"FAILED");
         let unsupported_snapshot=format!("=== SETUP RESULT ===\n{unsupported}\nSETUP_STATUS: CONFIGURATION_VERIFIED\n=== AFTER SETUP ===\n{after}");
         assert_eq!(setup_report_status(&unsupported_snapshot),"CONFIGURATION_VERIFIED_ENROLLMENT_SEPARATE");
+    }
+    #[test]fn launcher_failed_permission_forces_permission_failed_status(){
+        let failed="FAILED • vn.supra.pdalauncher • appop RUN_IN_BACKGROUND • exit 1 • grant: denied".to_owned();
+        assert_eq!(configuration_failure_status(&[failed.clone()]),"PERMISSION_FAILED");
+        let after="home: vn.supra.pdalauncher/.MainActivity\nlauncher_version_code: 408\nauto_time: 1\nauto_time_zone: 1";
+        for status in ["CONFIGURATION_UNCONFIRMED","CONFIGURATION_VERIFIED"]{
+            let snapshot=format!("=== SETUP RESULT ===\n{failed}\nSETUP_STATUS: {status}\n=== AFTER SETUP ===\n{after}");
+            assert_eq!(setup_report_status(&snapshot),"PERMISSION_FAILED","{status} must not mask a launcher permission failure");
+        }
+        let unsupported="UNSUPPORTED_BY_ADB • vn.supra.pdalauncher • android.permission.POST_NOTIFICATIONS • Android SDK 30 < 33".to_owned();
+        assert_eq!(configuration_failure_status(&[unsupported]),"CONFIGURATION_UNCONFIRMED");
     }
     #[test]fn df_storage_parser_keeps_usage_row_not_header(){
         let df="Filesystem     1K-blocks     Used Available Use% Mounted on\n/dev/block/dm-5  11658712  4567890   7090822  40% /data";

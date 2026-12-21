@@ -671,6 +671,26 @@ pub fn permission_failure(lines:&[String])->bool{
         !package.is_empty()&&package.len()<=160&&package.contains('.')&&package.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'.'||b==b'_')
     })
 }
+struct VerifiedInstalledApk{
+    version:u64,
+    paths:Vec<String>,
+    expected:String,
+    signer:String,
+}
+/// Run the launcher privilege phases only after the APK signature gate has
+/// passed. Owner, Guard and permission failures stop later phases.
+fn run_launcher_privileged_phases(
+    signature:Result<(),String>,
+    device_owner:impl FnOnce()->Result<Vec<String>,String>,
+    guard:impl FnOnce()->Result<(Vec<String>,bool,bool),String>,
+    permissions:impl FnOnce()->Result<Vec<String>,String>,
+)->Result<(Vec<String>,Vec<String>,bool,bool,Vec<String>),String>{
+    signature?;
+    let owner=device_owner()?;
+    let (guard,guard_ok,guard_enabled)=guard()?;
+    let permissions=permissions()?;
+    Ok((owner,guard,guard_ok,guard_enabled,permissions))
+}
 fn cert_unpinned_line(package:&str,actual:&str)->String{
     format!("CERT_UNPINNED • {package} • signer={actual}")
 }
@@ -1092,13 +1112,9 @@ impl Engine {
     /// mutation; a pinned certificate mismatch fails closed. Used when the PDA
     /// already holds a newer version than setup-apk (no downgrade) and when
     /// configuring an existing Launcher without a local APK.
-    pub fn configure_installed_apk_permissions(&self,serial:&str,package:&str)->Result<Vec<String>,String>{
-        if !valid_package(package){return Err("Invalid package name".into())}
-        let policies=crate::permission_policy::builtin().map_err(|e|format!("Permission Policy không hợp lệ: {e}"))?;
-        let policy=policies.app(package).ok_or_else(||format!("APK {package} không có trong Permission Policy; không cấp quyền"))?;
-        let identity=self.target_identity(serial)?;
+    fn verify_installed_apk_signature(&self,serial:&str,package:&str,policy:&crate::permission_policy::AppPermissionPolicy,sdk:u32)->Result<VerifiedInstalledApk,String>{
         let version=self.installed(serial,package)?.ok_or_else(||format!("APK {package} chưa được cài; không cấp quyền"))?;
-        if identity.sdk<policy.min_sdk{return Err(format!("PDA SDK {} thấp hơn min_sdk {} của {}",identity.sdk,policy.min_sdk,package));}
+        if sdk<policy.min_sdk{return Err(format!("PDA SDK {sdk} thấp hơn min_sdk {} của {}",policy.min_sdk,package));}
         let paths=self.installed_apk_paths(serial,package)?;
         if paths.len()!=1{return Err(format!("APK {package} đang cài không xác minh được (split APK)"));}
         let expected=self.installed_file_sha256(serial,&paths[0])?;
@@ -1113,12 +1129,20 @@ impl Engine {
         })();
         let _=std::fs::remove_dir_all(&export_dir);
         let signer=signer?;
-        verify_policy_apk_signature(policy,&signer,identity.sdk)?;
+        verify_policy_apk_signature(policy,&signer,sdk)?;
+        Ok(VerifiedInstalledApk{version,paths,expected,signer})
+    }
+    pub fn configure_installed_apk_permissions(&self,serial:&str,package:&str)->Result<Vec<String>,String>{
+        if !valid_package(package){return Err("Invalid package name".into())}
+        let policies=crate::permission_policy::builtin().map_err(|e|format!("Permission Policy không hợp lệ: {e}"))?;
+        let policy=policies.app(package).ok_or_else(||format!("APK {package} không có trong Permission Policy; không cấp quyền"))?;
+        let identity=self.target_identity(serial)?;
+        let verified=self.verify_installed_apk_signature(serial,package,policy,identity.sdk)?;
         let verify=||->Result<(),String>{
-            if self.target_identity(serial)?!=identity||self.installed(serial,package)?!=Some(version)||self.installed_apk_paths(serial,package)?!=paths||self.installed_file_sha256(serial,&paths[0])?!=expected{return Err(format!("Thiết bị hoặc APK {package} đã thay đổi"));}Ok(())
+            if self.target_identity(serial)?!=identity||self.installed(serial,package)?!=Some(verified.version)||self.installed_apk_paths(serial,package)?!=verified.paths||self.installed_file_sha256(serial,&verified.paths[0])?!=verified.expected{return Err(format!("Thiết bị hoặc APK {package} đã thay đổi"));}Ok(())
         };
         let mut lines=Vec::new();
-        if policy.signing_cert_sha256.is_none(){lines.push(cert_unpinned_line(package,&signer));}
+        if policy.signing_cert_sha256.is_none(){lines.push(cert_unpinned_line(package,&verified.signer));}
         lines.extend(self.apply_app_permission_policy(serial,policy,&identity,&verify)?);
         Ok(lines)
     }
@@ -1181,6 +1205,22 @@ impl Engine {
     pub fn configure_existing_launcher(&self,serial:&str,keyboard:Option<&str>,optimize:bool,battery:bool,restore:&Path,business_packages:&std::collections::BTreeSet<String>)->Result<Vec<String>,String>{
         self.configure_launcher(serial,None,keyboard,optimize,battery,restore,business_packages)
     }
+    /// Verify the Launcher APK signer before any Device Owner, Guard or
+    /// permission mutation. A local setup APK is checked before install; an
+    /// existing installation is extracted and checked before configuration.
+    fn verify_launcher_apk_signature(&self,serial:&str,path:Option<&Path>,sdk:u32)->Result<(),String>{
+        const PKG:&str="vn.supra.pdalauncher";
+        let policies=crate::permission_policy::builtin().map_err(|e|format!("Permission Policy không hợp lệ: {e}"))?;
+        let policy=policies.app(PKG).ok_or_else(||format!("APK {PKG} không có trong Permission Policy; không cấp quyền"))?;
+        if let Some(path)=path{
+            let java=find_java()?;
+            let jar=find_apksigner_jar()?;
+            let signer=Self::inspect_signer_with_cancel(&java,&jar,path,self.cancel.as_deref())?;
+            verify_policy_apk_signature(policy,&signer,sdk)
+        }else{
+            self.verify_installed_apk_signature(serial,PKG,policy,sdk).map(|_|())
+        }
+    }
     fn configure_launcher(&self,serial:&str,path:Option<&Path>,keyboard:Option<&str>,optimize:bool,_battery:bool,restore:&Path,business_packages:&std::collections::BTreeSet<String>)->Result<Vec<String>,String>{
         const PKG:&str="vn.supra.pdalauncher";
         const ADMIN:&str="vn.supra.pdalauncher/.LauncherAdminReceiver";
@@ -1194,7 +1234,10 @@ impl Engine {
         if optimize&&(!restore.is_absolute()||restore.is_dir()){return Err("Choose an absolute restore log path before setup".into())}
         let model=self.shell(serial,&["getprop","ro.product.model"])?;
         let sdk=self.shell(serial,&["getprop","ro.build.version.sdk"])?;
-        if sdk.parse::<u32>().unwrap_or(0)<29{return Err("Setup requires Android 10+".into())}
+        let sdk_value=sdk.parse::<u32>().unwrap_or(0);
+        if sdk_value<29{return Err("Setup requires Android 10+".into())}
+        let signature=self.verify_launcher_apk_signature(serial,path,sdk_value);
+        if let Err(error)=&signature{return Err(error.clone())}
         let mut lines=vec![format!("Serial {hardware} • {model} • API {sdk}")];
         if let Some(path)=path{
             match self.install(serial,path)?{
@@ -1229,34 +1272,45 @@ impl Engine {
         let preflight=owner_preflight(&owners,&users);
         lines.push(format!("Owner preflight: {preflight}"));
         if matches!(preflight,"OTHER_OWNER"|"UNKNOWN_POLICY"){return Err("Other or unconfirmed Android management policy; configuration stopped".into())}
-        if preflight=="ELIGIBLE_TO_TRY"{
-            let command=self.shell(serial,&["dpm","set-device-owner","--user","0",ADMIN]);
-            if command.as_ref().err().is_some_and(|e|{let s=e.to_ascii_lowercase();s.contains("unknown option")||s.contains("invalid option")||s.contains("unknown command")||s.contains("usage:")}){
-                if let Err(e)=self.shell(serial,&["dpm","set-device-owner",ADMIN]){lines.push(format!("Owner compatibility result: {e}"));}
-            }else if let Err(e)=command{lines.push(format!("Owner request result: {e}"));}
-        }
-        let owner=has_launcher_owner(&self.shell(serial,&["dumpsys","device_policy"])?);
-        lines.push(if owner{"Device Owner PASS".into()}else{"Device Owner NOT_CONFIRMED • Standard fallback; no reset/account removal".into()});
-        if !owner{
-            if let Ok(raw)=self.shell(serial,&["dumpsys","account"]){
-                let (counts,types)=account_summary(&raw);
-                lines.push(format!("Owner diagnostics • account counts {counts:?} • types {types:?} (no account names)"));
-            }
-        }
-        let current=self.shell(serial,&["settings","--user","0","get","secure","enabled_accessibility_services"])?;
-        let mut services:Vec<&str>=current.split(':').filter(|s|!s.is_empty()&&*s!="null").collect();
-        if services.iter().any(|s|!valid_component(s)){return Err("Existing accessibility component malformed; preserved".into())}
-        if !services.contains(&GUARD){services.push(GUARD);}
-        let combined=services.join(":");
-        self.shell(serial,&["settings","--user","0","put","secure","enabled_accessibility_services",&combined])?;
-        self.shell(serial,&["settings","--user","0","put","secure","accessibility_enabled","1"])?;
-        let verified=self.shell(serial,&["settings","--user","0","get","secure","enabled_accessibility_services"])?;
-        let guard_ok=verified.split(':').any(|v|v==GUARD);
-        let guard_enabled=self.shell(serial,&["settings","--user","0","get","secure","accessibility_enabled"]).is_ok_and(|v|v=="1");
-        lines.push(if guard_ok&&guard_enabled{"Guard PASS".into()}else{"Guard NOT_CONFIRMED".into()});
-        // Launcher permissions and battery exemption always come from the
-        // Permission Policy after verifying the installed APK signature.
-        let policy_lines=self.configure_installed_apk_permissions(serial,PKG)?;
+        let (owner_lines,guard_lines,guard_ok,guard_enabled,policy_lines)=run_launcher_privileged_phases(
+            signature,
+            ||{
+                let mut owner_lines=Vec::new();
+                if preflight=="ELIGIBLE_TO_TRY"{
+                    let command=self.shell(serial,&["dpm","set-device-owner","--user","0",ADMIN]);
+                    if command.as_ref().err().is_some_and(|e|{let s=e.to_ascii_lowercase();s.contains("unknown option")||s.contains("invalid option")||s.contains("unknown command")||s.contains("usage:")}){
+                        if let Err(e)=self.shell(serial,&["dpm","set-device-owner",ADMIN]){owner_lines.push(format!("Owner compatibility result: {e}"));}
+                    }else if let Err(e)=command{owner_lines.push(format!("Owner request result: {e}"));}
+                }
+                let owner=has_launcher_owner(&self.shell(serial,&["dumpsys","device_policy"])?);
+                owner_lines.push(if owner{"Device Owner PASS".into()}else{"Device Owner NOT_CONFIRMED • Standard fallback; no reset/account removal".into()});
+                if !owner{
+                    if let Ok(raw)=self.shell(serial,&["dumpsys","account"]){
+                        let (counts,types)=account_summary(&raw);
+                        owner_lines.push(format!("Owner diagnostics • account counts {counts:?} • types {types:?} (no account names)"));
+                    }
+                }
+                Ok(owner_lines)
+            },
+            ||{
+                let mut guard_lines=Vec::new();
+                let current=self.shell(serial,&["settings","--user","0","get","secure","enabled_accessibility_services"])?;
+                let mut services:Vec<&str>=current.split(':').filter(|s|!s.is_empty()&&*s!="null").collect();
+                if services.iter().any(|s|!valid_component(s)){return Err("Existing accessibility component malformed; preserved".into())}
+                if !services.contains(&GUARD){services.push(GUARD);}
+                let combined=services.join(":");
+                self.shell(serial,&["settings","--user","0","put","secure","enabled_accessibility_services",&combined])?;
+                self.shell(serial,&["settings","--user","0","put","secure","accessibility_enabled","1"])?;
+                let verified=self.shell(serial,&["settings","--user","0","get","secure","enabled_accessibility_services"])?;
+                let guard_ok=verified.split(':').any(|v|v==GUARD);
+                let guard_enabled=self.shell(serial,&["settings","--user","0","get","secure","accessibility_enabled"]).is_ok_and(|v|v=="1");
+                guard_lines.push(if guard_ok&&guard_enabled{"Guard PASS".into()}else{"Guard NOT_CONFIRMED".into()});
+                Ok((guard_lines,guard_ok,guard_enabled))
+            },
+            ||self.configure_installed_apk_permissions(serial,PKG),
+        )?;
+        lines.extend(owner_lines);
+        lines.extend(guard_lines);
         let permission_ok=!permission_failure(&policy_lines);
         lines.extend(policy_lines);
         let mut time_ok=false;let mut zone_ok=false;
@@ -2034,6 +2088,25 @@ mod tests{
         assert!(!permission_failure(&granted));
         assert!(!permission_failure(&user));
         assert!(!permission_failure(&["FAILED • not a package • x".to_owned()]));
+    }
+    #[test]fn launcher_signature_gate_precedes_owner_guard_and_permissions(){
+        let events=std::cell::RefCell::new(Vec::new());
+        let blocked=run_launcher_privileged_phases(
+            Err("cert mismatch".into()),
+            ||{events.borrow_mut().push("owner");Ok(Vec::new())},
+            ||{events.borrow_mut().push("guard");Ok((Vec::new(),true,true))},
+            ||{events.borrow_mut().push("permissions");Ok(Vec::new())},
+        );
+        assert!(blocked.is_err());
+        assert!(events.borrow().is_empty(),"signature failure must stop before owner/guard/permissions");
+        let allowed=run_launcher_privileged_phases(
+            Ok(()),
+            ||{events.borrow_mut().push("owner");Ok(Vec::new())},
+            ||{events.borrow_mut().push("guard");Ok((Vec::new(),true,true))},
+            ||{events.borrow_mut().push("permissions");Ok(Vec::new())},
+        );
+        assert!(allowed.is_ok());
+        assert_eq!(*events.borrow(),vec!["owner","guard","permissions"]);
     }
     #[test]fn optional_google_allowlist_covers_every_app_and_protects_core_packages(){
         assert_eq!(OPTIONAL_GOOGLE.len(),17);
