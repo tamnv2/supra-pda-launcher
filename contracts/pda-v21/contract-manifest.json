@@ -17,8 +17,8 @@
   },
   "layout": {
     "schemas": "JSON-Schema 2020-12 live PDA Manager operation schemas.",
-    "otp-algorithm.md": "AdminOtp TOTP + OfflineUnlockCode algorithm.",
-    "otp-vectors.json": "Deterministic test vectors using test-only secrets.",
+    "otp-algorithm.md": "Legacy AdminOtp/OfflineUnlockCode plus additive V2.1 Per-Device OTP algorithms.",
+    "otp-vectors.json": "Legacy vectors retained plus V2.1 device TOTP, V2.1 recovery and legacy Admin recovery test vectors.",
     "fixtures": "Live route success/error fixtures."
   },
   "files": {
@@ -139,12 +139,12 @@
       "size_bytes": 8707
     },
     "otp-algorithm.md": {
-      "sha256": "a09b89a6dc644838b5a284062f8db28fd018772c4cee0d7942124aca95192b9d",
-      "size_bytes": 1444
+      "sha256": "4d6eb74951b9ffc67d615687b4efe298db66bd413ecfab1952b96061ff61ce8a",
+      "size_bytes": 3251
     },
     "otp-vectors.json": {
-      "sha256": "70815e3e4be56382d7324f983c3039168fbfc70d9714d3f1db2d23eb6cfb254f",
-      "size_bytes": 3534
+      "sha256": "eeb3391ca40ec83d27207a504c7c06e4235f9c33930916568babc43dd791cff7",
+      "size_bytes": 10973
     },
     "schemas/asset_update.json": {
       "sha256": "99fee3ac5a905c54c944ac9eabf783a8648caf7b4ac9a0e089e8b38394655381",
