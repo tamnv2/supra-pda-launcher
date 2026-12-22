@@ -1,70 +1,61 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
   "$id": "https://supra.cc/contracts/pda-v21/schemas/command_result.json",
-  "title": "command_result",
-  "endpoint": {
-    "name": "COMMAND_RESULT",
-    "http": "terminal response to a mutation command (RECALL_LOAN, ASSET_UPDATE, POLICY_APPLY, LOCK_DEVICE, UNLOCK_DEVICE)",
-    "note": "Emitted once the command's side effects are committed. Distinct from command_ack (acceptance)."
-  },
+  "title": "COMMAND_RESULT",
   "request": {
     "type": "object",
-    "description": "Client reports the terminal outcome of a mutation it applied (or requests the outcome of a server-initiated mutation).",
     "properties": {
-      "command": { "$ref": "common.json#/$defs/command" },
-      "request_id": { "$ref": "common.json#/$defs/id_short" },
-      "device_key": { "$ref": "common.json#/$defs/device_key" }
+      "command_id": {
+        "type": "string",
+        "format": "uuid"
+      }
     },
-    "required": ["command", "request_id", "device_key"]
+    "required": [
+      "command_id"
+    ]
   },
   "response": {
     "type": "object",
     "properties": {
-      "ok": { "const": true },
-      "request_id": { "$ref": "common.json#/$defs/id_short" },
-      "command": { "$ref": "common.json#/$defs/command" },
-      "session_revoked": {
-        "type": "boolean",
-        "description": "true when this result revoked the android/pda session (e.g. RECALL_LOAN on a non-AVAILABLE asset per M2 rule c, or L8 revoke)."
+      "command_id": {
+        "type": "string",
+        "format": "uuid"
       },
-      "lock_applied": {
-        "type": "boolean",
-        "description": "true when LOCK_DEVICE successfully engaged the guard (mirrors kpi_v21.launcher_locked contribution)."
+      "stage": {
+        "const": "RESULT"
       },
-      "asset_state": { "$ref": "common.json#/$defs/asset_state" },
-      "asset_revision": { "type": "integer", "minimum": 1 },
-      "condition_matched": { "type": "boolean" },
-      "tombstone_id": {
-        "anyOf": [ { "type": "string" }, { "type": "null" } ],
-        "description": "loan_session_id of the tombstone recorded when a session closes (L1)."
+      "status": {
+        "type": "string",
+        "enum": [
+          "EXECUTED",
+          "FAILED"
+        ]
       },
-      "remaining_ms": {
-        "anyOf": [ { "type": "integer", "minimum": 0 }, { "type": "null" } ],
-        "description": "ms until next allowed transition. Old clients: omit when 0."
+      "outcome": {
+        "type": "string"
       },
-      "server_now_ms": { "$ref": "common.json#/$defs/epoch_ms" }
+      "lock_level": {
+        "type": "string"
+      },
+      "error_code": {
+        "type": "string"
+      },
+      "observed_loan_session_id": {
+        "type": "string"
+      },
+      "observed_revision": {
+        "type": "integer",
+        "minimum": 0
+      }
     },
     "required": [
-      "ok", "request_id", "command", "session_revoked",
-      "lock_applied", "asset_revision", "condition_matched"
+      "command_id",
+      "stage",
+      "status",
+      "outcome",
+      "lock_level",
+      "observed_revision"
     ]
-  },
-  "errors": [
-    { "error_code": "CAS_CONFLICT", "http": 409, "note": "asset/policy revision CAS failed; client must re-read and retry with new revision." },
-    { "error_code": "REVOKE_SKIPPED_NO_TRUSTED_TIME", "http": 412, "note": "L8: trusted time unavailable; revoke logged, not performed." },
-    { "error_code": "KILL_SWITCH_DISABLED", "http": 503, "note": "outbox disabled; command not dispatched." },
-    { "error_code": "COMMAND_TEMPORARILY_UNAVAILABLE", "http": 503 }
-  ],
-  "backward_compat": {
-    "client_below_0_4_14": [
-      "condition_matched always present.",
-      "RECALL_LOAN snapshot returns new asset_revision with command carrying the old revision (spec §3)."
-    ]
-  },
-  "field_notes": {
-    "session_revoked": "boolean, required",
-    "lock_applied": "boolean, required; true only on successful LOCK_DEVICE",
-    "asset_revision": "integer >=1; every M2 write bumps it by exactly 1",
-    "tombstone_id": "loan_session_id of recorded tombstone; null when no tombstone"
   }
 }

@@ -1,7 +1,7 @@
 {
-  "device_key": "1026e3a163142f10cf0edeca6da8d470cf386fbabc87d29ae171e629a3982e0e",
-  "request_id": "req-au-0001",
-  "expected_revision": 2,
-  "physical_state": "INTACT",
-  "exterior": "GOOD"
+  "device_key": "3a5341dd63718e6c4d6ae72d1897e5c7084c1a92a720e0befe16afe20ad08f2b",
+  "serial": "SN0001",
+  "expected_revision": 1,
+  "condition_state": "DAMAGED",
+  "code": "123456"
 }

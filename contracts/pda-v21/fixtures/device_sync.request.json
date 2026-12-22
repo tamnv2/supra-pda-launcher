@@ -1,25 +1,7 @@
 {
-  "device_key": "3a5341dd63718e6c4d6ae72d1897e5c7084c1a92a720e0befe16afe20ad08f2b",
-  "request_id": "req-abc-0001",
-  "sync_seq": 7,
-  "capabilities": [
-    "v21_new_otp",
-    "policy_preview",
-    "trusted_time"
-  ],
-  "package_deny": [
-    "com.example.badapp"
-  ],
-  "enforcement_health": {
-    "guard_service_running": true,
-    "guard_last_heartbeat_ms": 1733300000000,
-    "boot_completed": true,
-    "launcher_is_default": true,
-    "last_update_session_active": false
-  },
-  "trusted_time": {
-    "trusted_server_time": 1733299990000,
-    "elapsed_realtime_ms": 120000,
-    "trusted": true
-  }
+  "state_cursor": 0,
+  "policy_rev": 0,
+  "delete_v1": true,
+  "archive_cursor": 0,
+  "archive_after_session": ""
 }

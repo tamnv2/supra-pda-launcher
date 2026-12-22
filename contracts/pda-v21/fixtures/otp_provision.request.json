@@ -1,12 +1,5 @@
 {
-  "device_key": "3a5341dd63718e6c4d6ae72d1897e5c7084c1a92a720e0befe16afe20ad08f2b",
-  "request_id": "req-op-0001",
-  "otp_key_version": 0,
-  "serial": "SN-TEST-0001",
-  "version": 1,
-  "challenge": "c0001",
-  "capabilities": [
-    "offline_otp_v2",
-    "trusted_time"
-  ]
+  "username": "admin:demo",
+  "password": "000000",
+  "remember": false
 }

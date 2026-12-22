@@ -6,185 +6,185 @@
   "baseline": {
     "supra-inventory": {
       "branch": "feat/v21-contract",
-      "head": "0dc34aebe7f19de3c3e61a3ee4c8bee26ff246b4",
-      "note": "HEAD at manifest generation (this branch)."
+      "head": "f1c295562",
+      "note": "Requested source baseline for Step 1A-FIX."
     },
     "supra-pda-launcher": {
       "branch": "feat/v21-contract",
-      "head": "c33a8262669f7ff33e698be86ce6d9c657686988",
-      "note": "HEAD at manifest generation; contracts are mirrored to this repo's contracts/pda-v21/."
+      "head": "2eaea94",
+      "note": "Requested source baseline for Step 1A-FIX; contract tree mirrored here."
     }
   },
   "layout": {
-    "schemas": "JSON-Schema 2020-12 request/response per endpoint + common.json shared defs.",
-    "otp-algorithm.md": "Locked L6 Offline-OTP byte/encoding + TOTP/REC4/REC6 algorithm.",
-    "otp-vectors.json": "Deterministic test vectors (test-only secrets); Java/Rust must match 100%.",
-    "fixtures": "Success + error fixtures, machine-validated against the schemas."
+    "schemas": "JSON-Schema 2020-12 live PDA Manager operation schemas.",
+    "otp-algorithm.md": "AdminOtp TOTP + OfflineUnlockCode algorithm.",
+    "otp-vectors.json": "Deterministic test vectors using test-only secrets.",
+    "fixtures": "Live route success/error fixtures."
   },
   "files": {
     "fixtures/asset_update.cas_conflict.json": {
-      "sha256": "8560dd785283819b3c8561559ad85a268f3a09c07b6b085f7340b9b4c09219a9",
-      "size_bytes": 117
+      "sha256": "c458c40bf6cc732a6ef3cb664945cbca830f03cf7830d3638c037d4685f4c7eb",
+      "size_bytes": 119
     },
     "fixtures/asset_update.request.json": {
-      "sha256": "8724f5970188fd9b34a3ce7db4be9e4bd3ca6530afd3b563a196bae9ef58d393",
-      "size_bytes": 196
+      "sha256": "3c3164845d2ebb0f9ca2a309a5395163f8e5fe016e68d4d883fea7cd9fa3594d",
+      "size_bytes": 194
     },
     "fixtures/asset_update.success.json": {
-      "sha256": "da6867d1b11d954f01850bbc7b4911dea094d7b4bcf1298931f3cd43b3b629cf",
-      "size_bytes": 272
+      "sha256": "3f87e07c858a2d4a3a4da3992e7c73d02872537aaf0822e2f607a84c66f77965",
+      "size_bytes": 264
     },
     "fixtures/command_ack.backpressure.json": {
-      "sha256": "b0b541e399429c131b01ae2881065717c9478f8cf1da350f5c84bbfc579cd300",
-      "size_bytes": 106
+      "sha256": "102163ad515c9970bb279df7d4bf838cc5c16a6d6261e07cf6f80c73e74709c4",
+      "size_bytes": 122
     },
     "fixtures/command_ack.request.json": {
-      "sha256": "ae2272f67ad9040ddf726569dafbb712fad4cea05c076aff0a5dabfe84daab3b",
-      "size_bytes": 204
+      "sha256": "f2ad1c90e572de31775bebb469583da5be9a1b54b6e044fd4325e1f09dd370f9",
+      "size_bytes": 151
     },
     "fixtures/command_ack.success.json": {
-      "sha256": "cb8ce9a5842ca09067caf67a48d6ac8ac0c00cf24a71b6e20bea71ae284508e2",
-      "size_bytes": 260
+      "sha256": "46d39949af141caa7cc2addba74252a818f3380d4fe466e677020ab29da5e9ed",
+      "size_bytes": 222
     },
     "fixtures/command_result.cas_conflict.json": {
-      "sha256": "776ed66399acfb5fe45499be7e2ae72839f9dc52a8f0aebc4e9a5419913ec6bd",
-      "size_bytes": 160
+      "sha256": "c458c40bf6cc732a6ef3cb664945cbca830f03cf7830d3638c037d4685f4c7eb",
+      "size_bytes": 119
     },
     "fixtures/command_result.success.json": {
-      "sha256": "677236526912a218a766eaa18b3d4f3cb5ad9c88c195a94630d24d4662d355fd",
-      "size_bytes": 294
+      "sha256": "347ece43107995f22ae058990f7a6b9e24e17ee427a6ff6a8e592c32fee8bf29",
+      "size_bytes": 233
     },
     "fixtures/dashboard_snapshot.registry_unavailable.json": {
-      "sha256": "577cecb30cac3dc832954c500e878caa182cef64b49cd987b704b39a145e2617",
-      "size_bytes": 148
+      "sha256": "1f1238fbebe0d329f1a31894b269a2a1e5ffad8282563185d752a8478e20f3d2",
+      "size_bytes": 124
     },
     "fixtures/dashboard_snapshot.success.json": {
-      "sha256": "b8a5b70ca56f23b0b07c85180bb3a480282179f2c57b98d8fb823131541d3685",
-      "size_bytes": 315
+      "sha256": "5a4e993b95c956311c95e6670fa928dc56e2dcf0c4ec4dbf98f01a6ae8f77049",
+      "size_bytes": 280
     },
     "fixtures/device-keys.json": {
-      "sha256": "fb94abeef0b3a9d4901329427598b7fb939a31cee1cc9205a0bda7c747ceb705",
-      "size_bytes": 228
+      "sha256": "8750ad88cd010eae566b133ab76248142abcb70d1243e53fa764e57e5bf23979",
+      "size_bytes": 233
     },
     "fixtures/device_sync.protected_package_deny_forbidden.json": {
-      "sha256": "f283e8f079a32dec66fdfd43eb079fb9b7b8e029275186c3908ac055fdf70a1c",
-      "size_bytes": 156
+      "sha256": "b4c41df2803c922b312a7973d5827dc5ae24e2105189ba4ffa62f79e2b2f7d8b",
+      "size_bytes": 116
     },
     "fixtures/device_sync.request.json": {
-      "sha256": "40848568c7339f43717b2225c87ef2bd2e201da634bfa42a041c569285b81973",
-      "size_bytes": 606
+      "sha256": "b358030111423354b12d0a64b8c24839c0adfb3a458492a67169dfe55abb4e91",
+      "size_bytes": 125
     },
     "fixtures/device_sync.success.json": {
-      "sha256": "bb42f9fa7b1bbb344266733913392797d58c3029a58bc98a66829c96a207bda5",
-      "size_bytes": 567
+      "sha256": "864e6ee697355fab8043af77ea73d257adebde8581f6b30b2ec77a46faf1c673",
+      "size_bytes": 943
     },
     "fixtures/offline_journal.request.json": {
-      "sha256": "30ea43732b7d5fbf53252e22f17df0d4296ee1c245e3273510b3333e5d5f9181",
-      "size_bytes": 526
+      "sha256": "e42a404c3277c84bfb8a1d3a9d77d0cee394479cae7ca7f1980f6723c03ce8d7",
+      "size_bytes": 398
     },
     "fixtures/offline_journal.success.json": {
-      "sha256": "ced7759339b7f91a9a4cc03cb7a4f8dc0b633b81f560638b2f874fe2f8ce31b5",
-      "size_bytes": 191
+      "sha256": "f697ea8af1519f9e1a4fa3a30610e84f8764a0a6811cbcbcbc417875c5c5a40c",
+      "size_bytes": 46
     },
     "fixtures/offline_journal.trusted_time_required.json": {
-      "sha256": "ff526a1159610e46b62a9a9a854c9dabffe2a621770f9f20ed7f4add5b91c09e",
-      "size_bytes": 157
+      "sha256": "7b9d2cccff4b3fcbff0d38cf43a08e19e791cc87b0febf5f7da24330a028f556",
+      "size_bytes": 126
     },
     "fixtures/otp_provision.key_version_mismatch.json": {
-      "sha256": "431fbae4ca0e070057d9c9638cac5cd67a14fdcba2bfb436cb220e92b94fdcd3",
-      "size_bytes": 134
+      "sha256": "89425d0833fed4f29d7dd784ffd489ec6f335dd5575ed486b3b99dff9130ea23",
+      "size_bytes": 121
     },
     "fixtures/otp_provision.request.json": {
-      "sha256": "90e09c91cc9cde1d02a63d1f2a8637e1d0d674a4698b7517f1f0ae5d5b5f5a10",
-      "size_bytes": 276
+      "sha256": "ae377e9951efdfc5ed147b4212c96522a219e93ceb0d2e6048cf34fa6cc49c09",
+      "size_bytes": 81
     },
     "fixtures/otp_provision.success.json": {
-      "sha256": "a9347e0465b7a5e96ce13127697f7d3a12c7c49e994afb9f064013f7b8dd3943",
-      "size_bytes": 468
+      "sha256": "e8c252e8414bec027043817cf74ca4494df3099747cee0a89519be24b8a37761",
+      "size_bytes": 117
     },
     "fixtures/otp_provision_ack.request.json": {
-      "sha256": "b9fec6473ccea81b3cc8aa61e76936a651bcd5bb005c7709c9ed512ee9f84877",
-      "size_bytes": 246
+      "sha256": "5469deb438a3d36dea10dec1097fc90330f2bcfe89f9aa09cb41a5f6853a18ca",
+      "size_bytes": 178
     },
     "fixtures/otp_provision_ack.success.json": {
-      "sha256": "c26e17f18451a571b0137a4feeeeb01d56585b37f9f22f472fd4651f94b5e7de",
-      "size_bytes": 184
+      "sha256": "06d58075a654816f4764429bef41eaf4d07941d7941c7d8f9402156cac77385d",
+      "size_bytes": 23
     },
     "fixtures/policy_batch.apply_success.json": {
-      "sha256": "dc2fddcec92e8c457696f262eee4b446730a61148cb375fc358c96576fdff2a3",
-      "size_bytes": 249
+      "sha256": "3f903ad5c40d5fca9adb73c9d241e3b953305775ae3a72bc592023a34e724fca",
+      "size_bytes": 431
     },
     "fixtures/policy_batch.preview_unsupported.json": {
-      "sha256": "be2627ced3281dffd054b7f31dc659f33ce3f82743e461841948cc6ef008d14e",
-      "size_bytes": 144
+      "sha256": "ec6035505f26b3f7cfd90ef40194462be625643724cb317c8305ce879421f46e",
+      "size_bytes": 113
     },
     "fixtures/policy_batch.protected_package_deny_forbidden.json": {
-      "sha256": "0fb3b83af553b15a63f4a1bcf69732c09a09335e30631fb0231bbb7204ef6e4c",
-      "size_bytes": 147
+      "sha256": "b4c41df2803c922b312a7973d5827dc5ae24e2105189ba4ffa62f79e2b2f7d8b",
+      "size_bytes": 116
     },
     "fixtures/policy_batch.request.json": {
-      "sha256": "fbc4d3615114c1db6d20fd8f3731a6e019712184c2244b433dc97bc5d1aca89e",
-      "size_bytes": 415
+      "sha256": "22133222e73b9e6423707189c9ee4193b1967ac0cf6fe0faddb766fbc2653182",
+      "size_bytes": 285
     },
     "gen-fixtures.js": {
-      "sha256": "db54147d81c1f488e5c61f5e0bdc5c0fb164c960851e8adc259b66d322c8d78e",
-      "size_bytes": 14246
+      "sha256": "d86f9daad924bd316d2459770c3648f4c113f4f7df82ee00d51366782adc3bad",
+      "size_bytes": 14551
     },
     "gen-manifest.js": {
-      "sha256": "ca023ada13779f1e1a3781bb85da8d9455a16e4a94cabba8c4dd82f803e17caf",
-      "size_bytes": 3058
+      "sha256": "b0eda4779d50dc3f7d1d87670d0571e57a5814ce2ae2ef10213ce908f61381be",
+      "size_bytes": 3141
     },
     "gen-otp-vectors.js": {
-      "sha256": "ec241f7564e1ef06768546185d6e20137c256123cce8749d24c2d4beeb305553",
-      "size_bytes": 8528
+      "sha256": "9b0104b91b12c547af1650819792cd0b3217b264b8eba4476d387020fe4c55e9",
+      "size_bytes": 8707
     },
     "otp-algorithm.md": {
-      "sha256": "4288ad42b6a9f995fed54a45c2c54d5c435752aa03e1ef8f47dc186c800b3119",
-      "size_bytes": 3615
+      "sha256": "a09b89a6dc644838b5a284062f8db28fd018772c4cee0d7942124aca95192b9d",
+      "size_bytes": 1444
     },
     "otp-vectors.json": {
-      "sha256": "1628f54633ff594b8e11b14e519d849f98f9894b9ac878e8ec6542ba086d3ebd",
-      "size_bytes": 4537
+      "sha256": "70815e3e4be56382d7324f983c3039168fbfc70d9714d3f1db2d23eb6cfb254f",
+      "size_bytes": 3534
     },
     "schemas/asset_update.json": {
-      "sha256": "4470f4107235d6264f5aa6d8cf467395efbdb423a7db7c4b5166c45957cd08ee",
-      "size_bytes": 4225
+      "sha256": "99fee3ac5a905c54c944ac9eabf783a8648caf7b4ac9a0e089e8b38394655381",
+      "size_bytes": 1396
     },
     "schemas/command_ack.json": {
-      "sha256": "79d4f8a9c2e43da0be98cdec9f0ccb4aaafa97173c666f78afacb994e8e32fb2",
-      "size_bytes": 3266
+      "sha256": "779dbc23380c936ffa0b54343b64ce4375d154f45e4f9a3fcad8a6a43efa0dc9",
+      "size_bytes": 1786
     },
     "schemas/command_result.json": {
-      "sha256": "18c4ae37213bc79e66220b79edd839ed6c1674d559bad37ec8e3f9b769ff596e",
-      "size_bytes": 3301
+      "sha256": "58e133b5e451535cc6cf5272328c25a604618714face57705213e1b7b013d880",
+      "size_bytes": 1226
     },
     "schemas/common.json": {
-      "sha256": "ebadec251551b50cd0129e70c811c0fd4f897037401a8b32548b1942052eb48f",
-      "size_bytes": 5465
+      "sha256": "6add8e3422cb5a1d9b8c31ea246e2bf25ffd2a0d6910b61a6aa06a2decb3e2ae",
+      "size_bytes": 2140
     },
     "schemas/dashboard_snapshot.json": {
-      "sha256": "4c610ea6d18d7f5f527bb58e90758646dbc3059de2d829e4711587c2a2833b22",
-      "size_bytes": 2474
+      "sha256": "0184755c4ff831ccb132774b931f43a2cbffaf094a7ce20f5b2668364825d80a",
+      "size_bytes": 1262
     },
     "schemas/device_sync.json": {
-      "sha256": "0d45a42c2570ed6a860e77cc26689b6b870cea42a8dfd51416a31954280bbcf9",
-      "size_bytes": 4825
+      "sha256": "3c65594b3a4574d784f75310b55790154e91292de1692e76ea1c5e8d7ecbd28f",
+      "size_bytes": 1988
     },
     "schemas/offline_journal.json": {
-      "sha256": "3a049bd5c7ecedcf2975fd2ac2a7a25e3d9a85431bcfe6c5905dca7230605a24",
-      "size_bytes": 3606
+      "sha256": "ade05ddcbb40aa091c8aa15626762c92165a83499f108a46eecca7cc8da9f7ce",
+      "size_bytes": 714
     },
     "schemas/otp_provision.json": {
-      "sha256": "dfaedbad0d9111ac6135bed8e10c959a0b6f2ae0049e3a4811a6929e8a1c36e5",
-      "size_bytes": 5013
+      "sha256": "57164d1b2789a58b026cb53df25d4fea4bcf6fbc9225dc97ef8d08b2b09382e4",
+      "size_bytes": 1014
     },
     "schemas/otp_provision_ack.json": {
-      "sha256": "af996cea744a4ec5cb09fd2f207c9776c1bc61ba2e8bd1e760a5a6a5b49e6f93",
-      "size_bytes": 3061
+      "sha256": "9f60e8adb6cd7025b305de2c6d6e3ebf8b767b73d4dab10d2042f993da05343a",
+      "size_bytes": 908
     },
     "schemas/policy_batch.json": {
-      "sha256": "5f24157a82b4a7e609b9c090e48d83dfbb9e878e62d69f7aea098e751494285e",
-      "size_bytes": 3913
+      "sha256": "b81a2f7747a072df1241e1c0e00f7f025dfda22850874554d9b9492485037012",
+      "size_bytes": 1223
     }
   },
   "file_count": 41

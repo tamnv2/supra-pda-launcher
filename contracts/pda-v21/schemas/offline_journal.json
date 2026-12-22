@@ -1,69 +1,35 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
   "$id": "https://supra.cc/contracts/pda-v21/schemas/offline_journal.json",
-  "title": "offline_journal",
-  "endpoint": {
-    "name": "OFFLINE_JOURNAL",
-    "http": "POST /v21/journal/offline",
-    "note": "PDA journals actions taken while offline (incl. a RECALL it couldn't confirm live). Flushes on reconnect. Carries the L8 trusted-time block and a 'trusted' flag."
-  },
+  "title": "OFFLINE_JOURNAL",
   "request": {
     "type": "object",
     "properties": {
-      "device_key": { "$ref": "common.json#/$defs/device_key" },
-      "journal_batch_id": { "$ref": "common.json#/$defs/id_short" },
-      "loan_session_id": {
-        "type": ["string", "null"],
-        "description": "Loan session this batch belongs to; null when device has no active loan (e.g. offline exit of a non-loaned asset)."
-      },
-      "last_processed_command_seq": { "type": "integer", "minimum": 0, "description": "L1: responses with seq < this are dropped." },
       "entries": {
-        "type": "array", "minItems": 0, "maxItems": 200,
-        "items": {
-          "type": "object",
-          "properties": {
-            "command": { "$ref": "common.json#/$defs/command" },
-            "command_seq": { "type": "integer", "minimum": 0 },
-            "request_id": { "$ref": "common.json#/$defs/id_short" },
-            "local_action_ms": { "$ref": "common.json#/$defs/epoch_ms", "description": "ElapsedRealtime-based local anchor when no trusted time." },
-            "trusted_time": {
-              "$ref": "common.json#/$defs/trusted_time",
-              "description": "L8: trusted_server_time + elapsedRealtime + trusted flag. Absent => trusted=false."
-            },
-            "note_vn": {
-              "anyOf": [ { "type": "string" }, { "type": "null" } ],
-              "description": "Optional public-safe Vietnamese annotation. No internal jargon."
-            }
-          },
-          "required": ["command", "command_seq"]
-        }
+        "type": "array",
+        "maxItems": 100
       },
-      "device_clock_ms": { "$ref": "common.json#/$defs/epoch_ms", "description": "Wall-clock at journal close (informational; not trusted)." }
+      "pending_only": {
+        "type": "boolean"
+      }
     },
-    "required": ["device_key", "journal_batch_id", "entries"]
+    "required": []
   },
   "response": {
     "type": "object",
     "properties": {
-      "ok": { "const": true },
-      "journal_batch_id": { "$ref": "common.json#/$defs/id_short" },
-      "accepted_entries": { "type": "integer", "minimum": 0 },
-      "skipped_untrusted": { "type": "integer", "minimum": 0, "description": "L8: entries whose trusted_time was absent/invalid; logged, revokes skipped." },
-      "recall_state": { "$ref": "common.json#/$defs/recall_state" },
-      "asset_revision": { "type": "integer", "minimum": 1 },
-      "server_now_ms": { "$ref": "common.json#/$defs/epoch_ms" }
+      "entries": {
+        "type": "array"
+      },
+      "pending_count": {
+        "type": "integer",
+        "minimum": 0
+      }
     },
-    "required": ["ok", "journal_batch_id", "accepted_entries", "skipped_untrusted", "recall_state"]
-  },
-  "errors": [
-    { "error_code": "INVALID_JSON", "http": 400 },
-    { "error_code": "INVALID_DEVICE_KEY", "http": 400 },
-    { "error_code": "TRUSTED_TIME_REQUIRED", "http": 412, "note": "A revoke-class entry lacks a trusted clock; the entry is NOT applied (fail-closed)." },
-    { "error_code": "SETUP_ERROR_UNRECOGNIZED", "http": 500, "note": "L7: PDA surfaced an unknown setup code; Backend halts that batch, no blind fallback." }
-  ],
-  "field_notes": {
-    "entries[].trusted_time.trusted": "boolean; false/absent => L8 revoke skipped + logged",
-    "entries[].local_action_ms": "elapsedRealtime-anchored; reboot re-arms a full window (L10)",
-    "skipped_untrusted": "count of entries dropped for lack of trusted time"
+    "required": [
+      "entries",
+      "pending_count"
+    ]
   }
 }

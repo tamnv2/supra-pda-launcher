@@ -1,13 +1,9 @@
 {
-  "ok": true,
-  "request_id": "req-lock-0001",
-  "command": "LOCK_DEVICE",
-  "session_revoked": false,
-  "lock_applied": true,
-  "asset_state": "AVAILABLE",
-  "asset_revision": 4,
-  "condition_matched": true,
-  "tombstone_id": null,
-  "remaining_ms": null,
-  "server_now_ms": 1733300001000
+  "command_id": "123e4567-e89b-12d3-a456-426614174000",
+  "stage": "RESULT",
+  "status": "EXECUTED",
+  "outcome": "EXECUTED",
+  "lock_level": "FULL_DO",
+  "observed_loan_session_id": "loan-xyz",
+  "observed_revision": 7
 }

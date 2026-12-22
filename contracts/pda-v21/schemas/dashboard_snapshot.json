@@ -1,60 +1,64 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://supra.cc/contracts/pda-v21/schemas/dashboard_snapshot.json",
-  "title": "DASHBOARD_SNAPSHOT",
-  "endpoint": {
-    "name": "DASHBOARD_SNAPSHOT",
-    "http": "GET /v21/dashboard/snapshot?device_key=...",
-    "note": "PDA/Manager pulls kpi_v21 + recall_state. Read-only."
-  },
+  "type": "object",
+  "$id": "https://supra.cc/contracts/pda-v21/schemas/sync_snapshot.json",
+  "title": "SYNC_SNAPSHOT",
   "request": {
     "type": "object",
     "properties": {
-      "device_key": { "$ref": "common.json#/$defs/device_key" },
-      "as_of_ms": {
-        "$ref": "common.json#/$defs/epoch_ms",
-        "description": "Optional anchor; omitted = now."
+      "state_cursor": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "policy_rev": {
+        "type": "integer",
+        "minimum": 0
       }
     },
-    "required": ["device_key"]
+    "required": []
   },
   "response": {
     "type": "object",
     "properties": {
-      "ok": { "const": true },
-      "server_now_ms": { "$ref": "common.json#/$defs/epoch_ms" },
-      "kpi_v21": {
-        "type": "object",
-        "description": "LOCKED kpi_v21 (spec §5). idle/in_use count AVAILABLE only; un-enrolled manual assets excluded from launcher_locked & ota_outdated.",
-        "properties": {
-          "available_total": { "type": "integer", "minimum": 0 },
-          "idle": { "type": "integer", "minimum": 0 },
-          "in_use": { "type": "integer", "minimum": 0 },
-          "damaged_at_dc": { "type": "integer", "minimum": 0 },
-          "lending_out": { "type": "integer", "minimum": 0 },
-          "sent_for_repair": { "type": "integer", "minimum": 0 },
-          "launcher_locked": { "type": "integer", "minimum": 0 },
-          "ota_outdated": { "type": "integer", "minimum": 0 }
-        },
-        "required": ["idle", "in_use", "available_total"]
+      "archive": {
+        "type": [
+          "array",
+          "null"
+        ]
       },
-      "recall_state": {
-        "$ref": "common.json#/$defs/recall_state",
-        "description": "Fleet-wide recall posture (spec §5 new field)."
+      "events": {
+        "type": "array"
       },
-      "as_of_ms": { "$ref": "common.json#/$defs/epoch_ms" }
+      "devices": {
+        "type": "array"
+      },
+      "state_cursor": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "policy_rev": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "history_floor": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "stats": {
+        "type": "object"
+      },
+      "kpi_v2": {
+        "type": "object"
+      },
+      "connectivity": {
+        "type": "object"
+      }
     },
-    "required": ["ok", "server_now_ms", "kpi_v21", "recall_state"]
-  },
-  "errors": [
-    { "error_code": "INVALID_DEVICE_KEY", "http": 400 },
-    { "error_code": "REGISTRY_UNAVAILABLE", "http": 503 }
-  ],
-  "field_notes": {
-    "kpi_v21.idle": "integer, count of AVAILABLE devices idle",
-    "kpi_v21.in_use": "integer, count of AVAILABLE devices in active loan",
-    "kpi_v21.launcher_locked": "integer; only devices with an enforcement agent that are locked",
-    "kpi_v21.ota_outdated": "integer; only devices with an update channel below required floor",
-    "recall_state": "enum IDLE|RECALL_PENDING|RECALL_ACK|RECALL_TIMEOUT"
+    "required": [
+      "events",
+      "devices",
+      "state_cursor",
+      "policy_rev"
+    ]
   }
 }

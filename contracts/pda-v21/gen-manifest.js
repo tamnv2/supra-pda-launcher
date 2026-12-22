@@ -65,7 +65,7 @@ const manifest = {
   },
   layout: {
     schemas: "JSON-Schema 2020-12 request/response per endpoint + common.json shared defs.",
-    "otp-algorithm.md": "Locked L6 Offline-OTP byte/encoding + TOTP/REC4/REC6 algorithm.",
+    "otp-algorithm.md": "Locked AdminOtp TOTP + OfflineUnlockCode byte/encoding algorithm.",
     "otp-vectors.json": "Deterministic test vectors (test-only secrets); Java/Rust must match 100%.",
     fixtures: "Success + error fixtures, machine-validated against the schemas.",
   },

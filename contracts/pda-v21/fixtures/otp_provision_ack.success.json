@@ -1,9 +1,3 @@
 {
-  "ok": true,
-  "request_id": "req-opa-0001",
-  "acked_version": 1,
-  "authority": "PDA",
-  "audit_recorded": true,
-  "legacy_path_active": false,
-  "server_now_ms": 1733300006000
+  "valid": true
 }

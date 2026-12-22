@@ -1,6 +1,6 @@
 {
   "ok": false,
-  "error_code": "PROTECTED_PACKAGE_DENY_FORBIDDEN",
-  "http_status": 409,
-  "message": "Không thể chặn gói hệ thống."
+  "error_code": "INVALID_POLICY",
+  "http_status": 400,
+  "message": "Operation rejected."
 }

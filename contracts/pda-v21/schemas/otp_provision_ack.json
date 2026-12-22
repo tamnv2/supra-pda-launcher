@@ -1,65 +1,43 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://supra.cc/contracts/pda-v21/schemas/otp_provision_ack.json",
-  "title": "OTP_PROVISION_ACK",
-  "endpoint": {
-    "name": "OTP_PROVISION_ACK",
-    "http": "POST /v21/otp/provision/ack",
-    "note": "PDA confirms it has committed the issued key version. This is the gate that lets the Backend rotate/ack the key version and write audit. The OLD 4-digit daily-password path stays compatible for 0.4.13 devices; the Launcher deletes its old key ONLY after a successful ack (spec item 3)."
-  },
+  "type": "object",
+  "$id": "https://supra.cc/contracts/pda-v21/schemas/offline_unlock.json",
+  "title": "OFFLINE_UNLOCK",
   "request": {
     "type": "object",
     "properties": {
-      "device_key": { "$ref": "common.json#/$defs/device_key" },
-      "request_id": { "$ref": "common.json#/$defs/id_short" },
-      "otp_key_version": {
-        "type": "integer", "minimum": 1,
-        "description": "The key version the PDA actually stored. Must equal the issued version; Backend advances only acked versions."
+      "device_key": {
+        "$ref": "common.json#/$defs/device_key"
       },
-      "challenge": { "type": "string" },
-      "self_test_passed": {
-        "type": "boolean",
-        "description": "PDA computed a recovery/OTP sample locally and matched the vector (otp-vectors.json). false => Backend may re-provision."
+      "challenge": {
+        "type": "string",
+        "pattern": "^\\d{16}$"
       },
-      "old_key_removed": {
-        "type": "boolean",
-        "description": "Whether the legacy 4-digit daily-password key was removed from the Launcher. Backend records but does not block on it; audit-logged."
+      "employee_code": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9._-]{1,64}$"
       },
-      "dpapi_cached": {
-        "type": "boolean",
-        "description": "Manager's DPAPI cache honored (spec item 3). Informational to audit."
+      "code": {
+        "type": "string",
+        "pattern": "^\\d{8}$"
       }
     },
-    "required": ["device_key", "request_id", "otp_key_version", "self_test_passed"]
+    "required": [
+      "device_key",
+      "challenge",
+      "employee_code",
+      "code"
+    ]
   },
   "response": {
     "type": "object",
     "properties": {
-      "ok": { "const": true },
-      "request_id": { "$ref": "common.json#/$defs/id_short" },
-      "acked_version": { "type": "integer", "minimum": 1 },
-      "authority": {
-        "type": "string",
-        "enum": ["PDA", "MANAGER"],
-        "description": "Which side holds the authoritative key going forward."
-      },
-      "audit_recorded": { "type": "boolean", "description": "Backend wrote the audit row for this ack." },
-      "legacy_path_active": {
-        "type": "boolean",
-        "description": "true while a 0.4.13-class device still uses the old daily 4-digit password. Manager selects the OTP flow by capability."
-      },
-      "server_now_ms": { "$ref": "common.json#/$defs/epoch_ms" }
+      "valid": {
+        "type": "boolean"
+      }
     },
-    "required": ["ok", "request_id", "acked_version", "audit_recorded"]
-  },
-  "errors": [
-    { "error_code": "OTI_KEY_VERSION_MISMATCH", "http": 409 },
-    { "error_code": "INVALID_DEVICE_KEY", "http": 400 },
-    { "error_code": "INVALID_JSON", "http": 400 }
-  ],
-  "field_notes": {
-    "otp_key_version": "integer; advancing this is the ONLY way to rotate; Backend serves acked versions only",
-    "self_test_passed": "boolean; gates re-provisioning on local vector mismatch",
-    "legacy_path_active": "boolean; keeps the 0.4.13 daily 4-digit password path alive until migration completes"
+    "required": [
+      "valid"
+    ]
   }
 }

@@ -1,16 +1,19 @@
 {
-  "ok": true,
-  "server_now_ms": 1733300000000,
-  "kpi_v21": {
-    "available_total": 12,
-    "idle": 4,
-    "in_use": 5,
-    "damaged_at_dc": 1,
-    "lending_out": 2,
-    "sent_for_repair": 0,
-    "launcher_locked": 1,
-    "ota_outdated": 2
+  "archive": [],
+  "events": [],
+  "devices": [],
+  "state_cursor": 1,
+  "policy_rev": 0,
+  "history_floor": 0,
+  "stats": {
+    "total": 0
   },
-  "recall_state": "RECALL_PENDING",
-  "as_of_ms": 1733300000000
+  "kpi_v2": {
+    "total": 0,
+    "available": 0
+  },
+  "connectivity": {
+    "online": 0,
+    "offline": 0
+  }
 }

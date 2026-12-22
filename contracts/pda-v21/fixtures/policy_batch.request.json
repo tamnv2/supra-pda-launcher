@@ -1,18 +1,8 @@
 {
-  "mode": "APPLY",
+  "operation": "policy",
   "device_key": "3a5341dd63718e6c4d6ae72d1897e5c7084c1a92a720e0befe16afe20ad08f2b",
-  "request_id": "req-pb-0001",
-  "expected_policy_rev": 5,
-  "preserves_package_deny": true,
-  "rules": [
-    {
-      "package": "com.example.tool",
-      "effect": "ALLOW"
-    },
-    {
-      "package": "com.example.blocked",
-      "effect": "DENY",
-      "reason_vn": "Ứng dụng gây nhiễu."
-    }
-  ]
+  "package_name": "com.example.app",
+  "cert_hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "allowed": true,
+  "expected_revision": 0
 }

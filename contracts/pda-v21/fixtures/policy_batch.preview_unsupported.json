@@ -2,5 +2,5 @@
   "ok": false,
   "error_code": "UNSUPPORTED",
   "http_status": 400,
-  "message": "Thiết bị chưa hỗ trợ xem trước chính sách."
+  "message": "Operation rejected."
 }

@@ -1,6 +1,6 @@
 {
   "ok": false,
-  "error_code": "REGISTRY_UNAVAILABLE",
-  "http_status": 503,
-  "message": "Máy đăng ký đang bận, vui lòng thử lại."
+  "error_code": "PDA_REGISTRY_NOT_READY",
+  "http_status": 409,
+  "message": "Operation rejected."
 }

@@ -1,7 +1,6 @@
 {
-  "command": "RECALL_LOAN",
-  "request_id": "req-rec-0001",
-  "device_key": "3a5341dd63718e6c4d6ae72d1897e5c7084c1a92a720e0befe16afe20ad08f2b",
-  "command_seq": 12,
-  "processed_at_ms": 1733300000000
+  "command_id": "123e4567-e89b-12d3-a456-426614174000",
+  "stage": "ACK",
+  "observed_loan_session_id": "loan-xyz",
+  "observed_revision": 7
 }

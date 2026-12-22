@@ -2,5 +2,5 @@
   "ok": false,
   "error_code": "COMMAND_BACKPRESSURE",
   "http_status": 429,
-  "retry_after_ms": 1000
+  "message": "Operation rejected."
 }

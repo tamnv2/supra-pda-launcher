@@ -1,6 +1,6 @@
 {
   "ok": false,
-  "error_code": "TRUSTED_TIME_REQUIRED",
-  "http_status": 412,
-  "message": "Không có giờ tin cậy; không thực hiện thu hồi."
+  "error_code": "JOURNAL_SESSION_MISMATCH",
+  "http_status": 409,
+  "message": "Operation rejected."
 }

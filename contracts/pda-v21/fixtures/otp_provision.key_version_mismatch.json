@@ -1,6 +1,6 @@
 {
   "ok": false,
-  "error_code": "OTI_KEY_VERSION_MISMATCH",
-  "http_status": 409,
-  "message": "Phiên bản khóa không khớp."
+  "error_code": "INVALID_CREDENTIALS",
+  "http_status": 401,
+  "message": "Operation rejected."
 }

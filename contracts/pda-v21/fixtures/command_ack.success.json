@@ -1,12 +1,9 @@
 {
-  "ok": true,
-  "request_id": "req-rec-0001",
-  "command": "RECALL_LOAN",
-  "accepted": true,
-  "condition_matched": true,
-  "execute_allowed": true,
-  "duplicate": false,
-  "remaining_ms": 45000,
-  "retry_after_ms": null,
-  "server_now_ms": 1733300000000
+  "command_id": "123e4567-e89b-12d3-a456-426614174000",
+  "stage": "RESULT",
+  "status": "EXECUTED",
+  "outcome": "EXECUTED",
+  "lock_level": "NONE",
+  "observed_loan_session_id": "",
+  "observed_revision": 8
 }
