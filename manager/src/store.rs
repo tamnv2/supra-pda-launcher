@@ -124,6 +124,21 @@ impl Store {
         self.0.execute("INSERT INTO local_settings VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![key,value])?;
         Ok(())
     }
+    /// Invalidate the stored values before deletion so a failed DELETE
+    /// leaves only empty values.
+    pub fn erase_setting(&self, key: &str) -> rusqlite::Result<()> {
+        self.0.execute("UPDATE local_settings SET value = X'' WHERE key = ?1", [key])?;
+        self.0.execute("DELETE FROM local_settings WHERE key = ?1", [key])?;
+        Ok(())
+    }
+
+    pub fn commit_pairing(&self,key:&str,blob:&[u8],draft:&str)->rusqlite::Result<()> {
+        let tx=self.0.unchecked_transaction()?;
+        tx.execute("UPDATE local_settings SET value=X'' WHERE key=?1",[draft])?;
+        tx.execute("INSERT INTO local_settings VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![key,blob])?;
+        tx.commit()
+    }
+
     /// Durable, secret-free audit trail for screen-lock events. The caller must
     /// pass only a fixed event/method identifier and a non-sensitive detail.
     pub fn append_lock_audit(&self,at:i64,event:&str,actor:&str,method:&str,detail:&str)->rusqlite::Result<()>{

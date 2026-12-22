@@ -1,6 +1,6 @@
 //! Windows Hello (UserConsentVerifier) adapter for `session_gate::HelloVerifier`.
 //! Calls block until the Windows Hello prompt completes: invoke from a worker thread, never the UI thread.
-//! Every WinRT error maps to "unavailable/failed" so the gate stays locked and the fallback is offered.
+//! Every WinRT error maps to "unavailable/failed" so the UI can offer the fallback. The adapter has no access to SessionGate.
 use crate::session_gate::{HelloOutcome, HelloStatus, HelloVerifier};
 use windows::{core::HSTRING, Security::Credentials::UI::{UserConsentVerificationResult as R, UserConsentVerifier, UserConsentVerifierAvailability as A}};
 

@@ -1,3 +1,4 @@
+use crate::device_secret::{self,PairingDisplay};
 use eframe::egui;
 use std::collections::{BTreeMap,BTreeSet};
 use supra_pda_manager_core::{
@@ -152,6 +153,7 @@ enum Cmd{
     V2Batch{op:String,keys:Vec<String>,extra:Value},
     V2UpdateCondition{key:String,serial:String,revision:i64,condition:Condition,code:Zeroizing<String>},
     V2PollCommands,
+    BeginOtpPairing(String),ConfirmOtpPairing(String),RevokeOtpKey(String),
     OfflineExitOtp{device_key:String,challenge:String,employee:String},
     Login(String,Zeroizing<String>),Resume,ResumeOtp(String,Zeroizing<String>),BeginAuthenticator(bool,Zeroizing<String>),ConfirmAuthenticator(Zeroizing<String>),CancelAuthenticator,RequestCode(String),ResendCode(String),Logout,Sync,RefreshState,RealtimeWake,
     Otp(String,String),TimedLock(Vec<String>,u32),Return(Vec<(String,String,i64)>),Save(Vec<Edit>,i64),History(u32),
@@ -166,6 +168,7 @@ impl Cmd{
         match self{
             Cmd::Guarded(_,inner)=>inner.is_mutation(),
             Cmd::V2SecurityLock(..)|Cmd::V2LockDevice(..)|Cmd::V2RecallLoan(..)|Cmd::V2Unlock(..)|Cmd::V2ReassignRevokeLock{..}|Cmd::V2Batch{..}|Cmd::V2UpdateCondition{..}
+            |Cmd::BeginOtpPairing(..)|Cmd::ConfirmOtpPairing(..)|Cmd::RevokeOtpKey(..)
             |Cmd::TimedLock(..)|Cmd::Return(..)|Cmd::Save(..)|Cmd::NoticeSend(..)
             |Cmd::ApkRemove(..)|Cmd::ApkSend(..)|Cmd::Approve(..)|Cmd::Condition(..)
             |Cmd::ResetDeviceApproval(..)|Cmd::ResetDeviceApprovalBatch(..)|Cmd::DeleteDevice(..)
@@ -178,7 +181,7 @@ impl Cmd{
 }
 struct Update{
     authenticator:Option<(bool,Zeroizing<[u8;32]>)>,
-    operator:Option<String>,status:String, rows:Option<Vec<Value>>,
+    operator:Option<String>,verifier_session:Option<Option<uuid::Uuid>>,status:String, rows:Option<Vec<Value>>,
     stats:Option<Value>,auth_delivery:Option<Value>,policy_preview:Option<Value>,manual_assets:Option<Value>,audit:Option<Value>,launcher_password:Option<Value>,
     output:Option<String>,offline_exit_code:Option<String>,online:bool,ws_live:bool,authenticated:bool,sync_changed:bool,policy_rev:i64,history:Option<Vec<Value>>,saved:Vec<RuleKey>,saved_rev:Option<i64>,latency:Option<u128>,command_done:bool,maintenance:Option<(String,Value)>,notice:Option<Value>,apk:Option<Value>,apk_manifest:Option<supra_pda_manager_core::remote_apk::Manifest>,apk_last_id:Option<String>,
     live_batteries:Option<BTreeMap<String,Battery>>,
@@ -187,7 +190,7 @@ struct Update{
 }
 impl Update{
     fn blank()->Self{
-        Self{authenticator:None,operator:None,status:String::new(),rows:None,stats:None,auth_delivery:None,policy_preview:None,manual_assets:None,audit:None,launcher_password:None,output:None,offline_exit_code:None,online:false,ws_live:false,authenticated:false,sync_changed:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None,notice:None,apk:None,apk_manifest:None,apk_last_id:None,live_batteries:None,live_presence:None,live_commands:None}
+        Self{authenticator:None,operator:None,verifier_session:None,status:String::new(),rows:None,stats:None,auth_delivery:None,policy_preview:None,manual_assets:None,audit:None,launcher_password:None,output:None,offline_exit_code:None,online:false,ws_live:false,authenticated:false,sync_changed:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None,notice:None,apk:None,apk_manifest:None,apk_last_id:None,live_batteries:None,live_presence:None,live_commands:None}
     }
 }
 type RuleKey=(String,String,String);
@@ -242,6 +245,7 @@ struct Worker{
     presence_tracker:PresenceTracker,
     command_tracker:CommandTracker,
     exit_issuer:ExitCodeIssuer,
+    pairing_display:Arc<PairingDisplay>,
     tracked_keys:BTreeSet<String>,
     tracked_command_ids:Vec<String>,
     pending:Vec<Value>,
@@ -252,7 +256,7 @@ struct Worker{
     forced_pending:Option<(String,String)>,
 }
 impl Worker{
-    fn open(path:PathBuf,fleet:FleetState,fleet_cache:Arc<FleetKeyCache<Dpapi>>,gate:Arc<SessionGate>)->Result<Self,String>{
+    fn open(path:PathBuf,fleet:FleetState,fleet_cache:Arc<FleetKeyCache<Dpapi>>,gate:Arc<SessionGate>,pairing_display:Arc<PairingDisplay>)->Result<Self,String>{
         let store=Store::open(path).map_err(|_|"Không mở được dữ liệu local")?;
         let id=match store.setting("manager_id").map_err(|_|"Lỗi SQLite")?{
             Some(x)=>String::from_utf8(x).map_err(|_|"Manager ID lỗi")?,
@@ -261,7 +265,7 @@ impl Worker{
         Ok(Self{
             auth_pending:None,store,legacy_client_id:id,relay:None,state_ready:false,policy_rev:0,fleet,fleet_cache,gate,
             operator:String::new(),projection:Projection::default(),battery_tracker:BatteryTracker::default(),
-            presence_tracker:PresenceTracker::default(),command_tracker:CommandTracker::default(),exit_issuer:ExitCodeIssuer::default(),
+            presence_tracker:PresenceTracker::default(),command_tracker:CommandTracker::default(),exit_issuer:ExitCodeIssuer::default(),pairing_display,
             tracked_keys:BTreeSet::new(),tracked_command_ids:Vec::new(),
             pending:Vec::new(),discovery_available:false,maintenance_session:None,apk_session:None,stats:None,forced_pending:None,
         })
@@ -297,24 +301,22 @@ impl Worker{
         }
         m
     }
+    #[cfg(test)]
     fn persist_fleet_key(&self,operator:&str,key:&[u8;32]){
         let _=self.fleet_cache.save(&self.store,operator,&FleetKey::new(*key));
     }
     fn clear_fleet_cache(&self){
         let _=self.fleet_cache.clear(&self.store);
     }
-    /// Load/reload the fleet key only while the SessionGate is unlocked. Once
-    /// locked, the in-memory key and cache are wiped and nothing is persisted;
-    /// an explicit successful unlock will reload the existing DPAPI blob.
-    fn install_fleet_clock(&mut self,operator:&str,clock:FleetClock)->Result<(),String>{
-        if self.gate.is_locked(){
-            if let Ok(mut f)=self.fleet.lock(){*f=None;}
-            self.fleet_cache.wipe_memory();
-            return Ok(());
-        }
-        if !operator.is_empty(){self.persist_fleet_key(operator,&clock.key);}
-        *self.fleet.lock().map_err(|_|"Lỗi OTP")?=Some(clock);
-        Ok(())
+    fn install_fleet_clock(&self,operator:&str,clock:FleetClock)->Result<(),String>{
+        self.gate.run_if_unlocked(||{
+            if !operator.is_empty(){
+                self.fleet_cache.save(&self.store,operator,&FleetKey::new(*clock.key))
+                    .map_err(|_|"Không lưu được khóa OTP PDA cục bộ")?;
+            }
+            *self.fleet.lock().map_err(|_|"Lỗi OTP")?=Some(clock);
+            Ok(())
+        }).unwrap_or(Ok(()))
     }
     fn client_id_for(&self,username:&str)->Result<String,String>{
         let login=username.trim().to_ascii_lowercase();
@@ -501,6 +503,27 @@ impl Worker{
         if result.is_ok()||!matches!(&result,Err(RelayError::Transport)){self.forced_pending=None;}
         result.map_err(err)
     }
+    fn with_offline_secret<T>(&self, run:impl FnOnce()->Result<T,String>)->Result<T,String>{
+        self.gate.run_if_unlocked(||{
+            if !self.relay.as_ref().is_some_and(RelayClient::session_valid){
+                return Err("Cần phiên quản trị đã xác thực".into());
+            }
+            run()
+        }).map_err(|_|"Phiên đang khóa — chưa thể thao tác khóa Offline OTP")?
+    }
+    fn begin_otp_pairing(&self,key:&str,enroll:impl FnOnce(&str)->Result<Value,String>)->Result<(),String>{
+        let permit=self.gate.authorize(OpClass::NewCommand).map_err(|_|"Phiên đang khóa")?;
+        let digest=self.with_offline_secret(||device_secret::prepare_pairing(&self.store,key))?;
+        let reply=permit.commit(&self.gate,OpClass::NewCommand,||enroll(&digest))
+            .map_err(|_|"Phiên vừa khóa, hãy mở lại mã ghép nối")??;
+        if string(&reply,"device_key")!=key{return Err("Relay chưa xác nhận đúng PDA ghép nối".into());}
+        self.with_offline_secret(||{
+            let mut display=self.pairing_display.0.lock().unwrap_or_else(|e|e.into_inner());
+            if display.0!=key{return Err("Hộp thoại đã đóng. Mở lại để tiếp tục ghép nối PDA.".into());}
+            display.1=Some(device_secret::pairing_code(&self.store,key)?);
+            Ok(())
+        })
+    }
     fn action(&mut self,cmd:Cmd,out:&mut Update)->Result<String,String>{
         let cmd=match cmd{
             Cmd::Guarded(permit,inner)=>{
@@ -607,18 +630,43 @@ impl Worker{
                 self.sync()?;out.rows=Some(self.devices()?);
                 Ok(format!("Đã cập nhật tình trạng máy: {}",condition.label()))
             }
-            Cmd::OfflineExitOtp{device_key,challenge,employee}=>{
-                if self.gate.is_locked(){return Err("Phiên đang khóa — không thể cấp mã thoát".into());}
-                let secret=crate::device_secret::load_device_secret(&self.store,&device_key)?
-                    .ok_or("PDA chưa có khóa Offline OTP riêng hợp lệ; cần ghép nối lại trước khi cấp mã thoát")?;
-                let normalized_employee=match self.store.cached_employee(employee.trim()).ok().flatten(){
-                    Some(emp) if !emp.code.is_empty()=>emp.code,
-                    _=>employee.trim().to_owned(),
-                };
-                let code=self.exit_issuer.issue(&*secret,&device_key,&challenge,&normalized_employee).map_err(|e|match e{
-                    IssueError::Invalid=>"Tham số không hợp lệ (cần PDA hợp lệ, challenge 16 số và MNV)".to_string(),
-                    IssueError::NonceBoundToOtherEmployee=>"Challenge này đã được cấp mã cho MNV khác — yêu cầu PDA tạo challenge mới".to_string(),
+            Cmd::BeginOtpPairing(key)=>{
+                self.begin_otp_pairing(&key,|digest|self.relay()?.enroll(&key,digest).map_err(err))?;
+                Ok("Đã đăng ký khóa kết nối. Nhập cặp mã trên đúng PDA rồi xác nhận.".into())
+            }
+            Cmd::ConfirmOtpPairing(key)=>{
+                self.with_offline_secret(||{
+                    let mut display=self.pairing_display.0.lock().unwrap_or_else(|e|e.into_inner());
+                    if display.0!=key||display.1.is_none(){return Err("Mở mã ghép nối trước khi xác nhận trên PDA".into());}
+                    device_secret::finish_pairing(&self.store,&key)?;
+                    *display=Default::default();
+                    Ok(())
                 })?;
+                Ok("Đã lưu khóa riêng Offline OTP của PDA".into())
+            }
+            Cmd::RevokeOtpKey(key)=>{
+                self.with_offline_secret(||device_secret::revoke_device_secret(&self.store,&key))?;
+                self.pairing_display.clear();
+                Ok("Đã thu hồi khóa Offline OTP trên Manager".into())
+            }
+            Cmd::OfflineExitOtp{device_key,challenge,employee}=>{
+                let code=self.gate.run_if_unlocked(||{
+                    if !self.relay.as_ref().is_some_and(RelayClient::session_valid){
+                        return Err("Cần phiên quản trị đã xác thực để cấp mã thoát Offline OTP".into());
+                    }
+                    let normalized_employee=match self.store.cached_employee(employee.trim()).ok().flatten(){
+                        Some(emp) if !emp.code.is_empty()=>emp.code,
+                        _=>employee.trim().to_owned(),
+                    };
+                    // The decrypted key is zeroized before releasing the gate mutex.
+                    // There is no resident plaintext key for the lock hook to wipe.
+                    let secret=crate::device_secret::load_device_secret(&self.store,&device_key)?
+                        .ok_or("PDA chưa có khóa Offline OTP riêng hợp lệ. Cần ghép nối vật lý PDA này trước khi cấp mã thoát.")?;
+                    self.exit_issuer.issue(&secret,&device_key,&challenge,&normalized_employee).map_err(|e|match e{
+                        IssueError::Invalid=>"Tham số không hợp lệ (cần PDA hợp lệ, challenge 16 số và MNV)".to_string(),
+                        IssueError::NonceBoundToOtherEmployee=>"Challenge này đã được cấp mã cho MNV khác — yêu cầu PDA tạo challenge mới".to_string(),
+                    })
+                }).map_err(|_|"Phiên đang khóa — không thể cấp mã thoát")??;
                 out.offline_exit_code=Some(code);
                 Ok("Đã cấp mã thoát Offline OTP 8 số (dùng 1 lần)".into())
             }
@@ -656,9 +704,31 @@ impl Worker{
                 let Some(saved)=crate::vault::remembered_session(&self.store)? else{return Ok("Chưa đăng nhập".into());};
                 let name=string(&saved,"username").to_owned();
                 self.relay=None;self.state_ready=false;
-                let client=match RelayClient::resume_session(&saved["session"],self.client_id_for(&name)?){Ok(c)=>c,Err(RelayError::Auth|RelayError::Malformed)=>{crate::vault::forget_session(&self.store)?;self.clear_fleet_cache();return Err("Phiên đã hết hạn; cần đăng nhập lại".into());},Err(e)=>return Err(err(e))};
-                // Never enable administrative actions on the basis of disk data alone.
-                let fleet=match client.fleet_key(){Ok(v)=>v,Err(RelayError::Auth)=>{crate::vault::forget_session(&self.store)?;self.clear_fleet_cache();return Err("Phiên đã bị thu hồi".into());},Err(e)=>return Err(err(e))};
+                let client=match RelayClient::resume_session(&saved["session"],self.client_id_for(&name)?){
+                    Ok(c)=>c,
+                    Err(RelayError::Auth|RelayError::Malformed)=>{
+                        out.verifier_session=Some(None);
+                        let verifier_res=crate::lock::clear_admin_verifier(&self.store);
+                        let forget_res=crate::vault::forget_session(&self.store);
+                        self.clear_fleet_cache();
+                        verifier_res?;
+                        forget_res?;
+                        return Err("Phiên đã hết hạn; cần đăng nhập lại".into());
+                    },
+                    Err(e)=>return Err(err(e)),
+                };
+                // The restored session has no fresh password proof.
+                out.verifier_session=Some(None);
+                crate::lock::clear_admin_verifier(&self.store)?;
+                let fleet=match client.fleet_key(){
+                    Ok(v)=>v,
+                    Err(RelayError::Auth)=>{
+                        crate::vault::forget_session(&self.store)?;
+                        self.clear_fleet_cache();
+                        return Err("Phiên đã bị thu hồi".into());
+                    },
+                    Err(e)=>return Err(err(e)),
+                };
                 let clock=FleetClock::from_reply(&fleet,client.session_deadline())?;
                 self.install_fleet_clock(&name,clock)?;
                 crate::vault::remember_session(&self.store,&name,&client.saved_session())?;
@@ -667,12 +737,17 @@ impl Worker{
             }
             Cmd::Login(name,proof)|Cmd::ResumeOtp(name,proof)=>{
                 self.auth_pending=None;
+                out.verifier_session=Some(None);
+                self.relay=None;self.state_ready=false;self.pending.clear();self.stats=None;self.forced_pending=None;
+                let verifier_res=crate::lock::clear_admin_verifier(&self.store);
+                self.pairing_display.clear();
                 if let Some(c)=self.apk_session.take(){c.logout();}
                 if let Some(saved)=crate::vault::remembered_session(&self.store).ok().flatten(){RelayClient::forget_remembered(&saved["session"]);}
-                crate::vault::forget_session(&self.store)?;
+                let forget_res=crate::vault::forget_session(&self.store);
                 // Keep the previous in-memory rescue key until a new session replaces it. Failed
                 // re-authentication (for example while offline) must not remove offline unlock.
-                self.relay=None;self.state_ready=false;self.pending.clear();self.stats=None;self.forced_pending=None;
+                verifier_res?;
+                forget_res?;
                 let id=self.client_id_for(&name)?;
                 let mut client=if is_totp{RelayClient::login_authenticator(&name,&proof,id)}else{RelayClient::login_privileged(&name,&proof,id)}.map_err(|e|format!("Xác thực: {}",err(e)))?;
                 let registration=match client.register(&self.store){
@@ -689,29 +764,56 @@ impl Worker{
                 if let Err(e)=registration{client.logout();return Err(format!("Đăng ký Manager: {}",err(e)));}
                 let fleet=match client.fleet_key(){Ok(v)=>v,Err(e)=>{client.logout();return Err(format!("Khóa OTP PDA: {}",err(e)));}};
                 let clock=FleetClock::from_reply(&fleet,client.session_deadline())?;
+                let mut message="Đã đăng nhập và đồng bộ";
+                let verifier_session=if !is_totp&&!crate::lock::looks_like_login_otp(&proof){
+                    let session=uuid::Uuid::new_v4();
+                    match crate::lock::cache_admin_password(&self.store,&name,session,&proof){
+                        Ok(())=>Some(session),
+                        Err(_)=>{
+                            message="Đã đăng nhập và đồng bộ; chưa lưu được xác minh mật khẩu quản trị";
+                            None
+                        }
+                    }
+                }else{None};
                 self.install_fleet_clock(&name,clock)?;
                 crate::vault::remember_session(&self.store,&name,&client.saved_session())?;
                 self.operator=name.clone();
                 out.apk_last_id=self.last_apk_job(&name);
                 out.operator=Some(name);
+                out.verifier_session=Some(verifier_session);
                 self.relay=Some(client);
-                // Persist/clear the account-bound verifier immediately after a
-                // successful login, before any sync failure can leave a stale
-                // verifier from the previous account/password behind.
-                let mut message="Đã đăng nhập và đồng bộ";
-                let verifier_saved=if !is_totp&&!crate::lock::looks_like_login_otp(&proof){
-                    crate::lock::cache_admin_password(&self.store,self.operator.as_str(),&proof).is_ok()
-                }else{
-                    crate::lock::clear_admin_verifier(&self.store).is_ok()
-                };
-                if !verifier_saved{message="Đã đăng nhập và đồng bộ; chưa lưu được xác minh mật khẩu quản trị";}
                 out.sync_changed=self.sync()?;
                 out.rows=Some(self.devices()?);
                 Ok(message.into())
             }
             Cmd::RequestCode(name)=>self.send_code(&name,false,out),
             Cmd::ResendCode(name)=>self.send_code(&name,true,out),
-            Cmd::Logout=>{self.auth_pending=None;self.state_ready=false;self.stats=None;self.forced_pending=None;self.operator.clear();if let Some(c)=self.apk_session.take(){c.logout();}let saved=crate::vault::remembered_session(&self.store).ok().flatten();let forget_res=crate::vault::forget_session(&self.store);let verifier_res=crate::lock::clear_admin_verifier(&self.store);self.clear_fleet_cache();if let Some(saved)=saved{RelayClient::forget_remembered(&saved["session"]);}if let Some((_,relay))=self.maintenance_session.take(){relay.logout();}if let Ok(mut f)=self.fleet.lock(){*f=None;}self.pending.clear();self.tracked_keys.clear();self.tracked_command_ids.clear();if let Some(relay)=self.relay.take(){relay.logout();}out.rows=Some(Vec::new());forget_res?;verifier_res?;Ok("Đã đăng xuất".into())}
+            Cmd::Logout=>{
+                out.verifier_session=Some(None);
+                self.auth_pending=None;
+                self.state_ready=false;
+                self.stats=None;
+                self.forced_pending=None;
+                self.operator.clear();
+                self.exit_issuer=ExitCodeIssuer::default();
+                let verifier_res=crate::lock::clear_admin_verifier(&self.store);
+                self.pairing_display.clear();
+                if let Some(c)=self.apk_session.take(){c.logout();}
+                let saved=crate::vault::remembered_session(&self.store).ok().flatten();
+                let forget_res=crate::vault::forget_session(&self.store);
+                self.clear_fleet_cache();
+                if let Some(saved)=saved{RelayClient::forget_remembered(&saved["session"]);}
+                if let Some((_,relay))=self.maintenance_session.take(){relay.logout();}
+                if let Ok(mut f)=self.fleet.lock(){*f=None;}
+                self.pending.clear();
+                self.tracked_keys.clear();
+                self.tracked_command_ids.clear();
+                if let Some(relay)=self.relay.take(){relay.logout();}
+                out.rows=Some(Vec::new());
+                verifier_res?;
+                forget_res?;
+                Ok("Đã đăng xuất".into())
+            }
             Cmd::Sync=>{out.sync_changed=self.sync()?;out.rows=Some(self.devices()?);let relay=self.relay()?;let fleet=relay.fleet_key().map_err(err)?;let next=FleetClock::from_reply(&fleet,relay.session_deadline())?;let operator=self.operator.clone();self.install_fleet_clock(&operator,next)?;Ok("Đã đồng bộ".into())}
             Cmd::RefreshState|Cmd::RealtimeWake=>{out.sync_changed=self.sync()?;out.rows=Some(self.devices()?);Ok("Đã làm mới trạng thái PDA".into())}
             Cmd::ResetDeviceApproval(device,rev)=>{
@@ -1081,8 +1183,8 @@ impl EventWatch{
     }
 }
 impl Drop for EventWatch{fn drop(&mut self){self.stop.store(true,std::sync::atomic::Ordering::Release);}}
-fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,ctx:egui::Context,fleet:FleetState,fleet_cache:Arc<FleetKeyCache<Dpapi>>,gate:Arc<SessionGate>,wake:mpsc::Sender<Cmd>){
-    let mut worker=match Worker::open(path,fleet.clone(),fleet_cache,gate){
+fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,ctx:egui::Context,fleet:FleetState,fleet_cache:Arc<FleetKeyCache<Dpapi>>,gate:Arc<SessionGate>,pairing_display:Arc<PairingDisplay>,wake:mpsc::Sender<Cmd>){
+    let mut worker=match Worker::open(path,fleet.clone(),fleet_cache,gate,pairing_display){
         Ok(w)=>w,Err(e)=>{let mut u=Update::blank();u.status=e;let _=tx.send(u);ctx.request_repaint();return;}
     };
     {let mut u=Update::blank();u.status="Chưa đăng nhập".into();u.rows=Some(Vec::new());let _=tx.send(u);ctx.request_repaint();}
@@ -1232,11 +1334,17 @@ fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,ctx:egui::
 #[cfg(test)]
 mod account_id_tests{
     use super::*;
+    use sha2::{Digest,Sha256};
     fn test_worker()->Worker{
         let store=Store::open(":memory:").unwrap();
         let gate=Arc::new(SessionGate::new(supra_pda_manager_core::session_gate::IdlePolicy::Min5,0));
         let fleet_cache=Arc::new(FleetKeyCache::new(Dpapi));
-        Worker{auth_pending:None,store,legacy_client_id:uuid::Uuid::new_v4().to_string(),relay:None,state_ready:false,policy_rev:0,fleet:Arc::new(Mutex::new(None)),fleet_cache,gate,operator:String::new(),projection:Projection::default(),battery_tracker:BatteryTracker::default(),presence_tracker:PresenceTracker::default(),command_tracker:CommandTracker::default(),exit_issuer:ExitCodeIssuer::default(),tracked_keys:BTreeSet::new(),tracked_command_ids:Vec::new(),pending:Vec::new(),discovery_available:false,maintenance_session:None,apk_session:None,stats:None,forced_pending:None}
+        Worker{auth_pending:None,store,legacy_client_id:uuid::Uuid::new_v4().to_string(),relay:None,state_ready:false,policy_rev:0,fleet:Arc::new(Mutex::new(None)),fleet_cache,gate,operator:String::new(),projection:Projection::default(),battery_tracker:BatteryTracker::default(),presence_tracker:PresenceTracker::default(),command_tracker:CommandTracker::default(),exit_issuer:ExitCodeIssuer::default(),pairing_display:Arc::new(PairingDisplay::default()),tracked_keys:BTreeSet::new(),tracked_command_ids:Vec::new(),pending:Vec::new(),discovery_available:false,maintenance_session:None,apk_session:None,stats:None,forced_pending:None}
+    }
+    fn authenticate_offline_otp_test_worker(worker:&mut Worker){
+        // No remember token, so the synthetic session is constructed locally.
+        let reply=serde_json::json!({"token":"a".repeat(64),"expires_at":now_u64()+60_000});
+        worker.relay=Some(RelayClient::resume_session(&reply,worker.legacy_client_id.clone()).unwrap());
     }
     #[test]fn separate_stable_operator_ids(){
         let worker=test_worker();
@@ -1262,6 +1370,12 @@ mod account_id_tests{
         let secret:[u8;32]=core::array::from_fn(|i|i as u8);
         crate::device_secret::save_device_secret(&w.store,&device,&secret).unwrap();
         let mut out=Update::blank();
+        let cmd=||Cmd::OfflineExitOtp{device_key:device.clone(),challenge:"0123456789012345".into(),employee:"NV001".into()};
+        let err=w.action(cmd(),&mut out).unwrap_err();
+        assert!(err.contains("đã xác thực"));
+        assert!(out.offline_exit_code.is_none());
+
+        authenticate_offline_otp_test_worker(&mut w);
         let res=w.action(Cmd::OfflineExitOtp{device_key:device.clone(),challenge:"0123456789012345".into(),employee:"NV001".into()},&mut out);
         assert!(res.is_ok());
         assert_eq!(out.offline_exit_code.as_deref(),Some("00370867"));
@@ -1272,12 +1386,77 @@ mod account_id_tests{
         let mut out3=Update::blank();
         let err=w.action(Cmd::OfflineExitOtp{device_key:"b".repeat(64),challenge:"0123456789012345".into(),employee:"NV001".into()},&mut out3).unwrap_err();
         assert!(err.contains("khóa Offline OTP riêng"));
-        // Clear removes the fleet cache as before.
-        w.clear_fleet_cache();
+        w.gate.lock(supra_pda_manager_core::session_gate::LockReason::Manual);
+        let mut out4=Update::blank();
+        assert!(w.action(Cmd::OfflineExitOtp{device_key:device.clone(),challenge:"0123456789012345".into(),employee:"NV001".into()},&mut out4).is_err());
+        assert!(out4.offline_exit_code.is_none());
+        // Remove the synthetic client before logout so the test never calls the service.
+        w.relay=None;
+        w.action(Cmd::Logout,&mut Update::blank()).unwrap();
+        assert!(crate::device_secret::load_device_secret(&w.store,&device).unwrap().is_some());
         assert!(w.fleet_cache.load(&w.store,"tamnv2").unwrap().is_none());
     }
-    #[test]fn locked_gate_never_loads_or_persists_fleet_key(){
+    #[test]fn physical_pairing_runtime_enrolls_digest_and_requires_confirmation(){
+        let key="a".repeat(64);
         let mut w=test_worker();
+        w.state_ready=true;
+        let display=w.pairing_display.clone();
+        let wipe=display.clone();
+        w.gate.set_on_lock(Box::new(move||wipe.clear()));
+        display.0.lock().unwrap().0=key.clone();
+        assert!(w.begin_otp_pairing(&key,|_|panic!("unauthenticated enrollment")).is_err());
+        authenticate_offline_otp_test_worker(&mut w);
+        let enroll=|digest:&str|{
+            assert_eq!(digest.len(),64);
+            Ok(serde_json::json!({"device_key":key}))
+        };
+        w.begin_otp_pairing(&key,enroll).unwrap();
+        assert!(device_secret::load_device_secret(&w.store,&key).unwrap().is_none());
+        let mut initial_digest=String::new();
+        {
+            let guard=display.0.lock().unwrap();
+            let code=guard.1.as_ref().unwrap();
+            let (token,secret)=code.split_once(':').unwrap();
+            assert_eq!((token.len(),secret.len()),(64,64));
+            assert_ne!(token,secret);
+            initial_digest.push_str(&crate::vault::hex(&Sha256::digest(token.as_bytes())));
+        }
+        let issue=||Cmd::OfflineExitOtp{device_key:key.clone(),challenge:"0123456789012345".into(),employee:"NV001".into()};
+        assert!(w.action(issue(),&mut Update::blank()).is_err());
+        w.gate.lock(LockReason::Manual);
+        assert!(display.0.lock().unwrap().1.is_none());
+        assert!(w.action(issue(),&mut Update::blank()).is_err());
+        assert!(w.action(Cmd::RevokeOtpKey(key.clone()),&mut Update::blank()).is_err());
+        assert!(unlock_with_fallback(&w.gate,1,||Ok(true)));
+        display.0.lock().unwrap().0=key.clone();
+        w.begin_otp_pairing(&key,|digest|{
+            assert_eq!(digest,initial_digest);
+            enroll(digest)
+        }).unwrap();
+        w.action(Cmd::ConfirmOtpPairing(key.clone()),&mut Update::blank()).unwrap();
+        assert!(display.0.lock().unwrap().1.is_none());
+
+        let mut out=Update::blank();
+        w.action(issue(),&mut out).unwrap();
+        let secret=device_secret::load_device_secret(&w.store,&key).unwrap().unwrap();
+        let expected=supra_pda_manager_core::offline_response(&secret,&key,"0123456789012345","NV001").unwrap();
+        assert_eq!(out.offline_exit_code.as_deref(),Some(expected.as_str()));
+        let another="b".repeat(64);
+        display.0.lock().unwrap().0=another.clone();
+        w.begin_otp_pairing(&another,|_|Ok(serde_json::json!({"device_key":another}))).unwrap();
+        assert!(display.0.lock().unwrap().1.is_some());
+        w.relay=None;
+        w.action(Cmd::Logout,&mut Update::blank()).unwrap();
+        assert!(display.0.lock().unwrap().1.is_none());
+        assert!(w.action(issue(),&mut Update::blank()).is_err());
+        authenticate_offline_otp_test_worker(&mut w);
+        w.state_ready=true;
+        w.action(issue(),&mut Update::blank()).unwrap();
+        w.action(Cmd::RevokeOtpKey(key.clone()),&mut Update::blank()).unwrap();
+        assert!(w.action(issue(),&mut Update::blank()).is_err());
+    }
+    #[test]fn locked_gate_never_loads_or_persists_fleet_key(){
+        let w=test_worker();
         let clock=FleetClock{key:Zeroizing::new([7u8;32]),epoch_ms:1_700_000_000_000,anchor:Instant::now(),deadline:Instant::now()+Duration::from_secs(60)};
         w.gate.lock(supra_pda_manager_core::session_gate::LockReason::Manual);
         w.install_fleet_clock("tamnv2",clock).unwrap();
@@ -1285,7 +1464,7 @@ mod account_id_tests{
         assert!(w.fleet_cache.load(&w.store,"tamnv2").unwrap().is_none(),"locked helper must not persist a DPAPI cache");
     }
     #[test]fn unlocked_gate_still_loads_and_persists_fleet_key(){
-        let mut w=test_worker();
+        let w=test_worker();
         let clock=FleetClock{key:Zeroizing::new([8u8;32]),epoch_ms:1_700_000_000_000,anchor:Instant::now(),deadline:Instant::now()+Duration::from_secs(60)};
         w.install_fleet_clock("tamnv2",clock).unwrap();
         assert!(w.fleet.lock().unwrap().is_some());
@@ -1293,12 +1472,13 @@ mod account_id_tests{
     }
     #[test]fn logout_clears_account_bound_admin_verifier(){
         let mut w=test_worker();
-        crate::lock::cache_admin_password(&w.store,"tamnv2","synthetic-admin-password-1291").unwrap();
-        assert!(crate::lock::admin_verifier_available(&w.store,"tamnv2"));
+        let session=uuid::Uuid::new_v4();
+        crate::lock::cache_admin_password(&w.store,"tamnv2",session,"synthetic-admin-password-1291").unwrap();
+        assert!(crate::lock::admin_verifier_available(&w.store,"tamnv2",Some(session)));
         let mut out=Update::blank();
         w.action(Cmd::Logout,&mut out).unwrap();
-        assert!(!crate::lock::admin_verifier_available(&w.store,"tamnv2"),"logout must remove the cached admin verifier");
-        assert!(crate::lock::verify_admin_password(&w.store,"tamnv2","synthetic-admin-password-1291").is_err());
+        assert!(!crate::lock::admin_verifier_available(&w.store,"tamnv2",Some(session)),"logout must remove the cached admin verifier");
+        assert!(crate::lock::verify_admin_password(&w.store,"tamnv2",Some(session),"synthetic-admin-password-1291").is_err());
     }
     #[test]fn ws_planner_and_presence_sweep_wiring(){
         let mut planner=SyncPlanner::new(0);
@@ -1368,6 +1548,7 @@ mod account_id_tests{
     #[test]fn offline_exit_otp_normalizes_employee_from_cache_and_allows_dots(){
         let mut w=test_worker();
         w.operator="tamnv2".into();
+        authenticate_offline_otp_test_worker(&mut w);
         let key:[u8;32]=core::array::from_fn(|i|i as u8);
         w.persist_fleet_key("tamnv2",&[9u8;32]);
         crate::device_secret::save_device_secret(&w.store,&"a".repeat(64),&key).unwrap();

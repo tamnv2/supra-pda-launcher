@@ -7,6 +7,17 @@ JAVA = ROOT / "app/src/main/java/vn/supra/pdalauncher"
 
 
 class PdaV2LauncherTests(unittest.TestCase):
+    def test_admin_menu_opens_existing_physical_pairing(self):
+        admin = (JAVA / "AdminActivity.java").read_text(encoding="utf-8")
+        self.assertIn('"Ghép nối Offline OTP",v->showManagedPairing()', admin)
+        pairing = admin.split("private void showManagedPairing()", 1)[1]
+        self.assertLess(pairing.index("if(!Prefs.isAdminSession(this))return"),
+                        pairing.index("if(OfflineSessionJournal.enrolled(this))"))
+        self.assertLess(pairing.index("if(OfflineSessionJournal.enrolled(this))"),
+                        pairing.index("EditText input"))
+        self.assertIn('raw.matches("[0-9a-f]{64}:[0-9a-f]{64}")', pairing)
+        self.assertIn("raw.substring(0,64),raw.substring(65)", pairing)
+
     def test_reconnect_priority_is_security_journal_then_commands(self):
         relay = (JAVA / "ManagedRelay.java").read_text()
         self.assertLess(relay.index("V2Commands.processSecurity"), relay.index("V2Commands.flushJournal"))

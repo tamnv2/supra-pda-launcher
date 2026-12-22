@@ -2,8 +2,7 @@
 //!
 //! Security properties:
 //! * Fail-closed: once locked the session stays locked until an `UnlockProof`
-//!   exists. A proof can only be minted by `unlock_with_hello` /
-//!   `unlock_with_fallback` after a verifier returned success.
+//!   exists. A proof can only be minted after a verifier returned success.
 //! * No check-then-act bypass: a command is authorized with a `Permit` that
 //!   carries the lock epoch; `Permit::commit` re-validates under the same mutex,
 //!   so a lock that lands between authorization and dispatch cancels the send.
@@ -125,11 +124,19 @@ impl SessionGate {
     }
     /// Ctrl+L or session revocation. Idempotent; bumps the epoch so stale permits die.
     pub fn lock(&self, reason: LockReason) {
-        let changed = {
-            let mut i = self.g();
-            if i.locked { false } else { i.locked = true; i.reason = Some(reason); i.epoch = i.epoch.wrapping_add(1); true }
-        };
-        if changed { self.fire(); }
+        let mut i = self.g();
+        if i.locked { return; }
+        i.locked = true;
+        i.reason = Some(reason);
+        i.epoch = i.epoch.wrapping_add(1);
+        self.fire();
+    }
+    /// Hold the transition mutex through a local update or secret use.
+    /// The closure must not call back into this gate.
+    pub fn run_if_unlocked<T>(&self, run: impl FnOnce() -> T) -> Result<T, Locked> {
+        let i = self.g();
+        if i.locked { return Err(Locked); }
+        Ok(run())
     }
     pub fn authorize(&self, class: OpClass) -> Result<Permit, Locked> {
         let i = self.g();
@@ -163,22 +170,10 @@ pub trait HelloVerifier {
     fn status(&self) -> HelloStatus;
     fn verify(&self, prompt: &str) -> Result<HelloOutcome, ()>;
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UnlockStep {
-    Unlocked,
-    /// Hello cannot be used on this machine: show the existing fallback (6-digit code/password).
-    UseFallback,
-    /// Hello was refused or canceled: stay locked, fallback remains available.
-    StillLocked,
-}
-pub fn unlock_with_hello(gate: &SessionGate, hello: &dyn HelloVerifier, now_ms: u64) -> UnlockStep {
-    if !gate.is_locked() { return UnlockStep::Unlocked; }
-    if hello.status() != HelloStatus::Available { return UnlockStep::UseFallback; }
-    match hello.verify("SUPRA PDA Manager") {
-        Ok(HelloOutcome::Verified) => { gate.unlock_with(UnlockProof(()), now_ms); UnlockStep::Unlocked }
-        Ok(_) => UnlockStep::StillLocked,
-        Err(()) => UnlockStep::UseFallback,
-    }
+/// Run the blocking prompt without access to the gate.
+pub fn verify_hello(hello: &dyn HelloVerifier) -> Result<HelloOutcome, ()> {
+    if hello.status() != HelloStatus::Available { return Err(()); }
+    hello.verify("SUPRA PDA Manager")
 }
 /// Existing fallback (6-digit authenticator code, admin password...). `verify` must itself
 /// perform lockout accounting (see `lock::attempt_unlock`); only `Ok(true)` unlocks.
@@ -246,23 +241,59 @@ mod tests {
         g.set_on_lock(Box::new(move || { n2.fetch_add(1, Ordering::SeqCst); }));
         g.lock(LockReason::Manual); g.lock(LockReason::Idle); assert_eq!(n.load(Ordering::SeqCst), 1);
     }
-    #[test] fn hello_available_verified_unlocks() {
+    #[test] fn lock_waits_for_secret_install_and_wipes_before_returning() {
+        use std::sync::{mpsc, TryLockError};
+        let gate = SessionGate::new(IdlePolicy::Min5, 0);
+        let secret = Arc::new(Mutex::new(None));
+        let wiped = secret.clone();
+        gate.set_on_lock(Box::new(move || {
+            assert_eq!(wiped.lock().unwrap().take(), Some(42));
+        }));
+        std::thread::scope(|scope| {
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let gate_ref = &gate;
+            let slot = &secret;
+            let install = scope.spawn(move || gate_ref.run_if_unlocked(|| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                *slot.lock().unwrap() = Some(42);
+            }));
+            entered_rx.recv().unwrap();
+            // The installer has entered its callback while still holding the
+            // transition mutex. A concurrent lock cannot wipe ahead of it.
+            let (locking_tx, locking_rx) = mpsc::channel();
+            let locker = scope.spawn(move || {
+                let blocked = matches!(gate_ref.inner.try_lock(), Err(TryLockError::WouldBlock));
+                locking_tx.send(blocked).unwrap();
+                gate_ref.lock(LockReason::Manual);
+            });
+            let blocked = locking_rx.recv().unwrap();
+            release_tx.send(()).unwrap();
+            assert!(blocked);
+            assert_eq!(install.join().unwrap(), Ok(()));
+            locker.join().unwrap();
+        });
+        assert!(secret.lock().unwrap().is_none());
+        assert_eq!(gate.run_if_unlocked(|| panic!("locked gate accepted a write")), Err::<(), _>(Locked));
+    }
+    #[test] fn hello_verified_result_alone_cannot_unlock() {
         let g = SessionGate::new(IdlePolicy::Min5, 0); g.lock(LockReason::Manual);
-        assert_eq!(unlock_with_hello(&g, &H(HelloStatus::Available, Ok(HelloOutcome::Verified)), 1), UnlockStep::Unlocked);
-        assert!(!g.is_locked());
+        assert_eq!(verify_hello(&H(HelloStatus::Available, Ok(HelloOutcome::Verified))), Ok(HelloOutcome::Verified));
+        assert!(g.is_locked());
     }
     #[test] fn hello_unavailable_or_error_falls_back_and_stays_locked() {
         for st in [HelloStatus::NotConfigured, HelloStatus::Unsupported, HelloStatus::Error] {
             let g = SessionGate::new(IdlePolicy::Min5, 0); g.lock(LockReason::Manual);
-            assert_eq!(unlock_with_hello(&g, &H(st, Ok(HelloOutcome::Verified)), 1), UnlockStep::UseFallback); assert!(g.is_locked());
+            assert_eq!(verify_hello(&H(st, Ok(HelloOutcome::Verified))), Err(())); assert!(g.is_locked());
         }
         let g = SessionGate::new(IdlePolicy::Min5, 0); g.lock(LockReason::Manual);
-        assert_eq!(unlock_with_hello(&g, &H(HelloStatus::Available, Err(())), 1), UnlockStep::UseFallback); assert!(g.is_locked());
+        assert_eq!(verify_hello(&H(HelloStatus::Available, Err(()))), Err(())); assert!(g.is_locked());
     }
     #[test] fn hello_canceled_or_failed_never_unlocks() {
         for o in [HelloOutcome::Canceled, HelloOutcome::Failed] {
             let g = SessionGate::new(IdlePolicy::Min5, 0); g.lock(LockReason::Manual);
-            assert_eq!(unlock_with_hello(&g, &H(HelloStatus::Available, Ok(o)), 1), UnlockStep::StillLocked); assert!(g.is_locked());
+            assert_eq!(verify_hello(&H(HelloStatus::Available, Ok(o))), Ok(o)); assert!(g.is_locked());
         }
     }
     #[test] fn fallback_unlocks_only_on_explicit_success() {

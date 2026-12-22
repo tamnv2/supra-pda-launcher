@@ -176,6 +176,7 @@ public class AdminActivity extends Activity {
         root.addView(actionRow(android.R.drawable.ic_menu_manage,"Bảo trì thiết bị",v->
             maintenance.setVisibility(maintenance.getVisibility()==View.VISIBLE?View.GONE:View.VISIBLE)));
         root.addView(maintenance);
+        maintenance.addView(actionRow(android.R.drawable.ic_menu_manage,"Ghép nối Offline OTP",v->showManagedPairing()));
         maintenance.addView(actionRow(android.R.drawable.ic_menu_info_details,"Trạng thái nhật ký",v->
             new AlertDialog.Builder(this).setTitle("Nhật ký Launcher")
                 .setMessage(LauncherDiagnostics.uploadStatusText(this)).setPositiveButton("Đóng",null).show()));
