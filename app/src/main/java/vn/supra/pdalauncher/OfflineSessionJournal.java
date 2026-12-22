@@ -77,11 +77,12 @@ final class OfflineSessionJournal {
             java.util.Set<String> existingBorrows=new java.util.HashSet<>();
             for(int i=0;i<old.length();i++){
                 JSONObject entry=old.getJSONObject(i);
-                if("BORROW".equals(entry.optString("entry_type")))
+                if("BORROW".equals(entry.optString("entry_type"))&&!isStaleLegacyBorrow(entry,loanRev))
                     existingBorrows.add(entry.optString("session",""));
             }
             for(int i=0;i<old.length();i++){
                 JSONObject entry=old.getJSONObject(i);
+                if(isStaleLegacyBorrow(entry,loanRev))continue;
                 String entryType=entry.optString("entry_type");
                 if(("EXIT".equals(entryType)||"HANDOVER".equals(entryType))&&
                         !existingBorrows.contains(entry.optString("session",""))){
@@ -114,12 +115,24 @@ final class OfflineSessionJournal {
                 existingBorrows.add(session);
             }
             long seq=0L;
+            long expectedRev=loanRev;
             for(int i=0;i<merged.length();i++){
                 JSONObject entry=merged.getJSONObject(i);
+                String entryType=entry.optString("entry_type");
                 entry.put("sequence",++seq);
                 if(!entry.has("at"))entry.put("at",System.currentTimeMillis());
                 if(!entry.has("session"))entry.put("session","");
                 if(!entry.has("employee_code"))entry.put("employee_code","");
+                // Rebase expected_revision continuously from loan_rev across the
+                // entire merged queue so EXIT/HANDOVER/BORROW stays aligned with
+                // Backend B2 (HANDOVER advances loan_rev by 2, others by 1).
+                if("BORROW".equals(entryType)){
+                    entry.put("expected_revision",expectedRev);
+                    expectedRev+=1L;
+                }else{
+                    entry.remove("expected_revision");
+                    expectedRev+="HANDOVER".equals(entryType)?2L:1L;
+                }
             }
             record.put("v2_journal",merged).put("journal_seq",seq).put("pending",new JSONArray());
             if(!prefs(c).edit().putString(RECORD,record.toString()).commit())

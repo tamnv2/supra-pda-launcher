@@ -374,6 +374,125 @@ class PdaV2LauncherTests(unittest.TestCase):
         self.assertIn('entry.put("sequence",++seq);', migration)
         self.assertIn('.put("v2_journal",merged).put("journal_seq",seq).put("pending",new JSONArray());', migration)
 
+    def test_fix5_migration_rebases_expected_revision_without_stale_409(self):
+        journal = (JAVA / "OfflineSessionJournal.java").read_text()
+        migration = journal[journal.index("Older builds kept offline borrows"):journal.index("return record;")]
+        # Stale entries must be filtered uniformly from both existing v2_journal
+        # entries and legacy pending borrows before building existingBorrows/merged.
+        self.assertIn('if("BORROW".equals(entry.optString("entry_type"))&&!isStaleLegacyBorrow(entry,loanRev))', migration)
+        self.assertIn("if(isStaleLegacyBorrow(entry,loanRev))continue;", migration)
+        # Migration must rebase expected_revision continuously from loan_rev
+        # across the merged queue (BORROW +1, EXIT +1, HANDOVER +2) and clear
+        # any stale expected_revision left on EXIT/HANDOVER entries.
+        self.assertIn("long expectedRev=loanRev;", migration)
+        self.assertIn('if("BORROW".equals(entryType)){', migration)
+        self.assertIn('entry.put("expected_revision",expectedRev);', migration)
+        self.assertIn("expectedRev+=1L;", migration)
+        self.assertIn('entry.remove("expected_revision");', migration)
+        self.assertIn('expectedRev+="HANDOVER".equals(entryType)?2L:1L;', migration)
+        # Simulate the exact migration rules on a legacy A -> B -> C record with
+        # stale entries and skewed expected_revision values, then replay against
+        # a strict Backend B2 revision checker.
+        def migrate(record):
+            loan_rev = record.get("loan_rev", 0)
+            old = sorted(record.get("v2_journal", []), key=lambda e: e.get("sequence", 0))
+            legacy = record.get("pending", [])
+            used = [False] * len(legacy)
+            existing = {
+                e.get("session", "")
+                for e in old
+                if e.get("entry_type") == "BORROW"
+                and not ("expected_revision" in e and e["expected_revision"] < loan_rev)
+            }
+            merged = []
+            for entry in old:
+                if "expected_revision" in entry and entry["expected_revision"] < loan_rev:
+                    continue
+                entry_type = entry.get("entry_type")
+                session = entry.get("session", "")
+                if entry_type in ("EXIT", "HANDOVER") and session not in existing:
+                    for p, borrow in enumerate(legacy):
+                        if used[p] or borrow.get("session", "") != session:
+                            continue
+                        if "expected_revision" in borrow and borrow["expected_revision"] < loan_rev:
+                            used[p] = True
+                            continue
+                        migrated = dict(borrow, entry_type="BORROW")
+                        merged.append(migrated)
+                        existing.add(session)
+                        used[p] = True
+                        break
+                merged.append(dict(entry))
+            for p, borrow in enumerate(legacy):
+                if used[p]:
+                    continue
+                if "expected_revision" in borrow and borrow["expected_revision"] < loan_rev:
+                    continue
+                session = borrow.get("session", "")
+                if session in existing:
+                    continue
+                merged.append(dict(borrow, entry_type="BORROW"))
+                existing.add(session)
+            seq = 0
+            expected_rev = loan_rev
+            for entry in merged:
+                seq += 1
+                entry["sequence"] = seq
+                if entry.get("entry_type") == "BORROW":
+                    entry["expected_revision"] = expected_rev
+                    expected_rev += 1
+                else:
+                    entry.pop("expected_revision", None)
+                    expected_rev += 2 if entry.get("entry_type") == "HANDOVER" else 1
+            return merged
+
+        record = {
+            "loan_rev": 3,
+            "v2_journal": [
+                {"entry_type": "BORROW", "sequence": 1, "session": "old-v2", "expected_revision": 2},
+                {"entry_type": "EXIT", "sequence": 2, "session": "A"},
+                {"entry_type": "EXIT", "sequence": 3, "session": "B"},
+            ],
+            "pending": [
+                {"session": "old-pending", "employee_code": "E0", "expected_revision": 1},
+                {"session": "B", "employee_code": "E2", "expected_revision": 3},
+                {"session": "C", "employee_code": "E3", "expected_revision": 4},
+            ],
+        }
+        migrated = migrate(record)
+        self.assertEqual(
+            [(e["entry_type"], e["session"], e["sequence"]) for e in migrated],
+            [("EXIT", "A", 1), ("BORROW", "B", 2), ("EXIT", "B", 3), ("BORROW", "C", 4)],
+        )
+        # Replay sequentially against Backend B2 revision rules starting at loan_rev=3.
+        backend_rev = 3
+        for entry in migrated:
+            if entry["entry_type"] == "BORROW":
+                self.assertEqual(entry["expected_revision"], backend_rev)
+                backend_rev += 1
+            else:
+                self.assertNotIn("expected_revision", entry)
+                backend_rev += 2 if entry["entry_type"] == "HANDOVER" else 1
+        self.assertEqual(backend_rev, 7)
+
+        # Also verify HANDOVER advances the chain by 2 before a following BORROW.
+        handover_record = {
+            "loan_rev": 1,
+            "v2_journal": [
+                {"entry_type": "HANDOVER", "sequence": 1, "session": "A", "expected_revision": 99},
+                {"entry_type": "EXIT", "sequence": 2, "session": "B", "expected_revision": 1},
+            ],
+            "pending": [
+                {"session": "B", "employee_code": "E2", "expected_revision": 1},
+                {"session": "C", "employee_code": "E3", "expected_revision": 2},
+            ],
+        }
+        migrated_ho = migrate(handover_record)
+        self.assertEqual(
+            [(e["entry_type"], e["session"], e.get("expected_revision")) for e in migrated_ho],
+            [("HANDOVER", "A", None), ("BORROW", "B", 3), ("EXIT", "B", None), ("BORROW", "C", 5)],
+        )
+
     def test_p1_nightsync_never_stops_socket_or_command_sync(self):
         events = (JAVA / "ManagedEvents.java").read_text()
         tick = events[events.index("static void tick"):events.index("private static synchronized void tickOpen")]
