@@ -69,14 +69,31 @@ impl PresenceTracker {
         if generation < e.generation || e.presence != Presence::Online { return; }
         e.generation = generation; e.presence = Presence::Grace; e.grace_since = now;
     }
-    /// Manager-driven sweep: expire grace periods and zombie sockets. Returns newly-offline devices.
+    /// Authoritative presence update from HTTP sync without being blocked by a
+    /// previous WebSocket generation number.
+    pub fn sync_online(&mut self, key: &str, online: bool, generation: Option<u64>, now: u64) {
+        let e = self.map.entry(key.to_owned()).or_insert(Entry { presence: Presence::Offline, generation: 0, last_contact: 0, grace_since: 0 });
+        if let Some(g) = generation {
+            if g > e.generation { e.generation = g; }
+        }
+        if online {
+            e.last_contact = now;
+            e.presence = Presence::Online;
+        } else {
+            e.presence = Presence::Offline;
+        }
+    }
+    pub fn remove(&mut self, key: &str) {
+        self.map.remove(key);
+    }
+    /// Manager-driven sweep: expire grace periods from `device_disconnecting`.
+    /// Online sockets are swept server-side via DO `sweep`, never expired locally at 120s.
     pub fn sweep(&mut self, now: u64) -> Vec<String> {
         let mut out = Vec::new();
         for (k, e) in self.map.iter_mut() {
             let expired = match e.presence {
                 Presence::Grace => now.saturating_sub(e.grace_since) >= DISCONNECT_GRACE_MS,
-                Presence::Online => now.saturating_sub(e.last_contact) >= ZOMBIE_MS,
-                Presence::Offline => false,
+                Presence::Online | Presence::Offline => false,
             };
             if expired { e.presence = Presence::Offline; out.push(k.clone()); }
         }
@@ -127,10 +144,17 @@ mod tests {
         t.disconnecting("d", 1, 31_000); assert_eq!(t.get("d"), Presence::Online, "late close of an older socket is ignored");
         t.contact("d", 1, 32_000); assert_eq!(t.get("d"), Presence::Online);
     }
-    #[test] fn zombie_online_without_contact_expires_at_120s() {
-        let mut t = PresenceTracker::default(); t.contact("d", 1, 0);
-        assert!(t.sweep(119_999).is_empty()); assert_eq!(t.sweep(120_000), ["d"]);
-        t.contact("d", 1, 130_000); assert!(t.sweep(200_000).is_empty());
+    #[test] fn online_does_not_auto_expire_on_client_sweep_and_http_sync_updates_presence() {
+        let mut t = PresenceTracker::default(); t.contact("d", 5, 0);
+        assert!(t.sweep(120_000).is_empty(), "Online must not auto-expire at 120s client-side");
+        assert!(t.sweep(600_000).is_empty());
+        assert_eq!(t.get("d"), Presence::Online);
+        t.sync_online("d", false, None, 601_000);
+        assert_eq!(t.get("d"), Presence::Offline, "HTTP sync false must update even with higher WS generation");
+        t.sync_online("d", true, Some(1), 602_000);
+        assert_eq!(t.get("d"), Presence::Online);
+        t.remove("d");
+        assert_eq!(t.get("d"), Presence::Offline);
         assert_eq!(t.get("unknown"), Presence::Offline);
     }
 }

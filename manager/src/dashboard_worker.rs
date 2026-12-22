@@ -180,14 +180,14 @@ struct Update{
     authenticator:Option<(bool,Zeroizing<[u8;32]>)>,
     operator:Option<String>,status:String, rows:Option<Vec<Value>>,
     stats:Option<Value>,auth_delivery:Option<Value>,policy_preview:Option<Value>,manual_assets:Option<Value>,audit:Option<Value>,launcher_password:Option<Value>,
-    output:Option<String>,offline_exit_code:Option<String>,online:bool,ws_live:bool,authenticated:bool,policy_rev:i64,history:Option<Vec<Value>>,saved:Vec<RuleKey>,saved_rev:Option<i64>,latency:Option<u128>,command_done:bool,maintenance:Option<(String,Value)>,notice:Option<Value>,apk:Option<Value>,apk_manifest:Option<supra_pda_manager_core::remote_apk::Manifest>,apk_last_id:Option<String>,
+    output:Option<String>,offline_exit_code:Option<String>,online:bool,ws_live:bool,authenticated:bool,sync_changed:bool,policy_rev:i64,history:Option<Vec<Value>>,saved:Vec<RuleKey>,saved_rev:Option<i64>,latency:Option<u128>,command_done:bool,maintenance:Option<(String,Value)>,notice:Option<Value>,apk:Option<Value>,apk_manifest:Option<supra_pda_manager_core::remote_apk::Manifest>,apk_last_id:Option<String>,
     live_batteries:Option<BTreeMap<String,Battery>>,
     live_presence:Option<BTreeMap<String,Presence>>,
     live_commands:Option<BTreeMap<String,CommandView>>,
 }
 impl Update{
     fn blank()->Self{
-        Self{authenticator:None,operator:None,status:String::new(),rows:None,stats:None,auth_delivery:None,policy_preview:None,manual_assets:None,audit:None,launcher_password:None,output:None,offline_exit_code:None,online:false,ws_live:false,authenticated:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None,notice:None,apk:None,apk_manifest:None,apk_last_id:None,live_batteries:None,live_presence:None,live_commands:None}
+        Self{authenticator:None,operator:None,status:String::new(),rows:None,stats:None,auth_delivery:None,policy_preview:None,manual_assets:None,audit:None,launcher_password:None,output:None,offline_exit_code:None,online:false,ws_live:false,authenticated:false,sync_changed:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None,notice:None,apk:None,apk_manifest:None,apk_last_id:None,live_batteries:None,live_presence:None,live_commands:None}
     }
 }
 type RuleKey=(String,String,String);
@@ -243,7 +243,7 @@ struct Worker{
     command_tracker:CommandTracker,
     exit_issuer:ExitCodeIssuer,
     tracked_keys:BTreeSet<String>,
-    tracked_command_ids:BTreeSet<String>,
+    tracked_command_ids:Vec<String>,
     pending:Vec<Value>,
     discovery_available:bool,
     maintenance_session:Option<(String,RelayClient)>,
@@ -262,7 +262,7 @@ impl Worker{
             auth_pending:None,store,legacy_client_id:id,relay:None,state_ready:false,policy_rev:0,fleet,fleet_cache,gate,
             operator:String::new(),projection:Projection::default(),battery_tracker:BatteryTracker::default(),
             presence_tracker:PresenceTracker::default(),command_tracker:CommandTracker::default(),exit_issuer:ExitCodeIssuer::default(),
-            tracked_keys:BTreeSet::new(),tracked_command_ids:BTreeSet::new(),
+            tracked_keys:BTreeSet::new(),tracked_command_ids:Vec::new(),
             pending:Vec::new(),discovery_available:false,maintenance_session:None,apk_session:None,stats:None,forced_pending:None,
         })
     }
@@ -275,6 +275,18 @@ impl Worker{
         let mut m=BTreeMap::new();
         for k in &self.tracked_keys{m.insert(k.clone(),self.presence_tracker.get(k));}
         m
+    }
+    fn track_command(&mut self,view:CommandView){
+        let id=view.command_id.clone();
+        self.command_tracker.apply(view);
+        if !self.tracked_command_ids.contains(&id){self.tracked_command_ids.push(id);}
+        if self.tracked_command_ids.len()>2000{self.tracked_command_ids.drain(..500);}
+    }
+    fn clear_device_commands(&mut self,keys:&[String]){
+        let targets:BTreeSet<&str>=keys.iter().map(String::as_str).collect();
+        self.tracked_command_ids.retain(|id|{
+            self.command_tracker.get(id).is_none_or(|v|!targets.contains(v.device_key.as_str()))
+        });
     }
     fn snapshot_commands(&self)->BTreeMap<String,CommandView>{
         let mut m=BTreeMap::new();
@@ -349,34 +361,44 @@ impl Worker{
         let relay=self.relay.as_ref().ok_or("Chưa đăng nhập")?;
         self.stats=None;
         let mut changed=false;
-        let mut prev_cursor=self.store.state_cursor().unwrap_or(0);
+        let mut prev_state=self.store.state_cursor().unwrap_or(0);
+        let mut prev_history=self.store.history_cursor().unwrap_or(0);
+        let mut prev_archive=self.store.archive_cursor().unwrap_or_else(|_|(0,String::new()));
         let at_u64=now_u64();
         for _ in 0..manual_assets::MAX_PAGES{
-            let (more,next_cursor,rev,devices,stats)=relay.pull_v2(&mut self.store).map_err(|e|{
+            let (more,next_state,rev,devices,stats)=relay.pull_v2(&mut self.store).map_err(|e|{
                 if matches!(e,RelayError::Auth){self.clear_fleet_cache();}
                 err(e)
             })?;
+            let next_history=self.store.history_cursor().unwrap_or(prev_history);
+            let next_archive=self.store.archive_cursor().unwrap_or_else(|_|prev_archive.clone());
             self.policy_rev=rev;
             if stats.is_some(){self.stats=stats;}
             for d in &devices{
                 if let Ok(applied)=self.projection.apply(d){if applied{changed=true;}}
                 let key=string(d,"device_key");
                 if key.len()==64{
-                    self.tracked_keys.insert(key.to_owned());
-                    if d.get("online").and_then(Value::as_bool)==Some(true){
-                        let gen=d.get("connection_generation").and_then(Value::as_u64).unwrap_or(1);
-                        self.presence_tracker.contact(key,gen,at_u64);
-                    }
-                    if let Some(pct)=v2_contract::measured_battery(d){
-                        let t=d.get("telemetry_v1");
-                        let charging=t.and_then(|v|v.get("charging")).and_then(Value::as_bool).unwrap_or(false);
-                        let b_rev=t.and_then(|v|v.get("battery_revision")).and_then(Value::as_u64).unwrap_or(1);
-                        let gen=d.get("connection_generation").and_then(Value::as_u64).unwrap_or(0);
-                        self.battery_tracker.apply(key,Battery{pct,charging,revision:b_rev,generation:gen});
+                    if d.get("deleted").and_then(Value::as_bool)==Some(true){
+                        self.tracked_keys.remove(key);
+                        self.presence_tracker.remove(key);
+                    }else{
+                        self.tracked_keys.insert(key.to_owned());
+                        if let Some(online)=d.get("online").and_then(Value::as_bool){
+                            let gen=d.get("connection_generation").and_then(Value::as_u64);
+                            self.presence_tracker.sync_online(key,online,gen,at_u64);
+                        }
+                        if let Some(pct)=v2_contract::measured_battery(d){
+                            let t=d.get("telemetry_v1");
+                            let charging=t.and_then(|v|v.get("charging")).and_then(Value::as_bool).unwrap_or(false);
+                            let b_rev=t.and_then(|v|v.get("battery_revision")).and_then(Value::as_u64).unwrap_or(1);
+                            let gen=d.get("connection_generation").and_then(Value::as_u64).unwrap_or(0);
+                            self.battery_tracker.apply(key,Battery{pct,charging,revision:b_rev,generation:gen});
+                        }
                     }
                 }
             }
-            if next_cursor>prev_cursor{changed=true;}
+            let advanced=sync_cursors_advanced(prev_state,next_state,prev_history,next_history,&prev_archive,&next_archive);
+            if advanced{changed=true;}
             if !more{
                 match relay.pending_devices(){
                     Ok(p)=>{self.pending=p;self.discovery_available=true;}
@@ -386,8 +408,10 @@ impl Worker{
                 self.state_ready=true;
                 return Ok(changed);
             }
-            if next_cursor<=prev_cursor{return Err("Con trỏ đồng bộ không tiến; dừng để tránh lặp vô hạn".into());}
-            prev_cursor=next_cursor;
+            if !advanced{return Err("Con trỏ đồng bộ không tiến; dừng để tránh lặp vô hạn".into());}
+            prev_state=next_state;
+            prev_history=next_history;
+            prev_archive=next_archive;
         }
         Err("Còn dữ liệu đang chờ; đồng bộ tiếp".into())
     }
@@ -485,6 +509,9 @@ impl Worker{
             Cmd::Guarded(..)=>unreachable!(),
             Cmd::WsConnected|Cmd::WsLost|Cmd::WsEvent(..)=>Ok(String::new()),
             Cmd::PresenceSweep=>{
+                if let Some(relay)=self.relay.as_ref().filter(|r|r.session_valid()){
+                    let _=relay.sweep();
+                }
                 let _=self.presence_tracker.sweep(now_u64());
                 out.live_presence=Some(self.snapshot_presence());
                 Ok(String::new())
@@ -502,8 +529,7 @@ impl Worker{
                 let relay=self.relay()?;
                 let idem=format!("seclock-{}",uuid::Uuid::new_v4());
                 let view=V2Client::new(relay).security_lock(&device_key,&reason,&idem).map_err(v2_err)?;
-                self.tracked_command_ids.insert(view.command_id.clone());
-                self.command_tracker.apply(view);
+                self.track_command(view);
                 out.live_commands=Some(self.snapshot_commands());
                 self.sync()?;out.rows=Some(self.devices()?);
                 Ok("Đã gửi lệnh Khóa bảo mật (SECURITY_LOCK)".into())
@@ -512,8 +538,7 @@ impl Worker{
                 let relay=self.relay()?;
                 let idem=format!("lock-{}",uuid::Uuid::new_v4());
                 let view=V2Client::new(relay).lock_device(&device_key,&reason,&session,revision,&idem).map_err(v2_err)?;
-                self.tracked_command_ids.insert(view.command_id.clone());
-                self.command_tracker.apply(view);
+                self.track_command(view);
                 out.live_commands=Some(self.snapshot_commands());
                 self.sync()?;out.rows=Some(self.devices()?);
                 Ok("Đã gửi lệnh Khóa thiết bị".into())
@@ -522,8 +547,7 @@ impl Worker{
                 let relay=self.relay()?;
                 let idem=format!("recall-{}",uuid::Uuid::new_v4());
                 let view=V2Client::new(relay).recall_loan(&device_key,&reason,&session,revision,&idem).map_err(v2_err)?;
-                self.tracked_command_ids.insert(view.command_id.clone());
-                self.command_tracker.apply(view);
+                self.track_command(view);
                 out.live_commands=Some(self.snapshot_commands());
                 self.sync()?;out.rows=Some(self.devices()?);
                 Ok("Đã gửi lệnh Thu hồi MNV (RECALL_LOAN)".into())
@@ -531,6 +555,8 @@ impl Worker{
             Cmd::V2Unlock(keys)=>{
                 let relay=self.relay()?;
                 V2Client::new(relay).unlock(&keys).map_err(v2_err)?;
+                self.clear_device_commands(&keys);
+                out.live_commands=Some(self.snapshot_commands());
                 self.sync()?;out.rows=Some(self.devices()?);
                 Ok(format!("Đã gửi lệnh Mở khóa cho {} PDA",keys.len()))
             }
@@ -539,26 +565,27 @@ impl Worker{
                 let idem=format!("reassign-{}",uuid::Uuid::new_v4());
                 let reply=V2Client::new(relay).reassign_revoke_lock(&from,&to,&reason,&idem,from_rev,to_rev).map_err(v2_err)?;
                 if let Some(view)=reply.get("command").and_then(CommandView::parse){
-                    self.tracked_command_ids.insert(view.command_id.clone());
-                    self.command_tracker.apply(view);
+                    self.track_command(view);
                     out.live_commands=Some(self.snapshot_commands());
                 }
                 self.sync()?;out.rows=Some(self.devices()?);
                 Ok("Đã chuyển máy cưỡng chế và gửi lệnh Thu hồi + Khóa (REASSIGN_REVOKE_LOCK)".into())
             }
             Cmd::V2Batch{op,keys,extra}=>{
+                if op=="recall"&&extra.get("reason").and_then(Value::as_str).map(str::trim).unwrap_or("").is_empty(){
+                    return Err("Cần nhập lý do khi thu hồi hàng loạt (RECALL_LOAN)".into());
+                }
                 let relay=self.relay()?;
                 let reply=V2Client::new(relay).batch(&op,&keys,extra).map_err(v2_err)?;
-                if let Some(arr)=reply.get("commands").and_then(Value::as_array){
-                    for item in arr{
-                        if let Some(view)=CommandView::parse(item){
-                            self.tracked_command_ids.insert(view.command_id.clone());
-                            self.command_tracker.apply(view);
-                        }
-                    }
+                let (commands,success_count,failure_count)=parse_batch_reply(&reply,keys.len());
+                if !commands.is_empty(){
+                    for view in commands{self.track_command(view);}
                     out.live_commands=Some(self.snapshot_commands());
                 }
                 self.sync()?;out.rows=Some(self.devices()?);
+                if failure_count>0{
+                    return Err(format!("Thao tác hàng loạt ({op}): thành công {success_count}/{}, thất bại {failure_count} PDA",keys.len()));
+                }
                 Ok(format!("Đã gửi thao tác hàng loạt ({op}) cho {} PDA",keys.len()))
             }
             Cmd::V2UpdateCondition{key,serial,revision,condition,code}=>{
@@ -573,7 +600,11 @@ impl Worker{
                     None=>self.fleet_cache.load(&self.store,&self.operator).map_err(|_|"Không mở được khóa OTP cục bộ")?
                         .ok_or("Chưa có khóa OTP cục bộ; hãy đăng nhập online một lần")?,
                 };
-                let code=self.exit_issuer.issue(key.expose(),&device_key,&challenge,&employee).map_err(|e|match e{
+                let normalized_employee=match self.store.cached_employee(employee.trim()).ok().flatten(){
+                    Some(emp) if !emp.code.is_empty()=>emp.code,
+                    _=>employee.trim().to_owned(),
+                };
+                let code=self.exit_issuer.issue(key.expose(),&device_key,&challenge,&normalized_employee).map_err(|e|match e{
                     IssueError::Invalid=>"Tham số không hợp lệ (cần PDA hợp lệ, challenge 16 số và MNV)".to_string(),
                     IssueError::NonceBoundToOtherEmployee=>"Challenge này đã được cấp mã cho MNV khác — yêu cầu PDA tạo challenge mới".to_string(),
                 })?;
@@ -622,7 +653,7 @@ impl Worker{
                 *self.fleet.lock().map_err(|_|"Lỗi OTP")?=Some(clock);
                 crate::vault::remember_session(&self.store,&name,&client.saved_session())?;
                 self.operator=name.clone();
-                self.relay=Some(client);out.apk_last_id=self.last_apk_job(&name);out.operator=Some(name);self.sync()?;out.rows=Some(self.devices()?);Ok("Đã khôi phục phiên đăng nhập".into())
+                self.relay=Some(client);out.apk_last_id=self.last_apk_job(&name);out.operator=Some(name);out.sync_changed=self.sync()?;out.rows=Some(self.devices()?);Ok("Đã khôi phục phiên đăng nhập".into())
             }
             Cmd::Login(name,proof)|Cmd::ResumeOtp(name,proof)=>{
                 self.auth_pending=None;
@@ -655,7 +686,7 @@ impl Worker{
                 out.apk_last_id=self.last_apk_job(&name);
                 out.operator=Some(name);
                 self.relay=Some(client);
-                self.sync()?;
+                out.sync_changed=self.sync()?;
                 out.rows=Some(self.devices()?);
                 let mut message="Đã đăng nhập và đồng bộ";
                 if !is_totp&&!crate::lock::looks_like_login_otp(&proof){
@@ -665,9 +696,9 @@ impl Worker{
             }
             Cmd::RequestCode(name)=>self.send_code(&name,false,out),
             Cmd::ResendCode(name)=>self.send_code(&name,true,out),
-            Cmd::Logout=>{self.auth_pending=None;self.state_ready=false;self.stats=None;self.forced_pending=None;self.operator.clear();if let Some(c)=self.apk_session.take(){c.logout();}let saved=crate::vault::remembered_session(&self.store).ok().flatten();crate::vault::forget_session(&self.store)?;self.clear_fleet_cache();if let Some(saved)=saved{RelayClient::forget_remembered(&saved["session"]);}if let Some((_,relay))=self.maintenance_session.take(){relay.logout();}*self.fleet.lock().map_err(|_|"Lỗi OTP")?=None;self.pending.clear();if let Some(relay)=self.relay.take(){relay.logout();}out.rows=Some(Vec::new());Ok("Đã đăng xuất".into())}
-            Cmd::Sync=>{self.sync()?;out.rows=Some(self.devices()?);let relay=self.relay()?;let fleet=relay.fleet_key().map_err(err)?;let next=FleetClock::from_reply(&fleet,relay.session_deadline())?;if !self.operator.is_empty(){self.persist_fleet_key(&self.operator,&next.key);}*self.fleet.lock().map_err(|_|"Lỗi OTP")?=Some(next);Ok("Đã đồng bộ".into())}
-            Cmd::RefreshState|Cmd::RealtimeWake=>{self.sync()?;out.rows=Some(self.devices()?);Ok("Đã làm mới trạng thái PDA".into())}
+            Cmd::Logout=>{self.auth_pending=None;self.state_ready=false;self.stats=None;self.forced_pending=None;self.operator.clear();if let Some(c)=self.apk_session.take(){c.logout();}let saved=crate::vault::remembered_session(&self.store).ok().flatten();let forget_res=crate::vault::forget_session(&self.store);self.clear_fleet_cache();if let Some(saved)=saved{RelayClient::forget_remembered(&saved["session"]);}if let Some((_,relay))=self.maintenance_session.take(){relay.logout();}if let Ok(mut f)=self.fleet.lock(){*f=None;}self.pending.clear();self.tracked_keys.clear();self.tracked_command_ids.clear();if let Some(relay)=self.relay.take(){relay.logout();}out.rows=Some(Vec::new());forget_res?;Ok("Đã đăng xuất".into())}
+            Cmd::Sync=>{out.sync_changed=self.sync()?;out.rows=Some(self.devices()?);let relay=self.relay()?;let fleet=relay.fleet_key().map_err(err)?;let next=FleetClock::from_reply(&fleet,relay.session_deadline())?;if !self.operator.is_empty(){self.persist_fleet_key(&self.operator,&next.key);}*self.fleet.lock().map_err(|_|"Lỗi OTP")?=Some(next);Ok("Đã đồng bộ".into())}
+            Cmd::RefreshState|Cmd::RealtimeWake=>{out.sync_changed=self.sync()?;out.rows=Some(self.devices()?);Ok("Đã làm mới trạng thái PDA".into())}
             Cmd::ResetDeviceApproval(device,rev)=>{
                 let result=self.relay()?.reset_device_approval(&device,rev).map_err(err)?;
                 if result.get("pending").and_then(Value::as_bool)!=Some(true){return Err("Chưa xác nhận yêu cầu chuyển chờ duyệt".into())}
@@ -952,6 +983,33 @@ impl Worker{
         }
     }
 }
+fn sync_cursors_advanced(
+    prev_state:i64,next_state:i64,
+    prev_history:i64,next_history:i64,
+    prev_archive:&(i64,String),next_archive:&(i64,String),
+)->bool{
+    next_state>prev_state||next_history>prev_history||next_archive>prev_archive
+}
+fn parse_batch_reply(reply:&Value,total:usize)->(Vec<CommandView>,usize,usize){
+    let mut commands=Vec::new();
+    let mut counted_failures=0usize;
+    if let Some(arr)=reply.get("results").and_then(Value::as_array){
+        for item in arr{
+            if let Some(view)=item.get("command").and_then(CommandView::parse){
+                commands.push(view);
+            }
+            if item.get("ok").and_then(Value::as_bool)==Some(false)||item.get("error").is_some(){
+                counted_failures+=1;
+            }
+        }
+    }
+    let failure_count=reply.get("failure_count").and_then(Value::as_u64).map(|n|n as usize).unwrap_or(counted_failures);
+    let success_count=reply.get("success_count").and_then(Value::as_u64).map(|n|n as usize).unwrap_or_else(||total.saturating_sub(failure_count));
+    (commands,success_count,failure_count)
+}
+fn ws_heartbeat_frame()->tokio_tungstenite::tungstenite::Message{
+    tokio_tungstenite::tungstenite::Message::Text("ping".into())
+}
 // Real WebSocket-first watcher forwarding parsed V2 ManagerEvents (`changed`,
 // `device_battery`, `device_disconnecting`) and connection lifecycle to `worker()`.
 struct EventWatch{
@@ -992,7 +1050,7 @@ impl EventWatch{
                                     Some(Ok(Message::Close(_)))|Some(Err(_))|None=>break,
                                     _=>{}
                                 },
-                                _=ping.tick()=>{if !matches!(tokio::time::timeout(Duration::from_secs(4),ws.send(Message::Ping(Vec::new().into()))).await,Ok(Ok(()))){break;}},
+                                _=ping.tick()=>{if !matches!(tokio::time::timeout(Duration::from_secs(4),ws.send(ws_heartbeat_frame())).await,Ok(Ok(()))){break;}},
                                 _=tokio::time::sleep(Duration::from_secs(1))=>{}
                             }
                         }
@@ -1124,7 +1182,7 @@ fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,ctx:egui::
             Ok(s)=>{
                 if net{
                     u.latency=Some(started.elapsed().as_millis());
-                    planner.http_result(now_u64(),true,u.rows.is_some());
+                    planner.http_result(now_u64(),true,u.sync_changed);
                 }
                 s
             }
@@ -1163,7 +1221,7 @@ mod account_id_tests{
         let store=Store::open(":memory:").unwrap();
         let gate=Arc::new(SessionGate::new(supra_pda_manager_core::session_gate::IdlePolicy::Min5,0));
         let fleet_cache=Arc::new(FleetKeyCache::new(Dpapi));
-        Worker{auth_pending:None,store,legacy_client_id:uuid::Uuid::new_v4().to_string(),relay:None,state_ready:false,policy_rev:0,fleet:Arc::new(Mutex::new(None)),fleet_cache,gate,operator:String::new(),projection:Projection::default(),battery_tracker:BatteryTracker::default(),presence_tracker:PresenceTracker::default(),command_tracker:CommandTracker::default(),exit_issuer:ExitCodeIssuer::default(),tracked_keys:BTreeSet::new(),tracked_command_ids:BTreeSet::new(),pending:Vec::new(),discovery_available:false,maintenance_session:None,apk_session:None,stats:None,forced_pending:None}
+        Worker{auth_pending:None,store,legacy_client_id:uuid::Uuid::new_v4().to_string(),relay:None,state_ready:false,policy_rev:0,fleet:Arc::new(Mutex::new(None)),fleet_cache,gate,operator:String::new(),projection:Projection::default(),battery_tracker:BatteryTracker::default(),presence_tracker:PresenceTracker::default(),command_tracker:CommandTracker::default(),exit_issuer:ExitCodeIssuer::default(),tracked_keys:BTreeSet::new(),tracked_command_ids:Vec::new(),pending:Vec::new(),discovery_available:false,maintenance_session:None,apk_session:None,stats:None,forced_pending:None}
     }
     #[test]fn separate_stable_operator_ids(){
         let worker=test_worker();
@@ -1224,6 +1282,54 @@ mod account_id_tests{
         planner.ws_lost(35_000);
         assert!(!planner.ws_live());
         assert_eq!(planner.next_action(50_000),SyncAction::HttpSync);
+    }
+    #[test]fn ws_heartbeat_uses_text_ping_frame(){
+        assert_eq!(ws_heartbeat_frame(),tokio_tungstenite::tungstenite::Message::Text("ping".into()));
+    }
+    #[test]fn three_cursor_sync_progress_allows_history_or_archive_only_pages(){
+        let a0=(0,"".to_owned());
+        let a1=(1,"s1".to_owned());
+        assert!(!sync_cursors_advanced(10,10,5,5,&a0,&a0));
+        assert!(sync_cursors_advanced(10,11,5,5,&a0,&a0),"state cursor advanced");
+        assert!(sync_cursors_advanced(10,10,5,6,&a0,&a0),"history cursor advanced");
+        assert!(sync_cursors_advanced(10,10,5,5,&a0,&a1),"archive cursor advanced");
+    }
+    #[test]fn parse_batch_reply_reads_results_commands_and_failure_count(){
+        let k1="a".repeat(64);let k2="b".repeat(64);
+        let reply=serde_json::json!({
+            "success_count":1,"failure_count":1,
+            "results":[
+                {"device_key":k1,"ok":true,"command":{"command_id":"c1","device_key":k1,"command_type":"SECURITY_LOCK","state":"QUEUED"}},
+                {"device_key":k2,"ok":false,"error":"PDA_NOT_REGISTERED"}
+            ]
+        });
+        let (cmds,ok_n,fail_n)=parse_batch_reply(&reply,2);
+        assert_eq!(cmds.len(),1);
+        assert_eq!(cmds[0].command_id,"c1");
+        assert_eq!((ok_n,fail_n),(1,1));
+    }
+    #[test]fn command_order_is_chronological_and_cleared_on_unlock(){
+        let mut w=test_worker();
+        let dev="a".repeat(64);
+        // Deliberately use IDs where lexicographical order disagrees with chronological order ("z1" before "a2")
+        let first=CommandView{command_id:"z1".into(),device_key:dev.clone(),command_type:v2_contract::CommandType::SecurityLock,state:v2_contract::CommandState::Executed,lock_level:Some(v2_contract::LockLevel::FullDo),error_code:String::new()};
+        let second=CommandView{command_id:"a2".into(),device_key:dev.clone(),command_type:v2_contract::CommandType::RecallLoan,state:v2_contract::CommandState::Sent,lock_level:None,error_code:String::new()};
+        w.track_command(first);
+        w.track_command(second);
+        assert_eq!(w.snapshot_commands().get(&dev).unwrap().command_id,"a2","chronological order must keep newest command");
+        w.clear_device_commands(&[dev.clone()]);
+        assert!(w.snapshot_commands().get(&dev).is_none(),"unlock must clear old commands for device");
+    }
+    #[test]fn offline_exit_otp_normalizes_employee_from_cache_and_allows_dots(){
+        let mut w=test_worker();
+        w.operator="tamnv2".into();
+        let key:[u8;32]=core::array::from_fn(|i|i as u8);
+        w.persist_fleet_key("tamnv2",&key);
+        w.store.cache_employee(&supra_pda_manager_core::directory::Employee{code:"nv.001".into(),name:"Test".into(),contractor:"NCC".into()},1_000).unwrap();
+        let mut out=Update::blank();
+        w.action(Cmd::OfflineExitOtp{device_key:"a".repeat(64),challenge:"0123456789012345".into(),employee:"NV.001".into()},&mut out).unwrap();
+        let expected=supra_pda_manager_core::offline_response(&key,&"a".repeat(64),"0123456789012345","nv.001").unwrap();
+        assert_eq!(out.offline_exit_code.as_deref(),Some(expected.as_str()));
     }
 }
 

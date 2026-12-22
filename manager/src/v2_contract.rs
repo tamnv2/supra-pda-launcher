@@ -145,10 +145,18 @@ pub fn parse_event(text: &str) -> ManagerEvent {
 // ---------- Client lệnh V2 ----------
 #[derive(Debug, PartialEq, Eq)]
 pub enum ApiError { Transport, Rejected(String), Invalid(&'static str), Locked }
-pub trait Api { fn call(&self, op: &str, body: Value) -> Result<Value, ApiError>; }
+pub trait Api {
+    fn call(&self, op: &str, body: Value) -> Result<Value, ApiError>;
+    fn auth_call(&self, op: &str, body: Value) -> Result<Value, ApiError> {
+        self.call(op, body)
+    }
+}
 impl Api for crate::relay::RelayClient {
     fn call(&self, op: &str, body: Value) -> Result<Value, ApiError> {
         crate::relay::RelayClient::call(self, op, body).map_err(|e| match e { crate::relay::RelayError::Transport => ApiError::Transport, other => ApiError::Rejected(format!("{other:?}")) })
+    }
+    fn auth_call(&self, op: &str, body: Value) -> Result<Value, ApiError> {
+        crate::relay::RelayClient::auth_action(self, op, body).map_err(|e| match e { crate::relay::RelayError::Transport => ApiError::Transport, other => ApiError::Rejected(format!("{other:?}")) })
     }
 }
 fn is_key(k: &str) -> bool { k.len() == 64 && k.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) }
@@ -204,7 +212,7 @@ impl<'a, A: Api> V2Client<'a, A> {
     /// Tình trạng máy is independent of loan/lock state; the backend decides on recalls.
     pub fn update_condition(&self, key: &str, serial: &str, revision: i64, condition: Condition, code: &str) -> Result<Value, ApiError> {
         if !is_key(key) || code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) { return Err(ApiError::Invalid("condition")); }
-        self.api.call("condition-update", json!({"device_key": key, "serial": serial, "expected_revision": revision, "condition_state": condition.wire(), "code": code}))
+        self.api.auth_call("condition-update", json!({"device_key": key, "serial": serial, "expected_revision": revision, "condition_state": condition.wire(), "code": code}))
     }
     /// Reads command-status for one command and folds it into the tracker.
     pub fn poll_command(&self, tracker: &mut CommandTracker, command_id: &str) -> Result<Track, ApiError> {
@@ -220,7 +228,10 @@ pub(crate) mod tests {
     use std::cell::RefCell;
     pub struct Fake { pub calls: RefCell<Vec<(String, Value)>>, pub reply: RefCell<Vec<Result<Value, ApiError>>> }
     impl Fake { pub fn new(r: Vec<Result<Value, ApiError>>) -> Self { Self { calls: RefCell::new(vec![]), reply: RefCell::new(r) } } }
-    impl Api for Fake { fn call(&self, op: &str, body: Value) -> Result<Value, ApiError> { self.calls.borrow_mut().push((op.into(), body)); self.reply.borrow_mut().remove(0) } }
+    impl Api for Fake {
+        fn call(&self, op: &str, body: Value) -> Result<Value, ApiError> { self.calls.borrow_mut().push((op.into(), body)); self.reply.borrow_mut().remove(0) }
+        fn auth_call(&self, op: &str, body: Value) -> Result<Value, ApiError> { self.calls.borrow_mut().push((format!("auth/{op}"), body)); self.reply.borrow_mut().remove(0) }
+    }
     fn k(c: char) -> String { c.to_string().repeat(64) }
     fn cmd(state: &str, level: Option<&str>) -> Value { json!({"command":{"command_id":"c1","device_key":k('a'),"command_type":"SECURITY_LOCK","state":state,"lock_level":level}}) }
 
@@ -295,13 +306,13 @@ pub(crate) mod tests {
         c.send_notice("123e4567-e89b-12d3-a456-426614174000", &[k('a')], " hello ", 10).unwrap();
         c.reassign_revoke_lock(&k('a'), &k('b'), "swap", "idem-0009", Some(3), Some(4)).unwrap();
         c.update_condition(&k('a'), "S1", 2, Condition::ScreenBroken, "123456").unwrap();
-        c.batch("lock", &[k('a')], json!({"command_type": "SECURITY_LOCK"})).unwrap();
+        c.batch("lock", &[k('a')], json!({"lock_mode": "SECURITY_LOCK"})).unwrap();
         let ops: Vec<String> = f.calls.borrow().iter().map(|c| c.0.clone()).collect();
-        assert_eq!(ops, ["timed-lock", "notice-send", "reassign", "condition-update", "batch"]);
+        assert_eq!(ops, ["timed-lock", "notice-send", "reassign", "auth/condition-update", "batch"]);
         let calls = f.calls.borrow();
         assert_eq!(calls[0].1["minutes"], 0); assert_eq!(calls[1].1["text"], "hello");
         assert_eq!(calls[2].1["to_expected_revision"], 4); assert_eq!(calls[3].1["condition_state"], "SCREEN_BROKEN");
-        assert_eq!(calls[4].1["operation"], "lock"); assert_eq!(calls[4].1["command_type"], "SECURITY_LOCK");
+        assert_eq!(calls[4].1["operation"], "lock"); assert_eq!(calls[4].1["lock_mode"], "SECURITY_LOCK");
     }
     #[test] fn poll_command_tracks_ack_then_result() {
         let f = Fake::new(vec![Ok(cmd("ACKED", None)), Ok(cmd("EXECUTED", Some("FULL_DO"))), Err(ApiError::Transport)]); let c = V2Client::new(&f); let mut t = CommandTracker::default();

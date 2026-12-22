@@ -93,14 +93,21 @@ impl SessionGate {
         if minimized { if i.minimized_at_ms.is_none() { i.minimized_at_ms = Some(now_ms); } }
         else { i.minimized_at_ms = None; }
     }
-    /// Window restored: lock now if it was minimised beyond the threshold.
+    /// Window restored: lock now if idle or minimised beyond the threshold.
+    /// Never resets `last_activity_ms` on a short minimise/restore cycle.
     pub fn on_restore(&self, now_ms: u64) -> bool {
         let lock = {
             let mut i = self.g();
             let since = i.minimized_at_ms.take();
-            match (since, i.policy.threshold_ms()) {
-                (Some(t), Some(th)) if !i.locked && now_ms.saturating_sub(t) >= th => true,
-                _ => { if !i.locked { i.last_activity_ms = now_ms; } false }
+            match i.policy.threshold_ms() {
+                Some(th)
+                    if !i.locked
+                        && (since.is_some_and(|t| now_ms.saturating_sub(t) >= th)
+                            || now_ms.saturating_sub(i.last_activity_ms) >= th) =>
+                {
+                    true
+                }
+                _ => false,
             }
         };
         if lock { self.lock(LockReason::MinimizedTooLong); }
@@ -262,5 +269,30 @@ mod tests {
         let g = SessionGate::new(IdlePolicy::Min5, 0); g.lock(LockReason::Manual);
         assert!(!unlock_with_fallback(&g, 1, || Ok(false))); assert!(!unlock_with_fallback(&g, 1, || Err("x".into())));
         assert!(g.is_locked()); assert!(unlock_with_fallback(&g, 1, || Ok(true))); assert!(!g.is_locked());
+    }
+    #[test] fn short_minimize_restore_does_not_reset_idle_and_locks_when_idle_exceeds_threshold() {
+        let wiped = Arc::new(AtomicU32::new(0));
+        let wiped2 = wiped.clone();
+        let g = SessionGate::new(IdlePolicy::Min5, 0);
+        g.set_on_lock(Box::new(move || { wiped2.fetch_add(1, Ordering::SeqCst); }));
+        // Idle for 4 minutes, minimize for 30s, restore at 4m30s: must NOT reset last_activity_ms
+        g.set_minimized(true, 4 * MIN);
+        assert!(!g.on_restore(4 * MIN + 30_000));
+        assert!(!g.is_locked());
+        // 30s later (total 5m since last activity at 0) -> must lock!
+        assert!(g.tick(5 * MIN));
+        assert!(g.is_locked());
+        assert_eq!(wiped.load(Ordering::SeqCst), 1);
+
+        // Idle for 4m, minimize for 1m30s -> total idle 5m30s >= 5m -> on_restore locks immediately & fires on_lock
+        let wiped3 = Arc::new(AtomicU32::new(0));
+        let wiped4 = wiped3.clone();
+        let g2 = SessionGate::new(IdlePolicy::Min5, 0);
+        g2.set_on_lock(Box::new(move || { wiped4.fetch_add(1, Ordering::SeqCst); }));
+        g2.set_minimized(true, 4 * MIN);
+        assert!(g2.on_restore(5 * MIN + 30_000));
+        assert!(g2.is_locked());
+        assert_eq!(g2.reason(), Some(LockReason::MinimizedTooLong));
+        assert_eq!(wiped3.load(Ordering::SeqCst), 1);
     }
 }

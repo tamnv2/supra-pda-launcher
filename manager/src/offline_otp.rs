@@ -32,6 +32,20 @@ pub fn verify_totp(fleet_key: &[u8; 32], code: &str, now_secs: u64, last_step: O
     hit
 }
 
+/// Accepts ONLY Google-Authenticator SHA-1 TOTP derived from `authenticator_fleet_seed`
+/// within ±60s (never the public `fleet_totp`). Returns the accepted step for replay protection.
+pub fn verify_authenticator_totp(fleet_key: &[u8; 32], code: &str, now_secs: u64, last_step: Option<u64>) -> Option<u64> {
+    if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) { return None; }
+    let center = now_secs / STEP_SECS;
+    let seed = zeroize::Zeroizing::new(authenticator_fleet_seed(fleet_key));
+    let mut hit = None;
+    for n in center.saturating_sub(WINDOW_STEPS)..=center.saturating_add(WINDOW_STEPS) {
+        let auth = ct_eq(authenticator_totp(seed.as_ref(), n).as_bytes(), code.as_bytes());
+        if auth && last_step.map_or(true, |l| n > l) && hit.map_or(true, |h| n > h) { hit = Some(n); }
+    }
+    hit
+}
+
 /// 8-digit exit code the operator reads out for a `(device, challenge, employee)` request.
 pub fn exit_response(fleet_key: &[u8; 32], device_key: &str, challenge: &str, employee: &str) -> Result<String, &'static str> {
     offline_response(fleet_key, device_key, challenge, employee)
@@ -121,5 +135,19 @@ mod tests {
         assert_eq!(i.issue(&key, &dev, ch, "NV001").unwrap(), a);
         assert_eq!(i.issue(&key, &dev, ch, "NV002"), Err(IssueError::NonceBoundToOtherEmployee));
         assert_eq!(i.issue(&key, "zz", ch, "NV001"), Err(IssueError::Invalid));
+    }
+    #[test] fn strict_authenticator_totp_rejects_public_fleet_totp_and_replays() {
+        let key = [11u8; 32]; let now = 600_000u64; let n = now / STEP_SECS;
+        let seed = authenticator_fleet_seed(&key);
+        let auth_code = authenticator_totp(&seed, n);
+        let legacy_code = fleet_totp(&key, n);
+        if legacy_code != auth_code {
+            assert_eq!(verify_authenticator_totp(&key, &legacy_code, now, None), None, "must reject public fleet_totp");
+        }
+        let step = verify_authenticator_totp(&key, &auth_code, now, None).expect("authenticator code must succeed");
+        assert_eq!(step, n);
+        assert_eq!(verify_authenticator_totp(&key, &auth_code, now, Some(step)), None, "same step replay must be rejected");
+        let older = authenticator_totp(&seed, n - 1);
+        assert_eq!(verify_authenticator_totp(&key, &older, now, Some(step)), None, "older step replay must be rejected");
     }
 }

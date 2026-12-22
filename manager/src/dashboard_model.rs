@@ -106,6 +106,32 @@ pub struct V2Kpi{
     pub damaged_or_repair:usize,
     pub low_battery:usize,
 }
+fn parse_kpi_v2(stats:Option<&Value>,fallback:&V2Kpi)->Option<V2Kpi>{
+    let v=stats?.get("kpi_v2")?.as_object()?;
+    let u=|k:&str|v.get(k).and_then(Value::as_u64).and_then(|n|usize::try_from(n).ok());
+    let available=u("available")?;
+    let borrowed=u("borrowed").or_else(||u("in_use"))?;
+    let damaged_or_repair=u("damaged_or_repair")
+        .or_else(||match (u("damaged"),u("in_repair").or_else(||u("pending_repair"))){
+            (Some(d),Some(r))=>Some(d+r),
+            (Some(d),None)=>Some(d),
+            (None,Some(r))=>Some(r),
+            (None,None)=>None,
+        })?;
+    let total=u("total").unwrap_or(available+borrowed+damaged_or_repair);
+    Some(V2Kpi{
+        total,
+        available,
+        borrowed,
+        pending_approval:u("pending_approval").unwrap_or(fallback.pending_approval),
+        online:u("online").unwrap_or(fallback.online),
+        offline:u("offline").unwrap_or(fallback.offline),
+        locked:u("locked").unwrap_or(fallback.locked),
+        screen_broken:u("screen_broken").or_else(||u("broken")).unwrap_or(fallback.screen_broken),
+        damaged_or_repair,
+        low_battery:u("low_battery").unwrap_or(fallback.low_battery),
+    })
+}
 /// Computes V2 KPI strip counts. Strictly excludes 0% placeholder and `manual_asset_only`
 /// rows from `low_battery` (only real `measured_battery` or live `BatteryTracker` samples <= 20% count).
 pub fn compute_v2_kpi(
@@ -115,12 +141,11 @@ pub fn compute_v2_kpi(
     live_battery:&BTreeMap<String,supra_pda_manager_core::v2_contract::Battery>,
     at_ms:i64,
 )->V2Kpi{
-    use supra_pda_manager_core::{realtime::Presence,v2_contract::measured_battery};
+    use supra_pda_manager_core::{realtime::Presence,v2_contract::{measured_battery,DeviceStatus}};
     let backend=backend_stats(stats);
     let mut unique:BTreeMap<&str,&Value>=BTreeMap::new();
     for r in rows{unique.entry(text(r,"device_key")).or_insert(r);}
     let mut kpi=V2Kpi::default();
-    let mut enrolled=0usize;
     let mut avail=0usize;
     let mut borrowed=0usize;
     let mut pending_app=0usize;
@@ -128,13 +153,13 @@ pub fn compute_v2_kpi(
     let mut broken_n=0usize;
     let mut damaged_repair=0usize;
     for (&key,r) in &unique{
-        if pending(r){pending_app+=1;continue;}
-        enrolled+=1;
+        let status_v2=r.get("status").and_then(Value::as_str).and_then(DeviceStatus::parse);
+        if pending(r)||status_v2==Some(DeviceStatus::PendingApproval){pending_app+=1;continue;}
         let has_session=!text(r,"session").is_empty();
         let is_locked=r.get("lock_until_ms").and_then(Value::as_i64).unwrap_or(0)>at_ms
             ||matches!(r.get("lifecycle").and_then(Value::as_str),Some("LOCKED"));
         if is_locked{locked+=1;}
-        let is_damaged=damaged(r);
+        let is_damaged=damaged(r)||status_v2==Some(DeviceStatus::Damaged);
         let is_screen_broken=condition_state(r)==Some("SCREEN_BROKEN")||(condition_state(r).is_none()&&broken(r)&&!is_damaged);
         if is_screen_broken{broken_n+=1;}
         let life=supra_pda_manager_core::manual_assets::effective_lifecycle(
@@ -143,11 +168,16 @@ pub fn compute_v2_kpi(
             is_damaged,
             has_session,
         );
-        let is_repair=matches!(life.as_str(),"PENDING_REPAIR"|"IN_REPAIR")
+        let is_repair=status_v2==Some(DeviceStatus::InRepair)
+            ||matches!(life.as_str(),"PENDING_REPAIR"|"IN_REPAIR")
             ||r.get("repair_v2").is_some_and(|m|!matches!(m.get("status").and_then(Value::as_str),Some("CANCELLED"|"EXPIRED"|"REENROLLED")));
-        if is_damaged||is_repair{damaged_repair+=1;}
-        if has_session||life=="BORROWED"||life=="IN_USE"{borrowed+=1;}
-        else if !is_damaged&&!is_repair&&!is_locked&&life!="RETIRED"{avail+=1;}
+        if has_session||status_v2==Some(DeviceStatus::InUse)||life=="BORROWED"||life=="IN_USE"{
+            borrowed+=1;
+        }else if is_damaged||is_repair{
+            damaged_repair+=1;
+        }else if life!="RETIRED"{
+            avail+=1;
+        }
 
         if !manual_asset_only(r){
             let is_online=match live_presence.get(key){
@@ -163,13 +193,20 @@ pub fn compute_v2_kpi(
             }
         }
     }
-    kpi.total=backend.total.unwrap_or(enrolled);
+    let backend_damaged_repair=match (backend.damaged,backend.pending_repair){
+        (Some(d),Some(r))=>Some(d+r),
+        (Some(d),None)=>Some(d),
+        (None,Some(r))=>Some(r),
+        (None,None)=>None,
+    };
     kpi.available=backend.available.unwrap_or(avail);
     kpi.borrowed=backend.borrowed.unwrap_or(borrowed);
+    kpi.damaged_or_repair=backend_damaged_repair.unwrap_or(damaged_repair);
+    kpi.total=backend.total.unwrap_or(kpi.available+kpi.borrowed+kpi.damaged_or_repair);
     kpi.pending_approval=backend.pending_approval.unwrap_or(pending_app);
     kpi.locked=backend.locked.unwrap_or(locked);
     kpi.screen_broken=backend.broken.unwrap_or(broken_n);
-    kpi.damaged_or_repair=backend.damaged.unwrap_or(0).max(backend.pending_repair.unwrap_or(0)).max(damaged_repair);
+    if let Some(v2)=parse_kpi_v2(stats,&kpi){return v2;}
     kpi
 }
 pub fn identity(v:&Value)->String{format!("{}:{}",text(v,"device_key"),text(v,"credential_hash"))}
@@ -308,5 +345,18 @@ mod tests{
         assert_eq!(kpi.online,1);
         assert_eq!(kpi.offline,2);
         assert_eq!(kpi.low_battery,1,"only real 15% counts; 0% placeholders excluded");
+        assert_eq!(kpi.available,2,"locked idle PDA still counts as available so total = avail + borrowed + damaged_or_repair");
+        assert_eq!(kpi.total,kpi.available+kpi.borrowed+kpi.damaged_or_repair);
+    }
+    #[test]fn kpi_v2_from_backend_and_fallback_sum_formula(){
+        let stats_v2=json!({"kpi_v2":{"total":10,"available":5,"borrowed":3,"damaged":1,"in_repair":1,"pending_approval":2,"online":6,"offline":4,"locked":2,"screen_broken":1,"low_battery":1}});
+        let kpi=compute_v2_kpi(&[],Some(&stats_v2),&BTreeMap::new(),&BTreeMap::new(),1_000_000);
+        assert_eq!((kpi.total,kpi.available,kpi.borrowed,kpi.damaged_or_repair,kpi.pending_approval,kpi.online,kpi.offline,kpi.locked,kpi.screen_broken,kpi.low_battery),(10,5,3,2,2,6,4,2,1,1));
+        assert_eq!(kpi.total,kpi.available+kpi.borrowed+kpi.damaged_or_repair);
+        // Legacy fallback sums damaged + pending_repair instead of .max()
+        let stats_legacy=json!({"stats":{"available":4,"damaged":2},"pending_repair":3});
+        let kpi2=compute_v2_kpi(&[],Some(&stats_legacy),&BTreeMap::new(),&BTreeMap::new(),1_000_000);
+        assert_eq!(kpi2.damaged_or_repair,5,"fallback must sum damaged + pending_repair");
+        assert_eq!(kpi2.total,kpi2.available+kpi2.borrowed+kpi2.damaged_or_repair);
     }
 }

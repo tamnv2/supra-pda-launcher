@@ -99,7 +99,7 @@ struct WireLoan {
 }
 #[derive(Deserialize)]
 struct SyncPage {#[serde(default)] archive:Option<Vec<Value>>,events:Vec<WireEvent>,devices:Vec<Value>,state_cursor:i64,policy_rev:i64,policy:Option<Vec<Value>>,history_floor:i64,history_gap:bool,more:bool,stats:Option<Value>,pending_repair:Option<Value>,
-    #[serde(default)] kpi_snapshot:Option<Value>,#[serde(default)] connectivity:Option<Value>,
+    #[serde(default)] kpi_snapshot:Option<Value>,#[serde(default)] kpi_v2:Option<Value>,#[serde(default)] connectivity:Option<Value>,
     #[serde(default)] policy_exceptions:Option<Value>,#[serde(default)] manual_assets:Option<Value>}
 const KPI_KEYS:[&str;8]=["available","borrowed","broken","damaged","locked","pending_approval","pending_repair","total"];
 /// The KPI snapshot is a readback assertion: only trust it when it describes
@@ -147,7 +147,7 @@ impl RelayClient{
         let reply=decode(http.post(format!("{BASE}/api/pda-manager/auth/totp-login")).header("Content-Type","application/json").body(json!({"username":username,"password":proof,"remember":true}).to_string()).send().map_err(|_|RelayError::Transport)?)?;
         Ok(Self{http,session:RefCell::new(Session::from_reply(&reply)?),client_id})
     }
-    fn auth_action(&self,operation:&str,body:Value)->Result<Value,RelayError>{
+    pub(crate) fn auth_action(&self,operation:&str,body:Value)->Result<Value,RelayError>{
         if !self.session_valid(){return Err(RelayError::Auth);}
         decode(self.http.post(format!("{BASE}/api/pda-manager/auth/{operation}")).bearer_auth(&self.session.borrow().bearer).header("Content-Type","application/json").body(body.to_string()).send().map_err(|_|RelayError::Transport)?)
     }
@@ -189,6 +189,7 @@ impl RelayClient{
         let _=self.http.post(format!("{BASE}/api/pda-manager/auth/logout")).bearer_auth(&self.session.borrow().bearer).body("{}").send();
     }
     pub fn fleet_key(&self)->Result<Value,RelayError>{self.call("fleet-key",json!({}))}
+    pub fn sweep(&self)->Result<Value,RelayError>{self.call("sweep",json!({}))}
     pub(crate) fn call(&self,operation:&str,mut body:Value)->Result<Value,RelayError>{
         if !self.session_valid(){return Err(RelayError::Auth);}
         body["client_id"]=json!(self.client_id);
@@ -384,9 +385,9 @@ impl RelayClient{
             "offline":c.get("offline").cloned().unwrap_or(Value::Null),
             "truncated":c.get("truncated").cloned().unwrap_or(Value::Null),
         }));
-        let stats=if page.stats.is_some()||page.pending_repair.is_some()||kpi.is_some()||connectivity.is_some()
+        let stats=if page.stats.is_some()||page.pending_repair.is_some()||kpi.is_some()||page.kpi_v2.is_some()||connectivity.is_some()
             ||page.policy_exceptions.is_some()||page.manual_assets.is_some(){
-            Some(json!({"stats":page.stats,"pending_repair":page.pending_repair,"kpi_snapshot":kpi,
+            Some(json!({"stats":page.stats,"pending_repair":page.pending_repair,"kpi_snapshot":kpi,"kpi_v2":page.kpi_v2,
                 "connectivity":connectivity,"policy_exceptions":page.policy_exceptions,"manual_assets":page.manual_assets}))
         }else{None};
         if let Some(archive)=&page.archive{if archive.len()>100{return Err(RelayError::Malformed);}store.apply_archive(archive).map_err(|_|RelayError::LocalStorage)?;}
