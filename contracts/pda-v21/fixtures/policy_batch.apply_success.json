@@ -1,0 +1,12 @@
+{
+  "ok": true,
+  "request_id": "req-pb-0001",
+  "mode": "APPLY",
+  "unsupported_reason": null,
+  "preview": null,
+  "applied_rules": 2,
+  "skipped_protected": [],
+  "policy_rev": 6,
+  "device_policy_revision": 6,
+  "server_now_ms": 1733300004000
+}

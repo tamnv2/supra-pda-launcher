@@ -1,0 +1,9 @@
+{
+  "ok": true,
+  "journal_batch_id": "jb-00001",
+  "accepted_entries": 1,
+  "skipped_untrusted": 0,
+  "recall_state": "RECALL_ACK",
+  "asset_revision": 5,
+  "server_now_ms": 1733300002000
+}

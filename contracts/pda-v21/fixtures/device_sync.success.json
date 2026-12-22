@@ -1,0 +1,27 @@
+{
+  "ok": true,
+  "server_now_ms": 1733300000000,
+  "asset_state": "AVAILABLE",
+  "exterior": "GOOD",
+  "asset_revision": 3,
+  "recall_state": "IDLE",
+  "package_deny": [
+    "com.example.badapp"
+  ],
+  "policy_rev": 5,
+  "device_policy_revision": 5,
+  "notices": [
+    {
+      "notice_id": "ntc-0001",
+      "kind": "OTA",
+      "message_vn": "Phiên bản mới khả dụng.",
+      "issued_at": "2026-11-03T00:00:00Z",
+      "severity": "INFO"
+    }
+  ],
+  "capabilities_ack": {
+    "v21_new_otp": true,
+    "policy_preview": true,
+    "trusted_time": true
+  }
+}

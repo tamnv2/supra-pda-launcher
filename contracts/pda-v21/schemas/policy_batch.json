@@ -1,0 +1,75 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://supra.cc/contracts/pda-v21/schemas/policy_batch.json",
+  "title": "POLICY_PREVIEW / POLICY_APPLY",
+  "endpoint": {
+    "name": "POLICY_PREVIEW | POLICY_APPLY",
+    "http": { "PREVIEW": "POST /v21/policy/preview", "APPLY": "POST /v21/policy/apply" },
+    "note": "M5 package allow/deny policy. PREVIEW returns UNSUPPORTED for PDA < 0.4.14. Both bump policy_rev AND device_policy_revision. Deny wins over allow. Protected packages can never be denied."
+  },
+  "request": {
+    "type": "object",
+    "properties": {
+      "mode": { "type": "string", "enum": ["PREVIEW", "APPLY"] },
+      "device_key": { "$ref": "common.json#/$defs/device_key" },
+      "request_id": { "$ref": "common.json#/$defs/id_short" },
+      "expected_policy_rev": { "type": "integer", "minimum": 1, "description": "Optimistic CAS on policy_rev / device_policy_revision." },
+      "preserves_package_deny": {
+        "type": "boolean", "default": true,
+        "description": "LOCKED (M5): old routes MUST preserve existing package_deny entries; this flag is honored, defaulting true."
+      },
+      "rules": {
+        "type": "array", "maxItems": 200,
+        "description": "BATCH_DENY_TOO_BROAD guard when a single batch would deny more than the cap of user apps.",
+        "items": {
+          "type": "object",
+          "properties": {
+            "package": { "type": "string", "minLength": 4, "maxLength": 200 },
+            "effect": { "type": "string", "enum": ["ALLOW", "DENY"] },
+            "reason_vn": { "anyOf": [ { "type": "string" }, { "type": "null" } ], "description": "Public-safe Vietnamese reason; no jargon." }
+          },
+          "required": ["package", "effect"]
+        }
+      }
+    },
+    "required": ["mode", "device_key", "request_id", "expected_policy_rev", "rules"]
+  },
+  "response": {
+    "type": "object",
+    "properties": {
+      "ok": { "const": true },
+      "request_id": { "$ref": "common.json#/$defs/id_short" },
+      "mode": { "type": "string", "enum": ["PREVIEW", "APPLY", "UNSUPPORTED"] },
+      "unsupported_reason": {
+        "anyOf": [ { "type": "string" }, { "type": "null" } ],
+        "description": "Populated only when mode resolves to UNSUPPORTED (PDA < 0.4.14)."
+      },
+      "preview": {
+        "anyOf": [ { "type": "object" }, { "type": "null" } ],
+        "description": "PREVIEW mode: the would-be resulting policy diff without applying. null in APPLY mode."
+      },
+      "applied_rules": { "type": "integer", "minimum": 0 },
+      "skipped_protected": {
+        "type": "array", "items": { "type": "string" },
+        "description": "Protected packages that were in the deny list and refused (PROTECTED_PACKAGE_DENY_FORBIDDEN is raised at batch level; per-rule skips also listed)."
+      },
+      "policy_rev": { "type": "integer", "minimum": 1 },
+      "device_policy_revision": { "type": "integer", "minimum": 1 },
+      "server_now_ms": { "$ref": "common.json#/$defs/epoch_ms" }
+    },
+    "required": ["ok", "request_id", "mode"]
+  },
+  "errors": [
+    { "error_code": "UNSUPPORTED", "http": 400, "note": "PREVIEW requested on PDA < 0.4.14." },
+    { "error_code": "PROTECTED_PACKAGE_DENY_FORBIDDEN", "http": 409, "note": "A rule denies a protected package (spec §2 list)." },
+    { "error_code": "BATCH_DENY_TOO_BROAD", "http": 409, "note": "Deny batch exceeds cap." },
+    { "error_code": "POLICY_CONFLICT_DENY_WINS", "http": 409, "note": "Same package has both ALLOW and DENY; locked resolution = deny." },
+    { "error_code": "CAS_CONFLICT", "http": 409 },
+    { "error_code": "INVALID_DEVICE_KEY", "http": 400 }
+  ],
+  "field_notes": {
+    "policy_rev": "integer; bumped WITH device_policy_revision on every APPLY",
+    "device_policy_revision": "integer; in lockstep with policy_rev (M5)",
+    "preserves_package_deny": "boolean; old routes must not drop existing denials"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "ok": true,
+  "request_id": "req-rec-0001",
+  "command": "RECALL_LOAN",
+  "accepted": true,
+  "condition_matched": true,
+  "execute_allowed": true,
+  "duplicate": false,
+  "remaining_ms": 45000,
+  "retry_after_ms": null,
+  "server_now_ms": 1733300000000
+}

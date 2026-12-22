@@ -1,0 +1,102 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://supra.cc/contracts/pda-v21/schemas/device_sync.json",
+  "title": "DEVICE_SYNC",
+  "endpoint": {
+    "name": "DEVICE_SYNC",
+    "http": "POST /v21/device/sync",
+    "note": "Bidirectional full-state sync. Carries notices, package_deny, capabilities, enforcement_health. PDA may also be the sender to push capability/health; Backend may push state."
+  },
+  "request": {
+    "type": "object",
+    "properties": {
+      "device_key": { "$ref": "common.json#/$defs/device_key" },
+      "request_id": { "$ref": "common.json#/$defs/id_short" },
+      "sync_seq": {
+        "type": "integer", "minimum": 0,
+        "description": "PDA monotonic sync sequence; Backend rejects lower-or-equal as duplicate (see command_ack.duplicate)."
+      },
+      "capabilities": {
+        "type": "array", "items": { "$ref": "common.json#/$defs/capability" },
+        "description": "Client capability bits (e.g. 'v21_new_otp', 'policy_preview', 'trusted_time', 'hwnd_interop'). Unknown values must be ignored forward-safely (M5)."
+      },
+      "package_deny": {
+        "type": "array", "items": { "type": "string" },
+        "description": "Locked deny list (M5). Backend preserves existing entries; old routes must not drop them. May not contain protected packages."
+      },
+      "enforcement_health": {
+        "type": "object",
+        "properties": {
+          "guard_service_running": { "type": "boolean" },
+          "guard_last_heartbeat_ms": { "$ref": "common.json#/$defs/epoch_ms", "description": "GuardService last heartbeat (monotonic-anchored)." },
+          "boot_completed": { "type": "boolean" },
+          "launcher_is_default": { "type": "boolean" },
+          "last_update_session_active": { "type": "boolean" }
+        }
+      },
+      "trusted_time": {
+        "$ref": "common.json#/$defs/trusted_time",
+        "description": "L8: journal's trusted clock anchor. Absent => revokes skip + log."
+      }
+    },
+    "required": ["device_key", "request_id", "sync_seq", "capabilities"]
+  },
+  "response": {
+    "type": "object",
+    "properties": {
+      "ok": { "const": true },
+      "server_now_ms": { "$ref": "common.json#/$defs/epoch_ms" },
+      "asset_state": { "$ref": "common.json#/$defs/asset_state" },
+      "exterior": { "$ref": "common.json#/$defs/exterior" },
+      "asset_revision": { "type": "integer", "minimum": 1 },
+      "recall_state": { "$ref": "common.json#/$defs/recall_state" },
+      "package_deny": { "type": "array", "items": { "type": "string" } },
+      "policy_rev": { "type": "integer", "minimum": 1 },
+      "device_policy_revision": { "type": "integer", "minimum": 1 },
+      "notices": {
+        "type": "array",
+        "description": "ALWAYS present (may be []). Backward-compat rule #3: never omit. Each notice is a public-safe Vietnamese message.",
+        "items": {
+          "type": "object",
+          "properties": {
+            "notice_id": { "$ref": "common.json#/$defs/id_short" },
+            "kind": { "type": "string" },
+            "message_vn": { "type": "string" },
+            "issued_at": { "$ref": "common.json#/$defs/iso_utc" },
+            "severity": { "type": "string", "enum": ["INFO", "WARNING", "CRITICAL"] }
+          },
+          "required": ["notice_id", "kind", "message_vn", "severity"]
+        }
+      },
+      "capabilities_ack": {
+        "type": "object",
+        "description": "Server echoes which capabilities it will honor.",
+        "additionalProperties": { "type": "boolean" }
+      }
+    },
+    "required": [
+      "ok", "server_now_ms", "asset_state", "asset_revision",
+      "recall_state", "package_deny", "policy_rev",
+      "device_policy_revision", "notices"
+    ]
+  },
+  "errors": [
+    { "error_code": "INVALID_JSON", "http": 400 },
+    { "error_code": "INVALID_DEVICE_KEY", "http": 400 },
+    { "error_code": "PROTECTED_PACKAGE_DENY_FORBIDDEN", "http": 409, "note": "request.package_deny contains a protected package." },
+    { "error_code": "BATCH_DENY_TOO_BROAD", "http": 409, "note": "denial would remove too many user apps at once." }
+  ],
+  "backward_compat": {
+    "client_below_0_4_14": [
+      "response.asset_revision carries R+1 while request-sync context echoes R (post-recall snapshot rule, spec §3).",
+      "condition_matched is always included in any command_ack emitted for the same exchange.",
+      "notices is always an array (even []).",
+      "remaining_ms (when present in a sub-frame) is omitted, never 0, for old clients."
+    ]
+  },
+  "field_notes": {
+    "package_deny": "M5: old routes preserve this; deny wins over allow; protected packages forbidden.",
+    "policy_rev": "bumped with device_policy_revision on every write (M5).",
+    "notices[].message_vn": "clean Vietnamese only, no internal jargon (UI invariant)."
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "device_key": "3a5341dd63718e6c4d6ae72d1897e5c7084c1a92a720e0befe16afe20ad08f2b",
+  "journal_batch_id": "jb-00001",
+  "loan_session_id": "loan-xyz-001",
+  "last_processed_command_seq": 9,
+  "entries": [
+    {
+      "command": "RECALL_LOAN",
+      "command_seq": 10,
+      "request_id": "req-r-0001",
+      "local_action_ms": 120000,
+      "trusted_time": {
+        "trusted_server_time": 1733300000000,
+        "elapsed_realtime_ms": 120000,
+        "trusted": true
+      }
+    }
+  ],
+  "device_clock_ms": 1733300000000
+}

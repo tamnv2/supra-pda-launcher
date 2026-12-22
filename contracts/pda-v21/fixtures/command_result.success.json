@@ -1,0 +1,13 @@
+{
+  "ok": true,
+  "request_id": "req-lock-0001",
+  "command": "LOCK_DEVICE",
+  "session_revoked": false,
+  "lock_applied": true,
+  "asset_state": "AVAILABLE",
+  "asset_revision": 4,
+  "condition_matched": true,
+  "tombstone_id": null,
+  "remaining_ms": null,
+  "server_now_ms": 1733300001000
+}

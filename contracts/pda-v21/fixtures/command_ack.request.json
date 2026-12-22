@@ -1,0 +1,7 @@
+{
+  "command": "RECALL_LOAN",
+  "request_id": "req-rec-0001",
+  "device_key": "3a5341dd63718e6c4d6ae72d1897e5c7084c1a92a720e0befe16afe20ad08f2b",
+  "command_seq": 12,
+  "processed_at_ms": 1733300000000
+}

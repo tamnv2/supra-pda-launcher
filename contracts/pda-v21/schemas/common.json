@@ -1,0 +1,138 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://supra.cc/contracts/pda-v21/schemas/common.json",
+  "title": "V2.1 PDA/Manager shared definitions",
+  "description": "Reusable $defs shared by every V2.1 request/response schema. Referenced via $ref 'https://supra.cc/contracts/pda-v21/schemas/common.json#/$defs/<name>'.",
+  "$defs": {
+    "device_key": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$",
+      "description": "SHA-256 hex of identifier_source|normalized_primary (see pda-registry). 64 lowercase hex."
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "id_short": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._:-]{8,128}$",
+      "description": "Request/command ids, matches the D173 command protocol ID rule."
+    },
+    "iso_utc": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,6})?Z$",
+      "description": "ISO-8601 UTC with Z. Use '_vn'-suffixed keys for Vietnam wall-clock instead."
+    },
+    "epoch_ms": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Milliseconds since Unix epoch. Any field suffixed '_ms' uses this unit."
+    },
+    "seconds": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Seconds. Any field suffixed '_seconds' or '_secs' uses this unit."
+    },
+    "command": {
+      "type": "string",
+      "enum": [
+        "LOCK_DEVICE", "UNLOCK_DEVICE",
+        "RECALL_LOAN", "RECALL_LOAN_STATUS",
+        "ASSET_UPDATE",
+        "POLICY_PREVIEW", "POLICY_APPLY",
+        "OTP_PROVISION", "OTP_PROVISION_ACK",
+        "DEVICE_SYNC", "DASHBOARD_SNAPSHOT"
+      ]
+    },
+    "asset_state": {
+      "type": "string",
+      "enum": ["AVAILABLE", "DAMAGED_AT_DC", "LENT_OUT", "SENT_FOR_REPAIR"]
+    },
+    "exterior": {
+      "type": "string",
+      "enum": ["GOOD", "SCREEN_BROKEN", "DAMAGED"]
+    },
+    "recall_state": {
+      "type": "string",
+      "enum": ["IDLE", "RECALL_PENDING", "RECALL_ACK", "RECALL_TIMEOUT"]
+    },
+    "capability": {
+      "type": "string",
+      "description": "Client capability bit the Manager uses to select OTP flow / PREVIEW support. Unknown capabilities must be ignored forward-safely."
+    },
+    "error_code": {
+      "type": "string",
+      "enum": [
+        "INVALID_JSON", "INVALID_DEVICE_KEY", "PAYLOAD_TOO_LARGE",
+        "REGISTRY_UNAVAILABLE", "DEVICE_NOT_REGISTERED",
+        "COMMAND_SESSION_EXPIRED", "COMMAND_BACKPRESSURE",
+        "COMMAND_TEMPORARILY_UNAVAILABLE", "UNSUPPORTED",
+        "PROTECTED_PACKAGE_DENY_FORBIDDEN", "BATCH_DENY_TOO_BROAD",
+        "POLICY_CONFLICT_DENY_WINS", "CAS_CONFLICT",
+        "REVOKE_SKIPPED_NO_TRUSTED_TIME", "OTI_KEY_VERSION_MISMATCH",
+        "TRUSTED_TIME_REQUIRED", "INVALID_COMMAND_OPERATION_OR_ARGS",
+        "SETUP_ERROR_UNRECOGNIZED", "KILL_SWITCH_DISABLED"
+      ],
+      "description": "Stable error tokens. Each schema's 'error_code' enum may use a subset of these."
+    },
+    "error_envelope": {
+      "type": "object",
+      "description": "The non-ok payload shape shared by every response. Returned with the mapped HTTP status.",
+      "properties": {
+        "ok": { "const": false },
+        "error_code": { "$ref": "#/$defs/error_code" },
+        "http_status": { "type": "integer" },
+        "message": {
+          "type": ["string", "null"],
+          "description": "Public-safe Vietnamese or neutral text. MUST NOT leak internal/technical jargon."
+        },
+        "retry_after_ms": {
+          "anyOf": [
+            { "$ref": "#/$defs/epoch_ms" },
+            { "type": "null" }
+          ],
+          "description": "Only on 429/503; otherwise null/absent."
+        }
+      },
+      "required": ["ok", "error_code", "http_status"]
+    },
+    "trusted_time": {
+      "type": "object",
+      "description": "L8 trusted-time block. PDA journals trusted_server_time anchored by elapsedRealtime.",
+      "properties": {
+        "trusted_server_time": { "$ref": "#/$defs/epoch_ms" },
+        "elapsed_realtime_ms": { "$ref": "#/$defs/epoch_ms" },
+        "trusted": {
+          "type": "boolean",
+          "description": "true only when the anchor came from a trusted source; false/absent => skip revokes, log."
+        }
+      },
+      "required": ["trusted_server_time", "trusted"]
+    },
+    "http_status_map": {
+      "description": "Canonical HTTP mapping for V2.1 error_code (informational; enforced by Backend):",
+      "type": "object",
+      "properties": {
+        "INVALID_JSON": { "const": 400 },
+        "INVALID_DEVICE_KEY": { "const": 400 },
+        "INVALID_COMMAND_OPERATION_OR_ARGS": { "const": 400 },
+        "PAYLOAD_TOO_LARGE": { "const": 413 },
+        "COMMAND_SESSION_EXPIRED": { "const": 401 },
+        "COMMAND_BACKPRESSURE": { "const": 429 },
+        "REGISTRY_UNAVAILABLE": { "const": 503 },
+        "DEVICE_NOT_REGISTERED": { "const": 403 },
+        "UNSUPPORTED": { "const": 400 },
+        "PROTECTED_PACKAGE_DENY_FORBIDDEN": { "const": 409 },
+        "BATCH_DENY_TOO_BROAD": { "const": 409 },
+        "POLICY_CONFLICT_DENY_WINS": { "const": 409 },
+        "CAS_CONFLICT": { "const": 409 },
+        "OTI_KEY_VERSION_MISMATCH": { "const": 409 },
+        "TRUSTED_TIME_REQUIRED": { "const": 412 },
+        "SETUP_ERROR_UNRECOGNIZED": { "const": 500 },
+        "COMMAND_TEMPORARILY_UNAVAILABLE": { "const": 503 },
+        "KILL_SWITCH_DISABLED": { "const": 503 }
+      }
+    }
+  }
+}

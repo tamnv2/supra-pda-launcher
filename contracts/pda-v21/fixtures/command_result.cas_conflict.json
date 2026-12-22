@@ -1,0 +1,6 @@
+{
+  "ok": false,
+  "error_code": "CAS_CONFLICT",
+  "http_status": 409,
+  "message": "Phiên bản tài sản đã thay đổi, vui lòng đồng bộ lại."
+}

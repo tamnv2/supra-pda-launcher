@@ -1,0 +1,91 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://supra.cc/contracts/pda-v21/schemas/asset_update.json",
+  "title": "ASSET_UPDATE",
+  "endpoint": {
+    "name": "ASSET_UPDATE",
+    "http": "POST /v21/asset/update",
+    "note": "Change a device's physical/logical asset state. Implements the M2 mapping table (spec §4). Every successful write bumps asset_revision by exactly 1."
+  },
+  "request": {
+    "type": "object",
+    "properties": {
+      "device_key": { "$ref": "common.json#/$defs/device_key" },
+      "request_id": { "$ref": "common.json#/$defs/id_short" },
+      "expected_revision": {
+        "type": "integer", "minimum": 1,
+        "description": "Optimistic CAS: the asset_revision the writer last saw. Backend rejects on mismatch with CAS_CONFLICT."
+      },
+      "physical_state": {
+        "type": "string",
+        "enum": ["INTACT", "SCREEN_BROKEN", "DAMAGED"],
+        "description": "Source physical observation. Drives M2 mapping (a/backfill) or (c) DAMAGED route."
+      },
+      "logical_state": {
+        "anyOf": [ { "$ref": "common.json#/$defs/asset_state" }, { "type": "null" } ],
+        "description": "Optional explicit logical target (e.g. LENT_OUT, SENT_FOR_REPAIR which are preserved by M2 rule b). Omit to let M2 derive it."
+      },
+      "exterior": {
+        "anyOf": [ { "$ref": "common.json#/$defs/exterior" }, { "type": "null" } ],
+        "description": "M2 rule b: update exterior only when physical is INTACT/SCREEN_BROKEN."
+      },
+      "review_required": {
+        "anyOf": [ { "type": "boolean" }, { "type": "null" } ],
+        "description": "M2 rule a: set true when DAMAGED -> DAMAGED_AT_DC."
+      },
+      "loan_session_id": {
+        "anyOf": [ { "type": "string" }, { "type": "null" } ],
+        "description": "Active loan to revoke on DAMAGED (M2 rule c). null when no active loan."
+      }
+    },
+    "required": ["device_key", "request_id", "expected_revision", "physical_state"]
+  },
+  "response": {
+    "type": "object",
+    "properties": {
+      "ok": { "const": true },
+      "request_id": { "$ref": "common.json#/$defs/id_short" },
+      "applied_rule": {
+        "type": "string",
+        "enum": ["BACKFILL", "WRITE_INTACT_SCREEN", "WRITE_DAMAGED", "READ_CONSOLIDATE", "NOOP"],
+        "description": "Which M2 row was applied: (a) BACKFILL, (b) WRITE_INTACT_SCREEN, (c) WRITE_DAMAGED, (d) READ_CONSOLIDATE."
+      },
+      "asset_state": { "$ref": "common.json#/$defs/asset_state" },
+      "exterior": { "$ref": "common.json#/$defs/exterior" },
+      "review_required": { "type": "boolean" },
+      "asset_revision": {
+        "type": "integer", "minimum": 2,
+        "description": "Bumped revision = expected_revision + 1 (the invariant)."
+      },
+      "loan_session_revoked": {
+        "type": "boolean",
+        "description": "true when a RECALL was implied (M2 rule c)."
+      },
+      "tombstone_id": {
+        "anyOf": [ { "type": "string" }, { "type": "null" } ],
+        "description": "Tombstone loan_session_id recorded when a session closed (L1)."
+      },
+      "server_now_ms": { "$ref": "common.json#/$defs/epoch_ms" }
+    },
+    "required": [
+      "ok", "request_id", "applied_rule", "asset_state",
+      "asset_revision", "loan_session_revoked"
+    ]
+  },
+  "errors": [
+    { "error_code": "INVALID_DEVICE_KEY", "http": 400 },
+    { "error_code": "CAS_CONFLICT", "http": 409, "note": "expected_revision does not match; re-read and retry." },
+    { "error_code": "INVALID_JSON", "http": 400 }
+  ],
+  "m2_table_locked": {
+    "a_backfill": {
+      "INTACT": { "asset_state": "AVAILABLE", "exterior": "GOOD" },
+      "SCREEN_BROKEN": { "asset_state": "AVAILABLE", "exterior": "SCREEN_BROKEN" },
+      "DAMAGED": { "asset_state": "DAMAGED_AT_DC", "exterior": "DAMAGED", "review_required": true }
+    },
+    "b_write_intact_screen": "update exterior; move DAMAGED_AT_DC -> AVAILABLE; PRESERVE LENT_OUT and SENT_FOR_REPAIR",
+    "c_write_damaged": "only AVAILABLE -> DAMAGED_AT_DC; revoke active loan; else no-op",
+    "d_read_consolidate": "any non-AVAILABLE logical state renders as DAMAGED"
+  },
+  "invariant": "every write (a/b/c) increments asset_revision by exactly 1; read routes (d) never bump it."
+}

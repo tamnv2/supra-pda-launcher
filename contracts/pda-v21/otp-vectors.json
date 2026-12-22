@@ -1,0 +1,159 @@
+{
+  "$id": "https://supra.cc/contracts/pda-v21/otp-vectors.json",
+  "contract_version": "v2.1",
+  "algorithm_spec": "contracts/pda-v21/otp-algorithm.md",
+  "notes": [
+    "Test-only secrets. Never ship production keys in this file.",
+    "TOTP6: HMAC-SHA256 over 8-byte big-endian counter of (trusted_time_ms/30000); RFC 4226 dynamic truncation; %06d.",
+    "REC4: HMAC-SHA256 over UTF-8 preimage (version, serial, otp_key_version, challenge) joined by 0x1F; %04d. Excludes loan_session_id/loan_rev.",
+    "REC6: REC4 + check (2 digits) where check = (REC4_num*7 + version) % 100.",
+    "All implementations must match 100%."
+  ],
+  "totp": [
+    {
+      "id": "totp-001",
+      "secret_b32": "JBSWY3DPEHPK3PXP",
+      "trusted_time_ms": 0,
+      "step": 0,
+      "algorithm": "HMAC-SHA256",
+      "digits": 6,
+      "period_seconds": 30,
+      "counter_window": 4,
+      "expected_totp6": "023015"
+    },
+    {
+      "id": "totp-002",
+      "secret_b32": "JBSWY3DPEHPK3PXP",
+      "trusted_time_ms": 29999,
+      "step": 0,
+      "algorithm": "HMAC-SHA256",
+      "digits": 6,
+      "period_seconds": 30,
+      "counter_window": 4,
+      "expected_totp6": "023015"
+    },
+    {
+      "id": "totp-003",
+      "secret_b32": "JBSWY3DPEHPK3PXP",
+      "trusted_time_ms": 30000,
+      "step": 1,
+      "algorithm": "HMAC-SHA256",
+      "digits": 6,
+      "period_seconds": 30,
+      "counter_window": 4,
+      "expected_totp6": "344551"
+    },
+    {
+      "id": "totp-004",
+      "secret_b32": "233W2PGK652JMIB3",
+      "trusted_time_ms": 59999999,
+      "step": 1999,
+      "algorithm": "HMAC-SHA256",
+      "digits": 6,
+      "period_seconds": 30,
+      "counter_window": 4,
+      "expected_totp6": "681426"
+    },
+    {
+      "id": "totp-005",
+      "secret_b32": "233W2PGK652JMIB3",
+      "trusted_time_ms": 60000000,
+      "step": 2000,
+      "algorithm": "HMAC-SHA256",
+      "digits": 6,
+      "period_seconds": 30,
+      "counter_window": 4,
+      "expected_totp6": "141810"
+    },
+    {
+      "id": "totp-006",
+      "secret_b32": "JBSWY3DPEHPK3PXP",
+      "trusted_time_ms": 90000,
+      "step": 3,
+      "note": "boundary step, tolerance check",
+      "algorithm": "HMAC-SHA256",
+      "digits": 6,
+      "period_seconds": 30,
+      "counter_window": 4,
+      "expected_totp6": "653637"
+    }
+  ],
+  "recovery": [
+    {
+      "id": "rec-001",
+      "secret_b32": "JBSWY3DPEHPK3PXP",
+      "version": 1,
+      "serial": "SN0001",
+      "otp_key_version": 0,
+      "challenge": "c0001",
+      "algorithm": "HMAC-SHA256",
+      "digits_recovery_core": 4,
+      "digits_recovery_submitted": 6,
+      "recovery_lock_minutes": 5,
+      "preimage": "1\u001fSN0001\u001f0\u001fc0001",
+      "expected_rec4": "6392",
+      "expected_rec6": "639245"
+    },
+    {
+      "id": "rec-002",
+      "secret_b32": "JBSWY3DPEHPK3PXP",
+      "version": 1,
+      "serial": "SN0001",
+      "otp_key_version": 1,
+      "challenge": "c0002",
+      "algorithm": "HMAC-SHA256",
+      "digits_recovery_core": 4,
+      "digits_recovery_submitted": 6,
+      "recovery_lock_minutes": 5,
+      "preimage": "1\u001fSN0001\u001f1\u001fc0002",
+      "expected_rec4": "8286",
+      "expected_rec6": "828603"
+    },
+    {
+      "id": "rec-003",
+      "secret_b32": "233W2PGK652JMIB3",
+      "version": 2,
+      "serial": "A1B2C3D4",
+      "otp_key_version": 3,
+      "challenge": "zzz",
+      "algorithm": "HMAC-SHA256",
+      "digits_recovery_core": 4,
+      "digits_recovery_submitted": 6,
+      "recovery_lock_minutes": 5,
+      "preimage": "2\u001fA1B2C3D4\u001f3\u001fzzz",
+      "expected_rec4": "2943",
+      "expected_rec6": "294303"
+    },
+    {
+      "id": "rec-004",
+      "secret_b32": "233W2PGK652JMIB3",
+      "version": 2,
+      "serial": "SN-9",
+      "otp_key_version": 7,
+      "challenge": "long-challenge-abc123",
+      "algorithm": "HMAC-SHA256",
+      "digits_recovery_core": 4,
+      "digits_recovery_submitted": 6,
+      "recovery_lock_minutes": 5,
+      "preimage": "2\u001fSN-9\u001f7\u001flong-challenge-abc123",
+      "expected_rec4": "9612",
+      "expected_rec6": "961286"
+    },
+    {
+      "id": "rec-005",
+      "secret_b32": "JBSWY3DPEHPK3PXP",
+      "version": 3,
+      "serial": "0",
+      "otp_key_version": 0,
+      "challenge": "",
+      "note": "empty challenge edge",
+      "algorithm": "HMAC-SHA256",
+      "digits_recovery_core": 4,
+      "digits_recovery_submitted": 6,
+      "recovery_lock_minutes": 5,
+      "preimage": "3\u001f0\u001f0\u001f",
+      "expected_rec4": "0549",
+      "expected_rec6": "054946"
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "ok": true,
+  "request_id": "req-op-0001",
+  "otp_key_version": 0,
+  "challenge": "c0001",
+  "totp": {
+    "secret_b64": "JBSWY3DPEHPK3PXP",
+    "algorithm": "HMAC-SHA256",
+    "digits": 6,
+    "period_seconds": 30,
+    "counter_window": 4,
+    "otp_key_version": 0
+  },
+  "recovery": {
+    "digits": 4,
+    "lockout_minutes": 5,
+    "challenge": "c0001",
+    "sample_recovery_code": "6392"
+  },
+  "issued_at_ms": 1733300005000,
+  "server_now_ms": 1733300005000
+}

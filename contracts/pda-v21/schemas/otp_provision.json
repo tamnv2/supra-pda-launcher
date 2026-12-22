@@ -1,0 +1,89 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://supra.cc/contracts/pda-v21/schemas/otp_provision.json",
+  "title": "OTP_PROVISION",
+  "endpoint": {
+    "name": "OTP_PROVISION",
+    "http": "POST /v21/otp/provision",
+    "note": "Issue an RFC 4226 TOTP key + version for the NEW offline-OTP path (spec §3). The 4-digit recovery value is derived from exactly (version, serial, otp_key_version, challenge) - NOT loan_session_id/loan_rev, to avoid drift while the PDA is offline. PDA binds the challenge to its local session itself. See contracts/pda-v21/otp-algorithm.md and otp-vectors.json."
+  },
+  "request": {
+    "type": "object",
+    "description": "PDA requests a fresh offline-OTP material for the current local session.",
+    "properties": {
+      "device_key": { "$ref": "common.json#/$defs/device_key" },
+      "request_id": { "$ref": "common.json#/$defs/id_short" },
+      "otp_key_version": {
+        "type": "integer", "minimum": 0,
+        "description": "Current local key version. 0 = first provision. PDA increments only on a successful ack; it never replays a used challenge within the same otp_key_version."
+      },
+      "challenge": {
+        "anyOf": [ { "type": "string" }, { "type": "null" } ],
+        "description": "Client-chosen opaque challenge bound to the local session. Retained when the screen reopens within the same session; cleared on session change. null = server mints one."
+      },
+      "serial": { "type": "string", "minLength": 1, "maxLength": 64 },
+      "version": {
+        "type": "integer", "minimum": 1,
+        "description": "OTP scheme version. Part of the 4-digit recovery preimage."
+      },
+      "capabilities": {
+        "type": "array", "items": { "$ref": "common.json#/$defs/capability" },
+        "description": "e.g. ['offline_otp_v2', 'trusted_time']. Manager selects OTP flow by capability and DPAPI-caches (spec item 3)."
+      }
+    },
+    "required": ["device_key", "request_id", "otp_key_version", "serial", "version"]
+  },
+  "response": {
+    "type": "object",
+    "properties": {
+      "ok": { "const": true },
+      "request_id": { "$ref": "common.json#/$defs/id_short" },
+      "otp_key_version": { "type": "integer", "minimum": 0 },
+      "challenge": { "type": "string" },
+      "totp": {
+        "type": "object",
+        "description": "RFC 4226 TOTP material the PDA will locally compute to produce a 6-digit code (30s step, RFC 4226 dynamic truncation, padded %06d).",
+        "properties": {
+          "secret_b64": { "type": "string", "description": "Base32 of the HMAC-SHA256 key, UTF-8 safe. Encoded, not secret-plaintext on the wire logs." },
+          "algorithm": { "const": "HMAC-SHA256" },
+          "digits": { "const": 6 },
+          "period_seconds": { "const": 30 },
+          "counter_window": { "type": "integer", "minimum": 0, "maximum": 4, "description": "Allowed TOTP steps before/after current (skew tolerance)." },
+          "otp_key_version": { "type": "integer" }
+        },
+        "required": ["secret_b64", "algorithm", "digits", "period_seconds"]
+      },
+      "recovery": {
+        "type": "object",
+        "description": "The 4-digit recovery path. Preimage is EXACTLY (version, serial, otp_key_version, challenge).",
+        "properties": {
+          "digits": { "const": 4 },
+          "lockout_minutes": { "const": 5, "description": "ElapsedRealtime-anchored 5-minute lock; reboot re-arms the full 5 minutes (L10)." },
+          "challenge": { "type": "string" },
+          "sample_recovery_code": {
+            "type": "string",
+            "pattern": "^\\d{4}$",
+            "description": "A self-test recovery value the PDA verifies its local TOTP/recovery implementation against (cross-checks the otp-vectors.json contract)."
+          }
+        },
+        "required": ["digits", "lockout_minutes", "challenge"]
+      },
+      "issued_at_ms": { "$ref": "common.json#/$defs/epoch_ms" },
+      "server_now_ms": { "$ref": "common.json#/$defs/epoch_ms" }
+    },
+    "required": ["ok", "request_id", "otp_key_version", "challenge", "totp", "recovery"]
+  },
+  "errors": [
+    { "error_code": "OTI_KEY_VERSION_MISMATCH", "http": 409, "note": "Request otp_key_version lags the Backend's acked version; Backend only serves acked versions." },
+    { "error_code": "INVALID_DEVICE_KEY", "http": 400 },
+    { "error_code": "INVALID_JSON", "http": 400 },
+    { "error_code": "REGISTRY_UNAVAILABLE", "http": 503 }
+  ],
+  "field_notes": {
+    "otp_key_version": "integer; PDA increments ONLY after a successful otp_provision_ack; never replays a used challenge within the same version",
+    "challenge": "opaque; PDA keeps it on screen-reopen in same session, clears it on session change",
+    "totp.secret_b64": "Base32 HMAC key, 30s period, 6 digits, RFC 4226 dynamic truncation",
+    "recovery.lockout_minutes": "constant 5; elapsedRealtime-based; reboot restarts full window",
+    "recovery.sample_recovery_code": "4-digit self-test vector, must match otp-vectors.json"
+  }
+}

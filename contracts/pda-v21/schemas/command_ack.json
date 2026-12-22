@@ -1,0 +1,72 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://supra.cc/contracts/pda-v21/schemas/command_ack.json",
+  "title": "command_ack",
+  "endpoint": {
+    "name": "COMMAND_ACK",
+    "http": "response frame to a command (V2.1 realtime socket or POST /v21/command/ack)",
+    "note": "Fast acknowledgement that a command was accepted and matched conditions. Distinct from command_result (terminal outcome)."
+  },
+  "request": {
+    "type": "object",
+    "description": "PDA->Backend ack of a command it has processed.",
+    "properties": {
+      "command": { "$ref": "common.json#/$defs/command" },
+      "request_id": { "$ref": "common.json#/$defs/id_short" },
+      "device_key": { "$ref": "common.json#/$defs/device_key" },
+      "command_seq": { "type": "integer", "minimum": 0 },
+      "processed_at_ms": { "$ref": "common.json#/$defs/epoch_ms" }
+    },
+    "required": ["command", "request_id", "device_key", "command_seq"]
+  },
+  "response": {
+    "type": "object",
+    "properties": {
+      "ok": { "const": true },
+      "request_id": { "$ref": "common.json#/$defs/id_short" },
+      "command": { "$ref": "common.json#/$defs/command" },
+      "accepted": { "type": "boolean" },
+      "condition_matched": {
+        "type": "boolean",
+        "description": "LOCKED: always present (backward-compat rule #2, spec §3). True when the command's preconditions matched and it may execute."
+      },
+      "execute_allowed": {
+        "type": "boolean",
+        "description": "LOCKED: true when the device is in a state that permits execution now (guards, trust, kill-switch). False still returns an ack, not an error."
+      },
+      "duplicate": {
+        "type": "boolean",
+        "description": "true when this request_id/command_seq was already processed (idempotent replay per L1)."
+      },
+      "remaining_ms": {
+        "anyOf": [
+          { "$ref": "common.json#/$defs/epoch_ms", "exclusiveMinimum": 0 },
+          { "type": "null" }
+        ],
+        "description": "Time until next permitted retry/exit. LOCKED rule (spec §3): for clients < 0.4.14 this key is OMITTED when value would be 0; for >= 0.4.14 an explicit 0 means 'expired now'. Never a negative number."
+      },
+      "retry_after_ms": {
+        "anyOf": [ { "$ref": "common.json#/$defs/epoch_ms" }, { "type": "null" } ]
+      },
+      "server_now_ms": { "$ref": "common.json#/$defs/epoch_ms" }
+    },
+    "required": ["ok", "request_id", "command", "condition_matched", "execute_allowed", "duplicate"]
+  },
+  "errors": [
+    { "error_code": "INVALID_COMMAND_OPERATION_OR_ARGS", "http": 400 },
+    { "error_code": "COMMAND_SESSION_EXPIRED", "http": 401 },
+    { "error_code": "COMMAND_BACKPRESSURE", "http": 429 }
+  ],
+  "backward_compat": {
+    "client_below_0_4_14": [
+      "condition_matched is ALWAYS present (boolean, never omitted).",
+      "remaining_ms is omitted (not 0) when the computed value would be <= 0."
+    ]
+  },
+  "field_notes": {
+    "condition_matched": "boolean, required, always present",
+    "execute_allowed": "boolean, required; false is not an error",
+    "duplicate": "boolean, required; idempotency marker (L1)",
+    "remaining_ms": "milliseconds, >0 only for old clients; explicit 0 allowed for >= 0.4.14; never negative"
+  }
+}

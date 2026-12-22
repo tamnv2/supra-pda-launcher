@@ -1,0 +1,9 @@
+{
+  "device_key": "3a5341dd63718e6c4d6ae72d1897e5c7084c1a92a720e0befe16afe20ad08f2b",
+  "request_id": "req-opa-0001",
+  "otp_key_version": 1,
+  "challenge": "c0001",
+  "self_test_passed": true,
+  "old_key_removed": true,
+  "dpapi_cached": true
+}
