@@ -206,12 +206,12 @@ add("offline_journal", "response", "offline_journal.trusted_time_required.json",
 
 // asset_update
 add("asset_update", "request", "asset_update.request.json", {
-  device_key: DEVICE_KEY_B, request_id: "req-au-0001", expected_revision: 2,
-  physical_state: "INTACT", exterior: "GOOD",
+  device_key: DEVICE_KEY_B, request_id: "req-au-0001", expected_asset_revision: 2,
+  asset_state: "AVAILABLE", exterior: "GOOD", physical_state: "INTACT",
 });
 add("asset_update", "response", "asset_update.success.json", {
   ok: true, request_id: "req-au-0001", applied_rule: "BACKFILL",
-  asset_state: "AVAILABLE", exterior: "GOOD", review_required: false,
+  asset_state: "AVAILABLE", exterior: "GOOD", recall_state: "IDLE", review_required: false,
   asset_revision: 3, loan_session_revoked: false, tombstone_id: null,
   server_now_ms: 1733300003000,
 });
@@ -269,9 +269,13 @@ add("otp_provision_ack", "response", "otp_provision_ack.success.json", {
   audit_recorded: true, legacy_path_active: false, server_now_ms: 1733300006000,
 });
 
+const FOCUS = process.argv.includes("--asset-update-only");
+const selectedFix = FOCUS ? FIX.filter((f) => f.schemaName === "asset_update") : FIX;
 // ---- emit + validate ------------------------------------------------------
-fs.rmSync(FIXDIR, { recursive: true, force: true });
-fs.mkdirSync(FIXDIR, { recursive: true });
+if (!FOCUS) {
+  fs.rmSync(FIXDIR, { recursive: true, force: true });
+  fs.mkdirSync(FIXDIR, { recursive: true });
+}
 
 const manifest = {
   name: "V2.1 PDA/Manager fixtures",
@@ -279,7 +283,7 @@ const manifest = {
   fixtures: [],
 };
 let failed = 0;
-for (const f of FIX) {
+for (const f of selectedFix) {
   const filePath = path.join(FIXDIR, f.name);
   fs.writeFileSync(filePath, JSON.stringify(f.payload, null, 2) + "\n");
   const schema = schemas[f.schemaName];
@@ -300,6 +304,6 @@ fs.writeFileSync(path.join(FIXDIR, "device-keys.json"),
   JSON.stringify({ note: "Deterministic test device_keys = sha256(label).",
     primary: DEVICE_KEY, secondary: DEVICE_KEY_B }, null, 2) + "\n");
 
-console.log(`wrote ${FIX.length} fixtures + device-keys.json to ${FIXDIR}`);
+console.log(`wrote ${selectedFix.length} fixtures${FOCUS ? " (asset_update only)" : ""} + device-keys.json to ${FIXDIR}`);
 console.log(failed === 0 ? "ALL FIXTURES VALID" : `VALIDATION FAILURES: ${failed}`);
 process.exit(failed === 0 ? 0 : 1);

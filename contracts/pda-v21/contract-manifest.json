@@ -6,33 +6,33 @@
   "baseline": {
     "supra-inventory": {
       "branch": "feat/v21-contract",
-      "head": "f1c295562",
-      "note": "Requested source baseline for Step 1A-FIX."
+      "head": "826da58b56d7d3d59dd748da8b15a61f2f440ff6",
+      "note": "HEAD at manifest generation (this branch)."
     },
     "supra-pda-launcher": {
       "branch": "feat/v21-contract",
-      "head": "2eaea94",
-      "note": "Requested source baseline for Step 1A-FIX; contract tree mirrored here."
+      "head": "ff993de7a61bf1f182528e697f4a2d91c26393da",
+      "note": "HEAD at manifest generation; contracts are mirrored to this repo's contracts/pda-v21/."
     }
   },
   "layout": {
-    "schemas": "JSON-Schema 2020-12 live PDA Manager operation schemas.",
-    "otp-algorithm.md": "Legacy AdminOtp/OfflineUnlockCode plus additive V2.1 Per-Device OTP algorithms.",
-    "otp-vectors.json": "Legacy vectors retained plus V2.1 device TOTP, V2.1 recovery and legacy Admin recovery test vectors.",
-    "fixtures": "Live route success/error fixtures."
+    "schemas": "JSON-Schema 2020-12 request/response per endpoint + common.json shared defs.",
+    "otp-algorithm.md": "Locked AdminOtp TOTP + OfflineUnlockCode byte/encoding algorithm.",
+    "otp-vectors.json": "Deterministic test vectors (test-only secrets); Java/Rust must match 100%.",
+    "fixtures": "Success + error fixtures, machine-validated against the schemas."
   },
   "files": {
     "fixtures/asset_update.cas_conflict.json": {
-      "sha256": "c458c40bf6cc732a6ef3cb664945cbca830f03cf7830d3638c037d4685f4c7eb",
-      "size_bytes": 119
+      "sha256": "8560dd785283819b3c8561559ad85a268f3a09c07b6b085f7340b9b4c09219a9",
+      "size_bytes": 117
     },
     "fixtures/asset_update.request.json": {
-      "sha256": "3c3164845d2ebb0f9ca2a309a5395163f8e5fe016e68d4d883fea7cd9fa3594d",
-      "size_bytes": 194
+      "sha256": "7053b30731db8739344778a9db91c598276039cde509b52b2cf397d032d7bc1a",
+      "size_bytes": 232
     },
     "fixtures/asset_update.success.json": {
-      "sha256": "3f87e07c858a2d4a3a4da3992e7c73d02872537aaf0822e2f607a84c66f77965",
-      "size_bytes": 264
+      "sha256": "f90ce28422d867398a49f7a726be6861e1da1c204ecfacad19f4328a0802a984",
+      "size_bytes": 298
     },
     "fixtures/command_ack.backpressure.json": {
       "sha256": "102163ad515c9970bb279df7d4bf838cc5c16a6d6261e07cf6f80c73e74709c4",
@@ -63,8 +63,8 @@
       "size_bytes": 280
     },
     "fixtures/device-keys.json": {
-      "sha256": "8750ad88cd010eae566b133ab76248142abcb70d1243e53fa764e57e5bf23979",
-      "size_bytes": 233
+      "sha256": "fb94abeef0b3a9d4901329427598b7fb939a31cee1cc9205a0bda7c747ceb705",
+      "size_bytes": 228
     },
     "fixtures/device_sync.protected_package_deny_forbidden.json": {
       "sha256": "b4c41df2803c922b312a7973d5827dc5ae24e2105189ba4ffa62f79e2b2f7d8b",
@@ -127,8 +127,8 @@
       "size_bytes": 285
     },
     "gen-fixtures.js": {
-      "sha256": "d86f9daad924bd316d2459770c3648f4c113f4f7df82ee00d51366782adc3bad",
-      "size_bytes": 14551
+      "sha256": "4589205892808d0211c347b14d718f89e0f566fd63f50e01b56f8bfc86169adc",
+      "size_bytes": 14829
     },
     "gen-manifest.js": {
       "sha256": "b0eda4779d50dc3f7d1d87670d0571e57a5814ce2ae2ef10213ce908f61381be",
@@ -147,8 +147,8 @@
       "size_bytes": 10973
     },
     "schemas/asset_update.json": {
-      "sha256": "99fee3ac5a905c54c944ac9eabf783a8648caf7b4ac9a0e089e8b38394655381",
-      "size_bytes": 1396
+      "sha256": "6e03f2cee7324e9cdc1743a6de4f7d84891d76fd0476a7330e8b65a791ad25af",
+      "size_bytes": 2109
     },
     "schemas/command_ack.json": {
       "sha256": "779dbc23380c936ffa0b54343b64ce4375d154f45e4f9a3fcad8a6a43efa0dc9",

@@ -1,11 +1,13 @@
 {
-  "updated": true,
-  "condition_state": "DAMAGED",
-  "condition_label": "Hư hỏng",
-  "review_required": true,
-  "state_rev": 2,
-  "recall_command": {
-    "command_id": "123e4567-e89b-12d3-a456-426614174000",
-    "command_type": "RECALL_LOAN"
-  }
+  "ok": true,
+  "request_id": "req-au-0001",
+  "applied_rule": "BACKFILL",
+  "asset_state": "AVAILABLE",
+  "exterior": "GOOD",
+  "recall_state": "IDLE",
+  "review_required": false,
+  "asset_revision": 3,
+  "loan_session_revoked": false,
+  "tombstone_id": null,
+  "server_now_ms": 1733300003000
 }

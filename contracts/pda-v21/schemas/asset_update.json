@@ -1,64 +1,44 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://supra.cc/contracts/pda-v21/schemas/asset_update.json",
+  "title": "asset_update",
   "type": "object",
-  "$id": "https://supra.cc/contracts/pda-v21/schemas/condition_update.json",
-  "title": "CONDITION_UPDATE",
   "request": {
     "type": "object",
     "properties": {
-      "device_key": {
-        "$ref": "common.json#/$defs/device_key"
-      },
-      "serial": {
-        "type": "string"
-      },
-      "expected_revision": {
-        "type": "integer",
-        "minimum": 0
-      },
-      "condition_state": {
-        "$ref": "common.json#/$defs/condition_state"
-      },
-      "broken": {
-        "type": "boolean"
-      },
-      "damaged": {
-        "type": "boolean"
-      },
-      "code": {
-        "type": "string",
-        "pattern": "^\\d{6}$"
-      }
+      "device_key": { "$ref": "common.json#/$defs/device_key" },
+      "serial": { "type": "string", "minLength": 1 },
+      "request_id": { "type": "string", "minLength": 1 },
+      "expected_asset_revision": { "type": "integer", "minimum": 0 },
+      "asset_state": { "type": "string", "enum": ["AVAILABLE", "LENT_OUT", "SENT_FOR_REPAIR", "DAMAGED_AT_DC"] },
+      "exterior": { "type": "string", "enum": ["GOOD", "SCREEN_BROKEN"] },
+      "physical_state": { "type": "string", "enum": ["INTACT", "SCREEN_BROKEN", "DAMAGED"] },
+      "employee_code": { "type": ["string", "null"] },
+      "expected_loan_session_id": { "type": ["string", "null"] },
+      "expected_revision": { "type": ["integer", "null"], "minimum": 0 }
     },
-    "required": [
-      "device_key",
-      "serial",
-      "expected_revision"
-    ]
+    "required": ["request_id", "expected_asset_revision"]
   },
   "response": {
     "type": "object",
     "properties": {
-      "updated": {
-        "type": "boolean"
-      },
-      "condition_state": {
-        "$ref": "common.json#/$defs/condition_state"
-      },
-      "condition_label": {
-        "type": "string"
-      },
-      "review_required": {
-        "type": "boolean"
-      },
-      "state_rev": {
-        "type": "integer",
-        "minimum": 0
-      },
-      "recall_command": {
-        "type": "object"
-      }
+      "ok": { "const": true },
+      "request_id": { "type": "string" },
+      "applied_rule": { "type": "string" },
+      "asset_state": { "type": "string", "enum": ["AVAILABLE", "LENT_OUT", "SENT_FOR_REPAIR", "DAMAGED_AT_DC"] },
+      "exterior": { "type": "string", "enum": ["GOOD", "SCREEN_BROKEN"] },
+      "recall_state": { "type": "string", "enum": ["IDLE", "RECALL_PENDING", "RECALL_ACK", "RECALLED"] },
+      "review_required": { "type": "boolean" },
+      "asset_revision": { "type": "integer", "minimum": 1 },
+      "loan_session_revoked": { "type": "boolean" },
+      "tombstone_id": { "type": ["string", "null"] },
+      "server_now_ms": { "type": "integer", "minimum": 0 }
     },
-    "required": []
-  }
+    "required": ["ok", "request_id", "asset_state", "exterior", "recall_state", "asset_revision"]
+  },
+  "errors": [
+    { "error_code": "CAS_CONFLICT", "http": 409 },
+    { "error_code": "INVALID_ASSET_STATE", "http": 400 },
+    { "error_code": "NOT_FOUND", "http": 404 }
+  ]
 }

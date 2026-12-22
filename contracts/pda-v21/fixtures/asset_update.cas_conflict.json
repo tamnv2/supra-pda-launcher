@@ -1,6 +1,6 @@
 {
   "ok": false,
-  "error_code": "PDA_STATE_CHANGED",
+  "error_code": "CAS_CONFLICT",
   "http_status": 409,
-  "message": "Operation rejected."
+  "message": "Kiểm tra CAS thất bại."
 }
