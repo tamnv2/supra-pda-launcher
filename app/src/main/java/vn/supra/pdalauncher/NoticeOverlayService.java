@@ -97,21 +97,28 @@ public class NoticeOverlayService extends Service {
             if(overlay!=null&&id.equals(shownId)){
                 handler.postDelayed(this,POLL_MS);return;
             }
-            showOverlay(id,text);
-            if(NoticeInbox.mark(NoticeOverlayService.this,id,1))ManagedSync.invalidate(NoticeOverlayService.this);
+            if(showOverlay(id,text)){
+                if(NoticeInbox.mark(NoticeOverlayService.this,id,1))ManagedSync.invalidate(NoticeOverlayService.this);
+            }else{
+                // addView failed (for example the overlay token was revoked):
+                // do not record the notice as shown; use the fallback surface.
+                showFallbackIfNeeded(id,text);
+            }
         }else{
             removeOverlay();
-            if(!id.equals(fallbackId)){
-                showFallback(id,text);
-                if(NoticeInbox.mark(NoticeOverlayService.this,id,1))ManagedSync.invalidate(NoticeOverlayService.this);
-            }
+            showFallbackIfNeeded(id,text);
         }
         handler.postDelayed(this,POLL_MS);
     }};
-    private void showOverlay(String id,String text){
+    private void showFallbackIfNeeded(String id,String text){
+        if(id.equals(fallbackId))return;
+        if(showFallback(id,text)&&NoticeInbox.mark(NoticeOverlayService.this,id,1))
+            ManagedSync.invalidate(NoticeOverlayService.this);
+    }
+    private boolean showOverlay(String id,String text){
         removeOverlay();
         if(windowManager==null)windowManager=(WindowManager)getSystemService(Context.WINDOW_SERVICE);
-        if(windowManager==null)return;
+        if(windowManager==null)return false;
         LinearLayout root=new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(dp(16),dp(12),dp(16),dp(12));
@@ -153,11 +160,12 @@ public class NoticeOverlayService extends Service {
         try{
             windowManager.addView(root,params);
             overlay=root;shownId=id;
-        }catch(RuntimeException ignored){overlay=null;shownId="";}
+            return true;
+        }catch(RuntimeException ignored){overlay=null;shownId="";return false;}
     }
-    private void showFallback(String id,String text){
+    private boolean showFallback(String id,String text){
         NotificationManager manager=(NotificationManager)getSystemService(Context.NOTIFICATION_SERVICE);
-        if(manager==null)return;
+        if(manager==null)return false;
         if(Build.VERSION.SDK_INT>=26){
             NotificationChannel channel=new NotificationChannel(CHANNEL_FALLBACK,"Thông báo khẩn",NotificationManager.IMPORTANCE_HIGH);
             channel.setDescription("Dự phòng khi chưa có quyền hiển thị overlay");
@@ -174,8 +182,11 @@ public class NoticeOverlayService extends Service {
             .setContentText(text).setStyle(new Notification.BigTextStyle().bigText(text))
             .setAutoCancel(false).setOnlyAlertOnce(false).setContentIntent(content)
             .addAction(new Notification.Action.Builder(android.R.drawable.ic_menu_send,"Đã đọc",ackPending).build());
-        manager.notify(FALLBACK_ID,builder.build());
-        fallbackId=id;
+        try{
+            manager.notify(FALLBACK_ID,builder.build());
+            fallbackId=id;
+            return true;
+        }catch(RuntimeException ignored){return false;}
     }
     private void acknowledge(String id){
         if(NoticeInbox.mark(this,id,2))ManagedSync.invalidate(this);

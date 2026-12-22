@@ -57,8 +57,8 @@ final class ManagedSync {
         if(!OfflineSessionJournal.enrolled(c)||OwnerMaintenance.receiptConfirmed(c)||OfflineSessionJournal.revoked(c))return false;
         // Existing ticks observe recovery; no new receiver, wake lock or timer.
         // Explicit user/command sync still uses the existing error path.
-        // Existing command hints and scheduled jobs must respect quiet hours too.
-        if(NightSyncPolicy.pause(c)){ManagedEvents.stop();return false;}
+        // NightSync throttles background telemetry only. The command/lock channel
+        // and its WebSocket must stay connected and keep synchronizing.
         if(!manual&&!networkAvailable(c))return false;
         long now=SystemClock.elapsedRealtime();
         long interval=(ManagedEvents.connected()?Math.max(retryInterval,60_000L):retryInterval)+retryJitter;
@@ -67,7 +67,7 @@ final class ManagedSync {
         DIRTY.set(false);lastAttempt=now;
         IO.execute(()->{
             boolean ok=false;
-            try{if(!NightSyncPolicy.pause(c)){ManagedRelay.sync(c);ok=true;retryInterval=ACTIVE_INTERVAL_MS;retryJitter=0;}}
+            try{ManagedRelay.sync(c);ok=true;retryInterval=ACTIVE_INTERVAL_MS;retryJitter=0;}
             catch(Exception e){retryInterval=Math.min(60_000L,Math.max(ACTIVE_INTERVAL_MS,retryInterval*2));retryJitter=failureJitter(retryInterval);LauncherDiagnostics.recordOperationalEvent(c,"managed_sync","retry_required");}
             finally{
                 if(!OfflineSessionJournal.revoked(c)){

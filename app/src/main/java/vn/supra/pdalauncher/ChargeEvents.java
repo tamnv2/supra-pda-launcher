@@ -30,6 +30,7 @@ final class ChargeEvents {
     private static final Handler MAIN=new Handler(Looper.getMainLooper());
     private static boolean candidate,hasCandidate;
     private static String candidateSource="";
+    private static Intent candidateIntent;
     private static Context candidateContext;
     private static final List<Runnable> waiters=new ArrayList<>();
     private static final Runnable SETTLE=new Runnable(){public void run(){settle();}};
@@ -53,26 +54,25 @@ final class ChargeEvents {
     /** Debounce a power/battery broadcast; done runs after the state settles. */
     static void observeIntent(Context context,Intent intent,Runnable done){
         if(context==null||intent==null){finish(done);return;}
-        try{BatteryTelemetry.observeIntent(context,intent);}catch(RuntimeException ignored){/* telemetry must not block charge queue */}
         String action=intent.getAction(),source;boolean charging;
         if(Intent.ACTION_POWER_CONNECTED.equals(action)){source="power_connected";charging=true;}
         else if(Intent.ACTION_POWER_DISCONNECTED.equals(action)){source="power_disconnected";charging=false;}
         else if(Intent.ACTION_BATTERY_CHANGED.equals(action)){
             source="battery_sticky";charging=intent.getIntExtra(BatteryManager.EXTRA_PLUGGED,0)>0;
         }else{finish(done);return;}
-        observe(context,charging,source,done);
+        observe(context,charging,source,intent,done);
     }
 
     private static void finish(Runnable done){if(done!=null)try{done.run();}catch(RuntimeException ignored){}}
 
-    private static void observe(Context context,boolean charging,String source,Runnable done){
+    private static void observe(Context context,boolean charging,String source,Intent intent,Runnable done){
         boolean skip=false;
         List<Runnable> immediate=null;
         synchronized(LOCK){
             Context app=context.getApplicationContext();
             if(OfflineSessionJournal.revoked(app)){
                 // A revoked credential can never deliver an event again.
-                hasCandidate=false;candidateContext=null;
+                hasCandidate=false;candidateContext=null;candidateIntent=null;
                 MAIN.removeCallbacks(SETTLE);
                 skip=true;
             }else{
@@ -81,12 +81,12 @@ final class ChargeEvents {
                 if(sameAsLast){
                     // Reverted within the debounce window or a duplicate broadcast:
                     // drop the candidate and finish receivers waiting on it.
-                    hasCandidate=false;candidateContext=null;candidateSource="";
+                    hasCandidate=false;candidateContext=null;candidateSource="";candidateIntent=null;
                     MAIN.removeCallbacks(SETTLE);
                     if(!waiters.isEmpty()){immediate=new ArrayList<>(waiters);waiters.clear();}
                     skip=true;
                 }else{
-                    candidate=charging;candidateSource=source;candidateContext=app;hasCandidate=true;
+                    candidate=charging;candidateSource=source;candidateContext=app;candidateIntent=intent;hasCandidate=true;
                     if(done!=null)waiters.add(done);
                     MAIN.removeCallbacks(SETTLE);
                     MAIN.postDelayed(SETTLE,DEBOUNCE_MS);
@@ -98,15 +98,19 @@ final class ChargeEvents {
     }
 
     private static void settle(){
-        Context c;boolean charging;String source;List<Runnable> done=null;
+        Context c;boolean charging;String source;Intent intent;List<Runnable> done=null;
         synchronized(LOCK){
-            c=candidateContext;charging=candidate;source=candidateSource;
-            hasCandidate=false;candidateContext=null;candidateSource="";
+            c=candidateContext;charging=candidate;source=candidateSource;intent=candidateIntent;
+            hasCandidate=false;candidateContext=null;candidateSource="";candidateIntent=null;
             if(!waiters.isEmpty()){done=new ArrayList<>(waiters);waiters.clear();}
         }
         if(c!=null){
             try{if(record(c,charging,source))ManagedSync.invalidate(c);}
             catch(Exception e){LauncherDiagnostics.recordOperationalEvent(c,"managed_charge","persist_failed");}
+            // Battery telemetry follows the settled charging state; it is never
+            // sent directly from a power broadcast before the debounce window.
+            if(intent!=null)try{BatteryTelemetry.observeIntent(c,intent);}
+            catch(RuntimeException ignored){/* telemetry must not block charge queue */}
         }
         if(done!=null)for(Runnable r:done)finish(r);
     }

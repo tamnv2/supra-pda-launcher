@@ -201,6 +201,75 @@ class PdaV2LauncherTests(unittest.TestCase):
         self.assertIn("save(c,j,OfflineSessionState.empty(s.deviceKey));", exit_block)
         self.assertNotIn('j.put("pending",new JSONArray())', exit_block)
 
+    def test_p1_totp_window_covers_minus_two_to_plus_two_steps(self):
+        otp = (JAVA / "AdminOtp.java").read_text()
+        self.assertIn("for(long n=step-2;n<=step+2;n++)", otp)
+        self.assertNotIn("for(long n=step-1;n<=step+1;n++)", otp)
+
+    def test_p1_security_lock_reapplied_after_journal_flush(self):
+        relay = (JAVA / "ManagedRelay.java").read_text()
+        process = relay[relay.index("private static JSONObject processV2Commands"):relay.index("private static void syncApproved")]
+        flush = process.index("V2Commands.flushJournal")
+        pending = process.index("V2Commands.processPending")
+        refreshed = process[flush:pending]
+        self.assertIn("server=remote(c);", refreshed)
+        self.assertIn("V2Commands.processSecurity(c,server,transport);", refreshed)
+        self.assertIn("V2Commands.processUnlockOnly(c,server,transport);", refreshed)
+        self.assertLess(process.index("server=remote(c);", flush),
+                        process.index("V2Commands.processSecurity(c,server,transport);", flush))
+
+    def test_p1_recall_loan_ack_condition_revoke_without_approval_or_lock(self):
+        commands = (JAVA / "V2Commands.java").read_text()
+        known = commands[commands.index("private static boolean known"):commands.index("private static JSONObject observed")]
+        self.assertIn('"RECALL_LOAN".equals(type)', known)
+        execute = commands[commands.index("private static void execute"):commands.index("private static void finish")]
+        branch = execute[execute.index('}else if("RECALL_LOAN".equals(type)){'):execute.index('}else if("NOTIFY".equals(type)){')]
+        self.assertIn("revokeSessionIfMatches(c,observedSession,observedRevision)", branch)
+        self.assertNotIn("LockController.lock", branch)
+        self.assertNotIn("setReapproval", branch)
+        self.assertLess(execute.index("!conditionMatches(command,observed)"), execute.index('"RECALL_LOAN".equals(type)'))
+        self.assertIn('put("stage","RESULT")', commands)
+
+    def test_p1_charge_state_telemetry_is_sent_after_debounce(self):
+        events = (JAVA / "ChargeEvents.java").read_text()
+        observe_intent = events[events.index("static void observeIntent"):events.index("private static void finish")]
+        self.assertNotIn("BatteryTelemetry.observeIntent", observe_intent)
+        self.assertIn("observe(context,charging,source,intent,done)", observe_intent)
+        settle = events[events.index("private static void settle"):events.index("static boolean record")]
+        self.assertIn("BatteryTelemetry.observeIntent(c,intent)", settle)
+        self.assertLess(settle.index("record(c,charging,source)"), settle.index("BatteryTelemetry.observeIntent"))
+        self.assertIn("candidateIntent", events)
+
+    def test_p1_overlay_marked_shown_only_after_add_view_success(self):
+        service = (JAVA / "NoticeOverlayService.java").read_text()
+        tick = service[service.index("private final Runnable tick"):service.index("private void showFallbackIfNeeded")]
+        self.assertIn("if(showOverlay(id,text)){", tick)
+        self.assertIn("showFallbackIfNeeded(id,text);", tick)
+        self.assertNotRegex(tick, r'showOverlay\(id,text\);\s*if\(NoticeInbox\.mark')
+        overlay = service[service.index("private boolean showOverlay"):service.index("private boolean showFallback")]
+        self.assertIn("return true;", overlay)
+        self.assertIn("return false;", overlay)
+        self.assertLess(overlay.index("windowManager.addView(root,params);"), overlay.index("overlay=root;shownId=id;"))
+        fallback = service[service.index("private void showFallbackIfNeeded"):service.index("private boolean showOverlay")]
+        self.assertIn("if(showFallback(id,text)&&NoticeInbox.mark", fallback)
+
+    def test_p1_nightsync_never_stops_socket_or_command_sync(self):
+        events = (JAVA / "ManagedEvents.java").read_text()
+        tick = events[events.index("static void tick"):events.index("private static synchronized void tickOpen")]
+        self.assertNotIn("NightSyncPolicy", tick)
+        self.assertIn("OfflineSessionJournal.revoked(c)", tick)
+        sync = (JAVA / "ManagedSync.java").read_text()
+        run = sync[sync.index("static boolean run"):]
+        self.assertNotIn("NightSyncPolicy.pause(c)){ManagedEvents.stop()", run)
+        self.assertNotIn("if(!NightSyncPolicy.pause(c))", run)
+        self.assertIn("ManagedRelay.sync(c);", run)
+        guard = (JAVA / "GuardService.java").read_text()
+        self.assertNotIn("NightSyncPolicy.pause(GuardService.this))ManagedEvents.stop()", guard)
+        night = (JAVA / "NightSyncPolicy.java").read_text()
+        self.assertIn("telemetryAllowed", night)
+        battery = (JAVA / "BatteryTelemetry.java").read_text()
+        self.assertIn("NightSyncPolicy.telemetryAllowed(context)", battery)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -18,7 +18,7 @@ final class ManagedEvents{
     static void tick(Context context,Runnable onDiscovery){
         Context c=context.getApplicationContext();
         // Inspect the local journal outside the socket monitor.
-        if(NightSyncPolicy.pause(c)||OfflineSessionJournal.revoked(c)){stop();return;}
+        if(OfflineSessionJournal.revoked(c)){stop();return;}
         tickOpen(c,onDiscovery);
     }
     private static synchronized void tickOpen(Context c,Runnable onDiscovery){

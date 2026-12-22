@@ -34,7 +34,7 @@ final class V2Commands {
     }
     private static boolean known(String type){
         return "LOCK".equals(type)||"UNLOCK".equals(type)||"SECURITY_LOCK".equals(type)||
-            "REASSIGN_REVOKE_LOCK".equals(type)||"NOTIFY".equals(type);
+            "REASSIGN_REVOKE_LOCK".equals(type)||"RECALL_LOAN".equals(type)||"NOTIFY".equals(type);
     }
     private static JSONObject observed(Context c)throws Exception{
         OfflineSessionState state=OfflineSessionJournal.current(c);
@@ -114,12 +114,17 @@ final class V2Commands {
                     executed=LockController.FULL_DO.equals(layer)||LockController.LIMITED_OVERLAY.equals(layer);
                     if(!executed)error="LOCK_FAILED";
                 }
+            }else if("RECALL_LOAN".equals(type)){
+                // Backend recall only revokes the stale loan session. It must
+                // not lock the device or push it into waiting approval.
+                boolean revoked=OfflineSessionJournal.revokeSessionIfMatches(c,observedSession,observedRevision);
+                if(!revoked){executed=false;error="CONDITION_MISMATCH";layer=LockController.FAILED;}
             }else if("NOTIFY".equals(type)){
                 deliverNotice(c,id,command.optJSONObject("payload"));
             }
         }catch(RuntimeException e){
             executed=false;error="LOCK_FAILED";
-            if("LOCK".equals(type)||"UNLOCK".equals(type)||"SECURITY_LOCK".equals(type)||"REASSIGN_REVOKE_LOCK".equals(type))layer=LockController.FAILED;
+            if("LOCK".equals(type)||"UNLOCK".equals(type)||"SECURITY_LOCK".equals(type)||"REASSIGN_REVOKE_LOCK".equals(type)||"RECALL_LOAN".equals(type))layer=LockController.FAILED;
         }
         if("LOCK".equals(type)||"SECURITY_LOCK".equals(type)||"REASSIGN_REVOKE_LOCK".equals(type)){
             if(executed&&!(LockController.FULL_DO.equals(layer)||LockController.LIMITED_OVERLAY.equals(layer))){

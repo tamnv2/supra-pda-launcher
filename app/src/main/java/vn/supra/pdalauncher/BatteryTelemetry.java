@@ -45,6 +45,11 @@ final class BatteryTelemetry {
         return payload(pct,charging,observed,revision);
     }
 
+    private static void send(Context context,JSONObject message){
+        if(message==null||!NightSyncPolicy.telemetryAllowed(context))return;
+        ManagedEvents.sendBattery(message);
+    }
+
     private static Intent sticky(Context context){
         try{
             Intent battery=context.getApplicationContext().registerReceiver(null,new android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED));
@@ -70,13 +75,12 @@ final class BatteryTelemetry {
         if(Intent.ACTION_BATTERY_CHANGED.equals(action))message=observe(intent,context,false);
         else if(Intent.ACTION_POWER_CONNECTED.equals(action)||Intent.ACTION_POWER_DISCONNECTED.equals(action))
             message=observe(sticky(context),context,false);
-        if(message!=null)ManagedEvents.sendBattery(message);
+        send(context,message);
     }
 
     /** Tick/HTTP reconciliation: only a material battery change is sent. */
     static void publishCurrentIfChanged(Context context){
-        JSONObject message=observe(sticky(context),context,false);
-        if(message!=null)ManagedEvents.sendBattery(message);
+        send(context,observe(sticky(context),context,false));
     }
 
     /** Reconnect contract: always resend the current snapshot with a newer revision. */
@@ -89,12 +93,14 @@ final class BatteryTelemetry {
                     System.currentTimeMillis(),true);
             }
         }
-        if(message!=null)ManagedEvents.sendBattery(message);
+        send(context,message);
     }
 
     /** HTTP fallback snapshot; the relay still deduplicates material changes. */
     static JSONObject telemetryForHttp(Context context){
-        publishCurrentIfChanged(context);
+        if(!NightSyncPolicy.telemetryAllowed(context))return null;
+        JSONObject message=observe(sticky(context),context,false);
+        if(message!=null)ManagedEvents.sendBattery(message);
         SharedPreferences p=prefs(context);
         if(!p.getBoolean("has",false))return null;
         try{

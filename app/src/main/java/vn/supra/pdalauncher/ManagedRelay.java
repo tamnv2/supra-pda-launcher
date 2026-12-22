@@ -371,6 +371,13 @@ final class ManagedRelay {
             V2Commands.flushJournal(c,transport);
             if(OfflineSessionJournal.offlineJournalPending(c))return server;
             server=remote(c);
+            // The fresh snapshot may carry a new SECURITY_LOCK. It must be
+            // applied again before any other pending command is processed.
+            V2Commands.processSecurity(c,server,transport);
+            if(LockController.securityLocked(c)){
+                V2Commands.processUnlockOnly(c,server,transport);
+                return server;
+            }
         }
         if(OfflineSessionJournal.offlineJournalPending(c)||OfflineSessionJournal.pending(c).length()>0)return server;
         V2Commands.processPending(c,server,transport);
