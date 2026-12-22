@@ -49,6 +49,10 @@ fn decode(r:reqwest::blocking::Response)->Result<Value,RelayError>{
                     "SERIAL_ALREADY_ENROLLED"=>Some("SERIAL_ALREADY_ENROLLED"),
                     "INVALID_POLICY"=>Some("INVALID_POLICY"),
                     "INVALID_STATE_CURSOR"=>Some("INVALID_STATE_CURSOR"),
+                    "LOCK_LEVEL_REQUIRES_FAILED_OUTCOME"=>Some("LOCK_LEVEL_REQUIRES_FAILED_OUTCOME"),
+                    "INVALID_COMMAND_TYPE"=>Some("INVALID_COMMAND_TYPE"),
+                    "COMMAND_NOT_FOUND"=>Some("COMMAND_NOT_FOUND"),
+                    "REASSIGN_TARGET_NOT_AVAILABLE"=>Some("REASSIGN_TARGET_NOT_AVAILABLE"),
                     "PDA_MANAGER_UPGRADE_REQUIRED"=>Some("PDA_MANAGER_UPGRADE_REQUIRED"),
                     "PDA_MANAGER_AUTH_REQUIRED"=>Some("PDA_MANAGER_AUTH_REQUIRED"),
                     "PDA_MANAGER_OPERATOR_REQUIRED"=>Some("PDA_MANAGER_OPERATOR_REQUIRED"),
@@ -365,9 +369,8 @@ impl RelayClient{
     pub fn return_pda(&self,device_key:&str,session:&str,expected_revision:i64)->Result<Value,RelayError>{
         self.call("return",json!({"device_key":device_key,"session":session,"expected_revision":expected_revision}))
     }
-    /// Acknowledge only after durable local event application and snapshot commit.
-    /// A missing history baseline is not silently skipped.
-    pub fn pull(&self,store:&mut Store)->Result<(bool,i64,Option<Value>),RelayError>{
+    /// Pull one sync page, returning `(more, state_cursor, policy_rev, devices, stats)`.
+    pub fn pull_v2(&self,store:&mut Store)->Result<(bool,i64,i64,Vec<Value>,Option<Value>),RelayError>{
         let cursor=store.state_cursor().map_err(|_|RelayError::LocalStorage)?;
         let (policy_rev,_)=cached_policy(store)?;
         let (archive_cursor,archive_after_session)=store.archive_cursor().map_err(|_|RelayError::LocalStorage)?;
@@ -394,13 +397,15 @@ impl RelayClient{
         }else if page.policy_rev!=policy_rev{return Err(RelayError::Malformed);}
         let history=store.history_cursor().map_err(|_|RelayError::LocalStorage)?;
         if page.history_floor<0{return Err(RelayError::Malformed);}
+        let devices_out=page.devices.clone();
+        let next_cursor=page.state_cursor;
         if page.history_gap||page.history_floor>history||store.history_incomplete().map_err(|_|RelayError::LocalStorage)?{
             let records=page.events.iter().map(|e|serde_json::to_string(e).map(|v|(e.seq,v))).collect::<Result<Vec<_>,_>>().map_err(|_|RelayError::Malformed)?;
             let next=store.retain_gap_page(history,page.history_floor,&records).map_err(|_|RelayError::LocalStorage)?;
             store.save_device_page(cursor,page.state_cursor,&page.devices).map_err(|_|RelayError::LocalStorage)?;
             let delivered=page.events.last().map(|e|e.seq).unwrap_or(page.history_floor);
             if (!page.events.is_empty()||page.history_gap)&&delivered>0&&delivered<=next{self.call("ack",json!({"seq":delivered}))?;}
-            return Ok((page.more,page.policy_rev,stats));
+            return Ok((page.more,next_cursor,page.policy_rev,devices_out,stats));
         }
         // Validate sequence before mutating the projection. A valid authenticated
         // page can still have a local per-device projection gap after account switch.
@@ -432,12 +437,18 @@ impl RelayClient{
             let next=store.retain_gap_page(history,page.history_floor,&records).map_err(|_|RelayError::LocalStorage)?;
             store.save_device_page(cursor,page.state_cursor,&page.devices).map_err(|_|RelayError::LocalStorage)?;
             if let Some(delivered)=page.events.last().map(|e|e.seq).filter(|n|*n<=next){self.call("ack",json!({"seq":delivered}))?;}
-            return Ok((page.more,page.policy_rev,stats));
+            return Ok((page.more,next_cursor,page.policy_rev,devices_out,stats));
         }
         store.save_device_page(cursor,page.state_cursor,&page.devices).map_err(|_|RelayError::LocalStorage)?;
         if last>history{store.advance_history_cursor(history,last).map_err(|_|RelayError::LocalStorage)?;}
         if last>0{self.call("ack",json!({"seq":last}))?;}
-        Ok((page.more,page.policy_rev,stats))
+        Ok((page.more,next_cursor,page.policy_rev,devices_out,stats))
+    }
+    /// Acknowledge only after durable local event application and snapshot commit.
+    /// A missing history baseline is not silently skipped.
+    pub fn pull(&self,store:&mut Store)->Result<(bool,i64,Option<Value>),RelayError>{
+        let (more,_cursor,rev,_devices,stats)=self.pull_v2(store)?;
+        Ok((more,rev,stats))
     }
 }
 

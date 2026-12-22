@@ -6,12 +6,12 @@
 use argon2::Argon2;
 use rand::{rngs::OsRng,RngCore};
 use serde::{Deserialize,Serialize};
-use supra_pda_manager_core::store::Store;
+use supra_pda_manager_core::{session_gate::IdlePolicy,store::Store};
 use zeroize::Zeroizing;
 
-pub const MIN_IDLE_SECONDS:u32=15;
-pub const MAX_IDLE_SECONDS:u32=300;
-pub const DEFAULT_IDLE_SECONDS:u32=60;
+/// Spec §01: Idle Lock options in minutes (0 = Off, 5, 10, 15, 30).
+pub const IDLE_MINUTE_OPTIONS:[u32;5]=[0,5,10,15,30];
+pub const DEFAULT_IDLE_MINUTES:u32=5;
 pub const MAX_FAILURES:u32=5;
 pub const LOCKOUT_MILLIS:i64=5*60*1000;
 const THROTTLE_KEY:&str="manager_lock_throttle_v1";
@@ -21,13 +21,26 @@ const VERIFIER_KEY:&str="manager_admin_verifier_v1";
 /// the future server-side Login OTP; the UI keeps it disabled until a trusted
 /// backend verification call exists.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum UnlockMethod{OfflineAuthenticator,ManagerAdminPassword,LauncherPassword,BackendLoginOtp}
+pub enum UnlockMethod{WindowsHello,OfflineAuthenticator,ManagerAdminPassword,LauncherPassword,BackendLoginOtp}
 impl UnlockMethod{
-    pub fn audit_name(self)->&'static str{match self{Self::OfflineAuthenticator=>"authenticator_totp",Self::ManagerAdminPassword=>"manager_admin_password",Self::LauncherPassword=>"launcher_password",Self::BackendLoginOtp=>"backend_login_otp"}}
-    pub fn label(self)->&'static str{match self{Self::OfflineAuthenticator=>"Authenticator TOTP (ngoại tuyến)",Self::ManagerAdminPassword=>"Mật khẩu quản trị Manager",Self::LauncherPassword=>"Mã quản trị Launcher (4 số)",Self::BackendLoginOtp=>"OTP đăng nhập backend"}}
+    pub fn audit_name(self)->&'static str{match self{Self::WindowsHello=>"windows_hello",Self::OfflineAuthenticator=>"authenticator_totp",Self::ManagerAdminPassword=>"manager_admin_password",Self::LauncherPassword=>"launcher_password",Self::BackendLoginOtp=>"backend_login_otp"}}
+    pub fn label(self)->&'static str{match self{Self::WindowsHello=>"Windows Hello",Self::OfflineAuthenticator=>"Authenticator TOTP (6 số)",Self::ManagerAdminPassword=>"Mật khẩu quản trị Manager",Self::LauncherPassword=>"Mã quản trị Launcher (4 số)",Self::BackendLoginOtp=>"OTP đăng nhập backend"}}
 }
-pub fn clamp_idle_seconds(seconds:u32)->u32{seconds.clamp(MIN_IDLE_SECONDS,MAX_IDLE_SECONDS)}
-pub fn idle_expired(elapsed_millis:u128,seconds:u32)->bool{elapsed_millis>=u128::from(clamp_idle_seconds(seconds))*1000}
+pub fn normalize_idle_minutes(minutes:u32)->u32{
+    if IDLE_MINUTE_OPTIONS.contains(&minutes){minutes}else{DEFAULT_IDLE_MINUTES}
+}
+pub fn idle_policy_from_minutes(minutes:u32)->IdlePolicy{
+    IdlePolicy::from_minutes(normalize_idle_minutes(minutes)).unwrap_or(IdlePolicy::Min5)
+}
+pub fn idle_minutes_label(minutes:u32)->&'static str{
+    match normalize_idle_minutes(minutes){0=>"Tắt",5=>"5 phút",10=>"10 phút",15=>"15 phút",30=>"30 phút",_=>"5 phút"}
+}
+pub fn idle_expired(elapsed_millis:u128,minutes:u32)->bool{
+    match idle_policy_from_minutes(minutes).threshold_ms(){
+        Some(threshold)=>elapsed_millis>=u128::from(threshold),
+        None=>false,
+    }
+}
 pub fn backend_login_otp_supported()->bool{false}
 /// Hook for the future backend Login OTP. Keeping verification behind this
 /// function means wiring it later cannot bypass lockout counting or audit.
@@ -48,7 +61,7 @@ fn load_throttle(store:&Store)->Result<Throttle,String>{
     let Some(blob)=store.setting(THROTTLE_KEY).map_err(|_|"Không đọc được trạng thái khóa local".to_string())? else{return Ok(Throttle::default())};
     if blob.is_empty(){return Ok(Throttle::default())}
     let plain=Zeroizing::new(crate::vault::unprotect_local(&blob).map_err(|_|"Không mở được trạng thái khóa local".to_string())?);
-    let mut throttle:Throttle=serde_json::from_slice(&plain).map_err(|_|"Trạng thái khóa local bị lỗi".to_string())?;
+    let throttle:Throttle=serde_json::from_slice(&plain).map_err(|_|"Trạng thái khóa local bị lỗi".to_string())?;
     if throttle.failures>MAX_FAILURES||throttle.locked_until_ms<0{return Err("Trạng thái khóa local bị lỗi".into())}
     Ok(throttle)
 }
@@ -149,9 +162,21 @@ pub fn looks_like_login_otp(proof:&str)->bool{proof.len()==6&&proof.bytes().all(
 #[cfg(test)]
 mod tests{
     use super::*;
-    #[test]fn idle_seconds_are_bounded(){
-        assert_eq!(clamp_idle_seconds(1),MIN_IDLE_SECONDS);assert_eq!(clamp_idle_seconds(999),MAX_IDLE_SECONDS);
-        assert!(!idle_expired(14_999,15));assert!(idle_expired(15_000,15));
+    #[test]fn idle_minutes_follow_spec_options(){
+        for m in IDLE_MINUTE_OPTIONS{
+            assert_eq!(normalize_idle_minutes(m),m);
+        }
+        assert_eq!(normalize_idle_minutes(7),DEFAULT_IDLE_MINUTES);
+        assert_eq!(idle_policy_from_minutes(0),IdlePolicy::Off);
+        assert_eq!(idle_policy_from_minutes(5),IdlePolicy::Min5);
+        assert_eq!(idle_policy_from_minutes(10),IdlePolicy::Min10);
+        assert_eq!(idle_policy_from_minutes(15),IdlePolicy::Min15);
+        assert_eq!(idle_policy_from_minutes(30),IdlePolicy::Min30);
+        assert_eq!(idle_minutes_label(0),"Tắt");
+        assert_eq!(idle_minutes_label(15),"15 phút");
+        assert!(!idle_expired(5*60_000-1,5));
+        assert!(idle_expired(5*60_000,5));
+        assert!(!idle_expired(99*60_000,0));
     }
     #[test]fn admin_verifier_stores_no_plaintext_and_checks_password(){
         let store=Store::open(":memory:").unwrap();
