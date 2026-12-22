@@ -8,6 +8,14 @@ pub mod permission_policy;
 pub mod adb_log;
 pub mod remote_apk;
 pub mod manager_ota;
+pub mod session_gate;
+pub mod fleet_cache;
+pub mod offline_otp;
+pub mod v2_contract;
+pub mod realtime;
+pub mod manual_assets;
+#[cfg(windows)]
+pub mod hello;
 
 use hmac::{Hmac, Mac};
 use sha2::Sha256;

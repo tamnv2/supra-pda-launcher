@@ -185,7 +185,7 @@ impl RelayClient{
         let _=self.http.post(format!("{BASE}/api/pda-manager/auth/logout")).bearer_auth(&self.session.borrow().bearer).body("{}").send();
     }
     pub fn fleet_key(&self)->Result<Value,RelayError>{self.call("fleet-key",json!({}))}
-    fn call(&self,operation:&str,mut body:Value)->Result<Value,RelayError>{
+    pub(crate) fn call(&self,operation:&str,mut body:Value)->Result<Value,RelayError>{
         if !self.session_valid(){return Err(RelayError::Auth);}
         body["client_id"]=json!(self.client_id);
         let raw=serde_json::to_vec(&body).map_err(|_|RelayError::Malformed)?;
