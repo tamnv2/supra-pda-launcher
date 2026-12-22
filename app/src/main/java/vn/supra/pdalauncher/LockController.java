@@ -37,7 +37,10 @@ final class LockController {
             ActivityManager am=(ActivityManager)c.getSystemService(Context.ACTIVITY_SERVICE);
             if(am==null)return false;
             if(Build.VERSION.SDK_INT>=23)
-                return am.getLockTaskModeState()!=ActivityManager.LOCK_TASK_MODE_NONE;
+                // PINNED is not the same as Device Owner LockTask. FULL_DO is
+                // only real at LOCK_TASK_MODE_LOCKED; PINNED must fall back to
+                // LIMITED_OVERLAY/FAILED below.
+                return am.getLockTaskModeState()==ActivityManager.LOCK_TASK_MODE_LOCKED;
             return am.isInLockTaskMode();
         }catch(RuntimeException e){return false;}
     }
@@ -68,6 +71,11 @@ final class LockController {
                 if(!prefs(app).edit().putBoolean("security",true).commit())return FAILED;
             return existing;
         }
+        // Persist the hard security gate before starting either lock layer.
+        // If the activity/service launch fails or the process dies mid-lock,
+        // the business gate must already survive the next start until UNLOCK.
+        if(securityRequired&&!prefs(app).getBoolean("security",false))
+            if(!prefs(app).edit().putBoolean("security",true).commit())return FAILED;
         String applied=show(app,FULL_DO,reason);
         if(applied==null){
             applied=show(app,LIMITED_OVERLAY,reason);

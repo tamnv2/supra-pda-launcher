@@ -158,18 +158,25 @@ final class ManagedRelay {
             if(maintenance==null||!maintenance.optBoolean("repair_v2")||!maintenance.getString("requestId").equals(value.optString("request_id")))throw new IllegalStateException("Repair receipt mismatch");
             return value;
         }
+        // Persist the original session/revision expected by conditional
+        // recall/reassign commands and release only holds already reconciled.
+        OfflineSessionJournal.noteConditionalCommands(c,value);
+        OfflineSessionJournal.reconcileConditionalHolds(c,value);
+        boolean conditionalHold=V2Commands.hasConditionalRevocation(value)||OfflineSessionJournal.conditionalHeld(c);
         if(value.optBoolean("deleted")){
             // The deletion receipt may arrive with stale local work; drop the old
-            // generation first so the durable local gate can accept it.
-            if(!V2Commands.hasCommand(value,"REASSIGN_REVOKE_LOCK"))
+            // generation first so the durable local gate can accept it, unless a
+            // conditional revoke command still owns the old session condition.
+            if(!conditionalHold)
                 OfflineSessionJournal.applyServerRevision(c,value);
             acceptDeletionReceipt(c,value);
         }
         // Keep the previous local session/revision intact while a conditional
-        // REASSIGN_REVOKE_LOCK is pending. V2Commands must compare its
-        // expected_loan_session_id/revision against the old state first; the
-        // server revision is applied only after the command is processed.
-        if(!V2Commands.hasCommand(value,"REASSIGN_REVOKE_LOCK"))
+        // REASSIGN_REVOKE_LOCK/RECALL_LOAN is pending or while the ordered
+        // offline EXIT/BORROW chain still needs to drain. The snapshot is
+        // applied only after commands/queue are processed.
+        if(!conditionalHold&&!OfflineSessionJournal.offlineJournalPending(c)
+                &&OfflineSessionJournal.pending(c).length()==0)
             OfflineSessionJournal.applyServerRevision(c,value);
         ChargeEvents.acceptReadback(c,value);
         if(value.optBoolean("reapproval_pending")){
@@ -367,9 +374,31 @@ final class ManagedRelay {
             V2Commands.processUnlockOnly(c,server,transport);
             return server;
         }
-        if(OfflineSessionJournal.offlineJournalPending(c)){
-            V2Commands.flushJournal(c,transport);
-            if(OfflineSessionJournal.offlineJournalPending(c))return server;
+        // Drain the single chronological offline queue exactly as recorded:
+        // EXIT(A) -> BORROW(B) -> EXIT(B) -> BORROW(C). EXIT/HANDOVER entries
+        // use the journal endpoint; a BORROW head must be sent to offline-borrow
+        // before any later EXIT can be flushed, otherwise the relay returns 409.
+        for(int count=0;count<200&&!LockController.securityLocked(c);count++){
+            JSONObject head=OfflineSessionJournal.offlineChainHead(c);
+            if(head==null)break;
+            if("BORROW".equals(head.optString("entry_type"))){
+                String session=head.getString("session"),employee=head.getString("employee_code");
+                JSONObject answer;
+                try{
+                    answer=call(c,"offline-borrow",new JSONObject().put("session",session)
+                        .put("employee_code",employee).put("expected_revision",head.getLong("expected_revision")));
+                }catch(Rejected rejected){
+                    if(rejected.status==409||rejected.status==404)OfflineSessionJournal.markConflict(c);
+                    throw rejected;
+                }
+                if(!session.equals(answer.getString("session")))throw new IllegalStateException("Offline session mismatch");
+                OfflineSessionJournal.acknowledgeVerified(c,session,answer.getLong("loan_rev"));
+            }else{
+                String before=head.optString("entry_id");
+                V2Commands.flushJournal(c,transport);
+                JSONObject after=OfflineSessionJournal.offlineChainHead(c);
+                if(after!=null&&before.equals(after.optString("entry_id")))break;
+            }
             server=remote(c);
             // The fresh snapshot may carry a new SECURITY_LOCK. It must be
             // applied again before any other pending command is processed.
@@ -381,8 +410,13 @@ final class ManagedRelay {
         }
         if(OfflineSessionJournal.offlineJournalPending(c)||OfflineSessionJournal.pending(c).length()>0)return server;
         V2Commands.processPending(c,server,transport);
-        if(V2Commands.hasCommand(server,"REASSIGN_REVOKE_LOCK"))
-            OfflineSessionJournal.applyServerRevision(c,server);
+        if(V2Commands.hasConditionalRevocation(server)){
+            // Commands are drained now; apply the revision/session snapshot
+            // without the conditional-command marker that guarded it.
+            JSONObject snapshot=new JSONObject(server.toString());
+            snapshot.remove("commands");
+            OfflineSessionJournal.applyServerRevision(c,snapshot);
+        }
         return server;
     }
     private static void syncApproved(Context c)throws Exception{
@@ -416,18 +450,17 @@ final class ManagedRelay {
             OfflineSessionJournal.acknowledgeDiscard(c,discard);
             server=remote(c);
         }
+        // The ordered EXIT/BORROW chain is drained by processV2Commands. Never
+        // skip an earlier EXIT to send a later BORROW from this fallback loop.
         for(int count=0;count<100;count++){
             if(LockController.securityLocked(c))break;
-            // Re-read each round: remote() may have advanced session_revision and
-            // invalidated the previous generation while this loop was running.
-            JSONArray pending=OfflineSessionJournal.pending(c);
-            if(pending.length()==0)break;
-            JSONObject event=pending.getJSONObject(0);
-            String session=event.getString("session"), employee=event.getString("employee_code");
+            JSONObject head=OfflineSessionJournal.offlineChainHead(c);
+            if(head==null||!"BORROW".equals(head.optString("entry_type")))break;
+            String session=head.getString("session"), employee=head.getString("employee_code");
             JSONObject answer;
             try{
                 answer=call(c,"offline-borrow",new JSONObject().put("session",session)
-                    .put("employee_code",employee).put("expected_revision",event.getLong("expected_revision")));
+                    .put("employee_code",employee).put("expected_revision",head.getLong("expected_revision")));
             }catch(Rejected e){
                 if(e.status==409||e.status==404)OfflineSessionJournal.markConflict(c);
                 throw e;
@@ -438,7 +471,8 @@ final class ManagedRelay {
         }
         // A device that exited offline is already logged out locally; do not
         // resurrect the old server loan before its EXIT journal is applied.
-        if(!OfflineSessionJournal.offlineJournalPending(c))OfflineSessionJournal.applyServerSession(c,server);
+        if(!OfflineSessionJournal.offlineJournalPending(c)&&!OfflineSessionJournal.conditionalHeld(c))
+            OfflineSessionJournal.applyServerSession(c,server);
         JSONObject ack=OfflineSessionJournal.syncState(c).optJSONObject("return_ack");
         if(ack!=null&&!LockController.securityLocked(c)){
             String session=ack.getString("session");long revision=ack.getLong("revision");

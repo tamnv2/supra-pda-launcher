@@ -41,9 +41,16 @@ final class V2Commands {
         return new JSONObject().put("session",state.active()?state.session:"")
             .put("revision",OfflineSessionJournal.syncState(c).optLong("loan_rev",0L));
     }
+    private static String expectedSession(JSONObject command,JSONObject observed)throws Exception{
+        return command.optString("expected_loan_session_id",
+            command.optString("current_loan_session_id",observed.getString("session")));
+    }
+    private static long expectedRevision(JSONObject command,JSONObject observed)throws Exception{
+        return command.optLong("expected_revision",command.optLong("revision",observed.getLong("revision")));
+    }
     private static boolean conditionMatches(JSONObject command,JSONObject observed)throws Exception{
-        String expected=command.optString("expected_loan_session_id",command.optString("current_loan_session_id",observed.getString("session")));
-        long expectedRevision=command.optLong("expected_revision",command.optLong("revision",observed.getLong("revision")));
+        String expected=expectedSession(command,observed);
+        long expectedRevision=expectedRevision(command,observed);
         return expected.equals(observed.optString("session"))&&expectedRevision==observed.optLong("revision");
     }
 
@@ -76,23 +83,38 @@ final class V2Commands {
     private static void execute(Context c,JSONObject command,Transport transport)throws Exception{
         String id=command.optString("command_id");if(id.isEmpty())return;
         String type=type(command);boolean security="SECURITY_LOCK".equals(type);
-        JSONObject observed=observed(c);
+        JSONObject stored=OfflineSessionJournal.commandResult(c,id);
+        JSONObject observed=stored!=null
+            ?new JSONObject().put("session",stored.optString("observed_loan_session_id",""))
+                .put("revision",stored.optLong("observed_revision",0L))
+            :observed(c);
         String observedSession=observed.getString("session");long observedRevision=observed.getLong("revision");
         JSONObject ack=new JSONObject().put("command_id",id).put("stage","ACK");
         if(!security)ack.put("observed_loan_session_id",observedSession).put("observed_revision",observedRevision);
         JSONObject ackAnswer=transport.call("command-ack",ack);
+        if(stored!=null){
+            // RESULT was already committed with the local revocation. A lost
+            // packet must replay that exact idempotent RESULT, not re-check the
+            // condition against the now-empty session and report mismatch.
+            transport.call("command-ack",stored);
+            OfflineSessionJournal.clearCommandResult(c,id);
+            return;
+        }
         if(!security&&!ackAnswer.optBoolean("condition_matched",true)){
             LauncherDiagnostics.recordSecurityEvent(c,"command_condition_mismatch",false);
             return;
         }
-        // Re-check locally before mutating session/lock state on every delivery,
-        // including duplicate ACKs/commands (for example when RESULT was lost).
-        // A duplicate must never bypass expected_loan_session_id/revision and
-        // revoke or lock a newer MNV session.
-        if(!security&&!conditionMatches(command,observed)){
-            finish(transport,id,false,"CONDITION_MISMATCH",LockController.FAILED,observed);
+        // Re-read the durable local session/revision AFTER the ACK round-trip.
+        // The pre-ACK snapshot is not authoritative: a new MNV may have been
+        // borrowed while ACK was in flight. The synchronized revocation below
+        // checks the same expected condition atomically before deleting.
+        JSONObject current=observed(c);
+        if(!security&&!conditionMatches(command,current)){
+            finish(transport,id,false,"CONDITION_MISMATCH",LockController.FAILED,current);
             return;
         }
+        String conditionSession=expectedSession(command,current);
+        long conditionRevision=expectedRevision(command,current);
         String layer=LockController.NONE;boolean executed=true;String error="";
         try{
             if("LOCK".equals(type)){
@@ -106,7 +128,7 @@ final class V2Commands {
             }else if("UNLOCK".equals(type)){
                 layer=LockController.unlock(c);
             }else if("REASSIGN_REVOKE_LOCK".equals(type)){
-                boolean revoked=OfflineSessionJournal.revokeSessionIfMatches(c,observedSession,observedRevision);
+                boolean revoked=OfflineSessionJournal.revokeSessionIfMatches(c,id,conditionSession,conditionRevision,null);
                 if(!revoked){
                     executed=false;error="CONDITION_MISMATCH";layer=LockController.FAILED;
                 }else{
@@ -116,8 +138,10 @@ final class V2Commands {
                 }
             }else if("RECALL_LOAN".equals(type)){
                 // Backend recall only revokes the stale loan session. It must
-                // not lock the device or push it into waiting approval.
-                boolean revoked=OfflineSessionJournal.revokeSessionIfMatches(c,observedSession,observedRevision);
+                // not lock the device or push it into waiting approval. Persist
+                // the RESULT in the same commit as deleting the local session.
+                JSONObject committed=resultPayload(id,true,"",LockController.NONE,current);
+                boolean revoked=OfflineSessionJournal.revokeSessionIfMatches(c,id,conditionSession,conditionRevision,committed);
                 if(!revoked){executed=false;error="CONDITION_MISMATCH";layer=LockController.FAILED;}
             }else if("NOTIFY".equals(type)){
                 deliverNotice(c,id,command.optJSONObject("payload"));
@@ -131,20 +155,38 @@ final class V2Commands {
                 executed=false;error="LOCK_FAILED";layer=LockController.FAILED;
             }
         }
-        String outcome=executed?"EXECUTED":"FAILED";
         if("SECURITY_LOCK".equals(type)||"LOCK".equals(type)||"REASSIGN_REVOKE_LOCK".equals(type)){
             LauncherDiagnostics.recordSecurityEvent(c,"command_"+type.toLowerCase(Locale.ROOT),executed);
         }
-        finish(transport,id,executed,error,layer,observed);
+        finish(transport,id,executed,error,layer,current);
+        if("RECALL_LOAN".equals(type)&&executed)OfflineSessionJournal.clearCommandResult(c,id);
     }
-    private static void finish(Transport transport,String id,boolean executed,String error,String layer,JSONObject observed)throws Exception{
+    private static JSONObject resultPayload(String id,boolean executed,String error,String layer,JSONObject observed)throws Exception{
         JSONObject result=new JSONObject().put("command_id",id).put("stage","RESULT")
+            .put("status",executed?"EXECUTED":"FAILED")
             .put("outcome",executed?"EXECUTED":"FAILED").put("lock_level",layer)
             .put("observed_loan_session_id",observed.getString("session"))
             .put("observed_revision",observed.getLong("revision"))
             .put("result",new JSONObject().put("lock_level",layer));
         if(!executed&&error!=null&&!error.isEmpty())result.put("error_code",error);
-        transport.call("command-ack",result);
+        return result;
+    }
+    private static void finish(Transport transport,String id,boolean executed,String error,String layer,JSONObject observed)throws Exception{
+        transport.call("command-ack",resultPayload(id,executed,error,layer,observed));
+    }
+    static boolean isConditionalRevocation(JSONObject command){
+        if(command==null)return false;
+        String type=type(command);
+        return "REASSIGN_REVOKE_LOCK".equals(type)||"RECALL_LOAN".equals(type);
+    }
+    /** True when a conditional recall/reassign command must be handled before
+     * any newer snapshot revision may erase the local session. */
+    static boolean hasConditionalRevocation(JSONObject server){
+        JSONArray commands=server==null?null:server.optJSONArray("commands");
+        if(commands==null)return false;
+        for(int i=0;i<commands.length();i++)
+            if(isConditionalRevocation(commands.optJSONObject(i)))return true;
+        return false;
     }
     /** True when the server snapshot carries a command of the given canonical type. */
     static boolean hasCommand(JSONObject server,String target){

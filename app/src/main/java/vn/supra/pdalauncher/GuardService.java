@@ -68,7 +68,7 @@ public class GuardService extends AccessibilityService {
         scheduleMaintenanceExpiry();
         if(batteryTelemetryReceiver==null){
             batteryTelemetryReceiver=new BroadcastReceiver(){
-                @Override public void onReceive(Context context,Intent intent){BatteryTelemetry.observeIntent(getApplicationContext(),intent);}
+                @Override public void onReceive(Context context,Intent intent){ChargeEvents.observeIntent(getApplicationContext(),intent,null);}
             };
             try{
                 if(android.os.Build.VERSION.SDK_INT>=33)registerReceiver(batteryTelemetryReceiver,new IntentFilter(Intent.ACTION_BATTERY_CHANGED),Context.RECEIVER_NOT_EXPORTED);

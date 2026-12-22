@@ -133,28 +133,45 @@ class PdaV2LauncherTests(unittest.TestCase):
     def test_p0_duplicate_command_never_skips_condition_gate(self):
         commands = (JAVA / "V2Commands.java").read_text()
         execute = commands[commands.index("private static void execute"):commands.index("private static void finish")]
-        self.assertIn("if(!security&&!conditionMatches(command,observed))", execute)
         self.assertNotIn("boolean duplicate", execute)
         self.assertNotIn("!duplicate", execute)
-        self.assertLess(execute.index("!conditionMatches"), execute.index("revokeSessionIfMatches"))
-        # The duplicate RESULT path must go through revokeSessionIfMatches,
-        # not an unconditional revoke/lock shortcut.
+        # Re-read the durable session/revision AFTER the ACK round-trip, then
+        # re-check the command condition before any revocation.
+        self.assertIn("JSONObject current=observed(c);", execute)
+        self.assertLess(execute.index("transport.call(\"command-ack\",ack)"), execute.index("JSONObject current=observed(c);"))
+        self.assertIn("if(!security&&!conditionMatches(command,current))", execute)
+        self.assertLess(execute.index("!conditionMatches(command,current)"), execute.index("revokeSessionIfMatches"))
         self.assertIn("if(!revoked){", execute)
-        self.assertIn("revokeSessionIfMatches(c,observedSession,observedRevision)", execute)
+        self.assertIn("revokeSessionIfMatches(c,id,conditionSession,conditionRevision", execute)
 
     def test_p0_reassign_revoke_lock_keeps_old_session_until_command_runs(self):
         relay = (JAVA / "ManagedRelay.java").read_text()
         remote = relay[relay.index("private static JSONObject remote(Context c)"):relay.index("static String discoveryFingerprint")]
-        self.assertRegex(remote, r'if\(!V2Commands\.hasCommand\(value,"REASSIGN_REVOKE_LOCK"\)\)\s*OfflineSessionJournal\.applyServerRevision\(c,value\);')
+        self.assertIn("OfflineSessionJournal.noteConditionalCommands(c,value);", remote)
+        self.assertIn("OfflineSessionJournal.reconcileConditionalHolds(c,value);", remote)
+        self.assertIn("boolean conditionalHold=V2Commands.hasConditionalRevocation(value)||OfflineSessionJournal.conditionalHeld(c);", remote)
+        self.assertIn("if(!conditionalHold&&!OfflineSessionJournal.offlineJournalPending(c)", remote)
+        self.assertLess(remote.index("noteConditionalCommands"), remote.index("applyServerRevision(c,value)"))
         process = relay[relay.index("private static JSONObject processV2Commands"):relay.index("private static void syncApproved")]
         self.assertLess(process.index("V2Commands.processPending(c,server,transport)"),
-                        process.index('if(V2Commands.hasCommand(server,"REASSIGN_REVOKE_LOCK"))'))
-        self.assertIn("OfflineSessionJournal.applyServerRevision(c,server);", process)
-        self.assertIn("static boolean hasCommand(JSONObject server,String target)", (JAVA / "V2Commands.java").read_text())
+                        process.index("V2Commands.hasConditionalRevocation(server)"))
+        self.assertIn("snapshot.remove(\"commands\");", process)
+        self.assertIn("OfflineSessionJournal.applyServerRevision(c,snapshot);", process)
+        commands = (JAVA / "V2Commands.java").read_text()
+        self.assertIn("static boolean hasConditionalRevocation(JSONObject server)", commands)
+        self.assertIn('"REASSIGN_REVOKE_LOCK".equals(type)||"RECALL_LOAN".equals(type)', commands)
+        journal = (JAVA / "OfflineSessionJournal.java").read_text()
+        apply = journal[journal.index("static synchronized boolean applyServerRevision"):journal.index("static synchronized void applyServerSession")]
+        self.assertIn("if(V2Commands.hasConditionalRevocation(remote)||conditionalHolds(j).length()>0)return false;", apply)
+        self.assertIn("conditional_holds", journal)
+        self.assertIn("noteConditionalCommands", journal)
 
     def test_p0_lock_reports_success_only_after_verified_two_layers(self):
         lock = (JAVA / "LockController.java").read_text()
         self.assertIn("getLockTaskModeState", lock)
+        self.assertIn("getLockTaskModeState()==ActivityManager.LOCK_TASK_MODE_LOCKED", lock)
+        self.assertNotIn("getLockTaskModeState()!=ActivityManager.LOCK_TASK_MODE_NONE", lock)
+        self.assertNotIn("LOCK_TASK_MODE_PINNED)", lock)
         self.assertIn("private static boolean verified(", lock)
         self.assertIn("lockTaskRunning(c)&&LockActivity.isActive()&&LockOverlayService.isActive()", lock)
         self.assertIn("startOverlay(c,reason);", lock)
@@ -172,6 +189,10 @@ class PdaV2LauncherTests(unittest.TestCase):
         self.assertIn("static boolean gate(Context c){return locked(c)||securityLocked(c);}", lock)
         self.assertIn('boolean securityRequired=security||prefs(app).getBoolean("security",false);', lock)
         self.assertIn('putBoolean("security",securityRequired)', lock)
+        # The durable security gate must be committed BEFORE any lock layer is started.
+        before_show = lock[lock.index("static synchronized String lock"):lock.index("String applied=show(app,FULL_DO,reason);")]
+        self.assertIn('putBoolean("security",true).commit()', before_show)
+        self.assertLess(lock.index('putBoolean("security",true).commit()'), lock.index("String applied=show(app,FULL_DO,reason);"))
         reconcile = lock[lock.index("static synchronized void reconcile"):]
         self.assertIn("if(!securityLocked(c)&&!locked(c))return;", reconcile)
         self.assertIn("if(!verified(c,existing))", reconcile)
@@ -189,13 +210,17 @@ class PdaV2LauncherTests(unittest.TestCase):
         borrow = journal[journal.index("static synchronized OfflineSessionState borrowLocal"):journal.index("static synchronized OfflineSessionState request")]
         self.assertNotIn("journal(j).length()!=0", borrow)
         self.assertNotIn("pending.length()!=0", borrow)
-        self.assertIn("pending.length()>=MAX_PENDING", borrow)
-        self.assertIn("long expected=nextPendingRevision(j,pending);", borrow)
-        self.assertLess(borrow.index("pending.put("), borrow.index("save(c,j,after);"))
-        helper = journal[journal.index("private static long nextPendingRevision"):journal.index("static synchronized void acknowledgeVerified")]
-        self.assertIn('event.optLong("expected_revision",0L)+1L', helper)
+        self.assertIn("queue.length()>=MAX_PENDING", borrow)
+        self.assertIn("long expected=nextJournalRevision(j);", borrow)
+        self.assertIn("appendBorrow(j,after.session,canonical,expected);", borrow)
+        self.assertLess(borrow.index("appendBorrow("), borrow.index("save(c,j,after);"))
+        helper = journal[journal.index("private static long nextJournalRevision"):journal.index("static synchronized void acknowledgeVerified")]
+        self.assertIn('revision+="HANDOVER".equals(entryType)?2L:1L;', helper)
+        self.assertIn("orderedJournal(j)", helper)
+        borrow_helper = journal[journal.index("private static void appendBorrow"):journal.index("static synchronized void acknowledgeVerified")]
+        self.assertIn('put("entry_type","BORROW").put("sequence",seq)', borrow_helper)
         exit_block = journal[journal.index("static synchronized boolean confirmOfflineExit"):journal.index("static synchronized boolean revokeSessionIfMatches")]
-        self.assertIn('seq=Math.max(seq,pendingJournal.getJSONObject(i).optLong("sequence",0L));', exit_block)
+        self.assertIn('long seq=nextJournalSequence(j);', exit_block)
         self.assertIn('.put("entry_type","EXIT")', exit_block)
         self.assertIn('j.put("v2_journal",pendingJournal).put("journal_seq",seq).put("used_otps",used);', exit_block)
         self.assertIn("save(c,j,OfflineSessionState.empty(s.deviceKey));", exit_block)
@@ -224,13 +249,35 @@ class PdaV2LauncherTests(unittest.TestCase):
         self.assertIn('"RECALL_LOAN".equals(type)', known)
         execute = commands[commands.index("private static void execute"):commands.index("private static void finish")]
         branch = execute[execute.index('}else if("RECALL_LOAN".equals(type)){'):execute.index('}else if("NOTIFY".equals(type)){')]
-        self.assertIn("revokeSessionIfMatches(c,observedSession,observedRevision)", branch)
+        self.assertIn("revokeSessionIfMatches(c,id,conditionSession,conditionRevision,committed)", branch)
         self.assertNotIn("LockController.lock", branch)
         self.assertNotIn("setReapproval", branch)
-        self.assertLess(execute.index("!conditionMatches(command,observed)"), execute.index('"RECALL_LOAN".equals(type)'))
+        self.assertLess(execute.index("!conditionMatches(command,current)"), execute.index('"RECALL_LOAN".equals(type)'))
         self.assertIn('put("stage","RESULT")', commands)
+        # The RESULT (status=EXECUTED + observed_*) is stored atomically with
+        # the local session revocation and replayed idempotently if lost.
+        self.assertIn("JSONObject committed=resultPayload(id,true,\"\",LockController.NONE,current);", branch)
+        self.assertIn("JSONObject stored=OfflineSessionJournal.commandResult(c,id);", execute)
+        self.assertIn("transport.call(\"command-ack\",stored);", execute)
+        self.assertIn("OfflineSessionJournal.clearCommandResult(c,id);", execute)
+        self.assertLess(execute.index("if(stored!=null){"), execute.index("if(!security&&!conditionMatches(command,current))"))
+        result = commands[commands.index("private static JSONObject resultPayload"):commands.index("private static void finish")]
+        self.assertIn('.put("status",executed?"EXECUTED":"FAILED")', result)
+        self.assertIn('"observed_loan_session_id"', result)
+        self.assertIn('"observed_revision"', result)
+        journal = (JAVA / "OfflineSessionJournal.java").read_text()
+        revoke = journal[journal.index("static synchronized boolean revokeSessionIfMatches(Context c,String commandId"):journal.index("private static JSONArray conditionalHolds")]
+        self.assertIn('results.put(commandId,new JSONObject(result.toString()));', revoke)
+        self.assertLess(revoke.index("results.put(commandId"), revoke.index("save(c,j,OfflineSessionState.empty(s.deviceKey));"))
 
     def test_p1_charge_state_telemetry_is_sent_after_debounce(self):
+        activity = (JAVA / "MainActivity.java").read_text()
+        guard = (JAVA / "GuardService.java").read_text()
+        self.assertNotIn("BatteryTelemetry.observeIntent", activity)
+        self.assertNotIn("BatteryTelemetry.observeIntent(MainActivity", activity)
+        self.assertIn("ChargeEvents.observeIntent(MainActivity.this,intent,null);", activity)
+        self.assertNotIn("BatteryTelemetry.observeIntent", guard)
+        self.assertIn("ChargeEvents.observeIntent(getApplicationContext(),intent,null);", guard)
         events = (JAVA / "ChargeEvents.java").read_text()
         observe_intent = events[events.index("static void observeIntent"):events.index("private static void finish")]
         self.assertNotIn("BatteryTelemetry.observeIntent", observe_intent)
@@ -252,6 +299,33 @@ class PdaV2LauncherTests(unittest.TestCase):
         self.assertLess(overlay.index("windowManager.addView(root,params);"), overlay.index("overlay=root;shownId=id;"))
         fallback = service[service.index("private void showFallbackIfNeeded"):service.index("private boolean showOverlay")]
         self.assertIn("if(showFallback(id,text)&&NoticeInbox.mark", fallback)
+
+    def test_p0_offline_exit_and_borrow_share_one_ordered_queue(self):
+        journal = (JAVA / "OfflineSessionJournal.java").read_text()
+        # BORROW and EXIT are appended to the same v2_journal with one monotonic
+        # sequence, so an offline chain A -> B -> C is never split into two queues.
+        append = journal[journal.index("private static void appendBorrow"):journal.index("static synchronized void acknowledgeVerified")]
+        self.assertIn('queue.put(new JSONObject().put("entry_id"', append)
+        self.assertIn('.put("entry_type","BORROW").put("sequence",seq)', append)
+        self.assertIn('j.put("v2_journal",queue).put("journal_seq",seq);', append)
+        exit_block = journal[journal.index("static synchronized boolean confirmOfflineExit"):journal.index("static synchronized boolean revokeSessionIfMatches")]
+        self.assertIn('long seq=nextJournalSequence(j);', exit_block)
+        self.assertIn('j.put("v2_journal",pendingJournal).put("journal_seq",seq)', exit_block)
+        offline = journal[journal.index("static synchronized JSONArray offlineJournal"):journal.index("static synchronized JSONObject offlineChainHead")]
+        self.assertIn('if(!"EXIT".equals(entryType)&&!"HANDOVER".equals(entryType))break;', offline)
+        self.assertIn("orderedJournal(read(c))", offline)
+        head = journal[journal.index("static synchronized JSONObject offlineChainHead"):journal.index("static synchronized void acknowledgeOfflineJournal")]
+        self.assertIn("orderedJournal(read(c))", head)
+        # ManagedRelay drains the single queue head-first: EXIT(A) -> BORROW(B)
+        # -> EXIT(B) -> BORROW(C), never batching all EXITs before BORROWs.
+        relay = (JAVA / "ManagedRelay.java").read_text()
+        process = relay[relay.index("private static JSONObject processV2Commands"):relay.index("private static void syncApproved")]
+        self.assertIn("JSONObject head=OfflineSessionJournal.offlineChainHead(c);", process)
+        self.assertLess(process.index('if("BORROW".equals(head.optString("entry_type"))){'),
+                        process.index("V2Commands.flushJournal(c,transport);"))
+        self.assertIn('if(after!=null&&before.equals(after.optString("entry_id")))break;', process)
+        fallback = relay[relay.index("The ordered EXIT/BORROW chain is drained"):relay.index("A device that exited offline")]
+        self.assertIn('if(head==null||!"BORROW".equals(head.optString("entry_type")))break;', fallback)
 
     def test_p1_nightsync_never_stops_socket_or_command_sync(self):
         events = (JAVA / "ManagedEvents.java").read_text()

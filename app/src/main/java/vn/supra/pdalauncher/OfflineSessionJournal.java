@@ -64,6 +64,50 @@ final class OfflineSessionJournal {
         JSONObject record=new JSONObject(raw);
         if(!record.getString("device").equals(Prefs.getRegistryDeviceKey(c)))
             throw new IllegalStateException("Device identity changed");
+        // Older builds kept offline borrows in a separate "pending" queue.
+        // Fold them into the unified chronological journal queue once, keeping
+        // an EXIT paired after its matching BORROW (A -> B -> C order).
+        JSONArray legacy=record.optJSONArray("pending");
+        if(legacy!=null&&legacy.length()>0){
+            JSONArray oldJournal=record.optJSONArray("v2_journal");
+            JSONArray old=oldJournal==null?new JSONArray():oldJournal;
+            JSONArray merged=new JSONArray();
+            boolean[] used=new boolean[legacy.length()];
+            for(int i=0;i<old.length();i++){
+                JSONObject entry=old.getJSONObject(i);
+                if("EXIT".equals(entry.optString("entry_type"))){
+                    String session=entry.optString("session","");
+                    for(int p=0;p<legacy.length();p++){
+                        if(used[p])continue;
+                        JSONObject borrow=legacy.optJSONObject(p);
+                        if(borrow!=null&&session.equals(borrow.optString("session",""))){
+                            merged.put(new JSONObject(borrow.toString()).put("entry_type","BORROW")
+                                .put("entry_id",java.util.UUID.randomUUID().toString()));
+                            used[p]=true;break;
+                        }
+                    }
+                }
+                merged.put(entry);
+            }
+            for(int p=0;p<legacy.length();p++){
+                if(used[p])continue;
+                JSONObject borrow=legacy.optJSONObject(p);
+                if(borrow==null)continue;
+                merged.put(new JSONObject(borrow.toString()).put("entry_type","BORROW")
+                    .put("entry_id",java.util.UUID.randomUUID().toString()));
+            }
+            long seq=0L;
+            for(int i=0;i<merged.length();i++){
+                JSONObject entry=merged.getJSONObject(i);
+                entry.put("sequence",++seq);
+                if(!entry.has("at"))entry.put("at",System.currentTimeMillis());
+                if(!entry.has("session"))entry.put("session","");
+                if(!entry.has("employee_code"))entry.put("employee_code","");
+            }
+            record.put("v2_journal",merged).put("journal_seq",seq).put("pending",new JSONArray());
+            if(!prefs(c).edit().putString(RECORD,record.toString()).commit())
+                throw new IllegalStateException("Journal migration persist failed");
+        }
         return record;
     }
     private static OfflineSessionState state(JSONObject j) throws Exception {
@@ -161,7 +205,7 @@ final class OfflineSessionJournal {
     static synchronized void prepareMaintenance(Context c,String id)throws Exception{prepareMaintenance(c,id,false);}
     static synchronized void prepareMaintenance(Context c,String id,boolean repair)throws Exception{
         JSONObject j=read(c);
-        if(reapprovalPending(c)||!id.matches("[a-f0-9-]{36}")||state(j).active()||j.getJSONArray("pending").length()!=0||
+        if(reapprovalPending(c)||!id.matches("[a-f0-9-]{36}")||state(j).active()||j.getJSONArray("pending").length()!=0||journal(j).length()!=0||
             localPolicyQueue(j).length()!=0||j.has("return_ack")||j.has("discard_ack")||j.optBoolean("conflict")||
             (Prefs.isAdminSession(c)||Prefs.isGuardPaused(c)))throw new IllegalStateException("Local session or policy pending");
         JSONObject prior=j.optJSONObject("owner_maintenance");
@@ -213,17 +257,16 @@ final class OfflineSessionJournal {
             throw new IllegalStateException("Synchronization required");
         OfflineSessionState before=state(j);
         if(before.active())throw new IllegalStateException("Already borrowed");
-        JSONArray pending=j.getJSONArray("pending");
-        if(pending.length()>=MAX_PENDING)throw new IllegalStateException("Pending events must be synchronized");
+        JSONArray queue=journal(j);
+        if(queue.length()>=MAX_PENDING)throw new IllegalStateException("Pending events must be synchronized");
         String canonical=ManagedCredential.localEmployee(c,before.deviceKey,employee);
         if(canonical==null)throw new IllegalArgumentException("Employee not in local directory");
         OfflineSessionState after=new OfflineSessionState(before.deviceKey,canonical,"",
             "offline:"+OfflineUnlockCode.newChallenge(),0,0,SystemClock.elapsedRealtime());
-        long expected=nextPendingRevision(j,pending);
+        long expected=nextJournalRevision(j);
         // Chain A -> B -> C even while previous EXIT/borrow events are not yet
-        // acknowledged: append the new borrow after them in the same atomic save.
-        pending.put(new JSONObject().put("session",after.session).put("employee_code",canonical)
-            .put("expected_revision",expected).put("kind","OFFLINE_BORROW"));
+        // acknowledged: one monotonic queue keeps EXIT/BORROW order for the relay.
+        appendBorrow(j,after.session,canonical,expected);
         save(c,j,after);
         return after;
     }
@@ -244,16 +287,14 @@ final class OfflineSessionJournal {
         JSONObject j=read(c);
         if(j.optBoolean("conflict")||j.has("return_ack")||j.optLong("policy_rev",-1)<0)throw new IllegalStateException("Synchronization required");
         OfflineSessionState before=state(j);
-        JSONArray pending=j.getJSONArray("pending");
-        if(!before.active()&&pending.length()>=MAX_PENDING)
+        if(!before.active()&&journal(j).length()>=MAX_PENDING)
             throw new IllegalStateException("Pending events must be synchronized");
         SecretKey key=(SecretKey)keyStore().getKey(ALIAS,null);
         if(key==null)throw new IllegalStateException("Missing device key");
         OfflineSessionState after=before.verify(key,response,SystemClock.elapsedRealtime());
         if(!before.active()&&after.active()) {
-            long expected=nextPendingRevision(j,pending);
-            pending.put(new JSONObject().put("session",after.session)
-                .put("employee_code",after.employee).put("expected_revision",expected).put("kind","OFFLINE_BORROW"));
+            long expected=nextJournalRevision(j);
+            appendBorrow(j,after.session,after.employee,expected);
         }
         // One synchronous commit consumes challenge and creates event/session.
         save(c,j,after);
@@ -349,12 +390,13 @@ final class OfflineSessionJournal {
     }
     static synchronized void discardOfflineVerified(Context c,String session)throws Exception{
         JSONObject j=read(c);OfflineSessionState before=state(j);
-        JSONArray pending=j.getJSONArray("pending");
-        if(!before.session.equals(session)||pending.length()!=1||
-            !session.equals(pending.getJSONObject(0).getString("session")))
+        JSONArray queue=orderedJournal(j);
+        if(!before.session.equals(session)||queue.length()!=1||
+            !"BORROW".equals(queue.getJSONObject(0).optString("entry_type"))||
+            !session.equals(queue.getJSONObject(0).optString("session")))
             throw new IllegalStateException("Conflict discard mismatch");
-        j.put("pending",new JSONArray()).put("discard_ack",session)
-            .put("discarded_wait",true).put("conflict",true);
+        j.put("pending",new JSONArray()).put("v2_journal",new JSONArray()).put("journal_seq",0L)
+            .put("discard_ack",session).put("discarded_wait",true).put("conflict",true);
         save(c,j,OfflineSessionState.empty(before.deviceKey));
     }
     static synchronized void acknowledgeDiscard(Context c,String session)throws Exception{
@@ -374,9 +416,14 @@ final class OfflineSessionJournal {
      */
     static synchronized boolean applyServerRevision(Context c,JSONObject remote)throws Exception{
         if(remote==null||!remote.has("session_revision"))return false;
+        JSONObject j=read(c);
+        // Never advance/erase the local reconciliation state ahead of a
+        // conditional REASSIGN_REVOKE_LOCK or RECALL_LOAN. Persisted holds also
+        // protect the original session/revision while the relay defers the
+        // command or a newer snapshot arrives first.
+        if(V2Commands.hasConditionalRevocation(remote)||conditionalHolds(j).length()>0)return false;
         long server=remote.optLong("session_revision",-1L);
         if(server<0)return false;
-        JSONObject j=read(c);
         if(server<=j.optLong("session_revision",0L))return false;
         OfflineSessionState before=state(j);
         boolean deleted=remote.optBoolean("deleted",false);
@@ -385,13 +432,13 @@ final class OfflineSessionJournal {
         if(remote.has("loan_rev"))loanRev=Math.max(loanRev,remote.optLong("loan_rev",0L));
         j.put("session_revision",server).put("loan_rev",loanRev);
         JSONArray pending=j.optJSONArray("pending");
-        boolean staleWork=(pending!=null&&pending.length()>0)||j.has("return_ack")||
+        boolean staleWork=(pending!=null&&pending.length()>0)||journal(j).length()>0||j.has("return_ack")||
             j.has("discard_ack")||j.has("discarded_wait")||j.optBoolean("conflict");
         if(!full){
             // Even without a full session snapshot, a newer generation must never
             // replay pending offline work from the previous session.
             if(staleWork){
-                j.put("pending",new JSONArray()).put("conflict",false);
+                j.put("pending",new JSONArray()).put("v2_journal",new JSONArray()).put("journal_seq",0L).put("conflict",false);
                 j.remove("return_ack");j.remove("discard_ack");j.remove("discarded_wait");
                 save(c,j,before);return true;
             }
@@ -399,13 +446,13 @@ final class OfflineSessionJournal {
         }
         String serverSession=deleted?"":remote.optString("session","");
         if((before.active()&&!before.session.equals(serverSession))||deleted){
-            j.put("pending",new JSONArray()).put("conflict",false);
+            j.put("pending",new JSONArray()).put("v2_journal",new JSONArray()).put("journal_seq",0L).put("conflict",false);
             j.remove("return_ack");j.remove("discard_ack");j.remove("discarded_wait");
             save(c,j,OfflineSessionState.empty(before.deviceKey));
             return true;
         }
         if(staleWork){
-            j.put("pending",new JSONArray()).put("conflict",false);
+            j.put("pending",new JSONArray()).put("v2_journal",new JSONArray()).put("journal_seq",0L).put("conflict",false);
             j.remove("return_ack");j.remove("discard_ack");j.remove("discarded_wait");
         }
         save(c,j,before);
@@ -428,7 +475,7 @@ final class OfflineSessionJournal {
             }
             return;
         }
-        if(j.getJSONArray("pending").length()>0||j.has("discard_ack"))return;
+        if(j.getJSONArray("pending").length()>0||journal(j).length()>0||j.has("discard_ack"))return;
         if(remote.optBoolean("return_pending")&&!session.isEmpty()){
             if(before.active()&&!before.session.equals(session)){
                 j.put("conflict",true);save(c,j,before);return;
@@ -464,29 +511,59 @@ final class OfflineSessionJournal {
         save(c,j,OfflineSessionState.empty(j.getString("device")));
     }
     static synchronized JSONArray pending(Context c) throws Exception {
-        return new JSONArray(read(c).getJSONArray("pending").toString());
+        JSONArray queue=orderedJournal(read(c)), result=new JSONArray();
+        for(int i=0;i<queue.length();i++){
+            JSONObject entry=queue.getJSONObject(i);
+            if(!"BORROW".equals(entry.optString("entry_type")))continue;
+            result.put(new JSONObject().put("session",entry.optString("session"))
+                .put("employee_code",entry.optString("employee_code"))
+                .put("expected_revision",entry.optLong("expected_revision",0L))
+                .put("kind","OFFLINE_BORROW")
+                .put("entry_id",entry.optString("entry_id"))
+                .put("sequence",entry.optLong("sequence",0L)));
+        }
+        return result;
     }
-    /** Next revision in an offline chain A -> B -> C; pending events must be
-     * acknowledged sequentially (expected_revision, then +1 for each event). */
-    private static long nextPendingRevision(JSONObject j,JSONArray pending){
+    /** Next revision in the single offline chain A -> B -> C. Every queued
+     * EXIT/BORROW advances loan_rev once; a HANDOVER advances it twice. */
+    private static long nextJournalRevision(JSONObject j)throws Exception{
         long revision=j.optLong("loan_rev",0L);
-        for(int i=0;i<pending.length();i++){
-            JSONObject event=pending.optJSONObject(i);
-            if(event!=null)revision=Math.max(revision,event.optLong("expected_revision",0L)+1L);
+        JSONArray queue=orderedJournal(j);
+        for(int i=0;i<queue.length();i++){
+            JSONObject event=queue.getJSONObject(i);
+            String entryType=event.optString("entry_type");
+            revision+="HANDOVER".equals(entryType)?2L:1L;
         }
         return revision;
     }
+    private static long nextJournalSequence(JSONObject j){
+        long seq=j.optLong("journal_seq",0L);
+        JSONArray queue=journal(j);
+        for(int i=0;i<queue.length();i++){
+            JSONObject entry=queue.optJSONObject(i);
+            if(entry!=null)seq=Math.max(seq,entry.optLong("sequence",0L));
+        }
+        return seq+1L;
+    }
+    private static void appendBorrow(JSONObject j,String session,String employee,long expected)throws Exception{
+        long seq=nextJournalSequence(j);
+        JSONArray queue=journal(j);
+        queue.put(new JSONObject().put("entry_id",java.util.UUID.randomUUID().toString())
+            .put("entry_type","BORROW").put("sequence",seq).put("at",System.currentTimeMillis())
+            .put("session",session).put("employee_code",employee).put("expected_revision",expected));
+        j.put("v2_journal",queue).put("journal_seq",seq);
+    }
     static synchronized void acknowledgeVerified(Context c,String session,long revision) throws Exception {
         JSONObject j=read(c);
-        JSONArray old=j.getJSONArray("pending"), next=new JSONArray();
+        JSONArray old=journal(j), next=new JSONArray();
         boolean matched=false;
         for(int i=0;i<old.length();i++) {
             JSONObject event=old.getJSONObject(i);
-            if(!session.equals(event.getString("session"))) next.put(event);
+            if(!"BORROW".equals(event.optString("entry_type"))||!session.equals(event.optString("session"))) next.put(event);
             else {if(revision!=event.getLong("expected_revision")+1)throw new IllegalStateException("Offline revision mismatch");matched=true;}
         }
         if(!matched)throw new IllegalStateException("Missing pending session");
-        j.put("pending",next).put("loan_rev",revision).put("conflict",false);
+        j.put("v2_journal",next).put("loan_rev",revision).put("conflict",false);
         save(c,j,state(j));
     }
     static synchronized void returnVerified(Context c,String session) throws Exception {
@@ -496,6 +573,19 @@ final class OfflineSessionJournal {
     private static JSONArray journal(JSONObject j){
         JSONArray a=j.optJSONArray("v2_journal");
         return a==null?new JSONArray():a;
+    }
+    /** Chronological view of the single EXIT/BORROW/HANDOVER queue. */
+    private static JSONArray orderedJournal(JSONObject j)throws Exception{
+        JSONArray source=journal(j), ordered=new JSONArray();
+        for(int i=0;i<source.length();i++){
+            JSONObject entry=source.optJSONObject(i);if(entry==null)continue;
+            long seq=entry.optLong("sequence",0L);int at=ordered.length();
+            for(int p=0;p<ordered.length();p++){
+                if(ordered.getJSONObject(p).optLong("sequence",0L)>seq){at=p;break;}
+            }
+            ordered.put(at,entry);
+        }
+        return ordered;
     }
     private static JSONArray usedOtps(JSONObject j){
         JSONArray a=j.optJSONArray("used_otps");
@@ -517,8 +607,22 @@ final class OfflineSessionJournal {
         if(!enrolled(c))return false;
         try{return journal(read(c)).length()>0;}catch(Exception e){return false;}
     }
+    /** Only the contiguous EXIT/HANDOVER prefix at the queue head is sent to
+     * the journal endpoint; a BORROW in between must be applied first. */
     static synchronized JSONArray offlineJournal(Context c)throws Exception{
-        return new JSONArray(journal(read(c)).toString());
+        JSONArray queue=orderedJournal(read(c)), out=new JSONArray();
+        for(int i=0;i<queue.length()&&out.length()<100;i++){
+            JSONObject entry=queue.getJSONObject(i);
+            String entryType=entry.optString("entry_type");
+            if(!"EXIT".equals(entryType)&&!"HANDOVER".equals(entryType))break;
+            out.put(entry);
+        }
+        return out;
+    }
+    /** Head of the unified chronological offline queue, or null when clean. */
+    static synchronized JSONObject offlineChainHead(Context c)throws Exception{
+        JSONArray queue=orderedJournal(read(c));
+        return queue.length()==0?null:new JSONObject(queue.getJSONObject(0).toString());
     }
     /** Remove APPLIED entries; PENDING_RECONCILIATION stays durable for a replay. */
     static synchronized void acknowledgeOfflineJournal(Context c,JSONObject response)throws Exception{
@@ -594,10 +698,7 @@ final class OfflineSessionJournal {
             return false;
         }
         JSONArray pendingJournal=journal(j);
-        long seq=j.optLong("journal_seq",0L);
-        for(int i=0;i<pendingJournal.length();i++)
-            seq=Math.max(seq,pendingJournal.getJSONObject(i).optLong("sequence",0L));
-        seq++;
+        long seq=nextJournalSequence(j);
         pendingJournal.put(new JSONObject().put("entry_id",java.util.UUID.randomUUID().toString())
             .put("entry_type","EXIT").put("sequence",seq).put("at",System.currentTimeMillis())
             .put("session",s.session).put("employee_code",s.employee));
@@ -610,17 +711,121 @@ final class OfflineSessionJournal {
         return true;
     }
     /** SECURITY/REASSIGN revocation: only clear the loan when the observed
-     *  session and revision still match the command condition. */
+     *  session and revision still match the command condition. Re-reads the
+     *  durable state atomically at execution time, after the ACK round-trip. */
     static synchronized boolean revokeSessionIfMatches(Context c,String expectedSession,long expectedRevision)throws Exception{
+        return revokeSessionIfMatches(c,null,expectedSession,expectedRevision,null);
+    }
+    /** Same atomic condition check, also persisting the command RESULT (and
+     * releasing its conditional hold) in the same commit that clears the loan. */
+    static synchronized boolean revokeSessionIfMatches(Context c,String commandId,String expectedSession,long expectedRevision,JSONObject result)throws Exception{
         JSONObject j=read(c);OfflineSessionState s=state(j);
         String observed=s.active()?s.session:"";
         String expected=expectedSession==null?"":expectedSession;
         if(!observed.equals(expected)||j.optLong("loan_rev",0L)!=expectedRevision)return false;
+        if(commandId!=null&&!commandId.isEmpty()){
+            if(result!=null){
+                JSONObject results=j.optJSONObject("v2_results");
+                if(results==null){results=new JSONObject();j.put("v2_results",results);}
+                results.put(commandId,new JSONObject(result.toString()));
+            }
+            removeConditionalHold(j,commandId);
+        }
         j.remove("return_ack");j.remove("discard_ack");j.remove("discarded_wait");
         j.remove("exit_challenge");j.remove("exit_session");j.remove("exit_employee");
         j.remove("exit_failures");j.remove("exit_blocked_until");
         save(c,j,OfflineSessionState.empty(s.deviceKey));
         return true;
+    }
+    private static JSONArray conditionalHolds(JSONObject j){
+        JSONArray a=j.optJSONArray("conditional_holds");
+        return a==null?new JSONArray():a;
+    }
+    private static void removeConditionalHold(JSONObject j,String commandId)throws Exception{
+        if(commandId==null||commandId.isEmpty())return;
+        JSONArray old=conditionalHolds(j), next=new JSONArray();
+        for(int i=0;i<old.length();i++){
+            JSONObject hold=old.optJSONObject(i);
+            if(hold!=null&&!commandId.equals(hold.optString("command_id")))next.put(hold);
+        }
+        if(next.length()==old.length())return;
+        if(next.length()==0)j.remove("conditional_holds");else j.put("conditional_holds",next);
+    }
+    /** Persist old-session expectations from conditional commands before any
+     * snapshot revision is applied; survives a deferred command or lost RESULT. */
+    static synchronized void noteConditionalCommands(Context c,JSONObject remote)throws Exception{
+        if(remote==null)return;
+        JSONArray commands=remote.optJSONArray("commands");if(commands==null)return;
+        JSONObject j=read(c);JSONArray holds=conditionalHolds(j);boolean changed=false;
+        for(int i=0;i<commands.length();i++){
+            JSONObject command=commands.optJSONObject(i);
+            if(command==null||!V2Commands.isConditionalRevocation(command))continue;
+            String id=command.optString("command_id");if(id.isEmpty())continue;
+            boolean exists=false;
+            for(int h=0;h<holds.length();h++)
+                if(id.equals(holds.optJSONObject(h)==null?"":holds.optJSONObject(h).optString("command_id"))){exists=true;break;}
+            if(exists)continue;
+            JSONObject observed=observedForCommand(command);
+            holds.put(new JSONObject().put("command_id",id)
+                .put("command_type",V2Commands.canonical(command.optString("command_type",command.optString("type",""))))
+                .put("expected_session",observed.getString("session"))
+                .put("expected_revision",observed.getLong("revision")));
+            changed=true;
+        }
+        if(changed){j.put("conditional_holds",holds);save(c,j,state(j));}
+    }
+    private static JSONObject observedForCommand(JSONObject command)throws Exception{
+        // The command itself owns the original condition; a hold must preserve
+        // exactly that session/revision, not whatever the newer snapshot says.
+        String session=command.optString("expected_loan_session_id",
+            command.optString("current_loan_session_id",""));
+        long revision=command.optLong("expected_revision",command.optLong("revision",0L));
+        return new JSONObject().put("session",session).put("revision",revision);
+    }
+    static synchronized boolean conditionalHeld(Context c){
+        if(!enrolled(c))return false;
+        try{return conditionalHolds(read(c)).length()>0;}catch(Exception e){return true;}
+    }
+    /** Drop holds whose command is gone once the snapshot agrees with local. */
+    static synchronized void reconcileConditionalHolds(Context c,JSONObject remote)throws Exception{
+        if(remote==null)return;
+        JSONObject j=read(c);JSONArray holds=conditionalHolds(j);if(holds.length()==0)return;
+        java.util.Set<String> activeIds=new java.util.HashSet<>();
+        JSONArray commands=remote.optJSONArray("commands");
+        if(commands!=null)for(int i=0;i<commands.length();i++){
+            JSONObject command=commands.optJSONObject(i);
+            if(command!=null&&!command.optString("command_id").isEmpty())activeIds.add(command.optString("command_id"));
+        }
+        OfflineSessionState s=state(j);
+        String localSession=s.active()?s.session:"";
+        boolean aligned=remote.has("session")&&localSession.equals(remote.optString("session",""))
+            &&remote.has("loan_rev")&&j.optLong("loan_rev",0L)==remote.optLong("loan_rev",-1L);
+        JSONArray next=new JSONArray();boolean changed=false;
+        for(int i=0;i<holds.length();i++){
+            JSONObject hold=holds.getJSONObject(i);
+            String id=hold.optString("command_id");
+            if(activeIds.contains(id)||!aligned){next.put(hold);continue;}
+            changed=true;
+        }
+        if(changed){
+            if(next.length()==0)j.remove("conditional_holds");else j.put("conditional_holds",next);
+            save(c,j,state(j));
+        }
+    }
+    /** Durable RESULT for idempotent recovery when the RESULT packet is lost. */
+    static synchronized JSONObject commandResult(Context c,String commandId)throws Exception{
+        if(commandId==null||commandId.isEmpty())return null;
+        JSONObject results=read(c).optJSONObject("v2_results");
+        JSONObject stored=results==null?null:results.optJSONObject(commandId);
+        return stored==null?null:new JSONObject(stored.toString());
+    }
+    static synchronized void clearCommandResult(Context c,String commandId)throws Exception{
+        if(commandId==null||commandId.isEmpty())return;
+        JSONObject j=read(c);JSONObject results=j.optJSONObject("v2_results");
+        if(results==null||!results.has(commandId))return;
+        results.remove(commandId);
+        if(results.length()==0)j.remove("v2_results");else j.put("v2_results",results);
+        save(c,j,state(j));
     }
 
 }

@@ -155,7 +155,7 @@ public class MainActivity extends Activity {
             int scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1);
             int percent = (level >= 0 && scale > 0) ? Math.round(level * 100f / scale) : -1;
             updateBatteryUi(percent, isCharging(intent));
-            BatteryTelemetry.observeIntent(MainActivity.this,intent);
+            ChargeEvents.observeIntent(MainActivity.this,intent,null);
             LauncherDiagnostics.onBatteryChanged(MainActivity.this, intent);
         }
     };
