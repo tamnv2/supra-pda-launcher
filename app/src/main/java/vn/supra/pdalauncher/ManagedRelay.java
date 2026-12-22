@@ -338,13 +338,19 @@ final class ManagedRelay {
         byte[] key=ManagedApps.unhex(otpKey);
         try{
             JSONObject result=call(c,device,token,"sync",new JSONObject().put("policy_rev",-1).put("employee_directory",true));
+            // Backend carries forward the last loan revision of a deleted PDA.
             if(!device.equals(result.getString("device_key"))||!result.getString("session").isEmpty()
-                ||result.optBoolean("return_pending")||result.getLong("loan_rev")!=0||result.optJSONArray("policy")==null)
+                ||result.optBoolean("return_pending")||result.optInt("return_pending",0)!=0
+                ||!result.optString("conflict_session","").isEmpty()
+                ||result.getLong("loan_rev")<0||result.optJSONArray("policy")==null)
                 throw new IllegalStateException("Pairing state mismatch");
             JSONArray apps=ManagedApps.snapshot(c);
             ManagedApps.approved(device,result.getJSONArray("policy"),apps);
             ManagedCredential.store(c,device,token);
-            OfflineSessionJournal.provisionVerified(c,device,key,result,apps);
+            synchronized(OfflineSessionJournal.class){
+                OfflineSessionJournal.provisionVerified(c,device,key,result,apps);
+                OfflineSessionJournal.applyServerSession(c,result);
+            }
             AdminOtp.observe(c,result);
             if(result.optJSONArray("employee_codes")!=null){
                 ManagedCredential.storeDirectory(c,device,result.getJSONArray("employee_codes"));

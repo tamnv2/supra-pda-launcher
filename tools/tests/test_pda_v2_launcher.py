@@ -18,6 +18,22 @@ class PdaV2LauncherTests(unittest.TestCase):
         self.assertIn('raw.matches("[0-9a-f]{64}:[0-9a-f]{64}")', pairing)
         self.assertIn("raw.substring(0,64),raw.substring(65)", pairing)
 
+    def test_physical_repairing_accepts_and_applies_preserved_loan_revision(self):
+        relay = (JAVA / "ManagedRelay.java").read_text(encoding="utf-8")
+        pair = relay.split("static synchronized void pair(", 1)[1].split(
+            "private static final class ReapprovalPending", 1
+        )[0]
+        self.assertIn("if(!Prefs.isAdminSession(c)||OfflineSessionJournal.enrolled(c))", pair)
+        self.assertIn('!result.getString("session").isEmpty()', pair)
+        self.assertIn('result.optInt("return_pending",0)!=0', pair)
+        self.assertIn('!result.optString("conflict_session","").isEmpty()', pair)
+        self.assertIn('result.getLong("loan_rev")<0', pair)
+        self.assertNotIn('result.getLong("loan_rev")!=0', pair)
+        self.assertLess(pair.index("OfflineSessionJournal.provisionVerified(c,device,key,result,apps)"),
+                        pair.index("OfflineSessionJournal.applyServerSession(c,result)"))
+        self.assertLess(pair.index("OfflineSessionJournal.applyServerSession(c,result)"),
+                        pair.index("AdminOtp.observe(c,result)"))
+
     def test_reconnect_priority_is_security_journal_then_commands(self):
         relay = (JAVA / "ManagedRelay.java").read_text()
         self.assertLess(relay.index("V2Commands.processSecurity"), relay.index("V2Commands.flushJournal"))
