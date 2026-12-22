@@ -66,25 +66,39 @@ final class OfflineSessionJournal {
             throw new IllegalStateException("Device identity changed");
         // Older builds kept offline borrows in a separate "pending" queue.
         // Fold them into the unified chronological journal queue once, keeping
-        // an EXIT paired after its matching BORROW (A -> B -> C order).
+        // each BORROW before its matching EXIT/HANDOVER (A -> B -> C order)
+        // with one strictly increasing sequence shared by both event types.
         JSONArray legacy=record.optJSONArray("pending");
         if(legacy!=null&&legacy.length()>0){
-            JSONArray oldJournal=record.optJSONArray("v2_journal");
-            JSONArray old=oldJournal==null?new JSONArray():oldJournal;
+            JSONArray old=orderedJournal(record);
             JSONArray merged=new JSONArray();
+            long loanRev=record.optLong("loan_rev",0L);
             boolean[] used=new boolean[legacy.length()];
+            java.util.Set<String> existingBorrows=new java.util.HashSet<>();
             for(int i=0;i<old.length();i++){
                 JSONObject entry=old.getJSONObject(i);
-                if("EXIT".equals(entry.optString("entry_type"))){
+                if("BORROW".equals(entry.optString("entry_type")))
+                    existingBorrows.add(entry.optString("session",""));
+            }
+            for(int i=0;i<old.length();i++){
+                JSONObject entry=old.getJSONObject(i);
+                String entryType=entry.optString("entry_type");
+                if(("EXIT".equals(entryType)||"HANDOVER".equals(entryType))&&
+                        !existingBorrows.contains(entry.optString("session",""))){
                     String session=entry.optString("session","");
                     for(int p=0;p<legacy.length();p++){
                         if(used[p])continue;
                         JSONObject borrow=legacy.optJSONObject(p);
-                        if(borrow!=null&&session.equals(borrow.optString("session",""))){
-                            merged.put(new JSONObject(borrow.toString()).put("entry_type","BORROW")
-                                .put("entry_id",java.util.UUID.randomUUID().toString()));
-                            used[p]=true;break;
+                        if(borrow==null||!session.equals(borrow.optString("session","")))continue;
+                        if(isStaleLegacyBorrow(borrow,loanRev)){used[p]=true;continue;}
+                        JSONObject migrated=legacyBorrow(record,borrow);
+                        if(entry.has("at")){
+                            long at=entry.optLong("at",0L);
+                            migrated.put("at",at>1?at-1:at);
                         }
+                        merged.put(migrated);
+                        existingBorrows.add(session);
+                        used[p]=true;break;
                     }
                 }
                 merged.put(entry);
@@ -93,8 +107,11 @@ final class OfflineSessionJournal {
                 if(used[p])continue;
                 JSONObject borrow=legacy.optJSONObject(p);
                 if(borrow==null)continue;
-                merged.put(new JSONObject(borrow.toString()).put("entry_type","BORROW")
-                    .put("entry_id",java.util.UUID.randomUUID().toString()));
+                if(isStaleLegacyBorrow(borrow,loanRev))continue;
+                String session=borrow.optString("session","");
+                if(existingBorrows.contains(session))continue;
+                merged.put(legacyBorrow(record,borrow));
+                existingBorrows.add(session);
             }
             long seq=0L;
             for(int i=0;i<merged.length();i++){
@@ -109,6 +126,24 @@ final class OfflineSessionJournal {
                 throw new IllegalStateException("Journal migration persist failed");
         }
         return record;
+    }
+    private static boolean isStaleLegacyBorrow(JSONObject borrow,long loanRev){
+        // A borrow whose expected revision is already behind the acknowledged
+        // loan revision was applied before; replaying it would desync the chain.
+        return borrow.has("expected_revision")&&borrow.optLong("expected_revision",0L)<loanRev;
+    }
+    private static JSONObject legacyBorrow(JSONObject record,JSONObject borrow)throws Exception{
+        JSONObject entry=new JSONObject(borrow.toString());
+        String session=entry.optString("session",""),employee=entry.optString("employee_code","");
+        long expected=entry.optLong("expected_revision",0L);
+        entry.put("entry_type","BORROW");
+        if(entry.optString("entry_id","").isEmpty())
+            entry.put("entry_id",java.util.UUID.nameUUIDFromBytes(
+                ("legacy-borrow:"+record.getString("device")+":"+session+":"+expected)
+                    .getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString());
+        if(!entry.has("at"))entry.put("at",System.currentTimeMillis());
+        return entry.put("session",session).put("employee_code",employee)
+            .put("expected_revision",expected);
     }
     private static OfflineSessionState state(JSONObject j) throws Exception {
         return new OfflineSessionState(j.getString("device"),j.getString("employee"),

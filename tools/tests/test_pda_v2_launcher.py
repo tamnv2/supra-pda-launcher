@@ -278,6 +278,10 @@ class PdaV2LauncherTests(unittest.TestCase):
         self.assertIn("ChargeEvents.observeIntent(MainActivity.this,intent,null);", activity)
         self.assertNotIn("BatteryTelemetry.observeIntent", guard)
         self.assertIn("ChargeEvents.observeIntent(getApplicationContext(),intent,null);", guard)
+        # The GuardService polling tick must also enqueue a debounced observation
+        # instead of publishing battery telemetry directly.
+        self.assertIn("ChargeEvents.observeIntent(GuardService.this,BatteryTelemetry.sticky(GuardService.this),null);", guard)
+        self.assertNotIn("publishCurrentIfChanged", guard)
         events = (JAVA / "ChargeEvents.java").read_text()
         observe_intent = events[events.index("static void observeIntent"):events.index("private static void finish")]
         self.assertNotIn("BatteryTelemetry.observeIntent", observe_intent)
@@ -286,6 +290,25 @@ class PdaV2LauncherTests(unittest.TestCase):
         self.assertIn("BatteryTelemetry.observeIntent(c,intent)", settle)
         self.assertLess(settle.index("record(c,charging,source)"), settle.index("BatteryTelemetry.observeIntent"))
         self.assertIn("candidateIntent", events)
+        # Battery percentage changes (same charging state) join the same 2.5s
+        # debounce queue as plug/unplug, so every update settles through one path.
+        observe_block = events[events.index("private static void observe"):events.index("private static void settle")]
+        self.assertIn("BatteryTelemetry.materialChange(app,intent)", observe_block)
+        self.assertIn("if(sameAsLast&&!batteryChanged){", observe_block)
+        battery = (JAVA / "BatteryTelemetry.java").read_text()
+        self.assertIn("static boolean materialChange(Context context,Intent intent){", battery)
+        # No direct publish helper remains; the only direct send is the reconnect
+        # snapshot allowed by the contract, and HTTP only reads durable state.
+        self.assertNotIn("publishCurrentIfChanged", battery)
+        self.assertEqual(battery.count("ManagedEvents.sendBattery"), 1)
+        http_snapshot = battery[battery.index("static JSONObject telemetryForHttp"):]
+        self.assertNotIn("observe(", http_snapshot)
+        self.assertNotIn("send(", http_snapshot)
+        self.assertNotIn("sendBattery", http_snapshot)
+        self.assertIn("SharedPreferences p=prefs(context);", http_snapshot)
+        # observeIntent is only reachable from ChargeEvents.settle; sendOnOpen is
+        # the sole reconnect resend path.
+        self.assertEqual(battery.count("send(context,message);"), 2)
 
     def test_p1_overlay_marked_shown_only_after_add_view_success(self):
         service = (JAVA / "NoticeOverlayService.java").read_text()
@@ -324,8 +347,32 @@ class PdaV2LauncherTests(unittest.TestCase):
         self.assertLess(process.index('if("BORROW".equals(head.optString("entry_type"))){'),
                         process.index("V2Commands.flushJournal(c,transport);"))
         self.assertIn('if(after!=null&&before.equals(after.optString("entry_id")))break;', process)
-        fallback = relay[relay.index("The ordered EXIT/BORROW chain is drained"):relay.index("A device that exited offline")]
-        self.assertIn('if(head==null||!"BORROW".equals(head.optString("entry_type")))break;', fallback)
+        # There must be exactly one flush path: neither syncApproved nor any other
+        # helper may drain a later BORROW independently of the ordered head.
+        self.assertEqual(relay.count('call(c,"offline-borrow"'), 1)
+        self.assertEqual(relay.count("V2Commands.flushJournal(c,transport);"), 1)
+        sync_approved = relay[relay.index("private static void syncApproved"):]
+        self.assertNotIn("offlineChainHead(c)", sync_approved)
+        self.assertNotIn('call(c,"offline-borrow"', sync_approved)
+        self.assertIn("The ordered EXIT/BORROW chain is drained only by processV2Commands;", sync_approved)
+
+    def test_fix5_legacy_pending_migrates_in_chronological_sequence_order(self):
+        journal = (JAVA / "OfflineSessionJournal.java").read_text()
+        migration = journal[journal.index("Older builds kept offline borrows"):journal.index("return record;")]
+        # Existing EXIT/HANDOVER entries are merged in sequence order, never raw
+        # array order, and each matching BORROW is placed before its EXIT.
+        self.assertIn("JSONArray old=orderedJournal(record);", migration)
+        self.assertNotIn('record.optJSONArray("v2_journal")', migration)
+        self.assertLess(migration.index("merged.put(migrated);"), migration.index("merged.put(entry);"))
+        # A pending BORROW already applied before the acknowledged loan revision
+        # must not be replayed behind newer EXIT entries.
+        self.assertIn('return borrow.has("expected_revision")&&borrow.optLong("expected_revision",0L)<loanRev;', journal)
+        self.assertIn("if(isStaleLegacyBorrow(borrow,loanRev))", migration)
+        # Deterministic entry ids keep migration retries idempotent, and every
+        # migrated EXIT/BORROW receives one strictly increasing sequence.
+        self.assertIn("java.util.UUID.nameUUIDFromBytes(", journal)
+        self.assertIn('entry.put("sequence",++seq);', migration)
+        self.assertIn('.put("v2_journal",merged).put("journal_seq",seq).put("pending",new JSONArray());', migration)
 
     def test_p1_nightsync_never_stops_socket_or_command_sync(self):
         events = (JAVA / "ManagedEvents.java").read_text()

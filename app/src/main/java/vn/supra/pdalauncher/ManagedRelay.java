@@ -450,25 +450,8 @@ final class ManagedRelay {
             OfflineSessionJournal.acknowledgeDiscard(c,discard);
             server=remote(c);
         }
-        // The ordered EXIT/BORROW chain is drained by processV2Commands. Never
-        // skip an earlier EXIT to send a later BORROW from this fallback loop.
-        for(int count=0;count<100;count++){
-            if(LockController.securityLocked(c))break;
-            JSONObject head=OfflineSessionJournal.offlineChainHead(c);
-            if(head==null||!"BORROW".equals(head.optString("entry_type")))break;
-            String session=head.getString("session"), employee=head.getString("employee_code");
-            JSONObject answer;
-            try{
-                answer=call(c,"offline-borrow",new JSONObject().put("session",session)
-                    .put("employee_code",employee).put("expected_revision",head.getLong("expected_revision")));
-            }catch(Rejected e){
-                if(e.status==409||e.status==404)OfflineSessionJournal.markConflict(c);
-                throw e;
-            }
-            if(!session.equals(answer.getString("session")))throw new IllegalStateException("Offline session mismatch");
-            OfflineSessionJournal.acknowledgeVerified(c,session,answer.getLong("loan_rev"));
-            server=remote(c);
-        }
+        // The ordered EXIT/BORROW chain is drained only by processV2Commands;
+        // this method never sends a later BORROW ahead of an earlier EXIT.
         // A device that exited offline is already logged out locally; do not
         // resurrect the old server loan before its EXIT journal is applied.
         if(!OfflineSessionJournal.offlineJournalPending(c)&&!OfflineSessionJournal.conditionalHeld(c))

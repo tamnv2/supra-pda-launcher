@@ -50,7 +50,7 @@ final class BatteryTelemetry {
         ManagedEvents.sendBattery(message);
     }
 
-    private static Intent sticky(Context context){
+    static Intent sticky(Context context){
         try{
             Intent battery=context.getApplicationContext().registerReceiver(null,new android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED));
             return battery;
@@ -67,6 +67,22 @@ final class BatteryTelemetry {
         return accept(context,pct,charging,System.currentTimeMillis(),force);
     }
 
+    /** True when a broadcast would change the durable telemetry snapshot.
+     * Used by ChargeEvents so percentage changes share the same debounce window
+     * as charge plug/unplug instead of being sent from a polling path. */
+    static boolean materialChange(Context context,Intent intent){
+        if(context==null||intent==null)return false;
+        Intent battery=Intent.ACTION_BATTERY_CHANGED.equals(intent.getAction())?intent:sticky(context);
+        if(battery==null)return false;
+        int level=battery.getIntExtra(BatteryManager.EXTRA_LEVEL,-1);
+        int scale=battery.getIntExtra(BatteryManager.EXTRA_SCALE,-1);
+        if(level<0||scale<=0||level>scale)return false;
+        int pct=(int)Math.round(100.0*level/scale);
+        boolean charging=battery.getIntExtra(BatteryManager.EXTRA_PLUGGED,0)>0;
+        SharedPreferences p=prefs(context);
+        return changed(p.getInt("pct",-1),p.getBoolean("charging",false),pct,charging,p.getBoolean("has",false));
+    }
+
     /** Observe one battery/power broadcast and send material changes when online. */
     static void observeIntent(Context context,Intent intent){
         if(context==null||intent==null)return;
@@ -76,11 +92,6 @@ final class BatteryTelemetry {
         else if(Intent.ACTION_POWER_CONNECTED.equals(action)||Intent.ACTION_POWER_DISCONNECTED.equals(action))
             message=observe(sticky(context),context,false);
         send(context,message);
-    }
-
-    /** Tick/HTTP reconciliation: only a material battery change is sent. */
-    static void publishCurrentIfChanged(Context context){
-        send(context,observe(sticky(context),context,false));
     }
 
     /** Reconnect contract: always resend the current snapshot with a newer revision. */
@@ -96,11 +107,10 @@ final class BatteryTelemetry {
         send(context,message);
     }
 
-    /** HTTP fallback snapshot; the relay still deduplicates material changes. */
+    /** HTTP fallback snapshot: only the last debounced durable state, never a
+     * fresh observation that could bypass the ChargeEvents debounce window. */
     static JSONObject telemetryForHttp(Context context){
         if(!NightSyncPolicy.telemetryAllowed(context))return null;
-        JSONObject message=observe(sticky(context),context,false);
-        if(message!=null)ManagedEvents.sendBattery(message);
         SharedPreferences p=prefs(context);
         if(!p.getBoolean("has",false))return null;
         try{

@@ -78,7 +78,10 @@ final class ChargeEvents {
             }else{
                 SharedPreferences p=prefs(app);
                 boolean sameAsLast=p.getBoolean("has_last",false)&&p.getBoolean("last_charging",false)==charging;
-                if(sameAsLast){
+                boolean batteryChanged=false;
+                if(sameAsLast)try{batteryChanged=BatteryTelemetry.materialChange(app,intent);}
+                catch(RuntimeException ignored){/* telemetry must not block charge queue */}
+                if(sameAsLast&&!batteryChanged){
                     // Reverted within the debounce window or a duplicate broadcast:
                     // drop the candidate and finish receivers waiting on it.
                     hasCandidate=false;candidateContext=null;candidateSource="";candidateIntent=null;
