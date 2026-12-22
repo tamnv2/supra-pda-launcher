@@ -1,9 +1,12 @@
 package vn.supra.pdalauncher;
 
 import android.content.Context;
+import android.os.SystemClock;
 
 /** Vietnam warehouse quiet hours. Never infer idle from a failed journal read. */
 final class NightSyncPolicy {
+    private static final long TELEMETRY_INTERVAL_MS=15*60_000L;
+    private static long nextTelemetry;
     private NightSyncPolicy(){}
     static boolean quietHours(long utcMillis){
         long day=24*60*60_000L;
@@ -19,5 +22,14 @@ final class NightSyncPolicy {
                 ||NoticeInbox.hasPendingReceipts(c))return false;
             return true;
         }catch(Exception e){return false;}
+    }
+    /** Quiet hours reduce background battery telemetry frequency, never the
+     *  WebSocket connection or command/lock synchronization. */
+    static synchronized boolean telemetryAllowed(Context c){
+        if(!pause(c))return true;
+        long now=SystemClock.elapsedRealtime();
+        if(now<nextTelemetry)return false;
+        nextTelemetry=now+TELEMETRY_INTERVAL_MS;
+        return true;
     }
 }

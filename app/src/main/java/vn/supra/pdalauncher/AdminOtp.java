@@ -120,7 +120,7 @@ final class AdminOtp {
         Long now=trusted(c);
         if(!recoveryMode&&now!=null&&supplied.matches("[0-9]{6}")){
             long step=now/STEP,last=p.getLong("last_step",-1);
-            for(long n=step-1;n<=step+1;n++)if(n>last&&(same(totp(k,n),supplied)||same(authenticatorTotp(k,n),supplied))){valid=true;accepted=n;break;}
+            for(long n=step-2;n<=step+2;n++)if(n>last&&(same(totp(k,n),supplied)||same(authenticatorTotp(k,n),supplied))){valid=true;accepted=n;break;}
         }else if(recoveryMode&&supplied.matches("[0-9]{6}")){
             String n=p.getString("challenge","");
             long delta=elapsed-p.getLong("challenge_elapsed",-1);

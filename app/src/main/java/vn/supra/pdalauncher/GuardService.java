@@ -2,6 +2,9 @@ package vn.supra.pdalauncher;
 
 import android.accessibilityservice.AccessibilityService;
 import android.content.Context;
+import android.content.BroadcastReceiver;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.inputmethod.InputMethodInfo;
@@ -15,17 +18,18 @@ public class GuardService extends AccessibilityService {
     private static volatile boolean connected;
     private static volatile GuardService active;
     private SharedPreferences.OnSharedPreferenceChangeListener managedListener,lockListener;
+    private BroadcastReceiver batteryTelemetryReceiver;
     private String lastMeaningfulPackage,lastMeaningfulClass="";
     private final android.os.Handler maintenanceHandler=new android.os.Handler(android.os.Looper.getMainLooper());
     private final Runnable activeSync=new Runnable(){public void run(){
         if(!connected)return;
         if(releaseRequested()){disableSelf();return;}
         android.os.PowerManager pm=(android.os.PowerManager)getSystemService(Context.POWER_SERVICE);
-        if(NightSyncPolicy.pause(GuardService.this))ManagedEvents.stop();
-        else if(OfflineSessionJournal.revoked(GuardService.this))ManagedEvents.stop();
+        if(OfflineSessionJournal.revoked(GuardService.this))ManagedEvents.stop();
         else if(pm!=null&&pm.isInteractive()&&OfflineSessionJournal.enrolled(GuardService.this)&&EnterprisePolicy.isDefaultHome(GuardService.this))
-            {ManagedEvents.tick(GuardService.this,null);ManagedSync.run(GuardService.this,false,null);}
+            {ChargeEvents.observeIntent(GuardService.this,BatteryTelemetry.sticky(GuardService.this),null);ManagedEvents.tick(GuardService.this,null);ManagedSync.run(GuardService.this,false,null);}
         if(!OfflineSessionJournal.revoked(GuardService.this))TimedLock.reconcile(GuardService.this);
+        if(!OfflineSessionJournal.revoked(GuardService.this))LockController.reconcile(GuardService.this);
         maintenanceHandler.postDelayed(this,5000L);
     }};
     private final Runnable maintenanceExpiry=()->{
@@ -62,6 +66,15 @@ public class GuardService extends AccessibilityService {
         lockListener=(prefs,key)->enforceTimedLock();
         getSharedPreferences("managed_timed_lock",Context.MODE_PRIVATE).registerOnSharedPreferenceChangeListener(lockListener);
         scheduleMaintenanceExpiry();
+        if(batteryTelemetryReceiver==null){
+            batteryTelemetryReceiver=new BroadcastReceiver(){
+                @Override public void onReceive(Context context,Intent intent){ChargeEvents.observeIntent(getApplicationContext(),intent,null);}
+            };
+            try{
+                if(android.os.Build.VERSION.SDK_INT>=33)registerReceiver(batteryTelemetryReceiver,new IntentFilter(Intent.ACTION_BATTERY_CHANGED),Context.RECEIVER_NOT_EXPORTED);
+                else registerReceiver(batteryTelemetryReceiver,new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            }catch(RuntimeException ignored){ /* sticky-battery telemetry is best effort */ }
+        }
         maintenanceHandler.removeCallbacks(activeSync);maintenanceHandler.post(activeSync);
     }
 
@@ -73,6 +86,7 @@ public class GuardService extends AccessibilityService {
     @Override public void onDestroy() {
         connected=false;if(active==this)active=null;
         maintenanceHandler.removeCallbacks(maintenanceExpiry);maintenanceHandler.removeCallbacks(activeSync);
+        if(batteryTelemetryReceiver!=null){try{unregisterReceiver(batteryTelemetryReceiver);}catch(RuntimeException ignored){ }batteryTelemetryReceiver=null;}
         if(lockListener!=null){getSharedPreferences("managed_timed_lock",Context.MODE_PRIVATE).unregisterOnSharedPreferenceChangeListener(lockListener);lockListener=null;}
         if(managedListener!=null){OfflineSessionJournal.prefs(this).unregisterOnSharedPreferenceChangeListener(managedListener);managedListener=null;}
         if (preferenceListener != null) {

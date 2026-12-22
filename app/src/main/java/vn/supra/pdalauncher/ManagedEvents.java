@@ -18,7 +18,7 @@ final class ManagedEvents{
     static void tick(Context context,Runnable onDiscovery){
         Context c=context.getApplicationContext();
         // Inspect the local journal outside the socket monitor.
-        if(NightSyncPolicy.pause(c)||OfflineSessionJournal.revoked(c)){stop();return;}
+        if(OfflineSessionJournal.revoked(c)){stop();return;}
         tickOpen(c,onDiscovery);
     }
     private static synchronized void tickOpen(Context c,Runnable onDiscovery){
@@ -36,7 +36,11 @@ final class ManagedEvents{
         Request request=new Request.Builder().url("wss://inventory.supra.cc.cd/api/pda/manager/v1/events")
             .header("x-pda-device-key",key).header("x-pda-device-token",credential).build();
         socket=HTTP.newWebSocket(request,new WebSocketListener(){
-            @Override public void onOpen(WebSocket ws,Response response){synchronized(ManagedEvents.class){if(socket!=ws){ws.cancel();return;}live=true;retry=2_000;}hint(c);}
+            @Override public void onOpen(WebSocket ws,Response response){
+                synchronized(ManagedEvents.class){if(socket!=ws){ws.cancel();return;}live=true;retry=2_000;}
+                BatteryTelemetry.sendOnOpen(c);
+                hint(c);
+            }
             @Override public void onMessage(WebSocket ws,String value){synchronized(ManagedEvents.class){if(socket!=ws)return;}if(value.contains("\"type\":\"changed\""))hint(c);}
             @Override public void onClosing(WebSocket ws,int code,String reason){ws.close(code,null);failed(ws);}
             @Override public void onClosed(WebSocket ws,int code,String reason){failed(ws);}
@@ -47,6 +51,13 @@ final class ManagedEvents{
         if(OfflineSessionJournal.revoked(c))stop();
         else if(OfflineSessionJournal.enrolled(c))ManagedSync.invalidate(c);
         else{Runnable run;synchronized(ManagedEvents.class){run=discovery;}if(run!=null)run.run();}
+    }
+    /** Battery is best-effort over the live socket; HTTP telemetry remains the fallback. */
+    static void sendBattery(org.json.JSONObject message){
+        if(message==null)return;
+        WebSocket ws;
+        synchronized(ManagedEvents.class){if(socket==null||!live)return;ws=socket;}
+        try{ws.send(message.toString());}catch(RuntimeException ignored){/* reconnect resends */}
     }
     private static synchronized void failed(WebSocket ws){if(socket!=ws)return;socket=null;live=false;next=SystemClock.elapsedRealtime()+retry+ManagedSync.failureJitter(retry);retry=Math.min(60_000L,retry*2);}
     static synchronized void clearDiscovery(){discovery=null;}

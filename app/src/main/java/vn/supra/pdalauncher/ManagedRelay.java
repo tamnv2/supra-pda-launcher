@@ -87,9 +87,10 @@ final class ManagedRelay {
         if(OfflineSessionJournal.revoked(c))return;
         if(OfflineSessionJournal.deletionResetRevision(c)<=0)return;
         if(!deletionLocalIdle(c))throw new IllegalStateException("Deletion cleanup not idle");
+        NoticeOverlayService.stop(c);
         ManagedEvents.stop();
         ManagedCredential.clearForDeletion(c);AdminOtp.clearForDeletion(c);
-        for(String name:new String[]{"managed_relay_sync","managed_timed_lock","managed_notice_v1","remote_apk_v1","managed_charge_v1"}){
+        for(String name:new String[]{"managed_relay_sync","managed_timed_lock","managed_notice_v1","remote_apk_v1","managed_charge_v1","managed_device_condition"}){
             if(!c.getSharedPreferences(name,Context.MODE_PRIVATE).edit().clear().commit())throw new IllegalStateException("Deletion cache cleanup failed");
         }
         Prefs.resetRegistryForDeletion(c);
@@ -102,11 +103,12 @@ final class ManagedRelay {
         if(!OfflineSessionJournal.revoked(c))OfflineSessionJournal.markRevoked(c);
         try{SessionLinkQa.revoke(c);}catch(Exception ignored){}
         if(EnterprisePolicy.isOwner(c))EnterprisePolicy.releaseRevokedOwner(c);
+        NoticeOverlayService.stop(c);
         ManagedEvents.stop();
         ManagedSync.cancelRetired(c);
         ManagedCredential.clearForDeletion(c);
         AdminOtp.clearForDeletion(c);
-        for(String name:new String[]{"managed_relay_sync","managed_timed_lock","managed_notice_v1","remote_apk_v1","managed_charge_v1"}){
+        for(String name:new String[]{"managed_relay_sync","managed_timed_lock","managed_notice_v1","remote_apk_v1","managed_charge_v1","managed_device_condition"}){
             c.getSharedPreferences(name,Context.MODE_PRIVATE).edit().clear().apply();
         }
         Prefs.resetRegistryForDeletion(c);
@@ -131,25 +133,18 @@ final class ManagedRelay {
         JSONObject request=new JSONObject().put("policy_rev",local.optLong("policy_rev",-1))
             .put("reapproval_v1",true).put("delete_v1",true).put("delete_local_idle",deletionLocalIdle(c)).put("reapproval_local_idle",OfflineSessionJournal.reapprovalLocalIdle(c))
             .put("employee_directory",refresh).put("fleet_version",AdminOtp.version(c)).put("notice_v1",true).put("timed_lock_v1",true).put("lock_received_revision",TimedLock.revision(c));
+        // Offline EXIT/HANDOVER entries block non-security commands on the relay
+        // until they are flushed; SECURITY_LOCK is still returned first.
+        if(!LockController.securityLocked(c)&&(OfflineSessionJournal.offlineJournalPending(c)||OfflineSessionJournal.pending(c).length()>0))request.put("journal_pending",true);
         if(android.os.Build.VERSION.SDK_INT>=29)request.put("apk_v1",true).put("apk_delivery_v2",true).put("apk_remove_v1",EnterprisePolicy.isOwner(c));
         if(SessionLinkQa.trustedPackage(c))request.put("session_link_qa_v1",true);
         long locallyReleased=TimedLock.localUnlockRevision(c);
         if(locallyReleased>0)request.put("lock_local_unlock_revision",locallyReleased);
         if(OwnerMaintenance.eligible(c))request.put("maintenance_v1",true).put("repair_v2",true).put("owner_present",EnterprisePolicy.ownerPresentVerified(c));
-        // Read Android's existing sticky battery state; no receiver registration,
-        // additional HTTP request, wake lock, polling or background service.
+        // HTTP fallback uses the same durable snapshot as the WebSocket path.
         try {
-            android.content.Intent battery=c.registerReceiver(null,new android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED));
-            if(battery!=null){
-                int level=battery.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL,-1);
-                int scale=battery.getIntExtra(android.os.BatteryManager.EXTRA_SCALE,-1);
-                int status=battery.getIntExtra(android.os.BatteryManager.EXTRA_STATUS,-1);
-                if(level>=0&&scale>0&&level<=scale&&status>=android.os.BatteryManager.BATTERY_STATUS_CHARGING&&status<=android.os.BatteryManager.BATTERY_STATUS_FULL){
-                    int pct=(int)Math.round(100.0*level/scale);
-                    boolean charging=battery.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED,0)>0;
-                    request.put("telemetry_v1",new JSONObject().put("battery_pct",pct).put("charging",charging));
-                }
-            }
+            JSONObject telemetry=BatteryTelemetry.telemetryForHttp(c);
+            if(telemetry!=null)request.put("telemetry_v1",telemetry);
         } catch(Exception ignored){/* Telemetry must not prevent management sync. */}
         JSONObject maintenance=OfflineSessionJournal.maintenance(c);
         if(maintenance!=null&&maintenance.optBoolean("repair_v2"))request.put("repair_receipt_id",maintenance.getString("requestId"));
@@ -163,13 +158,26 @@ final class ManagedRelay {
             if(maintenance==null||!maintenance.optBoolean("repair_v2")||!maintenance.getString("requestId").equals(value.optString("request_id")))throw new IllegalStateException("Repair receipt mismatch");
             return value;
         }
+        // Persist the original session/revision expected by conditional
+        // recall/reassign commands and release only holds already reconciled.
+        OfflineSessionJournal.noteConditionalCommands(c,value);
+        OfflineSessionJournal.reconcileConditionalHolds(c,value);
+        boolean conditionalHold=V2Commands.hasConditionalRevocation(value)||OfflineSessionJournal.conditionalHeld(c);
         if(value.optBoolean("deleted")){
             // The deletion receipt may arrive with stale local work; drop the old
-            // generation first so the durable local gate can accept it.
-            OfflineSessionJournal.applyServerRevision(c,value);
+            // generation first so the durable local gate can accept it, unless a
+            // conditional revoke command still owns the old session condition.
+            if(!conditionalHold)
+                OfflineSessionJournal.applyServerRevision(c,value);
             acceptDeletionReceipt(c,value);
         }
-        OfflineSessionJournal.applyServerRevision(c,value);
+        // Keep the previous local session/revision intact while a conditional
+        // REASSIGN_REVOKE_LOCK/RECALL_LOAN is pending or while the ordered
+        // offline EXIT/BORROW chain still needs to drain. The snapshot is
+        // applied only after commands/queue are processed.
+        if(!conditionalHold&&!OfflineSessionJournal.offlineJournalPending(c)
+                &&OfflineSessionJournal.pending(c).length()==0)
+            OfflineSessionJournal.applyServerRevision(c,value);
         ChargeEvents.acceptReadback(c,value);
         if(value.optBoolean("reapproval_pending")){
             long revision=value.getLong("reapproval_revision");
@@ -193,6 +201,8 @@ final class ManagedRelay {
         }
         TimedLock.accept(c,value.optJSONObject("timed_lock"));
         try{NoticeInbox.accept(c,value.optJSONArray("notices"));}catch(Exception ignored){LauncherDiagnostics.recordOperationalEvent(c,"managed_notice","snapshot_invalid");}
+        DeviceCondition.accept(c,value);
+        NoticeOverlayService.refresh(c);
         AdminOtp.observe(c,value);
         if(refresh&&value.optJSONArray("employee_codes")!=null){
             ManagedCredential.storeDirectory(c,local.getString("device"),value.getJSONArray("employee_codes"));
@@ -356,11 +366,65 @@ final class ManagedRelay {
         if(OfflineSessionJournal.revoked(c))return;
         try{resumeDeletionReset(c);syncApproved(c);}catch(ReapprovalPending pending){/* durable local gate; normal sync retries */}
     }
+    /** Reconnect priority: SECURITY_LOCK, offline journal, then other commands. */
+    private static JSONObject processV2Commands(Context c,JSONObject server)throws Exception{
+        V2Commands.Transport transport=(op,body)->call(c,op,body);
+        V2Commands.processSecurity(c,server,transport);
+        if(LockController.securityLocked(c)){
+            V2Commands.processUnlockOnly(c,server,transport);
+            return server;
+        }
+        // Drain the single chronological offline queue exactly as recorded:
+        // EXIT(A) -> BORROW(B) -> EXIT(B) -> BORROW(C). EXIT/HANDOVER entries
+        // use the journal endpoint; a BORROW head must be sent to offline-borrow
+        // before any later EXIT can be flushed, otherwise the relay returns 409.
+        for(int count=0;count<200&&!LockController.securityLocked(c);count++){
+            JSONObject head=OfflineSessionJournal.offlineChainHead(c);
+            if(head==null)break;
+            if("BORROW".equals(head.optString("entry_type"))){
+                String session=head.getString("session"),employee=head.getString("employee_code");
+                JSONObject answer;
+                try{
+                    answer=call(c,"offline-borrow",new JSONObject().put("session",session)
+                        .put("employee_code",employee).put("expected_revision",head.getLong("expected_revision")));
+                }catch(Rejected rejected){
+                    if(rejected.status==409||rejected.status==404)OfflineSessionJournal.markConflict(c);
+                    throw rejected;
+                }
+                if(!session.equals(answer.getString("session")))throw new IllegalStateException("Offline session mismatch");
+                OfflineSessionJournal.acknowledgeVerified(c,session,answer.getLong("loan_rev"));
+            }else{
+                String before=head.optString("entry_id");
+                V2Commands.flushJournal(c,transport);
+                JSONObject after=OfflineSessionJournal.offlineChainHead(c);
+                if(after!=null&&before.equals(after.optString("entry_id")))break;
+            }
+            server=remote(c);
+            // The fresh snapshot may carry a new SECURITY_LOCK. It must be
+            // applied again before any other pending command is processed.
+            V2Commands.processSecurity(c,server,transport);
+            if(LockController.securityLocked(c)){
+                V2Commands.processUnlockOnly(c,server,transport);
+                return server;
+            }
+        }
+        if(OfflineSessionJournal.offlineJournalPending(c)||OfflineSessionJournal.pending(c).length()>0)return server;
+        V2Commands.processPending(c,server,transport);
+        if(V2Commands.hasConditionalRevocation(server)){
+            // Commands are drained now; apply the revision/session snapshot
+            // without the conditional-command marker that guarded it.
+            JSONObject snapshot=new JSONObject(server.toString());
+            snapshot.remove("commands");
+            OfflineSessionJournal.applyServerRevision(c,snapshot);
+        }
+        return server;
+    }
     private static void syncApproved(Context c)throws Exception{
         if(!OfflineSessionJournal.enrolled(c))return;
         if(OwnerMaintenance.finishLocalReceipt(c)||OwnerMaintenance.receiptConfirmed(c))return;
         JSONObject server=remote(c);
         if(OwnerMaintenance.process(c,server,(op,body)->call(c,op,body)))return;
+        server=processV2Commands(c,server);
         flushChargeEvents(c);
         try{NoticeInbox.flush(c,(op,body)->call(c,op,body));}catch(Exception ignored){LauncherDiagnostics.recordOperationalEvent(c,"managed_notice","receipt_pending");}
         JSONArray apps=ManagedApps.syncSnapshot(c);
@@ -386,28 +450,14 @@ final class ManagedRelay {
             OfflineSessionJournal.acknowledgeDiscard(c,discard);
             server=remote(c);
         }
-        for(int count=0;count<100;count++){
-            // Re-read each round: remote() may have advanced session_revision and
-            // invalidated the previous generation while this loop was running.
-            JSONArray pending=OfflineSessionJournal.pending(c);
-            if(pending.length()==0)break;
-            JSONObject event=pending.getJSONObject(0);
-            String session=event.getString("session"), employee=event.getString("employee_code");
-            JSONObject answer;
-            try{
-                answer=call(c,"offline-borrow",new JSONObject().put("session",session)
-                    .put("employee_code",employee).put("expected_revision",event.getLong("expected_revision")));
-            }catch(Rejected e){
-                if(e.status==409||e.status==404)OfflineSessionJournal.markConflict(c);
-                throw e;
-            }
-            if(!session.equals(answer.getString("session")))throw new IllegalStateException("Offline session mismatch");
-            OfflineSessionJournal.acknowledgeVerified(c,session,answer.getLong("loan_rev"));
-            server=remote(c);
-        }
-        OfflineSessionJournal.applyServerSession(c,server);
+        // The ordered EXIT/BORROW chain is drained only by processV2Commands;
+        // this method never sends a later BORROW ahead of an earlier EXIT.
+        // A device that exited offline is already logged out locally; do not
+        // resurrect the old server loan before its EXIT journal is applied.
+        if(!OfflineSessionJournal.offlineJournalPending(c)&&!OfflineSessionJournal.conditionalHeld(c))
+            OfflineSessionJournal.applyServerSession(c,server);
         JSONObject ack=OfflineSessionJournal.syncState(c).optJSONObject("return_ack");
-        if(ack!=null){
+        if(ack!=null&&!LockController.securityLocked(c)){
             String session=ack.getString("session");long revision=ack.getLong("revision");
             requireLockedEnforcement(c);
             JSONObject answer=call(c,"return-ack",new JSONObject().put("session",session).put("expected_revision",revision));
@@ -507,6 +557,7 @@ final class ManagedRelay {
     }
     static synchronized boolean borrow(Context c,String code)throws Exception{
         if(OfflineSessionJournal.revoked(c))throw new IllegalStateException("PDA đã bị thu hồi");
+        if(LockController.gate(c))throw new IllegalStateException("PDA đang bị khóa");
         if(RemoteApkInstall.removalInProgress(c))throw new IllegalStateException("APK removal in progress");
         if(OfflineSessionJournal.reapprovalPending(c)||OfflineSessionJournal.maintenanceLocked(c)||!ManagedAccess.enforcementReady(c))throw new IllegalStateException("Managed Home/guard not active");
         if(!code.matches("[A-Za-z0-9._-]{1,64}"))throw new IllegalArgumentException("Invalid employee");
