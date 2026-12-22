@@ -12,6 +12,7 @@ ui-preview = []
 hmac = "0.12"
 sha2 = "0.10"
 sha1 = "0.10"
+zeroize = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -33,7 +34,7 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Securit
 rand = "0.8"
 qrcode = { version = "0.14", default-features = false }
 uuid = { version = "1", features = ["v4"] }
-zeroize = "1"
+windows = { version = "0.58", default-features = false, features = ["Security_Credentials_UI", "Foundation"] }
 chrono = "0.4"
 rust_xlsxwriter = "0.90"
 tray-icon = "0.19"

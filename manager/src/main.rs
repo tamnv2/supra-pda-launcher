@@ -4,6 +4,8 @@ mod brand_icon;
 #[cfg(windows)]
 mod vault;
 #[cfg(windows)]
+mod device_secret;
+#[cfg(windows)]
 mod lock;
 #[cfg(windows)]
 mod gui;

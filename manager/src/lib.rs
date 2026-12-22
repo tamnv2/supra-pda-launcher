@@ -8,6 +8,14 @@ pub mod permission_policy;
 pub mod adb_log;
 pub mod remote_apk;
 pub mod manager_ota;
+pub mod session_gate;
+pub mod fleet_cache;
+pub mod offline_otp;
+pub mod v2_contract;
+pub mod realtime;
+pub mod manual_assets;
+#[cfg(windows)]
+pub mod hello;
 
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
@@ -24,7 +32,7 @@ pub fn offline_response(
         || !challenge.bytes().all(|b| b.is_ascii_digit())
         || employee_code.is_empty()
         || employee_code.len() > 64
-        || !employee_code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        || !employee_code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
     {
         return Err("invalid unlock input");
     }
@@ -122,5 +130,7 @@ mod tests {
         assert_ne!(offline_response(&key, &device, challenge, "NV002").unwrap(), "00370867");
         assert_ne!(offline_response(&key, &"b".repeat(64), challenge, "NV001").unwrap(), "00370867");
         assert!(offline_response(&key, &device, "123", "NV001").is_err());
+        assert!(offline_response(&key, &device, challenge, "nv.001").is_ok(), "employee_code with dot must be accepted");
+        assert!(offline_response(&key, &device, challenge, "nv 001").is_err());
     }
 }
