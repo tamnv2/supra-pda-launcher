@@ -160,6 +160,32 @@ impl Api for crate::relay::RelayClient {
     }
 }
 fn is_key(k: &str) -> bool { k.len() == 64 && k.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) }
+/// Build the strict per-target recall metadata. The backend enforces
+/// `expected_revisions[key] == device.state_rev`; sessions and loan revisions
+/// are carried alongside so stale batch targets can never silently fall back
+/// to a fresher live session.
+pub fn recall_batch_extra(targets: &[(String, String, i64, i64)], reason: &str) -> Result<Value, ApiError> {
+    let reason = reason.trim();
+    if reason.is_empty() { return Err(ApiError::Invalid("reason")); }
+    let mut revisions = serde_json::Map::new();
+    let mut sessions = serde_json::Map::new();
+    let mut loans = serde_json::Map::new();
+    for (key, session, loan_rev, state_rev) in targets {
+        if !is_key(key) || session.is_empty() || *loan_rev < 0 || *state_rev < 0 {
+            return Err(ApiError::Invalid("recall metadata"));
+        }
+        revisions.insert(key.clone(), json!(*state_rev));
+        sessions.insert(key.clone(), json!(session));
+        loans.insert(key.clone(), json!(*loan_rev));
+    }
+    if revisions.is_empty() { return Err(ApiError::Invalid("recall targets")); }
+    Ok(json!({
+        "reason": reason,
+        "expected_revisions": revisions,
+        "expected_sessions": sessions,
+        "expected_loan_revisions": loans,
+    }))
+}
 fn is_idem(k: &str) -> bool { (8..=128).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b)) }
 fn is_uuid(k: &str) -> bool {
     k.len() == 36 && k.bytes().enumerate().all(|(i, b)| if [8, 13, 18, 23].contains(&i) { b == b'-' } else { b.is_ascii_digit() || (b'a'..=b'f').contains(&b) })
@@ -205,6 +231,22 @@ impl<'a, A: Api> V2Client<'a, A> {
     }
     pub fn batch(&self, op: &str, keys: &[String], extra: Value) -> Result<Value, ApiError> {
         if !["notice", "recall", "lock"].contains(&op) || keys.is_empty() || keys.len() > 100 || keys.iter().any(|k| !is_key(k)) { return Err(ApiError::Invalid("batch")); }
+        if op == "recall" {
+            if extra.get("reason").and_then(Value::as_str).map(str::trim).unwrap_or("").is_empty() {
+                return Err(ApiError::Invalid("recall reason"));
+            }
+            let revisions = extra.get("expected_revisions").and_then(Value::as_object).ok_or(ApiError::Invalid("expected_revisions"))?;
+            let sessions = extra.get("expected_sessions").and_then(Value::as_object).ok_or(ApiError::Invalid("expected_sessions"))?;
+            let loans = extra.get("expected_loan_revisions").and_then(Value::as_object).ok_or(ApiError::Invalid("expected_loan_revisions"))?;
+            for key in keys {
+                if revisions.get(key).and_then(Value::as_i64).filter(|r| *r >= 0).is_none()
+                    || sessions.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).is_none()
+                    || loans.get(key).and_then(Value::as_i64).filter(|r| *r >= 0).is_none()
+                {
+                    return Err(ApiError::Invalid("recall target metadata"));
+                }
+            }
+        }
         let mut b = json!({"operation": op, "device_keys": keys});
         if let (Some(o), Some(e)) = (b.as_object_mut(), extra.as_object()) { for (k, v) in e { o.insert(k.clone(), v.clone()); } }
         self.api.call("batch", b)
@@ -299,6 +341,37 @@ pub(crate) mod tests {
         assert!(c.batch("delete", &[k('a')], json!({})).is_err()); assert!(c.batch("lock", &[], json!({})).is_err());
         assert!(c.update_condition(&k('a'), "S1", 1, Condition::Damaged, "12ab56").is_err()); assert!(c.unlock(&[]).is_err());
         assert!(f.calls.borrow().is_empty());
+    }
+    #[test] fn recall_batch_carries_and_requires_every_targets_metadata(){
+        let key=k('a');
+        let extra=recall_batch_extra(&[(key.clone(),"sess-a".into(),7,11)],"  reason  ").unwrap();
+        assert_eq!(extra["reason"],"reason");
+        assert_eq!(extra["expected_revisions"][key.as_str()],11);
+        assert_eq!(extra["expected_sessions"][key.as_str()],"sess-a");
+        assert_eq!(extra["expected_loan_revisions"][key.as_str()],7);
+        let f=Fake::new(vec![Ok(json!({"ok":true}))]);
+        let c=V2Client::new(&f);
+        c.batch("recall",&[key.clone()],extra.clone()).unwrap();
+        let calls=f.calls.borrow();
+        assert_eq!(calls[0].0,"batch");
+        assert_eq!(calls[0].1["expected_revisions"][key.as_str()],11);
+        assert_eq!(calls[0].1["expected_sessions"][key.as_str()],"sess-a");
+        assert_eq!(calls[0].1["expected_loan_revisions"][key.as_str()],7);
+        drop(calls);
+        // Missing or malformed per-device metadata must be rejected locally.
+        let no_calls=Fake::new(vec![]);
+        let c=V2Client::new(&no_calls);
+        for bad in [
+            json!({"reason":"r"}),
+            json!({"reason":"r","expected_revisions":{},"expected_sessions":{key.as_str():"s"},"expected_loan_revisions":{key.as_str():7}}),
+            json!({"reason":"r","expected_revisions":{key.as_str():11},"expected_sessions":{},"expected_loan_revisions":{key.as_str():7}}),
+            json!({"reason":"r","expected_revisions":{key.as_str():11},"expected_sessions":{key.as_str():"s"},"expected_loan_revisions":{}}),
+            json!({"reason":"r","expected_revisions":{key.as_str():-1},"expected_sessions":{key.as_str():"s"},"expected_loan_revisions":{key.as_str():7}}),
+            json!({"reason":"r","expected_revisions":{key.as_str():11},"expected_sessions":{key.as_str():""},"expected_loan_revisions":{key.as_str():7}}),
+        ] { assert!(c.batch("recall",&[key.clone()],bad).is_err(),"incomplete recall batch must be rejected"); }
+        assert!(no_calls.calls.borrow().is_empty());
+        assert!(recall_batch_extra(&[],"r").is_err());
+        assert!(recall_batch_extra(&[(key,"s".into(),-1,0)],"r").is_err());
     }
     #[test] fn unlock_notice_reassign_condition_and_batch_use_backend_operations() {
         let f = Fake::new(vec![Ok(json!({})), Ok(json!({})), Ok(json!({})), Ok(json!({})), Ok(json!({}))]); let c = V2Client::new(&f);

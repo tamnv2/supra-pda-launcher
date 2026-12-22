@@ -47,8 +47,9 @@ pub fn verify_authenticator_totp(fleet_key: &[u8; 32], code: &str, now_secs: u64
 }
 
 /// 8-digit exit code the operator reads out for a `(device, challenge, employee)` request.
-pub fn exit_response(fleet_key: &[u8; 32], device_key: &str, challenge: &str, employee: &str) -> Result<String, &'static str> {
-    offline_response(fleet_key, device_key, challenge, employee)
+/// `device_secret` is the per-device HMAC secret from pairing, never `fleet_key`.
+pub fn exit_response(device_secret: &[u8; 32], device_key: &str, challenge: &str, employee: &str) -> Result<String, &'static str> {
+    offline_response(device_secret, device_key, challenge, employee)
 }
 
 /// Replay ledger of consumed codes (digests only).
@@ -80,8 +81,8 @@ pub struct ExitCodeIssuer { issued: std::collections::HashMap<(String, String), 
 #[derive(Debug, PartialEq, Eq)]
 pub enum IssueError { Invalid, NonceBoundToOtherEmployee }
 impl ExitCodeIssuer {
-    pub fn issue(&mut self, fleet_key: &[u8; 32], device_key: &str, challenge: &str, employee: &str) -> Result<String, IssueError> {
-        let code = exit_response(fleet_key, device_key, challenge, employee).map_err(|_| IssueError::Invalid)?;
+    pub fn issue(&mut self, device_secret: &[u8; 32], device_key: &str, challenge: &str, employee: &str) -> Result<String, IssueError> {
+        let code = exit_response(device_secret, device_key, challenge, employee).map_err(|_| IssueError::Invalid)?;
         let slot = (device_key.to_owned(), challenge.to_owned());
         match self.issued.get(&slot) {
             Some(prev) if prev != employee => return Err(IssueError::NonceBoundToOtherEmployee),
@@ -99,6 +100,9 @@ mod tests {
         let key: [u8; 32] = core::array::from_fn(|i| i as u8);
         let dev = "a".repeat(64);
         assert_eq!(exit_response(&key, &dev, "0123456789012345", "NV001").unwrap(), "00370867");
+        // This vector is the random per-device key provisioned into the Launcher
+        // Keystore by pairing; the fleet key is a different secret.
+        assert_ne!(exit_response(&[9u8; 32], &dev, "0123456789012345", "NV001").unwrap(), "00370867");
         assert!(exit_response(&key, &dev, "123", "NV001").is_err());
         assert!(exit_response(&key, &dev, "0123456789012345", "bad code!").is_err());
     }

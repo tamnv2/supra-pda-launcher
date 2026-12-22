@@ -6,6 +6,7 @@
 use argon2::Argon2;
 use rand::{rngs::OsRng,RngCore};
 use serde::{Deserialize,Serialize};
+use sha2::{Digest,Sha256};
 use supra_pda_manager_core::{session_gate::IdlePolicy,store::Store};
 use zeroize::Zeroizing;
 
@@ -16,6 +17,8 @@ pub const MAX_FAILURES:u32=5;
 pub const LOCKOUT_MILLIS:i64=5*60*1000;
 const THROTTLE_KEY:&str="manager_lock_throttle_v1";
 const VERIFIER_KEY:&str="manager_admin_verifier_v1";
+const VERIFIER_MAGIC:&[u8;8]=b"SPADMV2\0";
+const VERIFIER_VERSION:u8=2;
 
 /// Recovery channels. `BackendLoginOtp` is a reserved wire-compatible slot for
 /// the future server-side Login OTP; the UI keeps it disabled until a trusted
@@ -119,17 +122,49 @@ pub fn record_lock_event(store:&Store,now_ms:i64,actor:&str,event:&str,detail:&s
     store.append_lock_audit(now_ms,event,actor,"",detail).map_err(|_|"Không ghi được audit khóa local".into())
 }
 
-fn split_key(blob:&[u8])->Result<([u8;16],[u8;32]),String>{
-    let bytes=Zeroizing::new(crate::vault::unprotect_local(blob)?);
-    if bytes.len()!=48{return Err("Bộ xác minh mật khẩu quản trị bị lỗi".into())}
-    let mut salt=[0u8;16];let mut hash=[0u8;32];
-    salt.copy_from_slice(&bytes[..16]);hash.copy_from_slice(&bytes[16..]);
-    Ok((salt,hash))
+fn normalize_account(account:&str)->Result<String,String>{
+    let account=account.trim().to_ascii_lowercase();
+    if account.is_empty()||account.len()>128||account.bytes().any(|b|b.is_ascii_control()){
+        return Err("Tài khoản xác minh mật khẩu không hợp lệ".into());
+    }
+    Ok(account)
 }
-fn derive(password:&str,salt:&[u8;16])->Result<Zeroizing<[u8;32]>,String>{
+/// Bind the Argon2 salt to the normalized account, so a copied verifier blob
+/// cannot authenticate the same password under another signed-in account.
+fn bound_salt(account:&str,salt:&[u8;16])->[u8;16]{
+    let mut h=Sha256::new();
+    h.update(b"SUPRA-PDA-MANAGER-ADMIN-VERIFIER-V2\0");
+    h.update(account.as_bytes());
+    h.update(b"\0");
+    h.update(salt);
+    let digest=h.finalize();
+    let mut out=[0u8;16];out.copy_from_slice(&digest[..16]);out
+}
+fn parse_verifier(blob:&[u8])->Result<(String,[u8;16],[u8;32]),String>{
+    let bytes=Zeroizing::new(crate::vault::unprotect_local(blob)?);
+    if bytes.len()<11||&bytes[..8]!=VERIFIER_MAGIC{
+        return Err("Bộ xác minh mật khẩu quản trị cũ hoặc không hợp lệ; hãy đăng nhập lại bằng mật khẩu".into());
+    }
+    if bytes[8]!=VERIFIER_VERSION{
+        return Err("Phiên bản xác minh mật khẩu quản trị không được hỗ trợ; hãy đăng nhập lại bằng mật khẩu".into());
+    }
+    let account_len=usize::from(u16::from_be_bytes([bytes[9],bytes[10]]));
+    if account_len==0||account_len>128||bytes.len()!=11+account_len+16+32{
+        return Err("Bộ xác minh mật khẩu quản trị bị lỗi".into());
+    }
+    let account=std::str::from_utf8(&bytes[11..11+account_len]).map_err(|_|"Bộ xác minh mật khẩu quản trị bị lỗi")?;
+    let normalized=normalize_account(account)?;
+    if normalized!=account{return Err("Bộ xác minh mật khẩu quản trị bị lỗi".into());}
+    let mut salt=[0u8;16];let mut hash=[0u8;32];
+    salt.copy_from_slice(&bytes[11+account_len..11+account_len+16]);
+    hash.copy_from_slice(&bytes[11+account_len+16..]);
+    Ok((normalized,salt,hash))
+}
+fn derive(password:&str,account:&str,salt:&[u8;16])->Result<Zeroizing<[u8;32]>,String>{
     if password.is_empty()||password.len()>1024{return Err("Mật khẩu quản trị không hợp lệ".into())}
+    let salt=bound_salt(account,salt);
     let mut hash=Zeroizing::new([0u8;32]);
-    Argon2::default().hash_password_into(password.as_bytes(),salt,hash.as_mut()).map_err(|_|"Không tạo được xác minh mật khẩu".to_string())?;
+    Argon2::default().hash_password_into(password.as_bytes(),&salt,hash.as_mut()).map_err(|_|"Không tạo được xác minh mật khẩu".to_string())?;
     Ok(hash)
 }
 fn equal(a:&[u8],b:&[u8])->bool{
@@ -139,21 +174,34 @@ fn equal(a:&[u8],b:&[u8])->bool{
 /// Cache an Argon2 verifier after a successful Manager password login. The
 /// input is used only transiently; neither the password nor the verifier is
 /// logged. Email/authenticator one-time codes must not be passed here.
-pub fn cache_admin_password(store:&Store,password:&str)->Result<(),String>{
+pub fn cache_admin_password(store:&Store,account:&str,password:&str)->Result<(),String>{
+    let account=normalize_account(account)?;
     let mut salt=[0u8;16];OsRng.fill_bytes(&mut salt);
-    let hash=derive(password,&salt)?;
-    let mut plain=Zeroizing::new([0u8;48]);plain[..16].copy_from_slice(&salt);plain[16..].copy_from_slice(hash.as_ref());
+    let hash=derive(password,&account,&salt)?;
+    let mut plain=Zeroizing::new(Vec::with_capacity(11+account.len()+48));
+    plain.extend_from_slice(VERIFIER_MAGIC);plain.push(VERIFIER_VERSION);
+    plain.extend_from_slice(&(account.len() as u16).to_be_bytes());
+    plain.extend_from_slice(account.as_bytes());
+    plain.extend_from_slice(&salt);plain.extend_from_slice(hash.as_ref());
     let blob=crate::vault::protect_local(plain.as_ref())?;
     store.save_setting(VERIFIER_KEY,&blob).map_err(|_|"Không lưu được xác minh mật khẩu quản trị".into())
 }
-pub fn admin_verifier_available(store:&Store)->bool{
-    store.setting(VERIFIER_KEY).ok().flatten().is_some_and(|blob|!blob.is_empty())
+pub fn clear_admin_verifier(store:&Store)->Result<(),String>{
+    store.save_setting(VERIFIER_KEY,b"").map_err(|_|"Không xóa được xác minh mật khẩu quản trị".into())
 }
-pub fn verify_admin_password(store:&Store,password:&str)->Result<bool,String>{
+pub fn admin_verifier_available(store:&Store,account:&str)->bool{
+    let Ok(account)=normalize_account(account) else{return false;};
+    let Ok(Some(blob))=store.setting(VERIFIER_KEY) else{return false;};
+    if blob.is_empty(){return false;}
+    matches!(parse_verifier(&blob),Ok((stored,_,_)) if stored==account)
+}
+pub fn verify_admin_password(store:&Store,account:&str,password:&str)->Result<bool,String>{
+    let account=normalize_account(account)?;
     let Some(blob)=store.setting(VERIFIER_KEY).map_err(|_|"Không đọc được xác minh mật khẩu quản trị".to_string())? else{return Err("Chưa có xác minh mật khẩu quản trị trên máy này; hãy đăng nhập bằng mật khẩu một lần".into())};
     if blob.is_empty(){return Err("Chưa có xác minh mật khẩu quản trị trên máy này; hãy đăng nhập bằng mật khẩu một lần".into())}
-    let (salt,expected)=split_key(&blob)?;
-    let derived=derive(password,&salt)?;
+    let (stored,salt,expected)=parse_verifier(&blob)?;
+    if stored!=account{return Err("Xác minh mật khẩu quản trị không thuộc tài khoản hiện tại; hãy đăng nhập lại bằng mật khẩu".into());}
+    let derived=derive(password,&account,&salt)?;
     Ok(equal(derived.as_ref(),&expected))
 }
 /// Stores a 6-digit/email one-time login proof, not a reusable admin password.
@@ -181,13 +229,37 @@ mod tests{
     #[test]fn admin_verifier_stores_no_plaintext_and_checks_password(){
         let store=Store::open(":memory:").unwrap();
         let password="synthetic-admin-password-1291";
-        assert!(!admin_verifier_available(&store));
-        cache_admin_password(&store,password).unwrap();
-        assert!(admin_verifier_available(&store));
+        assert!(!admin_verifier_available(&store,"tamnv2"));
+        cache_admin_password(&store," TamNv2 ",password).unwrap();
+        assert!(admin_verifier_available(&store,"tamnv2"));
+        assert!(admin_verifier_available(&store,"TAMNV2"));
+        assert!(!admin_verifier_available(&store,"other"));
         let blob=store.setting(VERIFIER_KEY).unwrap().unwrap();
         assert!(!blob.windows(password.len()).any(|w|w==password.as_bytes()));
-        assert!(verify_admin_password(&store,password).unwrap());
-        assert!(!verify_admin_password(&store,"wrong-admin-password").unwrap());
+        assert!(verify_admin_password(&store,"tamnv2",password).unwrap());
+        assert!(!verify_admin_password(&store,"tamnv2","wrong-admin-password").unwrap());
+    }
+    #[test]fn admin_verifier_is_bound_to_account_and_clears_fail_closed(){
+        let store=Store::open(":memory:").unwrap();
+        let password="synthetic-shared-password-1291";
+        cache_admin_password(&store,"olduser",password).unwrap();
+        // The same password must never unlock another signed-in account.
+        let wrong_account=verify_admin_password(&store,"newuser",password);
+        assert!(wrong_account.is_err());
+        assert!(!admin_verifier_available(&store,"newuser"));
+        assert!(verify_admin_password(&store,"OLDUSER",password).unwrap());
+        // A legacy unbound 48-byte blob is rejected, not silently trusted.
+        let mut legacy=Zeroizing::new([0u8;48]);
+        legacy[..16].copy_from_slice(&[3u8;16]);
+        legacy[16..].copy_from_slice(&derive(password,"olduser",&[3u8;16]).unwrap().as_ref());
+        store.save_setting(VERIFIER_KEY,&crate::vault::protect_local(legacy.as_ref()).unwrap()).unwrap();
+        assert!(!admin_verifier_available(&store,"olduser"));
+        assert!(verify_admin_password(&store,"olduser",password).is_err());
+        // Clearing removes the verifier for every account.
+        cache_admin_password(&store,"olduser",password).unwrap();
+        clear_admin_verifier(&store).unwrap();
+        assert!(!admin_verifier_available(&store,"olduser"));
+        assert!(verify_admin_password(&store,"olduser",password).is_err());
     }
     #[test]fn fifth_failure_locks_then_success_resets_and_audits(){
         let store=Store::open(":memory:").unwrap();let actor="tester";

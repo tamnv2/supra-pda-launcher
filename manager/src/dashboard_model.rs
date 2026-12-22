@@ -152,16 +152,27 @@ pub fn compute_v2_kpi(
     let mut locked=0usize;
     let mut broken_n=0usize;
     let mut damaged_repair=0usize;
+    let mut manual_avail=0usize;
+    let mut manual_borrowed=0usize;
+    let mut manual_pending=0usize;
+    let mut manual_locked=0usize;
+    let mut manual_broken=0usize;
+    let mut manual_damaged_repair=0usize;
+    let manual=manual_asset_only;
     for (&key,r) in &unique{
         let status_v2=r.get("status").and_then(Value::as_str).and_then(DeviceStatus::parse);
-        if pending(r)||status_v2==Some(DeviceStatus::PendingApproval){pending_app+=1;continue;}
+        if pending(r)||status_v2==Some(DeviceStatus::PendingApproval){
+            pending_app+=1;
+            if manual(r){manual_pending+=1;}
+            continue;
+        }
         let has_session=!text(r,"session").is_empty();
         let is_locked=r.get("lock_until_ms").and_then(Value::as_i64).unwrap_or(0)>at_ms
             ||matches!(r.get("lifecycle").and_then(Value::as_str),Some("LOCKED"));
-        if is_locked{locked+=1;}
+        if is_locked{locked+=1;if manual(r){manual_locked+=1;}}
         let is_damaged=damaged(r)||status_v2==Some(DeviceStatus::Damaged);
         let is_screen_broken=condition_state(r)==Some("SCREEN_BROKEN")||(condition_state(r).is_none()&&broken(r)&&!is_damaged);
-        if is_screen_broken{broken_n+=1;}
+        if is_screen_broken{broken_n+=1;if manual(r){manual_broken+=1;}}
         let life=supra_pda_manager_core::manual_assets::effective_lifecycle(
             text(r,"lifecycle"),
             condition_state(r).unwrap_or(""),
@@ -172,11 +183,11 @@ pub fn compute_v2_kpi(
             ||matches!(life.as_str(),"PENDING_REPAIR"|"IN_REPAIR")
             ||r.get("repair_v2").is_some_and(|m|!matches!(m.get("status").and_then(Value::as_str),Some("CANCELLED"|"EXPIRED"|"REENROLLED")));
         if has_session||status_v2==Some(DeviceStatus::InUse)||life=="BORROWED"||life=="IN_USE"{
-            borrowed+=1;
+            borrowed+=1;if manual(r){manual_borrowed+=1;}
         }else if is_damaged||is_repair{
-            damaged_repair+=1;
+            damaged_repair+=1;if manual(r){manual_damaged_repair+=1;}
         }else if life!="RETIRED"{
-            avail+=1;
+            avail+=1;if manual(r){manual_avail+=1;}
         }
 
         if !manual_asset_only(r){
@@ -206,7 +217,18 @@ pub fn compute_v2_kpi(
     kpi.pending_approval=backend.pending_approval.unwrap_or(pending_app);
     kpi.locked=backend.locked.unwrap_or(locked);
     kpi.screen_broken=backend.broken.unwrap_or(broken_n);
-    if let Some(v2)=parse_kpi_v2(stats,&kpi){return v2;}
+    if let Some(mut v2)=parse_kpi_v2(stats,&kpi){
+        // Backend `kpi_v2` counts only enrolled `pdam_device` rows. Manual
+        // assets are Manager-only and must remain visible in the KPI strip.
+        v2.available=v2.available.saturating_add(manual_avail);
+        v2.borrowed=v2.borrowed.saturating_add(manual_borrowed);
+        v2.damaged_or_repair=v2.damaged_or_repair.saturating_add(manual_damaged_repair);
+        v2.total=v2.available+v2.borrowed+v2.damaged_or_repair;
+        v2.pending_approval=v2.pending_approval.saturating_add(manual_pending);
+        v2.locked=v2.locked.saturating_add(manual_locked);
+        v2.screen_broken=v2.screen_broken.saturating_add(manual_broken);
+        return v2;
+    }
     kpi
 }
 pub fn identity(v:&Value)->String{format!("{}:{}",text(v,"device_key"),text(v,"credential_hash"))}
@@ -358,5 +380,24 @@ mod tests{
         let kpi2=compute_v2_kpi(&[],Some(&stats_legacy),&BTreeMap::new(),&BTreeMap::new(),1_000_000);
         assert_eq!(kpi2.damaged_or_repair,5,"fallback must sum damaged + pending_repair");
         assert_eq!(kpi2.total,kpi2.available+kpi2.borrowed+kpi2.damaged_or_repair);
+    }
+    #[test]fn kpi_v2_keeps_manual_assets_and_total_formula(){
+        let stats=json!({"kpi_v2":{"total":6,"available":2,"borrowed":1,"damaged":1,"in_repair":1,"pending_approval":1,"online":3,"offline":2,"locked":1,"screen_broken":1,"low_battery":1}});
+        let rows=vec![
+            json!({"device_key":"a".repeat(64),"manual_asset_only":true,"lifecycle":"AVAILABLE","condition_state":"INTACT","session":""}),
+            json!({"device_key":"b".repeat(64),"manual_asset_only":true,"lifecycle":"AVAILABLE","condition_state":"DAMAGED","damaged":true,"session":""}),
+            json!({"device_key":"c".repeat(64),"manual_asset_only":true,"lifecycle":"IN_USE","condition_state":"INTACT","session":"manual-loan"}),
+            json!({"device_key":"d".repeat(64),"manual_asset_only":true,"pending":true,"lifecycle":"AVAILABLE","session":""}),
+            json!({"device_key":"e".repeat(64),"manual_asset_only":true,"lifecycle":"AVAILABLE","condition_state":"SCREEN_BROKEN","session":"","telemetry_v1":{"battery_pct":0,"battery_at":0,"contact_at":0}}),
+            json!({"device_key":"f".repeat(64),"manual_asset_only":true,"lifecycle":"LOCKED","condition_state":"INTACT","session":"","lock_until_ms":9_999_999_999_999i64}),
+        ];
+        let kpi=compute_v2_kpi(&rows,Some(&stats),&BTreeMap::new(),&BTreeMap::new(),1_000_000);
+        assert_eq!((kpi.available,kpi.borrowed,kpi.damaged_or_repair),(5,2,3),"backend counts + manual available/borrowed/pending-repair");
+        assert_eq!(kpi.total,10,"total is recomputed as available + borrowed + damaged_or_repair");
+        assert_eq!(kpi.pending_approval,2,"manual pending asset is preserved but not in total");
+        assert_eq!(kpi.locked,2);
+        assert_eq!(kpi.screen_broken,2);
+        assert_eq!((kpi.online,kpi.offline,kpi.low_battery),(3,2,1),"manual assets never affect connectivity or low-battery samples");
+        assert_eq!(kpi.total,kpi.available+kpi.borrowed+kpi.damaged_or_repair);
     }
 }

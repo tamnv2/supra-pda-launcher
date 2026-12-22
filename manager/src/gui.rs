@@ -399,14 +399,14 @@ struct Dashboard{
     lock_targets:Vec<String>,lock_minutes:u32,reapproval_target:Option<(String,i64)>,reapproval_batch:Vec<(String,i64)>,delete_target:Option<(String,String,i64)>,delete_proof:String,maintenance_target:Option<String>,row_action:Option<String>,approval_target:Option<(String,String)>,return_targets:Vec<(String,String,i64)>,panel_fraction:f32,adb_panel:adb_panel::Panel,notice_targets:Vec<String>,notice_text:String,notice_id:String,notice_ttl:u32,notice_result:Option<Value>,notice_open:bool,notice_sent:bool,notice_attempted:bool,
     offline_otp_open:bool,offline_otp_device:String,offline_otp_employee:String,offline_otp_challenge:String,offline_otp_code:String,
     sec_lock_targets:Vec<String>,sec_lock_reason:String,
-    recall_targets:Vec<(String,String,i64)>,recall_reason:String,
+    recall_targets:Vec<(String,String,i64,i64)>,recall_reason:String,
     reassign_from:Option<(String,String,i64)>,reassign_to:String,reassign_reason:String,
     v2_cond_target:Option<(String,String,i64)>,v2_cond_state:Condition,v2_cond_code:String,
     tray:Option<crate::desktop::Tray>,hidden:bool,initial_hide:bool,exiting:bool,startup:bool,
     ui_mode:UiMode,ota_open:bool,
     auth_open:Option<bool>,auth_seed:Option<(bool,Zeroizing<[u8;32]>)>,auth_proof:String,auth_code:String,fleet_auth:bool,
-    locked:bool,logout_pending:bool,lock_last_totp_step:Option<u64>,lock_code:String,lock_password:String,lock_pw_code:String,lock_device_key:String,lock_pw_status:Option<Value>,lock_pw_status_for:String,lock_error:String,lock_method:UnlockMethod,lock_pending:bool,lock_pending_reason:&'static str,local_store:Option<Store>,idle_minutes:u32,last_activity:Instant,admin_menu:Option<String>,export_result:Option<PathBuf>,
-    gate_adb_task_active:bool,gate_cmd_task_active:bool,was_minimized:bool,hello_rx:Option<mpsc::Receiver<UnlockStep>>,hello_busy:bool,hello_message:String,
+    locked:bool,logout_pending:bool,unlock_generation:u64,lock_last_totp_step:Option<u64>,lock_code:String,lock_password:String,lock_pw_code:String,lock_device_key:String,lock_pw_status:Option<Value>,lock_pw_status_for:String,lock_error:String,lock_method:UnlockMethod,lock_pending:bool,lock_pending_reason:&'static str,local_store:Option<Store>,idle_minutes:u32,last_activity:Instant,admin_menu:Option<String>,export_result:Option<PathBuf>,
+    gate_adb_task_active:bool,gate_cmd_task_active:bool,was_minimized:bool,hello_rx:Option<mpsc::Receiver<(u64,UnlockStep)>>,hello_busy:bool,hello_message:String,
     capture:Option<PathBuf>,capture_requested:bool,capture_start:Instant,lifecycle_marker:Option<PathBuf>,lifecycle_frames:u64,
     #[cfg(test)] approval_bounds:Option<(egui::Rect,egui::Rect)>,
 }
@@ -435,7 +435,7 @@ impl Dashboard{
         Self{
             fleet_cache,gate,ws_live:false,live_batteries:BTreeMap::new(),live_presence:BTreeMap::new(),live_commands:BTreeMap::new(),
             auth_open:None,auth_seed:None,auth_proof:String::new(),auth_code:String::new(),fleet_auth:false,
-            locked:false,logout_pending:false,lock_last_totp_step:None,lock_code:String::new(),lock_password:String::new(),lock_pw_code:String::new(),lock_device_key:String::new(),lock_pw_status:None,lock_pw_status_for:String::new(),lock_error:String::new(),lock_method:UnlockMethod::OfflineAuthenticator,lock_pending:false,lock_pending_reason:"idle",local_store:None,idle_minutes:crate::lock::DEFAULT_IDLE_MINUTES,last_activity:Instant::now(),admin_menu:None,export_result:None,
+            locked:false,logout_pending:false,unlock_generation:0,lock_last_totp_step:None,lock_code:String::new(),lock_password:String::new(),lock_pw_code:String::new(),lock_device_key:String::new(),lock_pw_status:None,lock_pw_status_for:String::new(),lock_error:String::new(),lock_method:UnlockMethod::OfflineAuthenticator,lock_pending:false,lock_pending_reason:"idle",local_store:None,idle_minutes:crate::lock::DEFAULT_IDLE_MINUTES,last_activity:Instant::now(),admin_menu:None,export_result:None,
             gate_adb_task_active:false,gate_cmd_task_active:false,was_minimized:false,hello_rx:None,hello_busy:false,hello_message:String::new(),
             offline_otp_open:false,offline_otp_device:String::new(),offline_otp_employee:String::new(),offline_otp_challenge:String::new(),offline_otp_code:String::new(),
             sec_lock_targets:Vec::new(),sec_lock_reason:String::new(),
@@ -500,6 +500,8 @@ impl Dashboard{
     }
     fn auth_cooldown_remaining(&self)->u64{self.auth_cooldown_until.map(|t|t.saturating_duration_since(Instant::now()).as_secs()).unwrap_or(0)}
     fn begin_logout_from_lock(&mut self){
+        self.unlock_generation=self.unlock_generation.wrapping_add(1);
+        self.hello_rx=None;self.hello_busy=false;
         self.online=false;
         self.authenticated=false;
         self.rows.clear();
@@ -547,6 +549,7 @@ impl Dashboard{
     }
     fn sync_locked_from_gate(&mut self){
         if !self.gate.is_locked()||self.locked{return;}
+        self.unlock_generation=self.unlock_generation.wrapping_add(1);
         self.lock_pending=false;
         self.locked=true;
         self.lock_code.zeroize();self.lock_password.zeroize();self.lock_pw_code.zeroize();
@@ -565,6 +568,7 @@ impl Dashboard{
     }
     fn start_windows_hello(&mut self,ctx:&egui::Context){
         if self.hello_busy||!self.locked{return;}
+        let generation=self.unlock_generation;
         self.hello_busy=true;
         self.hello_message="Đang chờ xác thực Windows Hello…".into();
         self.lock_error.clear();
@@ -574,14 +578,15 @@ impl Dashboard{
         let ctx=ctx.clone();
         thread::spawn(move||{
             let step=unlock_with_hello(&gate,&WindowsHello,now_u64());
-            let _=tx.send(step);
+            let _=tx.send((generation,step));
             ctx.request_repaint();
         });
     }
     fn poll_windows_hello(&mut self){
-        let Some(rx)=self.hello_rx.as_ref() else{return;};
-        match rx.try_recv(){
-            Ok(UnlockStep::Unlocked)=>{
+        let received=self.hello_rx.as_ref().map(|rx|rx.try_recv());
+        let Some(result)=received else{return;};
+        match result{
+            Ok((generation,UnlockStep::Unlocked)) if generation==self.unlock_generation&&!self.logout_pending&&self.locked=>{
                 self.hello_rx=None;self.hello_busy=false;self.hello_message.clear();
                 self.locked=false;self.lock_pending=false;self.lock_error.clear();self.last_activity=Instant::now();
                 if let Some(store)=self.local_store.as_ref(){
@@ -590,13 +595,18 @@ impl Dashboard{
                 }
                 self.status="Đã mở khóa bằng Windows Hello".into();
             }
-            Ok(UnlockStep::UseFallback)=>{
+            Ok((generation,UnlockStep::UseFallback)) if generation==self.unlock_generation&&!self.logout_pending&&self.locked=>{
                 self.hello_rx=None;self.hello_busy=false;
                 self.hello_message="Windows Hello chưa bật hoặc không khả dụng trên máy này — hãy dùng mã 6 số hoặc mật khẩu.".into();
             }
-            Ok(UnlockStep::StillLocked)=>{
+            Ok((generation,UnlockStep::StillLocked)) if generation==self.unlock_generation&&!self.logout_pending&&self.locked=>{
                 self.hello_rx=None;self.hello_busy=false;
                 self.hello_message="Đã hủy hoặc xác thực Windows Hello chưa thành công — thử lại hoặc dùng mã 6 số.".into();
+            }
+            Ok(_)=>{
+                // Logout/lock completed while the dialog was open: discard the
+                // late result completely, without unlocking or showing a message.
+                self.hello_rx=None;self.hello_busy=false;
             }
             Err(mpsc::TryRecvError::Disconnected)=>{
                 self.hello_rx=None;self.hello_busy=false;
@@ -644,7 +654,7 @@ impl Dashboard{
         if self.gate.tick(ts){self.sync_locked_from_gate();}
     }
     fn lock_screen(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
-        let has_admin=self.local_store.as_ref().is_some_and(crate::lock::admin_verifier_available);
+        let has_admin=self.local_store.as_ref().is_some_and(|s|crate::lock::admin_verifier_available(s,self.lock_actor()));
         let retry_ms=self.local_store.as_ref().map(|s|crate::lock::remaining_lockout_ms(s,now())).unwrap_or(0);
         let locked_out=retry_ms>0&&self.lock_method!=UnlockMethod::OfflineAuthenticator;
         if self.lock_method==UnlockMethod::ManagerAdminPassword&&!has_admin{
@@ -708,7 +718,7 @@ impl Dashboard{
                 match self.lock_method{
                     UnlockMethod::OfflineAuthenticator=>{
                         ui.label(T::new("Nhập đủ 6 số từ Google Authenticator — đúng mã sẽ tự mở ngay (hiển thị trực tiếp số).").size(12.5).color(ui_muted()));
-                        let response=ui.add(egui::TextEdit::singleline(&mut self.lock_code).char_limit(6).hint_text("Nhập 6 số OTP").desired_width(400.0).vertical_align(Align::Center));
+                        let response=ui.add(egui::TextEdit::singleline(&mut self.lock_code).id(egui::Id::new("otp-lock-code")).char_limit(6).hint_text("Nhập 6 số OTP").desired_width(400.0).vertical_align(Align::Center));
                         if response.changed(){
                             self.lock_code.retain(|c|c.is_ascii_digit());
                             if self.lock_code.len()==6{self.try_unlock();}
@@ -770,11 +780,21 @@ impl Dashboard{
             self.lock_code.zeroize();
             match ok{
                 Ok(Some(step))=>{
-                    self.lock_last_totp_step=Some(step);
-                    let _=store.save_setting("manager_lock_totp_step_v1",&step.to_le_bytes());
-                    let _=unlock_with_fallback(&self.gate,now_u64(),||Ok(true));
-                    let _=store.append_lock_audit(now(),"unlock_success",&actor,method.audit_name(),"local_totp");
-                    self.apply_unlock(AttemptResult::Unlocked);
+                    match store.save_setting("manager_lock_totp_step_v1",&step.to_le_bytes()){
+                        Ok(())=>{
+                            self.lock_last_totp_step=Some(step);
+                            let _=unlock_with_fallback(&self.gate,now_u64(),||Ok(true));
+                            let _=store.append_lock_audit(now(),"unlock_success",&actor,method.audit_name(),"local_totp");
+                            self.apply_unlock(AttemptResult::Unlocked);
+                        }
+                        Err(_)=>{
+                            // Fail closed: never unlock if the replay step cannot be
+                            // durably advanced; the same code can otherwise be replayed.
+                            self.fleet_cache.wipe_memory();
+                            let _=store.append_lock_audit(now(),"unlock_failed",&actor,method.audit_name(),"totp_step_persist_failed");
+                            self.lock_error="Không lưu được bước chống phát lại TOTP; chưa thể mở khóa.".into();
+                        }
+                    }
                 }
                 Ok(None)=>{
                     let _=store.append_lock_audit(now(),"unlock_failed",&actor,method.audit_name(),"invalid_totp");
@@ -785,7 +805,7 @@ impl Dashboard{
             return;
         }
         let verified:Result<bool,String>=match method{
-            UnlockMethod::ManagerAdminPassword=>crate::lock::verify_admin_password(store,input.as_str()),
+            UnlockMethod::ManagerAdminPassword=>crate::lock::verify_admin_password(store,&actor,input.as_str()),
             UnlockMethod::BackendLoginOtp=>crate::lock::verify_backend_login_otp(&actor,input.as_str()),
             _=>return,
         };
@@ -801,6 +821,8 @@ impl Dashboard{
         match outcome{
             AttemptResult::Unlocked=>{
                 if self.gate.is_locked(){let _=unlock_with_fallback(&self.gate,now_u64(),||Ok(true));}
+                self.unlock_generation=self.unlock_generation.wrapping_add(1);
+                self.hello_rx=None;self.hello_busy=false;
                 self.locked=false;self.lock_pending=false;self.lock_error.clear();self.hello_message.clear();self.last_activity=Instant::now();self.status="Đã mở khóa phiên làm việc".into();
             }
             AttemptResult::Invalid{remaining}=>{self.lock_error=format!("Thông tin mở khóa không đúng. Còn {remaining} lần thử trước khi khóa tạm.");}
@@ -895,7 +917,7 @@ impl Dashboard{
     fn rebuild_apps(&mut self){self.apps=apps_for(&self.rows,&self.view_ids(),self.common_only);self.app_selected.retain(|k|self.apps.iter().any(|a|&a.key==k));if self.focused_app.as_ref().is_some_and(|k|!self.apps.iter().any(|a|&a.key==k)){self.focused_app=None;}}
     fn selected_rows(&self)->Vec<&Value>{self.rows.iter().filter(|r|self.selected.contains(&identity(r))).collect()}
     fn one(&self)->Option<Value>{let ids=self.view_ids();let mut it=self.rows.iter().filter(|r|ids.contains(&identity(r)));let row=it.next()?;if it.next().is_none(){Some(row.clone())}else{None}}
-    fn return_item(r:&Value)->Option<(String,String,i64)>{let key=string(r,"device_key");let session=string(r,"session");let rev=r.get("loan_rev")?.as_i64()?;if pending(r)||key.len()!=64||session.is_empty()||rev<0||number(r,"return_pending")!=0{return None;}Some((key.into(),session.into(),rev))}
+    fn return_item(r:&Value)->Option<(String,String,i64,i64)>{let key=string(r,"device_key");let session=string(r,"session");let rev=r.get("loan_rev")?.as_i64()?;let state_rev=r.get("state_rev")?.as_i64()?;if pending(r)||key.len()!=64||session.is_empty()||rev<0||state_rev<0||number(r,"return_pending")!=0{return None;}Some((key.into(),session.into(),rev,state_rev))}
     fn selected_enrolled(&self)->usize{self.selected_rows().iter().filter(|r|!pending(r)).count()}
     fn can_stage(&self)->bool{self.online&&!self.busy&&self.revision>=0&&self.draft_rev.map_or(true,|r|r==self.revision)}
     fn global_preview_ready(&self)->bool{
@@ -1032,7 +1054,7 @@ impl Dashboard{
                         ui.add_enabled_ui(!self.online&&!self.busy,|ui|{
                             let field_width=((ui.available_width()-8.0)/2.0).clamp(65.0,140.0);
                             ui.add_sized([field_width,28.0],egui::TextEdit::singleline(&mut self.user).vertical_align(Align::Center).hint_text("Tài khoản"));
-                            ui.add_sized([field_width,28.0],egui::TextEdit::singleline(&mut self.proof).vertical_align(Align::Center).password(true).hint_text("Mật khẩu / mã OTP"));
+                            ui.add_sized([field_width,28.0],egui::TextEdit::singleline(&mut self.proof).id(egui::Id::new("secret-login-proof")).vertical_align(Align::Center).password(true).hint_text("Mật khẩu / mã OTP"));
                         });
                         if button(ui,"Gửi OTP Email",!self.online&&!self.busy&&!self.user.trim().is_empty()&&self.auth_cooldown_remaining()==0,false){self.send(Cmd::RequestCode(self.user.trim().into()));}
                     });
@@ -1167,14 +1189,14 @@ impl Dashboard{
                         ui.painter().rect_filled(egui::Rect::from_min_size(a,egui::vec2(scale,scale)),0.0,C::BLACK);
                     }}}
                 }
-                ui.add(egui::TextEdit::singleline(&mut self.auth_code).vertical_align(Align::Center).hint_text("Mã xác nhận 6 số"));
+                ui.add(egui::TextEdit::singleline(&mut self.auth_code).id(egui::Id::new("otp-auth-code")).vertical_align(Align::Center).hint_text("Mã xác nhận 6 số"));
                 if button(ui,"Xác nhận",!self.busy&&self.auth_code.len()==6,true){
                     let code=Zeroizing::new(std::mem::take(&mut self.auth_code));self.send(Cmd::ConfirmAuthenticator(code));self.auth_seed=None;self.auth_open=None;
                 }
             }else{
                 ui.label("Xác thực lại tài khoản trước khi cấp mã QR.");
                 if button(ui,"Gửi OTP Email",!self.busy,false){self.send(Cmd::RequestCode(self.user.clone()));}
-                ui.add(egui::TextEdit::singleline(&mut self.auth_proof).vertical_align(Align::Center).password(true).hint_text("Mật khẩu / OTP Email"));
+                ui.add(egui::TextEdit::singleline(&mut self.auth_proof).id(egui::Id::new("secret-auth-proof")).vertical_align(Align::Center).password(true).hint_text("Mật khẩu / OTP Email"));
                 if button(ui,"Tạo QR",!self.busy&&!self.auth_proof.is_empty(),true){
                     let proof=Zeroizing::new(std::mem::take(&mut self.auth_proof));self.send(Cmd::BeginAuthenticator(fleet,proof));
                 }
@@ -1712,7 +1734,7 @@ impl Dashboard{
                     muted(ui,"Đang chờ nhận lệnh. Có thể thu hồi trước khi PDA bắt đầu thực thi.");
                     ui.horizontal_wrapped(|ui|{
                         if button(ui,"Gửi OTP Email",can,false){self.send(Cmd::RequestCode("tamnv2".into()));}
-                        ui.add_sized([180.0,32.0],egui::TextEdit::singleline(&mut self.maintenance_proof).vertical_align(Align::Center).hint_text("OTP PDA / OWNER"));
+                        ui.add_sized([180.0,32.0],egui::TextEdit::singleline(&mut self.maintenance_proof).id(egui::Id::new("otp-maintenance-proof")).vertical_align(Align::Center).hint_text("OTP PDA / OWNER"));
                         if button(ui,"Hủy lệnh bàn giao",can&&!self.maintenance_proof.is_empty(),false){
                             let proof=Zeroizing::new(std::mem::take(&mut self.maintenance_proof));self.send(Cmd::MaintenanceCancel(device.clone(),id,proof));
                         }
@@ -1722,7 +1744,7 @@ impl Dashboard{
                     ui.label(T::new("Xác nhận chỉ thu hồi quyền của Launcher trên đúng PDA này.").color(amber()));
                     ui.horizontal_wrapped(|ui|{
                         if button(ui,"Gửi OTP Email",can,false){self.send(Cmd::RequestCode("tamnv2".into()));}
-                        ui.add_sized([180.0,32.0],egui::TextEdit::singleline(&mut self.maintenance_proof).vertical_align(Align::Center).hint_text("OTP xác thực lại"));
+                        ui.add_sized([180.0,32.0],egui::TextEdit::singleline(&mut self.maintenance_proof).id(egui::Id::new("otp-maintenance-proof")).vertical_align(Align::Center).hint_text("OTP xác thực lại"));
                         if button(ui,"Xác nhận thu hồi",can&&!self.maintenance_proof.is_empty(),true){
                             let proof=Zeroizing::new(std::mem::take(&mut self.maintenance_proof));
                             self.confirm=None;self.send(Cmd::MaintenanceRequest(device.clone(),serial.clone(),model.clone(),proof));
@@ -1790,6 +1812,7 @@ impl Dashboard{
         if !open||close{self.approval_target=None;}
     }
     fn render(&mut self,ctx:&egui::Context){
+        block_otp_copy_cut(ctx);
         #[cfg(test)] {self.approval_bounds=None;}
         // Spec §01: locking never stops an already-running ADB Setup job (`OpClass::AdbContinuation`).
         let adb_allowed=(self.online||self.lock_pending)&&!self.review&&(!self.locked||self.adb_panel.busy());
@@ -1833,7 +1856,7 @@ impl Dashboard{
             centered_window(ctx,"Sửa tình trạng máy",360.0).open(&mut open).show(ctx,|ui|{
                 ui.label(&serial);
                 ui.horizontal(|ui|{ui.checkbox(&mut self.condition_broken,"Vỡ");ui.checkbox(&mut self.condition_damaged,"Hư hỏng");});
-                ui.add(egui::TextEdit::singleline(&mut self.condition_proof).vertical_align(Align::Center).hint_text("OTP đăng nhập (6 số)"));
+                ui.add(egui::TextEdit::singleline(&mut self.condition_proof).id(egui::Id::new("otp-condition-proof")).vertical_align(Align::Center).hint_text("OTP đăng nhập (6 số)"));
                 ui.horizontal(|ui|{
                     if button(ui,"Lưu",self.online&&!self.busy&&self.condition_proof.len()==6,true){
                         let proof=Zeroizing::new(std::mem::take(&mut self.condition_proof));
@@ -2079,7 +2102,7 @@ impl Dashboard{
                 muted(ui,"Giữ lịch sử mượn/trả. Chỉ xóa sau khi PDA xác nhận không còn phiên offline; lần sau phải duyệt như máy mới.");
                 ui.horizontal_wrapped(|ui|{
                     if button(ui,"Gửi OTP Email",valid,false){self.send(Cmd::RequestCode("tamnv2".into()));}
-                    ui.add_sized([180.0,32.0],egui::TextEdit::singleline(&mut self.delete_proof).vertical_align(Align::Center).hint_text("OTP PDA / xác thực OWNER"));
+                    ui.add_sized([180.0,32.0],egui::TextEdit::singleline(&mut self.delete_proof).id(egui::Id::new("otp-delete-proof")).vertical_align(Align::Center).hint_text("OTP PDA / xác thực OWNER"));
                 });
                 ui.horizontal(|ui|{
                     if button(ui,"Xác nhận xóa",valid&&!self.delete_proof.is_empty(),true){
@@ -2134,7 +2157,7 @@ impl Dashboard{
                 let key=string(&r,"device_key").to_owned();
                 centered_window(ctx,format!("Khôi phục OTP • {}",string(&r,"serial")),420.0).id(egui::Id::new("device-otp")).open(&mut open).resizable(false).show(ctx,|ui|{
                     ui.horizontal(|ui|{
-                        ui.add_sized([180.0,32.0],egui::TextEdit::singleline(&mut self.challenge).vertical_align(Align::Center).hint_text("Mã yêu cầu trên PDA"));
+                        ui.add_sized([180.0,32.0],egui::TextEdit::singleline(&mut self.challenge).id(egui::Id::new("otp-challenge")).vertical_align(Align::Center).hint_text("Mã yêu cầu trên PDA"));
                         if button(ui,"Tạo mã",self.online&&!self.busy&&!pending(&r)&&matches!(self.challenge.trim().len(),4|16),true){self.send(Cmd::Otp(key.clone(),self.challenge.trim().into()));}
                     });
                     if !self.recovery.is_empty(){ui.label(T::new(&self.recovery).monospace().size(26.0));}
@@ -2235,7 +2258,7 @@ impl Dashboard{
                 ui.horizontal(|ui|{
                     ui.label("Challenge (16 số):");
                     // Spec §05: OTP / challenge digits are displayed directly, never masked with *.
-                    let resp=ui.add_sized([220.0,28.0],egui::TextEdit::singleline(&mut self.offline_otp_challenge).char_limit(16).hint_text("Nhập đủ 16 số trên PDA").vertical_align(Align::Center));
+                    let resp=ui.add_sized([220.0,28.0],egui::TextEdit::singleline(&mut self.offline_otp_challenge).id(egui::Id::new("otp-offline-challenge")).char_limit(16).hint_text("Nhập đủ 16 số trên PDA").vertical_align(Align::Center));
                     if resp.changed(){self.offline_otp_challenge.retain(|c|c.is_ascii_digit());}
                 });
                 let valid=self.offline_otp_device.len()==64&&self.offline_otp_challenge.len()==16&&!self.offline_otp_employee.trim().is_empty();
@@ -2302,11 +2325,14 @@ impl Dashboard{
                         let targets=std::mem::take(&mut self.recall_targets);
                         let reason=std::mem::take(&mut self.recall_reason).trim().to_owned();
                         if targets.len()==1{
-                            let (k,sess,rev)=targets[0].clone();
+                            let (k,sess,rev,_)=targets[0].clone();
                             self.send(Cmd::V2RecallLoan(k,reason,sess,rev));
                         }else{
-                            let keys:Vec<String>=targets.into_iter().map(|(k,_,_)|k).collect();
-                            self.send(Cmd::V2Batch{op:"recall".into(),keys,extra:serde_json::json!({"reason":reason})});
+                            let keys:Vec<String>=targets.iter().map(|(k,_,_,_)|k.clone()).collect();
+                            match supra_pda_manager_core::v2_contract::recall_batch_extra(&targets,&reason){
+                                Ok(extra)=>self.send(Cmd::V2Batch{op:"recall".into(),keys,extra}),
+                                Err(_)=>self.status="Không tạo được lệnh thu hồi hàng loạt: thiếu revision/phiên mượn của PDA; hãy chọn lại.".into(),
+                            }
                         }
                         close=true;
                     }
@@ -2364,7 +2390,7 @@ impl Dashboard{
                 });
                 ui.add_space(4.0);
                 // Spec §05: OTP digits displayed directly without * masking.
-                let resp=ui.add(egui::TextEdit::singleline(&mut self.v2_cond_code).char_limit(6).hint_text("OTP xác nhận (6 số)").desired_width(220.0).vertical_align(Align::Center));
+                let resp=ui.add(egui::TextEdit::singleline(&mut self.v2_cond_code).id(egui::Id::new("otp-v2-cond-code")).char_limit(6).hint_text("OTP xác nhận (6 số)").desired_width(220.0).vertical_align(Align::Center));
                 if resp.changed(){self.v2_cond_code.retain(|c|c.is_ascii_digit());}
                 let valid=self.online&&!self.busy&&self.v2_cond_code.len()==6;
                 ui.horizontal(|ui|{
@@ -2382,6 +2408,25 @@ impl Dashboard{
 }
 impl Drop for Dashboard{fn drop(&mut self){if let Some(tx)=&self.tx{let _=tx.send(Cmd::Exit);}self.proof.zeroize();self.recovery.zeroize();self.maintenance_proof.zeroize();self.delete_proof.zeroize();self.auth_proof.zeroize();self.auth_code.zeroize();self.condition_proof.zeroize();self.lock_code.zeroize();self.lock_password.zeroize();self.lock_pw_code.zeroize();self.offline_otp_code.zeroize();self.v2_cond_code.zeroize();}}
 use zeroize::Zeroize;
+/// Numeric OTP and short-lived proof fields must never leak through the
+/// clipboard. egui has no built-in per-field clipboard switch, so we give each
+/// such field a stable id and strip Copy/Cut input events while it has focus.
+const PROTECTED_OTP_IDS:[&str;11]=[
+    "otp-lock-code","otp-auth-code","otp-maintenance-proof","otp-condition-proof",
+    "otp-delete-proof","otp-challenge","otp-offline-challenge","otp-v2-cond-code",
+    "otp-service-proof","secret-login-proof","secret-auth-proof",
+];
+fn strip_otp_copy_cut(events:&mut Vec<egui::Event>){
+    events.retain(|e|!matches!(e,egui::Event::Copy|egui::Event::Cut));
+}
+fn otp_copy_cut_blocked(ctx:&egui::Context)->bool{
+    ctx.memory(|m|PROTECTED_OTP_IDS.iter().any(|id|m.has_focus(egui::Id::new(*id))))
+}
+fn block_otp_copy_cut(ctx:&egui::Context){
+    if otp_copy_cut_blocked(ctx){
+        ctx.input_mut(|i|strip_otp_copy_cut(&mut i.events));
+    }
+}
 impl eframe::App for Dashboard{
     fn update(&mut self,ctx:&egui::Context,_frame:&mut eframe::Frame){
         self.updates();
@@ -2617,7 +2662,7 @@ mod dashboard_tests{
         assert_eq!(v2_lock_and_command_cell(&row,0,&cmds).0,"Đã thực thi • Khóa hạn chế");
     }
     #[test]fn manual_admin_password_unlock_succeeds_without_network(){
-        let store=Store::open(":memory:").unwrap();crate::lock::cache_admin_password(&store,"synthetic-admin-password-1291").unwrap();
+        let store=Store::open(":memory:").unwrap();crate::lock::cache_admin_password(&store,"tester","synthetic-admin-password-1291").unwrap();
         let mut d=Dashboard::fixture();d.review=false;d.online=false;d.authenticated=false;d.user="tester".into();d.local_store=Some(store);
         d.locked=true;d.lock_method=UnlockMethod::ManagerAdminPassword;d.lock_password="synthetic-admin-password-1291".into();
         d.try_unlock();
@@ -2678,11 +2723,12 @@ mod dashboard_tests{
         d.focused_device=Some(first.clone());d.rebuild_apps();
         assert_eq!(d.selected,checked);
         assert_eq!(d.view_ids(),[first].into_iter().collect::<BTreeSet<_>>());
-        let r=serde_json::json!({"device_key":"a".repeat(64),"session":"loan-a","loan_rev":7,"return_pending":0});
-        assert_eq!(Dashboard::return_item(&r),Some(("a".repeat(64),"loan-a".into(),7)));
-        for bad in [serde_json::json!({"device_key":"a".repeat(64),"session":"loan-a","loan_rev":7,"return_pending":1}),
-                    serde_json::json!({"device_key":"a".repeat(64),"session":"loan-a"}),
-                    serde_json::json!({"device_key":"a".repeat(64),"session":"","loan_rev":7})]{
+        let r=serde_json::json!({"device_key":"a".repeat(64),"session":"loan-a","loan_rev":7,"state_rev":11,"return_pending":0});
+        assert_eq!(Dashboard::return_item(&r),Some(("a".repeat(64),"loan-a".into(),7,11)));
+        for bad in [serde_json::json!({"device_key":"a".repeat(64),"session":"loan-a","loan_rev":7,"state_rev":11,"return_pending":1}),
+                    serde_json::json!({"device_key":"a".repeat(64),"session":"loan-a","state_rev":11}),
+                    serde_json::json!({"device_key":"a".repeat(64),"session":"","loan_rev":7,"state_rev":11}),
+                    serde_json::json!({"device_key":"a".repeat(64),"session":"loan-a","loan_rev":7})]{
             assert!(Dashboard::return_item(&bad).is_none());
         }
     }
@@ -2771,8 +2817,11 @@ mod dashboard_tests{
         assert!(d.locked);
         assert!(d.fleet.lock().unwrap().is_none(),"self.fleet must be wiped on lock");
         // Clicking logout while locked must wipe local state AND stay locked while HTTP logout is in-flight
+        let generation=d.unlock_generation;
         d.begin_logout_from_lock();
         assert!(d.locked,"must remain locked until logout update arrives");
+        assert_eq!(d.unlock_generation,generation.wrapping_add(1),"logout invalidates in-flight Windows Hello results");
+        assert!(d.hello_rx.is_none()&&!d.hello_busy);
         assert!(!d.online&&!d.authenticated);
         assert!(d.rows.is_empty()&&d.history.is_empty());
         assert!(d.fleet.lock().unwrap().is_none());
@@ -2808,6 +2857,74 @@ mod dashboard_tests{
         locked_cmds.insert(ok_key.clone(),CommandView{command_id:"c1".into(),device_key:ok_key.clone(),command_type:v2_contract::CommandType::SecurityLock,state:CommandState::Executed,lock_level:Some(LockLevel::FullDo),error_code:String::new()});
         assert!(row_is_locked(&avail,at,&locked_cmds));
         assert!(!is_reassign_target_available(&avail,&from,at,&locked_cmds));
+    }
+    #[test]fn stale_windows_hello_result_is_ignored_after_logout_or_generation_change(){
+        for (stale_generation,logout_pending) in [(3u64,false),(5u64,true)]{
+            let mut d=Dashboard::fixture();
+            d.review=false;d.online=true;d.authenticated=true;d.user="tamnv2".into();
+            d.gate.lock(LockReason::Manual);
+            d.locked=true;d.logout_pending=logout_pending;d.unlock_generation=5;
+            d.status="stale-guard".into();d.hello_message="stale-guard".into();d.hello_busy=true;
+            let (tx,rx)=mpsc::channel();
+            tx.send((stale_generation,UnlockStep::Unlocked)).unwrap();
+            d.hello_rx=Some(rx);
+            d.poll_windows_hello();
+            assert!(d.locked,"a late Windows Hello success must never unlock");
+            assert!(d.gate.is_locked(),"the SessionGate must remain locked");
+            assert_eq!(d.status,"stale-guard","no status/audit text may change");
+            assert_eq!(d.hello_message,"stale-guard");
+            assert!(d.hello_rx.is_none()&&!d.hello_busy);
+        }
+    }
+    #[test]fn totp_step_persist_failure_fails_closed(){
+        let dir=std::env::current_dir().unwrap().join(".tmp");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path=dir.join(format!("supra-pda-totp-fail-{}.db",uuid::Uuid::new_v4()));
+        let store=Store::open(&path).unwrap();
+        let key=Zeroizing::new([7u8;32]);
+        supra_pda_manager_core::fleet_cache::FleetKeyCache::new(supra_pda_manager_core::fleet_cache::Dpapi).save(&store,"tamnv2",&supra_pda_manager_core::fleet_cache::FleetKey::new(*key)).unwrap();
+        let step=now_u64()/1000/30;
+        let code=supra_pda_manager_core::authenticator_totp(supra_pda_manager_core::authenticator_fleet_seed(&key).as_ref(),step);
+        // Force the real SQLite save to fail with a trigger, without any test-only
+        // hook in the production Store.
+        let guard=rusqlite::Connection::open(&path).unwrap();
+        guard.execute_batch(r#"
+            CREATE TRIGGER fail_totp_step_insert BEFORE INSERT ON local_settings
+            WHEN NEW.key='manager_lock_totp_step_v1'
+            BEGIN SELECT RAISE(ABORT,'forced test failure'); END;
+            CREATE TRIGGER fail_totp_step_update BEFORE UPDATE ON local_settings
+            WHEN NEW.key='manager_lock_totp_step_v1'
+            BEGIN SELECT RAISE(ABORT,'forced test failure'); END;
+        "#).unwrap();
+        let mut d=Dashboard::fixture();
+        d.review=false;d.online=false;d.authenticated=false;d.user="tamnv2".into();d.local_store=Some(store);
+        d.gate.lock(LockReason::Manual);
+        d.locked=true;d.lock_method=UnlockMethod::OfflineAuthenticator;d.lock_code=code;
+        d.try_unlock();
+        assert!(d.locked);
+        assert!(d.gate.is_locked(),"TOTP must not unlock the gate when its replay step cannot be saved");
+        assert!(d.lock_last_totp_step.is_none(),"a failed save must not advance the in-memory replay step");
+        assert!(d.lock_error.contains("Không lưu được bước chống phát lại TOTP"));
+        let entries=d.local_store.as_ref().unwrap().lock_audit_entries(20).unwrap();
+        assert!(entries.iter().any(|e|e.1=="unlock_failed"&&e.4=="totp_step_persist_failed"));
+        assert!(!entries.iter().any(|e|e.1=="unlock_success"));
+        drop(entries);drop(d);drop(guard);
+        for suffix in ["","-wal","-shm"]{
+            let mut file=path.as_os_str().to_os_string();file.push(suffix);let _=std::fs::remove_file(file);
+        }
+    }
+    #[test]fn otp_fields_block_copy_and_cut_events(){
+        let ctx=egui::Context::default();
+        ctx.memory_mut(|m|m.request_focus(egui::Id::new("otp-lock-code")));
+        ctx.input_mut(|i|i.events=vec![egui::Event::Copy,egui::Event::Cut,egui::Event::Text("123456".into())]);
+        block_otp_copy_cut(&ctx);
+        assert!(ctx.input(|i|i.events.iter().all(|e|!matches!(e,egui::Event::Copy|egui::Event::Cut))));
+        assert_eq!(ctx.input(|i|i.events.len()),1);
+        // Non-OTP fields keep normal clipboard behavior.
+        ctx.memory_mut(|m|m.request_focus(egui::Id::new("search")));
+        ctx.input_mut(|i|i.events=vec![egui::Event::Copy,egui::Event::Cut]);
+        block_otp_copy_cut(&ctx);
+        assert_eq!(ctx.input(|i|i.events.len()),2);
     }
 }
 
@@ -2871,7 +2988,7 @@ impl RemotePanel{
                     cmd=Some(Cmd::ApkStatus(self.id.clone(),false,Zeroizing::new(std::mem::take(&mut self.proof))));
                 }
             });
-            ui.add_enabled(ready,egui::TextEdit::singleline(&mut self.proof).vertical_align(Align::Center).hint_text("OTP PDA / xác thực OWNER"));
+            ui.add_enabled(ready,egui::TextEdit::singleline(&mut self.proof).id(egui::Id::new("otp-service-proof")).vertical_align(Align::Center).hint_text("OTP PDA / xác thực OWNER"));
             if ui.add_enabled(ready,egui::Button::new("Gửi OTP Email")).clicked(){cmd=Some(Cmd::RequestCode("tamnv2".into()));}
             if let Some((pkg,version,cert))=self.remove.clone(){
                 if ui.add_enabled(ready&&self.targets.len()==1&&!self.proof.is_empty(),egui::Button::new("Xác nhận gỡ APP / thử lại cùng mã")).clicked(){
