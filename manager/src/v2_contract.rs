@@ -39,7 +39,7 @@ impl AssetState {
     pub fn label(self) -> &'static str {
         match self {
             Self::Available => "Khả dụng",
-            Self::LentOut => "Đang mượn",
+            Self::LentOut => "Bộ phận khác mượn",
             Self::SentForRepair => "Gửi sửa chữa",
             Self::DamagedAtDc => "Hư hỏng tại DC",
         }

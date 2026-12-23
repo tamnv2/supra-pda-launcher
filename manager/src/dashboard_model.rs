@@ -185,7 +185,7 @@ pub fn is_unenrolled_asset(v:&Value)->bool{
 pub enum OperationalStatus{
     Idle,          // Đang rảnh (Khả dụng)
     InUse,         // Đang dùng (Khả dụng)
-    LentOut,       // Cho mượn (Không khả dụng)
+    LentOut,       // Bộ phận khác mượn (Không khả dụng)
     DamagedAtDc,   // Hư hỏng tại DC (Không khả dụng)
     SentForRepair, // Hư hỏng gửi sửa (Không khả dụng)
 }
@@ -194,7 +194,7 @@ impl OperationalStatus{
         match self{
             Self::Idle=>"Đang rảnh",
             Self::InUse=>"Đang dùng",
-            Self::LentOut=>"Cho mượn",
+            Self::LentOut=>"Bộ phận khác mượn",
             Self::DamagedAtDc=>"Hư hỏng tại DC",
             Self::SentForRepair=>"Hư hỏng gửi sửa",
         }
@@ -209,9 +209,13 @@ pub enum ExteriorTone{Intact,Broken,Review}
 
 /// Column 4 (`Ngoại quan`): NEVER prints "Hư hỏng". Legacy `DAMAGED` rows flagged with
 /// `review_required=true` display "Cần đối soát"; otherwise maps to "Vỡ màn hình" or "Nguyên vẹn".
+/// `review_required` chỉ có nghĩa khi Backend V2.1 trả kèm trường tài sản; Backend cũ dùng cờ này cho luồng khác.
+pub fn review_flag(v:&Value)->bool{
+    v.get("review_required").and_then(Value::as_bool)==Some(true)
+        &&(v.get("asset_state").is_some()||v.get("asset_revision").is_some()||v.get("exterior").is_some())
+}
 pub fn exterior_column_display(v:&Value)->(&'static str,ExteriorTone){
-    let review_required=v.get("review_required").and_then(Value::as_bool)==Some(true);
-    if review_required{
+    if review_flag(v){
         return ("Cần đối soát",ExteriorTone::Review);
     }
     if is_row_screen_broken(v){
@@ -349,7 +353,7 @@ pub fn classify_row(r:&Value,at_ms:i64,live_locked:bool)->Option<RowClassificati
     };
 
     let screen_broken=is_row_screen_broken(r);
-    let review_required=r.get("review_required").and_then(Value::as_bool)==Some(true);
+    let review_required=review_flag(r);
     let launcher_locked=!is_manual&&(live_locked||row_locked_from_snapshot(r,at_ms));
     let ota_outdated=!is_manual&&is_row_ota_outdated(r);
     Some(RowClassification{
@@ -384,7 +388,7 @@ impl KpiFilter{
             Self::All=>"Tổng PDA",
             Self::Available=>"Khả dụng",
             Self::Unavailable=>"Không khả dụng",
-            Self::LentOut=>"Cho mượn",
+            Self::LentOut=>"Bộ phận khác mượn",
             Self::DamagedAtDc=>"Hư hỏng tại DC",
             Self::SentForRepair=>"Hư hỏng gửi đi sửa chữa",
             Self::ExteriorIntact=>"Nguyên vẹn",

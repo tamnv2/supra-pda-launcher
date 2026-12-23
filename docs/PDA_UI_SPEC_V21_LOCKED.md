@@ -25,7 +25,7 @@
 2. **Khối `THỐNG KÊ PDA` (12 ô = 2 hàng × 6 cột, 6 cụm màu nền riêng biệt):**
    - **Hàng 1:**
      - **Cụm 1 (Tổng quan tài sản):** `Tổng PDA`, `Khả dụng`, `Không khả dụng`
-     - **Cụm 2 (Không khả dụng chi tiết):** `Cho mượn`, `Hư hỏng tại DC`, `Hư hỏng gửi đi sửa chữa`
+     - **Cụm 2 (Không khả dụng chi tiết):** `Bộ phận khác mượn`, `Hư hỏng tại DC`, `Hư hỏng gửi đi sửa chữa`
    - **Hàng 2:**
      - **Cụm 3 (Ngoại quan):** `Nguyên vẹn`, `Vỡ màn hình`
      - **Cụm 4 (Vận hành khả dụng):** `Đang rảnh`, `Đang sử dụng`
@@ -35,27 +35,29 @@
 3. **Lọc bảng khớp 100% số lượng KPI:** Bấm bất kỳ ô nào trong 12 ô KPI sẽ lọc bảng `DANH SÁCH PDA` hiển thị đúng số lượng máy khớp với con số trên ô KPI đó ở cùng snapshot.
 4. **5 đẳng thức cứng M2 (bao gồm fallback khi nối Backend cũ):**
    1. `Khả dụng = Đang rảnh + Đang sử dụng`
-   2. `Không khả dụng = Cho mượn + Hư hỏng tại DC + Hư hỏng gửi đi sửa chữa`
+   2. `Không khả dụng = Bộ phận khác mượn + Hư hỏng tại DC + Hư hỏng gửi đi sửa chữa`
    3. `Tổng PDA = Khả dụng + Không khả dụng`
    4. `Nguyên vẹn + Vỡ màn hình = Tổng PDA`
-   5. Tài sản nhập tay chưa cài Launcher (`unenrolled`) vẫn được tính vào `Khả dụng`/`Đang rảnh` (hoặc `Không khả dụng` nếu hư hỏng/cho mượn), nhưng **tuyệt đối không** tính vào `Khóa Launcher` và `Chưa cập nhật OTA`.
+   5. Tài sản nhập tay chưa cài Launcher (`unenrolled`) vẫn được tính vào `Khả dụng`/`Đang rảnh` (hoặc `Không khả dụng` nếu hư hỏng/bộ phận khác mượn), nhưng **tuyệt đối không** tính vào `Khóa Launcher` và `Chưa cập nhật OTA`.
 
 ---
 
-## 3. Vùng chia đôi (71% Trái | 29% Phải) & Bảng `DANH SÁCH PDA` đúng 10 cột (M3)
+## 3. Vùng chia đôi (71% Trái | 29% Phải) & Bảng `DANH SÁCH PDA` đúng 11 cột (M3, tinh chỉnh 4D)
 
-1. **Tỷ lệ chia đôi mặc định:** `71%` trái (`DANH SÁCH PDA`) | `29%` phải (`ỨNG DỤNG TRÊN PDA`), có thanh kéo điều chỉnh và ngưỡng rộng tối thiểu an toàn.
-2. **Bảng `DANH SÁCH PDA` — BỎ HOÀN TOÀN cột `Thao tác` trên từng dòng, giữ đúng 10 cột theo thứ tự:**
+1. **Tỷ lệ chia đôi mặc định:** `71%` trái (`DANH SÁCH PDA`) | `29%` phải (`ỨNG DỤNG TRÊN PDA`), thanh kéo ở giữa (nhấp đúp để về mặc định); khi kéo, độ rộng cột của cả hai bảng co giãn theo tỷ lệ. Kéo mép cột trên thanh tiêu đề để chỉnh từng cột (nhấp đúp mép cột để đặt lại mặc định). Tỷ lệ chia và độ rộng cột lưu ở `%APPDATA%\SUPRA-PDA-Manager\layout.json` (`schema_version = 1`), nên mở lại hoặc ghi đè `.exe` mới vẫn giữ nguyên.
+2. **Bảng `DANH SÁCH PDA` — BỎ HOÀN TOÀN cột `Thao tác` trên từng dòng, đúng 11 cột theo thứ tự:**
    1. `[Checkbox]`
    2. `Serial / ID` (đủ rộng không cắt mã `NLS-MT90`)
    3. `Tài sản` (`Khả dụng` / `Không khả dụng`)
-   4. `Ngoại quan` (`Nguyên vẹn` / `Vỡ màn hình` — tuyệt đối không hiển thị `Hư hỏng` ở cột này; dữ liệu hư hỏng cũ có `review_required = true` hiển thị rõ `Cần đối soát`, còn lại ánh xạ `Nguyên vẹn` trừ khi vỡ màn hình)
-   5. `Tình trạng` (`Đang dùng` / `Đang rảnh` / `Cho mượn` / `Hư hỏng tại DC` / `Hư hỏng gửi sửa` — không cắt chữ)
-   6. `Launcher & Version` (ví dụ `Owner_v0.4.14`, `Thường_v0.4.14`, `Chưa cài`; chấm vàng OTA khi bản cũ hợp lệ nâng cấp; biểu tượng khóa khi đang khóa; phản ánh đúng `launcher_capabilities` / `enforcement_health` khi có)
-   7. `Kết nối & Pin`
-   8. `Mã nhân viên`
-   9. `NCC`
-   10. `Họ và tên`
+   4. `Ngoại quan` (`Nguyên vẹn` / `Vỡ màn hình` — tuyệt đối không hiển thị `Hư hỏng` ở cột này; dữ liệu hư hỏng cũ chỉ hiện `Cần đối soát` khi Backend V2.1 trả rõ `review_required = true` kèm trường tài sản; Backend cũ luôn ánh xạ `Nguyên vẹn` / `Vỡ màn hình`, khớp 100% hai ô KPI cùng tên)
+   5. `Tình trạng` (`Đang dùng` / `Đang rảnh` / `Bộ phận khác mượn` / `Hư hỏng tại DC` / `Hư hỏng gửi sửa` — không cắt chữ)
+   6. `Launcher & Version` (ví dụ `Owner_v0.4.14`, `Thường_v0.4.14`, `Chưa cài`; chấm vàng OTA khi bản cũ hợp lệ nâng cấp; biểu tượng khóa vẽ bằng Painter khi đang khóa; phản ánh đúng `launcher_capabilities` / `enforcement_health` khi có)
+   7. `Kết nối`
+   8. `Pin` (số `%`; khi đang sạc vẽ tia sét cạnh số, không có dữ liệu hiện `—`)
+   9. `Mã nhân viên`
+   10. `NCC`
+   11. `Họ và tên`
+   - Không có hộp thông tin nổi khi rê chuột lên dòng PDA. Cả bảng dùng một bộ font tiếng Việt, không dùng monospace; mũi tên, tia sét, khóa, sao chép đều vẽ bằng Painter hoặc dùng ký tự có chắc trong font.
 3. **Panel phải `ỨNG DỤNG TRÊN PDA` (29%):**
    - Tiêu đề + nút chính `Bật/Tắt hàng loạt` ở góc trên phải
    - Thanh đối tượng đang chọn (tóm tắt số PDA + trạng thái áp dụng)
@@ -73,8 +75,8 @@
    - Khi lọc, đổi ô KPI, làm mới hoặc kết nối lại → đối soát lại tập đang chọn theo `asset_id` tồn tại trong snapshot và hiển thị cảnh báo rõ số máy đang chọn nằm ngoài bộ lọc hiện tại.
 2. **Thanh thao tác phía trên bảng:**
    - Trái: `[Có MNV]` + trạng thái số máy đang chọn + nút `Bỏ chọn`.
-   - Phải: `Khóa / Mở khóa`, `Gửi thông báo`, `Thoát MNV`, `Cấp Offline OTP`, menu thả xuống `Nghiệp vụ ▾` gồm:
-     - Khóa hẹn giờ (5 phút / 15 phút / 30 phút)
+   - Phải: nút `Khóa` / `Mở khóa` / `Khóa / Mở khóa` (nhãn đổi theo các PDA đã cài Launcher đang chọn: tất cả đang mở → `Khóa`; tất cả đang khóa → `Mở khóa`; lẫn lộn → `Khóa / Mở khóa`; chưa chọn hoặc chỉ tài sản nhập tay → mờ, nhãn `Khóa / Mở khóa`), `Gửi thông báo`, `Thoát MNV`, `Cấp Offline OTP`, menu thả xuống `Nghiệp vụ` (luôn sáng, mở được khi chưa chọn PDA) gồm:
+     - Thêm PDA thủ công (luôn sáng)
      - Cập nhật Tài sản & Tình trạng
      - Cập nhật Ngoại quan
      - Đồng bộ ngay
@@ -82,10 +84,12 @@
      - Đặt lại phê duyệt
      - Xem chi tiết & Nhật ký
      - Xóa thiết bị
+   - Hộp thoại `Khóa`: chọn `5 phút` / `10 phút` / `15 phút` / `30 phút` / `Tự điền` (số nguyên 1–60 phút theo biên độ `timed-lock` của Manager) hoặc `Không giới hạn` (khóa bảo mật, tách riêng). `Mở khóa` chỉ hỏi xác nhận ngắn rồi gửi `timed-lock` với `minutes = 0`.
+   - Hộp thoại `Thêm PDA thủ công`: Serial / ID (bắt buộc), Model, Trạng thái tài sản (`Hư hỏng tại DC`, `Hư hỏng gửi đi sửa chữa`, `Bộ phận khác mượn`, `Khả dụng`), Ngoại quan (`Nguyên vẹn`, `Vỡ màn hình`), Ghi chú. Gọi route `add-asset` rồi `asset/update` (theo serial) cho trạng thái khác `Khả dụng`; chưa có trường Model ở route nên Model được ghi vào đầu Ghi chú.
 3. **Quy tắc sáng/mờ theo năng lực thiết bị:**
    - **Tài sản nhập tay chưa cài Launcher (`unenrolled`):** CHỈ sáng `Cập nhật Tài sản & Tình trạng`, `Cập nhật Ngoại quan`, `Xem chi tiết & Nhật ký`, `Xóa thiết bị`. MỜ `Khóa / Mở khóa`, `Gửi thông báo`, `Thoát MNV`, `Cấp Offline OTP`, `Đồng bộ ngay`, `Gỡ ứng dụng từ xa`, `Đặt lại phê duyệt`.
    - **`Cấp Offline OTP`:** CHỈ sáng khi chọn đúng 1 PDA đã cài Launcher (`enrolled`).
-   - **`Khóa / Mở khóa`:** Luôn mở hộp thoại cho chọn rõ `Khóa Launcher` hoặc `Mở khóa Launcher`; không tự đoán hành động theo máy đầu tiên khi chọn hỗn hợp.
+   - **`Khóa` / `Mở khóa`:** Nhãn nút theo thực tế PDA đang chọn; chỉ khi chọn lẫn cả máy khóa và máy mở mới hiện `Khóa / Mở khóa` và hộp thoại bắt chọn rõ một hành động.
    - **Thao tác phá hủy (`Xóa thiết bị`, `Đặt lại phê duyệt`, `Gỡ ứng dụng từ xa`, `Thoát MNV` hàng loạt):** Hộp thoại xác nhận bắt buộc hiển thị rõ số lượng và danh sách Serial các máy bị tác động.
 
 ---

@@ -95,3 +95,19 @@ Branch: `feat/v21-launcher` (branched from `feat/v21-contract` @ `89bd88fe655b6d
 - [x] **Kiểm thử & Quality Gate Rust:**
   - `cargo check --all-targets`, `cargo clippy --all-targets`, `cargo test`, `cargo build --release` (`manager/target/release/SUPRA-PDA-Manager.exe`, version `1.0.17`) đều PASS.
   - `NOT VERIFIED`: kiểm thử trực quan thủ công trên màn hình Windows 1366×768 / 1600×900 / 1920×1080 (DPI 100/125/150%, Light/Dark) và E2E nối trực tiếp Backend `d94766825`.
+
+## Step 4D/6 — Tinh chỉnh giao diện & UX Desktop Manager Rust theo 10 yêu cầu kiểm thử EXE v1.0.17 (`feat/v21-manager`)
+
+- [x] **1. OTP nghiệp vụ PDA:** bỏ nút làm mới, thay bằng nút `Sao chép` (đưa mã 6 số hiện hành vào clipboard, báo `Đã sao chép mã OTP`).
+- [x] **2. Bỏ hộp thông tin PDA** nổi khi rê chuột vào dòng bảng `DANH SÁCH PDA`.
+- [x] **3. Bảng 11 cột:** tách `Kết nối` | `Pin`; khi đang sạc vẽ tia sét bằng Painter cạnh số `%`, không có dữ liệu hiện `—`.
+- [x] **4. Bố cục bền vững:** kéo mép cột (nhấp đúp để đặt lại) cho cả 2 bảng; thanh chia 2 cụm co giãn cột theo tỷ lệ; lưu `layout.json` (`schema_version = 1`) ở `%APPDATA%\SUPRA-PDA-Manager\` (module `ui_prefs`), ghi đè `.exe` vẫn giữ.
+- [x] **5. Một bộ font** cho toàn giao diện (bỏ monospace trong bảng/OTP); bỏ ký tự `▾`, biểu tượng 🔒/● — thay bằng hình vẽ Painter (mũi tên, khóa, chấm OTA, tia sét).
+- [x] **6. `Cho mượn` → `Bộ phận khác mượn`** (KPI, lọc nhanh, bảng, modal tài sản, cảnh báo chính sách hàng loạt, spec); wire `LENT_OUT` giữ nguyên.
+- [x] **7. Nút `Khóa` / `Mở khóa` / `Khóa / Mở khóa`** đổi nhãn theo trạng thái thực của các PDA đã cài Launcher đang chọn.
+- [x] **8. Chọn thời gian khóa ở hộp thoại `Khóa`:** 5 / 10 / 15 / 30 phút, `Tự điền` (1–60 phút), hoặc `Không giới hạn`; bỏ `Khóa hẹn giờ` khỏi menu `Nghiệp vụ`.
+- [x] **9. `Nghiệp vụ` luôn sáng** kể cả khi chưa chọn PDA; thêm `Thêm PDA thủ công` (route `add-asset`, rồi `asset/update` theo serial nếu trạng thái khác `Khả dụng`).
+- [x] **10. Màn hình khóa:** một thẻ gọn căn giữa (~420px), xóa toàn bộ chữ kỹ thuật thừa.
+- [x] **11. `Ngoại quan` khi nối Backend cũ:** `Cần đối soát` chỉ hiện khi Backend V2.1 trả `review_required = true` kèm trường tài sản; Backend cũ hiện `Nguyên vẹn` / `Vỡ màn hình`, khớp số lượng hai ô KPI.
+- **Ghi chú:** repo `supra-inventory` không đọc được từ phiên này nên chưa đối chiếu `pda-manager-relay.ts`; biên độ `timed-lock` lấy theo kiểm tra của Manager (`minutes` ≤ 60, `0` = mở khóa) và route thêm tài sản theo client hiện có. `Model` chưa có trường riêng ở route `add-asset` nên được ghi vào đầu Ghi chú.
+- `NOT VERIFIED`: kiểm thử trực quan trên màn hình thật và E2E nối Backend production.

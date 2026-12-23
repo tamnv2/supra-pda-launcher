@@ -192,7 +192,7 @@ enum Cmd{
     ApkRemove(String,String,String,u64,String,u32,Zeroizing<String>),
     ApkInspect(PathBuf,PathBuf,PathBuf,PathBuf,Arc<AtomicBool>),ApkSend(String,Vec<String>,u32,supra_pda_manager_core::remote_apk::Manifest,PathBuf,Zeroizing<String>),ApkStatus(String,bool,Zeroizing<String>),
     Approve(String,String,bool,i64,bool,bool),Condition(String,String,i64,bool,bool,Zeroizing<String>),ResetDeviceApproval(String,i64),ResetDeviceApprovalBatch(Vec<(String,i64)>),DeleteDevice(String,String,i64,Zeroizing<String>),ResolveConflict(String,String,i64),MaintenanceRequest(String,String,String,Zeroizing<String>),MaintenanceCancel(String,String,Zeroizing<String>),MaintenanceStatus(String),Exit,
-    ManualAssets,AddAsset(String,String,String),PolicyPreview(String,String),ConditionReview(String,i64,String,bool,String),ForceReturn(String,i64,String),ForceRecall(String,i64,String),SoftDelete(String,i64,String),LauncherHandover(String,String,String,String,i64,String),LauncherRevoke(String,String,String,i64,String),AuditList,LauncherStatus(String),LauncherVerify(String,Zeroizing<String>),LauncherReset(String),
+    ManualAssets,AddAsset(String,String,String,String,v2_contract::AssetState),PolicyPreview(String,String),ConditionReview(String,i64,String,bool,String),ForceReturn(String,i64,String),ForceRecall(String,i64,String),SoftDelete(String,i64,String),LauncherHandover(String,String,String,String,i64,String),LauncherRevoke(String,String,String,i64,String),AuditList,LauncherStatus(String),LauncherVerify(String,Zeroizing<String>),LauncherReset(String),
 }
 impl Cmd{
     fn is_mutation(&self)->bool{
@@ -1129,17 +1129,28 @@ impl Worker{
                 if reply.get("assets").and_then(Value::as_array).is_none(){return Err("Phản hồi danh sách tài sản không hợp lệ".into());}
                 out.manual_assets=Some(reply);Ok("Đã tải danh sách tài sản nhập tay".into())
             }
-            Cmd::AddAsset(serial,condition,note)=>{
+            Cmd::AddAsset(serial,condition,note,model,state)=>{
                 let serial=serial.trim();
                 if serial.is_empty()||serial.encode_utf16().count()>128{return Err("Serial không hợp lệ".into());}
                 if !matches!(condition.as_str(),"INTACT"|"SCREEN_BROKEN"|"DAMAGED"){return Err("Tình trạng máy không hợp lệ".into());}
-                let note=note.trim();
+                let model=model.trim();
+                if model.encode_utf16().count()>64{return Err("Model tối đa 64 ký tự".into());}
+                // Route add-asset chưa có trường model: gộp vào ghi chú để không mất dữ liệu.
+                let note=match (model.is_empty(),note.trim().is_empty()){(true,_)=>note.trim().to_owned(),(false,true)=>format!("Model: {model}"),(false,false)=>format!("Model: {model} • {}",note.trim())};
+                let note=note.as_str();
                 if note.encode_utf16().count()>500{return Err("Ghi chú tối đa 500 ký tự".into());}
                 if note.chars().any(|c|matches!(c as u32,0..=8|11|12|14..=31|127)){return Err("Ghi chú chứa ký tự không hợp lệ".into());}
                 let reply=self.relay()?.add_asset(serial,&condition,note).map_err(err)?;
                 let created=reply.get("created").and_then(Value::as_bool).ok_or("Service chưa xác nhận đã thêm tài sản")?;
                 let asset=reply.get("asset").filter(|a|a.is_object()).ok_or("Phản hồi tài sản nhập tay không hợp lệ")?;
                 if !string(asset,"device_key").is_empty(){return Err("Service đã gán device_key cho tài sản chưa ghép".into());}
+                if state!=v2_contract::AssetState::Available{
+                    let rev=asset.get("asset_revision").and_then(Value::as_i64).or_else(||asset.get("state_rev").and_then(Value::as_i64)).unwrap_or(0).max(0);
+                    let req=v2_contract::AssetUpdateRequest{device_key:None,serial:Some(serial.to_owned()),request_id:uuid::Uuid::new_v4().to_string(),expected_asset_revision:rev,asset_state:Some(state),exterior:None,physical_state:None,employee_code:None,expected_loan_session_id:None,expected_revision:None,review_required:None};
+                    let relay=self.relay()?;
+                    V2Client::new(relay).asset_update(&req).map_err(|_|"Đã thêm PDA nhưng Service chưa nhận trạng thái tài sản; hãy dùng Cập nhật tài sản")?;
+                }
+                self.sync()?;out.rows=Some(self.devices()?);
                 let list=self.relay()?.manual_assets().map_err(err)?;
                 if list.get("assets").and_then(Value::as_array).is_none(){return Err("Đã lưu nhưng chưa tải lại được danh sách".into());}
                 out.manual_assets=Some(list);Ok(format!("Đã {} serial {serial} trong tài sản nhập tay; chưa có device_key",if created{"thêm"}else{"cập nhật"}))
