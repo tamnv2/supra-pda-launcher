@@ -49,3 +49,13 @@ Branch: `feat/v21-launcher` (branched from `feat/v21-contract` @ `89bd88fe655b6d
   - Triển khai `V2Client::policy_batch` (`POST /api/agent/pda-manager/v1/policy/batch`) cùng bộ quản lý trạng thái 2 pha `PolicyBatchSession` (`PREVIEW` -> `APPLY`, sinh và giữ nguyên `request_id` idempotent khi retry, xử lý partial success, revision conflict, và `UNSUPPORTED` cho máy Launcher `< 0.4.14`).
   - Khóa cứng danh sách `PROTECTED_PACKAGES` (10 gói khớp Spec/Backend/Launcher) và cài đặt guard phía client (`validate_package_deny`, `ApiError::ProtectedPackageForbidden`) chặn đưa gói bảo vệ vào `package_deny` hoặc rule `allowed=false` trước khi gọi mạng.
   - Bổ sung integration/contract tests trong `manager/tests/v21_contract_tests.rs` đối chiếu trực tiếp fixtures trong `contracts/pda-v21/fixtures/` cho M2 (`asset_update`), M5 (`policy_batch`), `kpi_v21`, và các case conflict/fallback.
+
+## Step 4B/6 — Giao diện Desktop Manager Rust V2.1 & Quality Gate (`feat/v21-manager`)
+
+- [x] **Mục 4 (M1, M2, M3, M4) — Giao diện KPI V2.1, Bảng tài sản & Form cập nhật tài sản**:
+  - Nối dải chỉ số `kpi_v21` (`total`, `available`, `in_use`, `damaged_at_dc`, `sent_for_repair`, `launcher_locked`, `ota_outdated`) vào khu vực tổng quan với fallback an toàn cho backend cũ, hiển thị gọn gàng trên 1280/1366/1600 ở cả Light/Dark theme.
+  - Hiển thị cột/badge tiếng Việt tự nhiên cho trạng thái tài sản (`asset_state`), tình trạng ngoại hình (`exterior`) và trạng thái thu hồi (`recall_state`) trên bảng thiết bị và danh sách tài sản nhập tay.
+  - Nối hộp thoại cập nhật tài sản cho cả thiết bị đã đăng ký và tài sản nhập tay gọi `V2Client::asset_update`; xử lý xung đột phiên bản (`ApiError::RevisionConflict`) bằng cảnh báo rõ ràng và nút tải lại dữ liệu mới nhất thay vì ghi đè mù.
+  - Hiển thị cố định dòng bản quyền `"Phát triển hệ thống bởi tamnv2 - Pick Pack 1291"` ở thanh chân trang.
+- [ ] **Mục 5 (L6, M5) — Giao diện Offline OTP Zero-touch & Batch Policy 2 pha**
+- [ ] **Mục 6 — Nâng Version `1.0.17`, Rà soát chuỗi UI/Bản quyền & Rust Quality Gate**

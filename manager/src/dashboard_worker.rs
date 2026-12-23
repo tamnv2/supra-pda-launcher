@@ -21,12 +21,12 @@ use zeroize::Zeroizing;
 fn now()->i64{SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis().min(i64::MAX as u128) as i64}
 fn now_u64()->u64{SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64}
 fn v2_err(e:ApiError)->String{match e{
-    ApiError::Transport=>"Không kết nối được service".into(),
-    ApiError::Locked=>"Phiên đang khóa — đã hủy lệnh".into(),
-    ApiError::Invalid(why)=>format!("Tham số lệnh V2 không hợp lệ ({why})"),
-    ApiError::Rejected(msg)=>format!("Service từ chối lệnh V2 ({msg})"),
+    ApiError::Transport=>"Không kết nối được máy chủ".into(),
+    ApiError::Locked=>"Phiên đang khóa — đã hủy thao tác".into(),
+    ApiError::Invalid(_)=>"Thông tin thao tác chưa hợp lệ, vui lòng kiểm tra lại".into(),
+    ApiError::Rejected(_)=>"Máy chủ từ chối thao tác; vui lòng đồng bộ lại rồi thử lại".into(),
     ApiError::RevisionConflict(msg)=>msg,
-    ApiError::ProtectedPackageForbidden(pkg)=>format!("Không được phép chặn gói hệ thống/bảo vệ ({pkg})"),
+    ApiError::ProtectedPackageForbidden(pkg)=>format!("Không được phép chặn ứng dụng hệ thống được bảo vệ ({pkg})"),
 }}
 fn err(e:RelayError)->String{match e{
     RelayError::Auth=>"Cần xác thực lại tài khoản quản trị".into(),
@@ -154,6 +154,7 @@ enum Cmd{
     V2ReassignRevokeLock{from:String,to:String,reason:String,from_rev:Option<i64>,to_rev:Option<i64>},
     V2Batch{op:String,keys:Vec<String>,extra:Value},
     V2UpdateCondition{key:String,serial:String,revision:i64,condition:Condition,code:Zeroizing<String>},
+    V2AssetUpdate(v2_contract::AssetUpdateRequest),
     V2PollCommands,
     BeginOtpPairing(String),ConfirmOtpPairing(String),RevokeOtpKey(String),
     OfflineExitOtp{device_key:String,challenge:String,employee:String},
@@ -169,7 +170,7 @@ impl Cmd{
     fn is_mutation(&self)->bool{
         match self{
             Cmd::Guarded(_,inner)=>inner.is_mutation(),
-            Cmd::V2SecurityLock(..)|Cmd::V2LockDevice(..)|Cmd::V2RecallLoan(..)|Cmd::V2Unlock(..)|Cmd::V2ReassignRevokeLock{..}|Cmd::V2Batch{..}|Cmd::V2UpdateCondition{..}
+            Cmd::V2SecurityLock(..)|Cmd::V2LockDevice(..)|Cmd::V2RecallLoan(..)|Cmd::V2Unlock(..)|Cmd::V2ReassignRevokeLock{..}|Cmd::V2Batch{..}|Cmd::V2UpdateCondition{..}|Cmd::V2AssetUpdate(..)
             |Cmd::BeginOtpPairing(..)|Cmd::ConfirmOtpPairing(..)|Cmd::RevokeOtpKey(..)
             |Cmd::TimedLock(..)|Cmd::Return(..)|Cmd::Save(..)|Cmd::NoticeSend(..)
             |Cmd::ApkRemove(..)|Cmd::ApkSend(..)|Cmd::Approve(..)|Cmd::Condition(..)
@@ -189,10 +190,11 @@ struct Update{
     live_batteries:Option<BTreeMap<String,Battery>>,
     live_presence:Option<BTreeMap<String,Presence>>,
     live_commands:Option<BTreeMap<String,CommandView>>,
+    asset_update_result:Option<Result<v2_contract::AssetUpdateResponse,(bool,String)>>,
 }
 impl Update{
     fn blank()->Self{
-        Self{authenticator:None,operator:None,verifier_session:None,status:String::new(),rows:None,stats:None,auth_delivery:None,policy_preview:None,manual_assets:None,audit:None,launcher_password:None,output:None,offline_exit_code:None,online:false,ws_live:false,authenticated:false,sync_changed:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None,notice:None,apk:None,apk_manifest:None,apk_last_id:None,live_batteries:None,live_presence:None,live_commands:None}
+        Self{authenticator:None,operator:None,verifier_session:None,status:String::new(),rows:None,stats:None,auth_delivery:None,policy_preview:None,manual_assets:None,audit:None,launcher_password:None,output:None,offline_exit_code:None,online:false,ws_live:false,authenticated:false,sync_changed:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None,notice:None,apk:None,apk_manifest:None,apk_last_id:None,live_batteries:None,live_presence:None,live_commands:None,asset_update_result:None}
     }
 }
 type RuleKey=(String,String,String);
@@ -631,6 +633,31 @@ impl Worker{
                 V2Client::new(relay).update_condition(&key,&serial,revision,condition,code.as_str()).map_err(v2_err)?;
                 self.sync()?;out.rows=Some(self.devices()?);
                 Ok(format!("Đã cập nhật tình trạng máy: {}",condition.label()))
+            }
+            Cmd::V2AssetUpdate(req)=>{
+                let is_manual=req.device_key.as_deref().map_or(true,str::is_empty);
+                let relay=self.relay()?;
+                match V2Client::new(relay).asset_update(&req){
+                    Ok(resp)=>{
+                        self.sync()?;
+                        out.rows=Some(self.devices()?);
+                        if is_manual{
+                            if let Ok(list)=self.relay()?.manual_assets(){out.manual_assets=Some(list);}
+                        }
+                        let msg=format!("Đã cập nhật tài sản: {} • {}",resp.asset_state.label(),resp.exterior.label());
+                        out.asset_update_result=Some(Ok(resp));
+                        Ok(msg)
+                    }
+                    Err(ApiError::RevisionConflict(msg))=>{
+                        out.asset_update_result=Some(Err((true,msg.clone())));
+                        Err(msg)
+                    }
+                    Err(e)=>{
+                        let msg=v2_err(e);
+                        out.asset_update_result=Some(Err((false,msg.clone())));
+                        Err(msg)
+                    }
+                }
             }
             Cmd::BeginOtpPairing(key)=>{
                 self.begin_otp_pairing(&key,|digest|self.relay()?.enroll(&key,digest).map_err(err))?;

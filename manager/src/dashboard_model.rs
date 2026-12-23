@@ -104,7 +104,33 @@ pub struct V2Kpi{
     pub locked:usize,
     pub screen_broken:usize,
     pub damaged_or_repair:usize,
+    pub damaged_at_dc:usize,
+    pub sent_for_repair:usize,
+    pub idle:usize,
+    pub ota_outdated:usize,
+    pub has_v21:bool,
     pub low_battery:usize,
+}
+/// Canonical `asset_state` display label in natural Vietnamese (falls back to `None` on legacy rows).
+pub fn asset_state_v21(v:&Value)->Option<(supra_pda_manager_core::v2_contract::AssetState,&'static str)>{
+    let st=v.get("asset_state").and_then(Value::as_str).and_then(supra_pda_manager_core::v2_contract::AssetState::parse)?;
+    Some((st,st.label()))
+}
+/// Canonical `exterior` display label in natural Vietnamese, falling back to legacy condition fields.
+pub fn exterior_v21_label(v:&Value)->&'static str{
+    if let Some(ext)=v.get("exterior").and_then(Value::as_str).and_then(supra_pda_manager_core::v2_contract::Exterior::parse){
+        return ext.label();
+    }
+    condition_v2_label(v)
+}
+/// Canonical `recall_state` badge label when a recall is active/acknowledged/completed (`None` when idle or absent).
+pub fn recall_state_v21(v:&Value)->Option<(supra_pda_manager_core::v2_contract::RecallState,&'static str)>{
+    use supra_pda_manager_core::v2_contract::RecallState;
+    let st=v.get("recall_state").and_then(Value::as_str).and_then(RecallState::parse)?;
+    match st{
+        RecallState::Idle=>None,
+        other=>Some((other,other.label())),
+    }
 }
 fn parse_kpi_v21(stats:Option<&Value>,fallback:&V2Kpi)->Option<V2Kpi>{
     let k=supra_pda_manager_core::v2_contract::KpiV21::from_stats(stats)?;
@@ -120,6 +146,11 @@ fn parse_kpi_v21(stats:Option<&Value>,fallback:&V2Kpi)->Option<V2Kpi>{
         locked:k.launcher_locked.max(fallback.locked),
         screen_broken:fallback.screen_broken,
         damaged_or_repair,
+        damaged_at_dc:k.damaged_at_dc,
+        sent_for_repair:k.sent_for_repair,
+        idle:k.idle,
+        ota_outdated:k.ota_outdated,
+        has_v21:true,
         low_battery:fallback.low_battery,
     })
 }
@@ -146,6 +177,11 @@ fn parse_kpi_v2(stats:Option<&Value>,fallback:&V2Kpi)->Option<V2Kpi>{
         locked:u("locked").unwrap_or(fallback.locked),
         screen_broken:u("screen_broken").or_else(||u("broken")).unwrap_or(fallback.screen_broken),
         damaged_or_repair,
+        damaged_at_dc:u("damaged").unwrap_or(fallback.damaged_at_dc),
+        sent_for_repair:u("in_repair").or_else(||u("pending_repair")).unwrap_or(fallback.sent_for_repair),
+        idle:available,
+        ota_outdated:fallback.ota_outdated,
+        has_v21:false,
         low_battery:u("low_battery").unwrap_or(fallback.low_battery),
     })
 }
@@ -169,12 +205,17 @@ pub fn compute_v2_kpi(
     let mut locked=0usize;
     let mut broken_n=0usize;
     let mut damaged_repair=0usize;
+    let mut damaged_dc=0usize;
+    let mut repair_n=0usize;
+    let mut ota_outdated_n=0usize;
     let mut manual_avail=0usize;
     let mut manual_borrowed=0usize;
     let mut manual_pending=0usize;
     let mut manual_locked=0usize;
     let mut manual_broken=0usize;
     let mut manual_damaged_repair=0usize;
+    let mut manual_damaged_dc=0usize;
+    let mut manual_repair_n=0usize;
     let manual=manual_asset_only;
     for (&key,r) in &unique{
         let status_v2=r.get("status").and_then(Value::as_str).and_then(DeviceStatus::parse);
@@ -203,9 +244,11 @@ pub fn compute_v2_kpi(
             borrowed+=1;if manual(r){manual_borrowed+=1;}
         }else if is_damaged||is_repair{
             damaged_repair+=1;if manual(r){manual_damaged_repair+=1;}
+            if is_repair{repair_n+=1;if manual(r){manual_repair_n+=1;}}else{damaged_dc+=1;if manual(r){manual_damaged_dc+=1;}}
         }else if life!="RETIRED"{
             avail+=1;if manual(r){manual_avail+=1;}
         }
+        if !manual(r)&&r.get("ota_outdated").and_then(Value::as_bool)==Some(true){ota_outdated_n+=1;}
 
         if !manual_asset_only(r){
             let is_online=match live_presence.get(key){
@@ -230,6 +273,11 @@ pub fn compute_v2_kpi(
     kpi.available=backend.available.unwrap_or(avail);
     kpi.borrowed=backend.borrowed.unwrap_or(borrowed);
     kpi.damaged_or_repair=backend_damaged_repair.unwrap_or(damaged_repair);
+    kpi.damaged_at_dc=backend.damaged.unwrap_or(damaged_dc);
+    kpi.sent_for_repair=backend.pending_repair.unwrap_or(repair_n);
+    kpi.idle=kpi.available;
+    kpi.ota_outdated=ota_outdated_n;
+    kpi.has_v21=false;
     kpi.total=backend.total.unwrap_or(kpi.available+kpi.borrowed+kpi.damaged_or_repair);
     kpi.pending_approval=backend.pending_approval.unwrap_or(pending_app);
     kpi.locked=backend.locked.unwrap_or(locked);
@@ -244,6 +292,9 @@ pub fn compute_v2_kpi(
         v2.available=v2.available.saturating_add(manual_avail);
         v2.borrowed=v2.borrowed.saturating_add(manual_borrowed);
         v2.damaged_or_repair=v2.damaged_or_repair.saturating_add(manual_damaged_repair);
+        v2.damaged_at_dc=v2.damaged_at_dc.saturating_add(manual_damaged_dc);
+        v2.sent_for_repair=v2.sent_for_repair.saturating_add(manual_repair_n);
+        v2.idle=v2.available;
         v2.total=v2.available+v2.borrowed+v2.damaged_or_repair;
         v2.pending_approval=v2.pending_approval.saturating_add(manual_pending);
         v2.locked=v2.locked.saturating_add(manual_locked);
