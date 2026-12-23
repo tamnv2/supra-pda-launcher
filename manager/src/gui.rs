@@ -527,7 +527,7 @@ struct Dashboard{
     v2_cond_target:Option<(String,String,i64)>,v2_cond_state:Condition,v2_cond_code:String,
     asset_update_dialog:Option<AssetUpdateDialogState>,
     tray:Option<crate::desktop::Tray>,window_hwnd:usize,hidden:bool,initial_hide:bool,exiting:bool,startup:bool,
-    ui_mode:UiMode,ota_open:bool,
+    ui_mode:UiMode,ota_open:bool,worker_init_error:Option<String>,
     auth_open:Option<bool>,auth_seed:Option<(bool,Zeroizing<[u8;32]>)>,auth_proof:String,auth_code:String,fleet_auth:bool,
     locked:bool,logout_pending:bool,hello_tracker:HelloAttemptTracker,verifier_session:Option<uuid::Uuid>,lock_last_totp_step:Option<u64>,lock_code:String,lock_password:String,lock_pw_code:String,lock_device_key:String,lock_pw_status:Option<Value>,lock_pw_status_for:String,lock_error:String,lock_method:UnlockMethod,lock_pending:bool,lock_pending_reason:&'static str,local_store:Option<Store>,idle_minutes:u32,last_activity:Instant,admin_menu:Option<String>,export_result:Option<PathBuf>,
     gate_adb_task_active:bool,gate_cmd_task_active:bool,was_minimized:bool,hello_rx:Option<mpsc::Receiver<(u64,u64,Result<HelloOutcome,()>)>>,hello_message:String,
@@ -562,7 +562,7 @@ impl Dashboard{
         Self{
             fleet_cache,gate,ws_live:false,live_batteries:BTreeMap::new(),live_presence:BTreeMap::new(),live_commands:BTreeMap::new(),
             auth_open:None,auth_seed:None,auth_proof:String::new(),auth_code:String::new(),fleet_auth:false,
-            locked:false,logout_pending:false,hello_tracker:HelloAttemptTracker::default(),verifier_session:None,lock_last_totp_step:None,lock_code:String::new(),lock_password:String::new(),lock_pw_code:String::new(),lock_device_key:String::new(),lock_pw_status:None,lock_pw_status_for:String::new(),lock_error:String::new(),lock_method:UnlockMethod::OfflineAuthenticator,lock_pending:false,lock_pending_reason:"idle",local_store:None,idle_minutes:crate::lock::DEFAULT_IDLE_MINUTES,last_activity:Instant::now(),admin_menu:None,export_result:None,
+             worker_init_error:None,locked:false,logout_pending:false,hello_tracker:HelloAttemptTracker::default(),verifier_session:None,lock_last_totp_step:None,lock_code:String::new(),lock_password:String::new(),lock_pw_code:String::new(),lock_device_key:String::new(),lock_pw_status:None,lock_pw_status_for:String::new(),lock_error:String::new(),lock_method:UnlockMethod::OfflineAuthenticator,lock_pending:false,lock_pending_reason:"idle",local_store:None,idle_minutes:crate::lock::DEFAULT_IDLE_MINUTES,last_activity:Instant::now(),admin_menu:None,export_result:None,
             gate_adb_task_active:false,gate_cmd_task_active:false,was_minimized:false,hello_rx:None,hello_message:String::new(),
             pairing_open:false,pairing_device:String::new(),pairing_revoke:false,pairing_display,
             offline_otp_open:false,offline_otp_tab:0,offline_otp_device:String::new(),offline_otp_employee:String::new(),offline_otp_challenge:String::new(),offline_otp_code:String::new(),
@@ -1063,7 +1063,7 @@ impl Dashboard{
                 Err(_)=>{self.status="Phiên đang khóa — không thể gửi lệnh mới".into();return;}
             }
         }else{cmd};
-        if self.tx.as_ref().is_some_and(|t|t.send(outgoing).is_ok()){self.busy=true;self.status="Đang xử lý…".into();}else{self.status="Không kết nối được luồng xử lý".into();}
+        if self.tx.as_ref().is_some_and(|t|t.send(outgoing).is_ok()){self.busy=true;self.status="Đang xử lý…".into();}else if let Some(error)=&self.worker_init_error{self.status=error.clone();}else{self.status="Không kết nối được luồng xử lý".into();}
     }
     fn lock_actor(&self)->&str{let name=self.user.trim();if name.is_empty(){"local"}else{name}}
     fn audit_lock(&self,event:&str,detail:&str)->Result<(),String>{
@@ -1411,7 +1411,7 @@ impl Dashboard{
             }
             if let Some(v)=u.audit{self.audit=Some(v);}
             if let Some(v)=u.launcher_password{self.apply_launcher_password(&v);}
-            if u.command_done{self.busy=false;self.apk_panel.inspect_cancel.take();}if let Some(seed)=u.authenticator{if self.auth_open==Some(seed.0){self.auth_seed=Some(seed);}}if let Some(name)=u.operator{self.user=name;}let was_active=self.online||self.authenticated;self.online=u.online;self.ws_live=u.ws_live;self.authenticated=u.authenticated;if !was_active&&(self.online||self.authenticated){self.last_activity=Instant::now();self.gate.activity(now_u64());}if !u.status.is_empty(){self.status=u.status;}self.revision=u.policy_rev;
+            if u.command_done{self.busy=false;self.apk_panel.inspect_cancel.take();}if let Some(seed)=u.authenticator{if self.auth_open==Some(seed.0){self.auth_seed=Some(seed);}}if let Some(name)=u.operator{self.user=name;}let was_active=self.online||self.authenticated;self.online=u.online;self.ws_live=u.ws_live;self.authenticated=u.authenticated;if !was_active&&(self.online||self.authenticated){self.last_activity=Instant::now();self.gate.activity(now_u64());}if !u.status.is_empty(){if u.status.contains("worker-startup.log"){self.worker_init_error=Some(u.status.clone());}self.status=u.status;}self.revision=u.policy_rev;
             if let Some(b)=u.live_batteries{self.live_batteries=b;}
             if let Some(p)=u.live_presence{self.live_presence=p;}
             if let Some(c)=u.live_commands{self.live_commands=c;}
@@ -4335,6 +4335,15 @@ mod telemetry_tests {
         assert!(manual_dlg.is_manual);
         assert!(manual_dlg.device_key.is_none());
         assert_eq!(manual_dlg.expected_asset_revision,2);
+    }
+    #[test]
+    fn send_keeps_worker_initialization_error_instead_of_generic_channel_message(){
+        let mut d=Dashboard::empty();
+        let (tx,rx)=mpsc::channel();drop(rx);d.tx=Some(tx);
+        d.worker_init_error=Some("Không mở được kho dữ liệu local. Xem worker-startup.log".into());
+        d.send(Cmd::Sync);
+        assert_eq!(d.status,"Không mở được kho dữ liệu local. Xem worker-startup.log");
+        assert_ne!(d.status,"Không kết nối được luồng xử lý");
     }
     #[test]
     fn stage_app_blocks_disabling_protected_packages_in_dashboard(){

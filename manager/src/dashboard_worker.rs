@@ -86,6 +86,25 @@ fn data_path()->Result<PathBuf,String>{
     std::fs::create_dir_all(&dir).map_err(|_|"Không tạo được thư mục dữ liệu")?;
     Ok(dir.join("manager.sqlite"))
 }
+fn startup_log_path()->Option<PathBuf>{
+    std::env::var_os("LOCALAPPDATA").map(PathBuf::from).map(|p|p.join("SUPRA-PDA-Manager").join("worker-startup.log"))
+}
+fn redact_startup_error(message:&str)->String{
+    let lower=message.to_ascii_lowercase();
+    if ["token", "secret", "password", "api_key", "authorization"].iter().any(|key|lower.contains(key)){
+        "Lỗi khởi tạo worker (chi tiết nhạy cảm đã ẩn)".into()
+    }else{message.chars().filter(|c|!c.is_control()||*c==' ' ).take(1000).collect()}
+}
+fn log_worker_startup_error(message:&str){
+    if let Some(path)=startup_log_path(){if let Some(parent)=path.parent(){let _=std::fs::create_dir_all(parent);}let safe=redact_startup_error(message);let _=std::fs::OpenOptions::new().create(true).append(true).open(path).and_then(|mut f|{use std::io::Write;writeln!(f,"{} {safe}",now())});}
+}
+#[cfg(test)]
+#[test]
+fn startup_error_redaction_hides_secrets(){
+    let safe=redact_startup_error("token=abc secret=xyz password=123");
+    assert!(!safe.contains("abc")&&!safe.contains("xyz")&&!safe.contains("123"));
+    assert!(safe.contains("ẩn"));
+}
 fn string<'a>(v:&'a Value,key:&str)->&'a str{v.get(key).and_then(Value::as_str).unwrap_or("")}
 fn number(v:&Value,key:&str)->i64{v.get(key).and_then(Value::as_i64).unwrap_or(0)}
 fn valid_device_key(key:&str)->bool{key.len()==64&&key.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase())}
@@ -291,7 +310,7 @@ struct Worker{
 }
 impl Worker{
     fn open(path:PathBuf,fleet:FleetState,fleet_cache:Arc<FleetKeyCache<Dpapi>>,gate:Arc<SessionGate>,pairing_display:Arc<PairingDisplay>)->Result<Self,String>{
-        let store=Store::open(path).map_err(|_|"Không mở được dữ liệu local")?;
+        let store=Store::open(path).map_err(|e|if e.to_string().to_ascii_lowercase().contains("busy"){"Kho dữ liệu local đang bị khóa bởi bản Manager khác"}else{"Không mở được kho dữ liệu local; kiểm tra quyền ghi thư mục dữ liệu"})?;
         let id=match store.setting("manager_id").map_err(|_|"Lỗi SQLite")?{
             Some(x)=>String::from_utf8(x).map_err(|_|"Manager ID lỗi")?,
             None=>{let id=uuid::Uuid::new_v4().to_string();store.save_setting("manager_id",id.as_bytes()).map_err(|_|"Lỗi SQLite")?;id}
@@ -1463,7 +1482,7 @@ impl EventWatch{
 impl Drop for EventWatch{fn drop(&mut self){self.stop.store(true,std::sync::atomic::Ordering::Release);}}
 fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,ctx:egui::Context,fleet:FleetState,fleet_cache:Arc<FleetKeyCache<Dpapi>>,gate:Arc<SessionGate>,pairing_display:Arc<PairingDisplay>,wake:mpsc::Sender<Cmd>){
     let mut worker=match Worker::open(path,fleet.clone(),fleet_cache,gate,pairing_display){
-        Ok(w)=>w,Err(e)=>{let mut u=Update::blank();u.status=e;let _=tx.send(u);ctx.request_repaint();return;}
+        Ok(w)=>w,Err(e)=>{log_worker_startup_error(&e);let mut u=Update::blank();u.status=format!("{e}. Xem worker-startup.log trong %LOCALAPPDATA%\\SUPRA-PDA-Manager để biết thêm.");let _=tx.send(u);ctx.request_repaint();return;}
     };
     {let mut u=Update::blank();u.status="Chưa đăng nhập".into();u.rows=Some(Vec::new());let _=tx.send(u);ctx.request_repaint();}
     let mut planner=SyncPlanner::new(now_u64());

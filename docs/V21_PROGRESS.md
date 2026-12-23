@@ -120,3 +120,9 @@ Branch: `feat/v21-launcher` (branched from `feat/v21-contract` @ `89bd88fe655b6d
 - [x] Feature `test-endpoint` tùy chọn giữ mặc định production; nhận HTTPS hoặc HTTP loopback có cổng, cảnh báo khi URL khác production.
 - [x] Đối chiếu backend chỉ-đọc: `add-asset` không bắt buộc Model và không nhận trạng thái tài sản nguyên tử; merge serial thủ công ở `mergeManualAsset` trong các luồng enroll/redeem. Nhánh borrow trả 409 khi session hiện có, revision lệch, PDA hỏng, vượt hạn mức nhân viên, xung đột offline, bảo trì đang chạy hoặc gỡ ứng dụng chưa xong.
 - `NOT VERIFIED`: kiểm thử trực quan ở 1366×768 / 1600×900 và E2E staging/loopback.
+
+## Bước 4E-3b — Khởi tạo worker và Store SQLite (`feat/v21-manager`)
+
+- [x] `Store::open` dùng `%LOCALAPPDATA%\SUPRA PDA Manager\manager.sqlite` (tạo thư mục trước khi mở); giữ nguyên đường dẫn hiện hữu để tránh làm rơi DB của bản cũ. Không có kiểm chứng runtime về quyền ACL/khóa DB trên máy AnyDesk.
+- [x] Lỗi mở Store/worker được ghi fail-soft vào `%LOCALAPPDATA%\SUPRA-PDA-Manager\worker-startup.log` sau redact; UI giữ nguyên nguyên nhân đã phân loại và chỉ dẫn nhật ký thay vì thông báo kênh chung.
+- [x] Unit regression tests cho lỗi UI và redact startup log.
