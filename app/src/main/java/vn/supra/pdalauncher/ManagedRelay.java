@@ -90,7 +90,7 @@ final class ManagedRelay {
         NoticeOverlayService.stop(c);
         ManagedEvents.stop();
         ManagedCredential.clearForDeletion(c);AdminOtp.clearForDeletion(c);DeviceOtpV21.clearForDeletion(c);
-        for(String name:new String[]{"managed_relay_sync","managed_timed_lock","managed_notice_v1","remote_apk_v1","managed_charge_v1","managed_device_condition"}){
+        for(String name:new String[]{"managed_relay_sync","managed_timed_lock","managed_notice_v1","remote_apk_v1","managed_charge_v1","managed_device_condition","managed_operational_state_v1"}){
             if(!c.getSharedPreferences(name,Context.MODE_PRIVATE).edit().clear().commit())throw new IllegalStateException("Deletion cache cleanup failed");
         }
         Prefs.resetRegistryForDeletion(c);
@@ -109,7 +109,7 @@ final class ManagedRelay {
         ManagedCredential.clearForDeletion(c);
         AdminOtp.clearForDeletion(c);
         DeviceOtpV21.clearForDeletion(c);
-        for(String name:new String[]{"managed_relay_sync","managed_timed_lock","managed_notice_v1","remote_apk_v1","managed_charge_v1","managed_device_condition"}){
+        for(String name:new String[]{"managed_relay_sync","managed_timed_lock","managed_notice_v1","remote_apk_v1","managed_charge_v1","managed_device_condition","managed_operational_state_v1"}){
             c.getSharedPreferences(name,Context.MODE_PRIVATE).edit().clear().apply();
         }
         Prefs.resetRegistryForDeletion(c);
@@ -204,6 +204,7 @@ final class ManagedRelay {
         TimedLock.accept(c,value.optJSONObject("timed_lock"));
         try{NoticeInbox.accept(c,value.optJSONArray("notices"));}catch(Exception ignored){LauncherDiagnostics.recordOperationalEvent(c,"managed_notice","snapshot_invalid");}
         DeviceCondition.accept(c,value);
+        LauncherOperationalState.accept(c,value);
         NoticeOverlayService.refresh(c);
         AdminOtp.observe(c,value);
         DeviceOtpV21.observeClock(c,value);

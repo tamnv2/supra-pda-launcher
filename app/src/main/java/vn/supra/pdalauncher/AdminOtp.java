@@ -56,12 +56,19 @@ final class AdminOtp {
             if(!p.edit().putLong("anchor",epoch).putLong("anchor_elapsed",SystemClock.elapsedRealtime())
                 .putInt("anchor_boot",boot).commit())throw new IllegalStateException("Clock anchor persist failed");
     }
-    private static Long trusted(Context c){
+    static Long trustedTimeMs(Context c){
         SharedPreferences p=prefs(c);int b=boot(c);
         long delta=SystemClock.elapsedRealtime()-p.getLong("anchor_elapsed",-1);
         long epoch=p.getLong("anchor",0);
         if(b<0||p.getInt("anchor_boot",-2)!=b||epoch<=0||delta<0||delta>MAX_ANCHOR)return null;
         return epoch+delta;
+    }
+    static boolean clockUntrusted(Context c){
+        return DeviceOtpV21.available(c)?DeviceOtpV21.trustedTimeMs(c)==null:trustedTimeMs(c)==null;
+    }
+    static synchronized String recoveryChallenge(Context c)throws Exception{
+        if(DeviceOtpV21.available(c))return DeviceOtpV21.recoveryChallenge(c);
+        return challenge(c);
     }
     private static byte[] mac(SecretKey key,byte[] message)throws Exception{
         Mac m=Mac.getInstance("HmacSHA256");m.init(key);return m.doFinal(message);
@@ -119,7 +126,7 @@ final class AdminOtp {
         if(failures>=3&&elapsed<blocked)return false;
         if(failures>=3)failures=0;
         SecretKey k=key(c);boolean valid=false;long accepted=-1;
-        Long now=trusted(c);
+        Long now=trustedTimeMs(c);
         if(!recoveryMode&&now!=null&&supplied.matches("[0-9]{6}")){
             long step=now/STEP,last=p.getLong("last_step",-1);
             for(long n=step-2;n<=step+2;n++)if(n>last&&(same(totp(k,n),supplied)||same(authenticatorTotp(k,n),supplied))){valid=true;accepted=n;break;}

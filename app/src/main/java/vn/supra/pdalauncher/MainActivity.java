@@ -91,6 +91,7 @@ public class MainActivity extends Activity {
     private TextView timedLockCountdown,timedLockHint;
     private EditText timedLockOtp;
     private Button timedLockRecovery;
+    private TextView operationalStatusBanner;
     private long displayedLockRevision=-1;
     private boolean timedLockRecoveryMode;
     private final Runnable lockUiTick=new Runnable(){public void run(){
@@ -547,6 +548,22 @@ public class MainActivity extends Activity {
         warningLp.setMargins(0, 0, 0, dp(8));
         root.addView(timeWarningCard, warningLp);
 
+        operationalStatusBanner = new TextView(this);
+        operationalStatusBanner.setTextSize(compact ? 11.5f : 12.5f);
+        operationalStatusBanner.setTextColor(0xFF9A3412);
+        operationalStatusBanner.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        operationalStatusBanner.setGravity(Gravity.CENTER_VERTICAL);
+        operationalStatusBanner.setMaxLines(2);
+        operationalStatusBanner.setEllipsize(TextUtils.TruncateAt.END);
+        operationalStatusBanner.setPadding(dp(10), dp(7), dp(10), dp(7));
+        operationalStatusBanner.setBackground(roundRect(0xFFFFF1F2, 12f, true));
+        operationalStatusBanner.setVisibility(View.GONE);
+        operationalStatusBanner.setOnClickListener(v -> handleOperationalBannerClick());
+        LinearLayout.LayoutParams statusBannerLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        statusBannerLp.setMargins(0, 0, 0, dp(6));
+        root.addView(operationalStatusBanner, statusBannerLp);
+
         View divider = new View(this);
         divider.setBackgroundColor(0xFFE2E7EC);
         root.addView(divider, new LinearLayout.LayoutParams(
@@ -620,7 +637,7 @@ public class MainActivity extends Activity {
         root.addView(deviceIdentityCard, identityLp);
 
         TextView footer = new TextView(this);
-        footer.setText("Phát triển hệ thống - tamnv2 | Pick Pack 1291");
+        footer.setText("Phát triển hệ thống bởi tamnv2 - Pick Pack 1291");
         footer.setTextSize(compact ? 9f : 9.5f);
         footer.setTextColor(0xFF94A3B8);
         footer.setGravity(Gravity.END);
@@ -777,6 +794,7 @@ public class MainActivity extends Activity {
     }
     private void refreshManagedSession() {
         if(OfflineSessionJournal.revoked(this)){showRevokedScreen();return;}
+        updateOperationalStatusBanner();
         if(managedSessionButton==null)return;
         handler.removeCallbacks(lockUiTick);
         managedSessionButton.setVisibility(View.VISIBLE);managedEmployeeInfo.setVisibility(View.GONE);
@@ -844,19 +862,72 @@ public class MainActivity extends Activity {
             managedSessionButton.setText("Lỗi trạng thái quản lý");managedSessionButton.setEnabled(false);
         }
     }
+    private void updateOperationalStatusBanner(){
+        if(operationalStatusBanner==null)return;
+        if(!OfflineSessionJournal.enrolled(this)){
+            operationalStatusBanner.setVisibility(View.GONE);
+            return;
+        }
+        LauncherOperationalState.Snapshot op=LauncherOperationalState.current(this);
+        int unreadNotices=NoticeInbox.pendingDisplayCount(this);
+        String text=LauncherOperationalState.bannerText(op,LockController.gate(this),TimedLock.active(this),unreadNotices);
+        if(text.isEmpty()){
+            operationalStatusBanner.setVisibility(View.GONE);
+            return;
+        }
+        operationalStatusBanner.setText(text);
+        boolean critical=!LauncherOperationalState.RECALL_IDLE.equals(op.recallState)||op.launcherLocked;
+        operationalStatusBanner.setTextColor(critical?0xFF991B1B:0xFF9A3412);
+        operationalStatusBanner.setBackground(roundRect(critical?0xFFFEF2F2:0xFFFFF7ED,12f,true));
+        operationalStatusBanner.setVisibility(View.VISIBLE);
+    }
+    private void handleOperationalBannerClick(){
+        if(NoticeInbox.pendingDisplayCount(this)>0){
+            openNoticeInbox();
+            return;
+        }
+        LauncherOperationalState.Snapshot op=LauncherOperationalState.current(this);
+        if(op.otaOutdated){
+            UpdateManager.check(this,true);
+            return;
+        }
+        syncManaged(true);
+    }
     private void resetTimedLockInput(){
         timedLockRecoveryMode=false;timedLockOtp.setText("");timedLockOtp.setError(null);
-        timedLockOtp.setHint("OTP mở khóa 6 số");timedLockRecovery.setText("Khôi phục OTP");
-        timedLockHint.setText("Tự động mở khóa khi hết thời gian");
+        boolean untrusted=AdminOtp.available(this)&&AdminOtp.clockUntrusted(this);
+        if(untrusted){
+            try{
+                String challenge=AdminOtp.recoveryChallenge(this);
+                timedLockRecoveryMode=true;
+                timedLockOtp.setHint("Mã khôi phục 6 số");
+                timedLockRecovery.setText("Dùng mã 6 số");
+                timedLockHint.setText(LauncherOperationalState.timedLockHintText(true,true,challenge));
+                return;
+            }catch(Exception ignored){}
+        }
+        timedLockOtp.setHint("Nhập mã mở khóa 6 số");timedLockRecovery.setText("Mã khôi phục");
+        timedLockHint.setText(LauncherOperationalState.timedLockHintText(false,false,""));
     }
     private void toggleTimedLockRecovery(){
-        if(timedLockRecoveryMode){resetTimedLockInput();return;}
+        if(timedLockRecoveryMode){
+            if(AdminOtp.available(this)&&AdminOtp.clockUntrusted(this)){
+                try{
+                    String challenge=AdminOtp.recoveryChallenge(this);
+                    timedLockHint.setText(LauncherOperationalState.timedLockHintText(true,true,challenge));
+                }catch(Exception ignored){}
+                Toast.makeText(this,"Đồng hồ máy chưa đồng bộ, hãy dùng mã khôi phục 6 số.",Toast.LENGTH_SHORT).show();
+                return;
+            }
+            resetTimedLockInput();return;
+        }
         try{
             if(!AdminOtp.available(this))throw new IllegalStateException("OTP unavailable");
-            String challenge=AdminOtp.challenge(this);timedLockRecoveryMode=true;timedLockOtp.setText("");
-            timedLockOtp.setHint("Mã khôi phục 6 số");timedLockRecovery.setText("Nhập OTP");
-            timedLockHint.setText("Mã yêu cầu: "+challenge+" • Gửi quản trị viên");
-        }catch(Exception e){timedLockOtp.setError("Không tạo được mã khôi phục");}
+            boolean untrusted=AdminOtp.clockUntrusted(this);
+            String challenge=AdminOtp.recoveryChallenge(this);timedLockRecoveryMode=true;timedLockOtp.setText("");
+            timedLockOtp.setHint("Mã khôi phục 6 số");timedLockRecovery.setText("Dùng mã 6 số");
+            timedLockHint.setText(LauncherOperationalState.timedLockHintText(untrusted,true,challenge));
+        }catch(Exception e){timedLockOtp.setError("Không tạo được mã thử thách");}
     }
     private void submitTimedLockOtp(){
         try{
@@ -1249,12 +1320,23 @@ public class MainActivity extends Activity {
     }
     private void showDeviceInfoDialog(){
         DeviceIdentifier.Result id=DeviceIdentifier.resolve(this);
+        LauncherOperationalState.Snapshot op=LauncherOperationalState.current(this);
+        int unreadNotices=NoticeInbox.pendingDisplayCount(this);
         StringBuilder info=new StringBuilder();
         info.append("Serial: ").append(id.isAvailable()?id.value:"Không đọc được").append('\n');
         info.append("Thiết bị: ").append(id.detail).append('\n');
         info.append("Tình trạng máy: ").append(DeviceCondition.label(this)).append('\n');
-        info.append("Kết nối: ").append(ManagedEvents.connected()?"Online":"Offline").append('\n');
-        info.append("Khóa: ").append(LockController.locked(this)?LockController.level(this):"Không khóa").append('\n');
+        info.append("Kết nối: ").append(ManagedEvents.connected()?"Đang kết nối":"Ngoại tuyến").append('\n');
+        info.append("Trạng thái khóa: ").append(LauncherOperationalState.lockLabel(LockController.level(this),TimedLock.active(this),op.launcherLocked)).append('\n');
+        if(!LauncherOperationalState.RECALL_IDLE.equals(op.recallState)){
+            info.append("Thu hồi máy: ").append(LauncherOperationalState.recallLabel(op.recallState)).append('\n');
+        }
+        if(op.otaOutdated){
+            info.append("Cập nhật: Cần cập nhật phiên bản mới\n");
+        }
+        if(unreadNotices>0){
+            info.append("Thông báo chưa đọc: ").append(unreadNotices).append('\n');
+        }
         info.append("Phiên bản: ").append(BuildConfig.VERSION_NAME);
         new AlertDialog.Builder(this).setTitle("Thông tin thiết bị").setMessage(info.toString())
             .setPositiveButton("Đóng",null).show();
@@ -1303,16 +1385,17 @@ public class MainActivity extends Activity {
             .setPositiveButton("Đóng",null).show();
     }
     private void showMaintenanceLockMenu(){
-        String lockState=LockController.locked(this)?LockController.level(this):"Không khóa";
+        LauncherOperationalState.Snapshot op=LauncherOperationalState.current(this);
+        String lockState=LauncherOperationalState.lockLabel(LockController.level(this),false,op.launcherLocked);
         String timed=TimedLock.active(this)?("Còn "+Math.max(1L,TimedLock.remaining(this)/1000L)+" giây"):"Không khóa";
         new AlertDialog.Builder(this).setTitle("Bảo trì / Gỡ khóa")
-            .setMessage("Khóa lệnh: "+lockState+"\nKhóa tạm thời: "+timed+"\nThiết bị Owner: "+(EnterprisePolicy.isOwner(this)?"Có":"Không"))
+            .setMessage("Khóa quản trị: "+lockState+"\nKhóa tạm thời: "+timed+"\nQuyền quản lý thiết bị: "+(EnterprisePolicy.isOwner(this)?"Đã bật":"Chưa bật"))
             .setNegativeButton("Đóng",null)
             .setNeutralButton("Gỡ lỗi",(dialog,which)->showDeveloperControl())
-            .setPositiveButton("Mở khóa OTP",(dialog,which)->{
+            .setPositiveButton("Mở khóa bằng mã",(dialog,which)->{
                 if(TimedLock.active(MainActivity.this)){
                     refreshManagedSession();
-                    Toast.makeText(MainActivity.this,"Nhập OTP mở khóa trên màn hình chính",Toast.LENGTH_LONG).show();
+                    Toast.makeText(MainActivity.this,"Nhập mã mở khóa trên màn hình chính",Toast.LENGTH_LONG).show();
                 }else Toast.makeText(MainActivity.this,"Không có khóa tạm thời để mở",Toast.LENGTH_SHORT).show();
             }).show();
     }
@@ -1386,19 +1469,30 @@ public class MainActivity extends Activity {
         EditText input=new EditText(this);
         input.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
         input.setSingleLine(true);input.setInputType(InputType.TYPE_CLASS_NUMBER|InputType.TYPE_NUMBER_VARIATION_PASSWORD);
-        input.setHint("OTP 6 số");
+        input.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(6)});
+        final boolean untrusted=AdminOtp.clockUntrusted(this);
         final boolean[] recoveryMode={false};
+        String initialMessage=LauncherOperationalState.otpPromptText(false,false,"");
+        input.setHint("Nhập mã xác thực 6 số");
+        if(untrusted){
+            try{
+                String challenge=AdminOtp.recoveryChallenge(this);
+                recoveryMode[0]=true;
+                input.setHint("Nhập mã khôi phục 6 số");
+                initialMessage=LauncherOperationalState.otpPromptText(true,true,challenge);
+            }catch(Exception ignored){}
+        }
         AlertDialog dialog=new AlertDialog.Builder(this).setTitle(title)
-            .setMessage("Nhập OTP 30 giây trên PDA Manager. Nếu đồng hồ PDA sai, chọn Mã khôi phục.")
+            .setMessage(initialMessage)
             .setView(input).setNegativeButton("Hủy",null).setNeutralButton("Mã khôi phục",null)
             .setPositiveButton("Mở",null).create();
         dialog.setOnShowListener(d->{
             dialog.getButton(DialogInterface.BUTTON_NEUTRAL).setOnClickListener(v->{
                 try{
-                    String challenge=AdminOtp.challenge(this);
-                    recoveryMode[0]=true;input.setText("");input.setHint("Mã khôi phục 6 số");
-                    dialog.setMessage("Mã yêu cầu: "+challenge+"\\nChọn PDA này trên Manager, nhập mã yêu cầu và sinh mã khôi phục 6 số.");
-                }catch(Exception e){input.setError("Không tạo được mã yêu cầu");}
+                    String challenge=AdminOtp.recoveryChallenge(this);
+                    recoveryMode[0]=true;input.setText("");input.setHint("Nhập mã khôi phục 6 số");
+                    dialog.setMessage(LauncherOperationalState.otpPromptText(AdminOtp.clockUntrusted(this),true,challenge));
+                }catch(Exception e){input.setError("Không tạo được mã thử thách");}
             });
             dialog.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener(v->{
                 try{
@@ -1409,7 +1503,7 @@ public class MainActivity extends Activity {
                         LauncherDiagnostics.recordSecurityEvent(this,"fleet_admin_otp",false);
                         input.setError("Mã sai, hết hạn hoặc đang tạm khóa.");
                     }
-                }catch(Exception e){input.setError("Không xác thực được OTP");}
+                }catch(Exception e){input.setError("Không xác thực được mã");}
             });
         });dialog.show();
     }

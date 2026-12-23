@@ -18,3 +18,12 @@ Branch: `feat/v21-launcher` (branched from `feat/v21-contract` @ `89bd88fe655b6d
   - Thêm `DeviceOtpV21` lưu khóa 32 bytes raw vào Android Keystore (`supra_device_otp_v21_<ver>`), zero-fill buffer ngay sau import, đồng bộ zero-touch `otp-provision` / `otp-provision-ack` trong `ManagedRelay`, và quản lý vòng đời `PENDING | PROVISIONED | ACTIVE | RETIRING | REVOKED`.
   - Cài đặt V2.1 Device TOTP (6 số, ±2 bước, `step > last_step`, padding `0` đầu) và 4-to-6 Recovery (`CLOCK_UNTRUSTED`, bind phiên, khóa 5 phút sau 3 lần sai, giữ nguyên đường `AdminOtp` & `OfflineUnlockCode` cũ).
   - Bổ sung `OtpVectorsV21Test` đối chiếu trực tiếp 100% vector trong `contracts/pda-v21/otp-vectors.json` (`totp`, `offline_exit`, `legacy_admin_recovery`, `v21_device_totp`, `v21_recovery_4to6`).
+
+## Step 3B/6 — Hoàn thiện Launcher Android V2.1
+
+- [x] **Mục 4 (L2, L3 + nối L6 vào giao diện) — UI & Luồng vận hành Launcher**:
+  - Nối `DeviceOtpV21.recoveryChallenge` và kiểm tra đồng hồ tin cậy (`AdminOtp.clockUntrusted` / `AdminOtp.recoveryChallenge`) vào dialog quản trị (`showFleetAdminOtp`) và bảng khóa tạm thời (`TimedLock` trong `MainActivity`); tự động hiển thị mã thử thách 4 số khi đồng hồ chưa đồng bộ, vẫn giữ fallback tương thích ngược cho máy chưa provision khóa mới.
+  - Thêm `LauncherOperationalState` đồng bộ và hiển thị trạng thái vận hành (`ota_outdated`, `launcher_locked`, `recall_state`, thông báo chưa đọc) bằng tiếng Việt sạch trên banner gọn (mặc định ẩn khi bình thường, không vỡ layout PDA MT90/DT50) và hộp thoại thông tin thiết bị.
+  - Chuẩn hóa chuỗi bản quyền bắt buộc `"Phát triển hệ thống bởi tamnv2 - Pick Pack 1291"`.
+- [ ] **Mục 5 (L7, L8, L9) — Telemetry, Offline Journal, Session Link & Concurrency Tầng 1**
+- [ ] **Mục 6 — Version Capability (`0.4.14`), Unit Tests mở rộng, Lint & Build APK**

@@ -141,6 +141,16 @@ final class NoticeInbox {
         }
         return null;
     }
+    static synchronized int pendingDisplayCount(Context c){return pendingDisplayCountForDevice(c,device(c));}
+    static synchronized int pendingDisplayCountForDevice(Context c,String key){
+        JSONArray rows=read(c,key);Set<String> dismissed=readDismissed(c,key);
+        int count=0;
+        for(int i=0;i<rows.length();i++){
+            JSONObject r=rows.optJSONObject(i);
+            if(r!=null&&r.optInt("stage")<2&&!dismissed.contains(canonicalMessageId(r.optString("message_id","")))&&live(c,r))count++;
+        }
+        return count;
+    }
     static synchronized boolean mark(Context c,String id,int stage){return markForDevice(c,device(c),id,stage);}
     static synchronized boolean markForDevice(Context c,String key,String id,int stage){
         String canonical=canonicalMessageId(id);
