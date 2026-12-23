@@ -1712,12 +1712,12 @@ impl Dashboard{
                 let batch_limit_ok=targets.len()<=100;
                 if icon_button(ui,"message","Gửi thông báo các PDA đã chọn (tối đa 100 PDA)",ready&&batch_limit_ok&&!self.notice_open){self.open_notice(targets.clone());}
                 let at=now();
-                if icon_button(ui,"shield","Khóa bảo mật (SECURITY_LOCK) các PDA đã chọn (tối đa 100 PDA)",ready&&batch_limit_ok){self.sec_lock_targets=targets.clone();self.sec_lock_reason.clear();}
+                if icon_button(ui,"shield","Khóa bảo mật các PDA đã chọn (tối đa 100 PDA)",ready&&batch_limit_ok){self.sec_lock_targets=targets.clone();self.sec_lock_reason.clear();}
                 let to_unlock:Vec<String>=self.selected_rows().iter().filter(|r|!pending(r)&&!model::manual_asset_only(r)).map(|r|string(r,"device_key").to_owned()).collect();
-                if !to_unlock.is_empty()&&icon_button(ui,"unlock","Mở khóa các PDA đã chọn (timed-lock 0 phút)",ready){self.send(Cmd::V2Unlock(to_unlock));}
+                if !to_unlock.is_empty()&&icon_button(ui,"unlock","Mở khóa các PDA đã chọn",ready){self.send(Cmd::V2Unlock(to_unlock));}
                 let recalls:Vec<_>=self.selected_rows().into_iter().filter_map(Self::return_item).collect();
-                if icon_button(ui,"return","Thu hồi MNV (RECALL_LOAN) các PDA đã chọn (tối đa 100 PDA)",self.online&&!self.busy&&!recalls.is_empty()&&recalls.len()<=100){self.recall_targets=recalls;self.recall_reason.clear();}
-                if button(ui,"Cấp mã Offline OTP",self.online||self.authenticated,false){
+                if icon_button(ui,"return","Thu hồi phiên mượn các PDA đã chọn (tối đa 100 PDA)",self.online&&!self.busy&&!recalls.is_empty()&&recalls.len()<=100){self.recall_targets=recalls;self.recall_reason.clear();}
+                if button(ui,"Cấp mã mở khóa ngoại tuyến",self.online||self.authenticated,false){
                     self.offline_otp_open=true;self.offline_otp_code.zeroize();self.offline_otp_challenge.clear();
                     if self.offline_otp_device.is_empty(){
                         if let Some(r)=self.one().or_else(||self.rows.iter().find(|r|!pending(r)&&!model::manual_asset_only(r)).cloned()){
@@ -2456,7 +2456,7 @@ impl Dashboard{
                 title(ui,&format!("{} • {}",t.serial,t.model));
                 ui.label(T::new(lead).color(amber()));
                 muted(ui,tail);
-                muted(ui,format!("Phiên bản trạng thái hiện tại (expected_revision): {}",t.revision));
+                muted(ui,format!("Phiên bản trạng thái hiện tại: {}",t.revision));
                 if handover{
                     ui.label("Người nhận (tùy chọn, tối đa 120 ký tự)");
                     ui.add(egui::TextEdit::singleline(&mut to_actor).char_limit(120).hint_text("Tên / mã người nhận").desired_width(f32::INFINITY));
@@ -2502,7 +2502,7 @@ impl Dashboard{
                 ui.checkbox(&mut review_required,"Cần xem lại tình trạng");
                 ui.label("Lý do (không bắt buộc, tối đa 500 ký tự)");
                 ui.add(egui::TextEdit::multiline(&mut reason).desired_rows(2).char_limit(500).hint_text("Ví dụ: rơi vỡ tại kho, cần thay màn hình"));
-                ui.label(T::new("Đánh dấu hư hỏng khi PDA đang cho mượn sẽ bị service từ chối (PDA_ACTIVE_LOAN_CANNOT_DAMAGE).").color(amber()));
+                ui.label(T::new("Đánh dấu hư hỏng khi PDA đang cho mượn sẽ bị hệ thống từ chối; cần thu hồi phiên mượn trước.").color(amber()));
                 if !row_ok{muted(ui,"PDA đã thay đổi hoặc không còn trong danh sách; hủy và chọn lại.");}
                 if !reason_ok{muted(ui,"Lý do tối đa 500 ký tự.");}
                 ui.horizontal(|ui|{
@@ -2575,7 +2575,7 @@ impl Dashboard{
                 if button(ui,"Tải lại nhật ký",self.online&&!self.busy,false){self.send(Cmd::AuditList);}
                 if let Some(v)=&self.audit{
                     let items=v.get("audit").and_then(Value::as_array);
-                    if v.get("truncated").and_then(Value::as_bool)==Some(true){muted(ui,"Danh sách có thể chưa đầy đủ (truncated).");}
+                    if v.get("truncated").and_then(Value::as_bool)==Some(true){muted(ui,"Danh sách chỉ hiển thị các bản ghi mới nhất.");}
                     egui::ScrollArea::vertical().id_salt("admin-audit").max_height(300.0).show(ui,|ui|{
                         let Some(list)=items else{muted(ui,"Chưa có nhật ký.");return;};
                         for item in list{
@@ -2889,17 +2889,17 @@ impl Dashboard{
         }
         self.policy_batch_dialog(ctx);
         self.otp_pairing_dialog(ctx);
-        // ---- V2 Dialog: SECURITY_LOCK (single & batch) ----
+        // ---- Dialog: Security Lock (single & batch) ----
         if !self.sec_lock_targets.is_empty(){
             let mut close=false;
             let count=self.sec_lock_targets.len();
-            centered_window(ctx,"Khóa bảo mật (SECURITY_LOCK)",440.0).id(egui::Id::new("v2-sec-lock")).resizable(false).show(ctx,|ui|{
+            centered_window(ctx,"Khóa bảo mật thiết bị",440.0).id(egui::Id::new("v2-sec-lock")).resizable(false).show(ctx,|ui|{
                 ui.label(bold_text(format!("Áp dụng cho {count} PDA đã chọn")).color(red()));
-                muted(ui,"Khóa vô điều kiện (không phụ thuộc phiên mượn). Launcher sẽ thực thi Khóa toàn phần (FULL_DO) hoặc Khóa hạn chế (LIMITED_OVERLAY) và báo trạng thái 3 bước.");
+                muted(ui,"Khóa vô điều kiện (không phụ thuộc phiên mượn). Thiết bị sẽ áp dụng khóa toàn phần hoặc khóa hạn chế và báo trạng thái thực thi.");
                 ui.add(egui::TextEdit::singleline(&mut self.sec_lock_reason).char_limit(500).hint_text("Lý do khóa bảo mật (tùy chọn)").desired_width(f32::INFINITY));
-                if count>100{muted(ui,"Thao tác hàng loạt V2 hỗ trợ tối đa 100 PDA/lượt.");}
+                if count>100{muted(ui,"Thao tác hàng loạt hỗ trợ tối đa 100 PDA mỗi lượt.");}
                 ui.horizontal(|ui|{
-                    if button(ui,"Xác nhận SECURITY_LOCK",self.online&&!self.busy&&count<=100,true){
+                    if button(ui,"Xác nhận khóa bảo mật",self.online&&!self.busy&&count<=100,true){
                         let targets=std::mem::take(&mut self.sec_lock_targets);
                         let reason=std::mem::take(&mut self.sec_lock_reason);
                         if targets.len()==1{
@@ -2914,20 +2914,20 @@ impl Dashboard{
             });
             if close{self.sec_lock_targets.clear();self.sec_lock_reason.clear();}
         }
-        // ---- V2 Dialog: RECALL_LOAN (single & batch) ----
+        // ---- Dialog: Recall Loan (single & batch) ----
         if !self.recall_targets.is_empty(){
             let mut close=false;
             let count=self.recall_targets.len();
-            centered_window(ctx,"Thu hồi MNV (RECALL_LOAN)",440.0).id(egui::Id::new("v2-recall")).resizable(false).show(ctx,|ui|{
+            centered_window(ctx,"Thu hồi phiên mượn",440.0).id(egui::Id::new("v2-recall")).resizable(false).show(ctx,|ui|{
                 ui.label(bold_text(format!("Thu hồi phiên mượn trên {count} PDA")).color(amber()));
-                muted(ui,"Gửi lệnh điều kiện gắn đúng phiên mượn và revision hiện tại. Nếu PDA đang ngoại tuyến, lệnh sẽ tự thực thi ngay khi kết nối lại.");
+                muted(ui,"Gửi lệnh thu hồi gắn đúng phiên mượn hiện tại. Nếu PDA đang ngoại tuyến, lệnh sẽ tự thực thi ngay khi kết nối lại.");
                 let reason_required=count>1;
                 let reason_ok=!reason_required||!self.recall_reason.trim().is_empty();
                 ui.add(egui::TextEdit::singleline(&mut self.recall_reason).char_limit(500).hint_text(if reason_required{"Lý do thu hồi (bắt buộc)"}else{"Lý do thu hồi (tùy chọn)"}).desired_width(f32::INFINITY));
-                if count>100{muted(ui,"Thao tác hàng loạt V2 hỗ trợ tối đa 100 PDA/lượt.");}
+                if count>100{muted(ui,"Thao tác hàng loạt hỗ trợ tối đa 100 PDA mỗi lượt.");}
                 else if !reason_ok{muted(ui,"Cần nhập lý do khi thu hồi hàng loạt.");}
                 ui.horizontal(|ui|{
-                    if button(ui,"Xác nhận Thu hồi MNV",self.online&&!self.busy&&count<=100&&reason_ok,true){
+                    if button(ui,"Xác nhận thu hồi",self.online&&!self.busy&&count<=100&&reason_ok,true){
                         let targets=std::mem::take(&mut self.recall_targets);
                         let reason=std::mem::take(&mut self.recall_reason).trim().to_owned();
                         if targets.len()==1{
@@ -2937,7 +2937,7 @@ impl Dashboard{
                             let keys:Vec<String>=targets.iter().map(|(k,_,_,_)|k.clone()).collect();
                             match supra_pda_manager_core::v2_contract::recall_batch_extra(&targets,&reason){
                                 Ok(extra)=>self.send(Cmd::V2Batch{op:"recall".into(),keys,extra}),
-                                Err(_)=>self.status="Không tạo được lệnh thu hồi hàng loạt: thiếu revision/phiên mượn của PDA; hãy chọn lại.".into(),
+                                Err(_)=>self.status="Không tạo được lệnh thu hồi hàng loạt: thiếu thông tin phiên mượn của PDA; hãy chọn lại.".into(),
                             }
                         }
                         close=true;
@@ -2947,12 +2947,12 @@ impl Dashboard{
             });
             if close{self.recall_targets.clear();self.recall_reason.clear();}
         }
-        // ---- V2 Dialog: REASSIGN_REVOKE_LOCK ----
+        // ---- Dialog: Reassign Revoke Lock ----
         if let Some((from_key,from_serial,from_rev))=self.reassign_from.clone(){
             let mut open=true;let mut close=false;
-            centered_window(ctx,"Chuyển máy cưỡng chế (REASSIGN_REVOKE_LOCK)",460.0).id(egui::Id::new("v2-reassign")).open(&mut open).resizable(false).show(ctx,|ui|{
+            centered_window(ctx,"Chuyển máy cưỡng chế",460.0).id(egui::Id::new("v2-reassign")).open(&mut open).resizable(false).show(ctx,|ui|{
                 title(ui,&format!("Từ PDA: {from_serial}"));
-                muted(ui,"Tạo 1 giao dịch nguyên tử: thu hồi máy cũ + cấp máy mới + gửi lệnh điều kiện REASSIGN_REVOKE_LOCK xuống máy cũ.");
+                muted(ui,"Thực hiện đồng bộ một bước: thu hồi phiên trên máy cũ, cấp máy mới và gửi lệnh khóa xuống máy cũ.");
                 let current_to=self.rows.iter().find(|r|string(r,"device_key")==self.reassign_to)
                     .map(|r|format!("{} • {}",string(r,"serial"),string(r,"model")))
                     .unwrap_or_else(||"Chọn PDA khả dụng thay thế".into());
@@ -3716,5 +3716,121 @@ mod telemetry_tests {
         assert!(!REMOTE_APK_UI_ENABLED,"Mục 12 Phase 1 must keep remote APK UI hidden");
         assert!(!RemotePanel::default().open);
         let _legacy:Option<Cmd>=Some(Cmd::ApkInspect(PathBuf::new(),PathBuf::new(),PathBuf::new(),PathBuf::new(),Arc::new(AtomicBool::new(false))));
+    }
+    #[test]
+    fn copyright_notice_and_version_1017_match_contract(){
+        assert_eq!(COPYRIGHT_NOTICE,"Phát triển hệ thống bởi tamnv2 - Pick Pack 1291");
+        assert_eq!(env!("CARGO_PKG_VERSION"),"1.0.17");
+    }
+    #[test]
+    fn asset_update_dialog_handles_enrolled_manual_and_revision_conflict_reload(){
+        let enrolled_row=serde_json::json!({
+            "device_key":"a".repeat(64),
+            "serial":"PDA-01",
+            "asset_state":"LENT_OUT",
+            "exterior":"SCREEN_BROKEN",
+            "asset_revision":5,
+            "review_required":true
+        });
+        let mut dlg=AssetUpdateDialogState::from_row(&enrolled_row);
+        assert!(!dlg.is_manual);
+        assert_eq!(dlg.device_key.as_deref(),Some("a".repeat(64).as_str()));
+        assert_eq!(dlg.expected_asset_revision,5);
+        assert_eq!(dlg.asset_state,v2_contract::AssetState::LentOut);
+        assert_eq!(dlg.exterior,v2_contract::Exterior::ScreenBroken);
+        let req=dlg.to_request();
+        assert_eq!(req.expected_asset_revision,5);
+        // Simulate RevisionConflict followed by reload with fresher revision 7
+        dlg.conflict_message=Some(v2_contract::REVISION_CONFLICT_PROMPT.into());
+        dlg.awaiting_reload=true;
+        let refreshed=serde_json::json!({
+            "device_key":"a".repeat(64),
+            "serial":"PDA-01",
+            "asset_state":"AVAILABLE",
+            "exterior":"GOOD",
+            "asset_revision":7,
+            "review_required":false
+        });
+        dlg.refresh_from_row(&refreshed);
+        assert_eq!(dlg.expected_asset_revision,7);
+        assert_eq!(dlg.asset_state,v2_contract::AssetState::Available);
+        assert!(dlg.conflict_message.is_none());
+        assert!(!dlg.awaiting_reload);
+
+        let manual_row=serde_json::json!({
+            "serial":"MAN-99",
+            "manual_asset_only":true,
+            "asset_state":"DAMAGED_AT_DC",
+            "exterior":"GOOD",
+            "asset_revision":2
+        });
+        let manual_dlg=AssetUpdateDialogState::from_row(&manual_row);
+        assert!(manual_dlg.is_manual);
+        assert!(manual_dlg.device_key.is_none());
+        assert_eq!(manual_dlg.expected_asset_revision,2);
+    }
+    #[test]
+    fn stage_app_blocks_disabling_protected_packages_in_dashboard(){
+        let mut d=Dashboard::empty();
+        d.online=true;d.revision=3;
+        let cert="a".repeat(64);
+        let dev="b".repeat(64);
+        let mut devices=BTreeMap::new();
+        devices.insert(dev.clone(),Some(true));
+        let protected_row=AppRow{
+            key:("vn.supra.pdalauncher".into(),cert.clone()),
+            label:"SUPRA Launcher".into(),
+            devices:devices.clone(),
+            total:1,
+        };
+        d.stage_app(&protected_row,false);
+        assert!(d.drafts.is_empty(),"protected package must never be staged as disabled");
+        assert!(d.status.contains("bảo vệ"));
+
+        let normal_row=AppRow{
+            key:("com.example.extra".into(),cert),
+            label:"Extra App".into(),
+            devices,
+            total:1,
+        };
+        d.stage_app(&normal_row,false);
+        assert_eq!(d.drafts.len(),1,"non-protected package can be staged as disabled");
+    }
+    #[test]
+    fn v21_otp_outcome_redacts_code_in_debug_and_legacy_fallback_works(){
+        let outcome=V21OtpOutcome{
+            code:Some(Zeroizing::new("048291".into())),
+            mode_label:"Khóa tự động riêng theo thiết bị",
+            state_label:"Đang hoạt động",
+            key_version:Some(2),
+            used_legacy_fallback:false,
+            message:"ok".into(),
+        };
+        let dbg=format!("{outcome:?}");
+        assert!(!dbg.contains("048291"),"OTP code must be redacted in Debug");
+        assert!(dbg.contains("[REDACTED]"));
+
+        // Verify legacy 0.4.13 fallback path (both TOTP and 4->6 recovery)
+        let dir=std::env::temp_dir().join(format!("supra-v21-otp-fallback-{}",uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fleet:FleetState=Arc::new(Mutex::new(Some(FleetClock{
+            key:Zeroizing::new([7u8;32]),
+            epoch_ms:1_704_067_200_000,
+            anchor:Instant::now(),
+            deadline:Instant::now()+Duration::from_secs(600),
+        })));
+        let worker=Worker::open(
+            dir.join("test.sqlite"),
+            fleet,
+            Arc::new(FleetKeyCache::new(Dpapi)),
+            Arc::new(SessionGate::new(crate::lock::idle_policy_from_minutes(15),now_u64())),
+            Arc::new(PairingDisplay::default()),
+        ).unwrap();
+        let dk="c".repeat(64);
+        let totp=worker.compute_legacy_otp_fallback(&dk,"").unwrap();
+        assert_eq!(totp.len(),6);
+        let rec=worker.compute_legacy_otp_fallback(&dk,"1234").unwrap();
+        assert_eq!(rec,admin_recovery(&[7u8;32],&dk,"1234").unwrap());
+        let _=std::fs::remove_dir_all(&dir);
     }
 }

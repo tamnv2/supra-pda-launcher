@@ -519,6 +519,38 @@ mod tests{
         // Legacy backend without kpi_v21 falls back to kpi_v2 cleanly
         let legacy=json!({"kpi_v2":{"total":3,"available":2,"borrowed":1,"damaged":0,"in_repair":0}});
         let kpi_legacy=compute_v2_kpi(&[],Some(&legacy),&BTreeMap::new(),&BTreeMap::new(),1_000_000);
-        assert_eq!((kpi_legacy.total,kpi_legacy.available,kpi_legacy.borrowed),(3,2,1));
+        assert_eq!((kpi_legacy.total,kpi_legacy.available,kpi_legacy.borrowed,kpi_legacy.has_v21),(3,2,1,false));
+        assert_eq!((kpi.damaged_at_dc,kpi.sent_for_repair,kpi.idle,kpi.ota_outdated,kpi.has_v21),(1,2,3,1,true));
+    }
+    #[test]fn v21_vietnamese_ui_labels_have_no_raw_enums(){
+        use supra_pda_manager_core::v2_contract::{AssetState,OtpKeyState,PolicyBatchItemStatus,RecallState};
+        let raw_tokens=["ACTIVE","READY","UNSUPPORTED","CONFLICT","RECALL_PENDING","DAMAGED_AT_DC","SCREEN_BROKEN","PENDING","REVOKED","V2.1","CAS","RevisionConflict","PROTECTED_PACKAGES"];
+        let check=|lbl:&str|{
+            assert!(!lbl.is_empty());
+            for tok in raw_tokens{assert!(!lbl.contains(tok),"raw enum/dev token {tok} leaked into UI label: {lbl}");}
+        };
+        for st in [AssetState::Available,AssetState::LentOut,AssetState::SentForRepair,AssetState::DamagedAtDc]{check(st.label());}
+        for st in [RecallState::Idle,RecallState::RecallPending,RecallState::RecallAck,RecallState::Recalled]{check(st.label());}
+        for st in [OtpKeyState::Pending,OtpKeyState::Provisioned,OtpKeyState::Active,OtpKeyState::Retiring,OtpKeyState::Revoked,OtpKeyState::None]{check(otp_key_state_label(st));}
+        for st in [PolicyBatchItemStatus::Ready,PolicyBatchItemStatus::Applied,PolicyBatchItemStatus::Unsupported,PolicyBatchItemStatus::Conflict,PolicyBatchItemStatus::NotFound,PolicyBatchItemStatus::Failed]{check(policy_batch_status_label(st));}
+        // Row helpers with canonical V2.1 fields + legacy fallback
+        let row_v21=json!({"asset_state":"DAMAGED_AT_DC","exterior":"SCREEN_BROKEN","recall_state":"RECALL_PENDING"});
+        assert_eq!(asset_state_v21(&row_v21),Some((AssetState::DamagedAtDc,"Hư hỏng tại DC")));
+        assert_eq!(exterior_v21_label(&row_v21),"Vỡ màn hình");
+        assert_eq!(recall_state_v21(&row_v21),Some((RecallState::RecallPending,"Đang thu hồi")));
+        let row_idle=json!({"recall_state":"IDLE"});
+        assert_eq!(recall_state_v21(&row_idle),None);
+        let row_legacy=json!({"condition_state":"INTACT"});
+        assert_eq!(asset_state_v21(&row_legacy),None);
+        assert_eq!(exterior_v21_label(&row_legacy),"Nguyên vẹn");
+    }
+    #[test]fn protected_package_ui_guard_blocks_all_protected_and_allows_normal(){
+        for pkg in supra_pda_manager_core::v2_contract::PROTECTED_PACKAGES{
+            let err=can_deny_package_ui(pkg).expect_err("protected package must be blocked in UI");
+            assert!(err.contains("bảo vệ"),"expected Vietnamese warning, got: {err}");
+        }
+        assert_eq!(can_deny_package_ui("  com.example.game  ").unwrap(),"com.example.game");
+        assert!(can_deny_package_ui("").is_err());
+        assert!(can_deny_package_ui("bad package!").is_err());
     }
 }
