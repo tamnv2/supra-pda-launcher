@@ -29,7 +29,7 @@ final class AdminOtp {
         SecretKey k=(SecretKey)ks().getKey(ALIAS+version(c),null);
         if(k==null)throw new IllegalStateException("OTP key missing");return k;
     }
-    static boolean available(Context c){return version(c)>0;}
+    static boolean available(Context c){return version(c)>0||DeviceOtpV21.available(c);}
     static synchronized void clearForDeletion(Context c)throws Exception{
         long old=version(c);
         if(old>0)ks().deleteEntry(ALIAS+old);
@@ -66,7 +66,7 @@ final class AdminOtp {
     private static byte[] mac(SecretKey key,byte[] message)throws Exception{
         Mac m=Mac.getInstance("HmacSHA256");m.init(key);return m.doFinal(message);
     }
-    private static String totp(SecretKey key,long step)throws Exception{
+    static String totp(SecretKey key,long step)throws Exception{
         byte[] h=mac(key,ByteBuffer.allocate(8).putLong(step).array());
         int o=h[h.length-1]&15;
         int code=((h[o]&127)<<24)|((h[o+1]&255)<<16)|((h[o+2]&255)<<8)|(h[o+3]&255);
@@ -74,7 +74,7 @@ final class AdminOtp {
     }
     // Derive a separate SHA1-compatible seed without exporting the Keystore
     // fleet/recovery key, including on already-enrolled devices.
-    private static String authenticatorTotp(SecretKey fleet,long step)throws Exception{
+    static String authenticatorTotp(SecretKey fleet,long step)throws Exception{
         byte[] seed=mac(fleet,"SUPRA-PDA-AUTHENTICATOR-FLEET-V1".getBytes(StandardCharsets.US_ASCII));
         try{
             Mac m=Mac.getInstance("HmacSHA1");m.init(new SecretKeySpec(seed,"HmacSHA1"));
@@ -84,7 +84,7 @@ final class AdminOtp {
             return String.format(Locale.ROOT,"%06d",code%1_000_000);
         }finally{java.util.Arrays.fill(seed,(byte)0);}
     }
-    private static String recovery(SecretKey key,String device,String challenge)throws Exception{
+    static String recovery(SecretKey key,String device,String challenge)throws Exception{
         byte[] h=mac(key,("SUPRA-PDA-ADMIN-RECOVERY-V2\n"+device+"\n"+challenge).getBytes(StandardCharsets.US_ASCII));
         long n=0;for(int i=0;i<8;i++)n=(n*256+(h[i]&255))%1_000_000L;
         return String.format(Locale.ROOT,"%06d",n);
@@ -106,6 +106,8 @@ final class AdminOtp {
     }
     static synchronized boolean verify(Context c,String supplied)throws Exception{return verify(c,supplied,false);}
     static synchronized boolean verify(Context c,String supplied,boolean recoveryMode)throws Exception{
+        if(DeviceOtpV21.available(c)&&DeviceOtpV21.verify(c,supplied,recoveryMode))return true;
+        if(version(c)<=0)return false;
         SharedPreferences p=prefs(c);long elapsed=SystemClock.elapsedRealtime();int b=boot(c);
         int failures=p.getInt("failures",0);
         long blocked=p.getLong("blocked",0);

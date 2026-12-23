@@ -14,4 +14,7 @@ Branch: `feat/v21-launcher` (branched from `feat/v21-contract` @ `89bd88fe655b6d
   - Áp dụng nguyên tắc `deny` thắng `allow` ở cả tính toán `approved` và kiểm tra quyền mở app.
   - Khóa cứng danh sách `PROTECTED_PACKAGES` trong `AppAccessDecision` (và đồng bộ sang `EnterprisePolicy.candidates`), chặn tự khóa Launcher và các gói hệ thống/bảo vệ ngay cả khi nhận payload sai.
   - Tách logic quyết định mở app thuần vào `AppAccessDecision` (không phụ thuộc UI/Context) kèm unit test.
-- [ ] **Mục 3 (L6) — Zero-touch Offline OTP Provisioning & Crypto**
+- [x] **Mục 3 (L6) — Zero-touch Offline OTP Provisioning & Crypto**:
+  - Thêm `DeviceOtpV21` lưu khóa 32 bytes raw vào Android Keystore (`supra_device_otp_v21_<ver>`), zero-fill buffer ngay sau import, đồng bộ zero-touch `otp-provision` / `otp-provision-ack` trong `ManagedRelay`, và quản lý vòng đời `PENDING | PROVISIONED | ACTIVE | RETIRING | REVOKED`.
+  - Cài đặt V2.1 Device TOTP (6 số, ±2 bước, `step > last_step`, padding `0` đầu) và 4-to-6 Recovery (`CLOCK_UNTRUSTED`, bind phiên, khóa 5 phút sau 3 lần sai, giữ nguyên đường `AdminOtp` & `OfflineUnlockCode` cũ).
+  - Bổ sung `OtpVectorsV21Test` đối chiếu trực tiếp 100% vector trong `contracts/pda-v21/otp-vectors.json` (`totp`, `offline_exit`, `legacy_admin_recovery`, `v21_device_totp`, `v21_recovery_4to6`).

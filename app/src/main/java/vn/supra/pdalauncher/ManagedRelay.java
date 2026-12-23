@@ -89,7 +89,7 @@ final class ManagedRelay {
         if(!deletionLocalIdle(c))throw new IllegalStateException("Deletion cleanup not idle");
         NoticeOverlayService.stop(c);
         ManagedEvents.stop();
-        ManagedCredential.clearForDeletion(c);AdminOtp.clearForDeletion(c);
+        ManagedCredential.clearForDeletion(c);AdminOtp.clearForDeletion(c);DeviceOtpV21.clearForDeletion(c);
         for(String name:new String[]{"managed_relay_sync","managed_timed_lock","managed_notice_v1","remote_apk_v1","managed_charge_v1","managed_device_condition"}){
             if(!c.getSharedPreferences(name,Context.MODE_PRIVATE).edit().clear().commit())throw new IllegalStateException("Deletion cache cleanup failed");
         }
@@ -108,6 +108,7 @@ final class ManagedRelay {
         ManagedSync.cancelRetired(c);
         ManagedCredential.clearForDeletion(c);
         AdminOtp.clearForDeletion(c);
+        DeviceOtpV21.clearForDeletion(c);
         for(String name:new String[]{"managed_relay_sync","managed_timed_lock","managed_notice_v1","remote_apk_v1","managed_charge_v1","managed_device_condition"}){
             c.getSharedPreferences(name,Context.MODE_PRIVATE).edit().clear().apply();
         }
@@ -205,6 +206,7 @@ final class ManagedRelay {
         DeviceCondition.accept(c,value);
         NoticeOverlayService.refresh(c);
         AdminOtp.observe(c,value);
+        DeviceOtpV21.observeClock(c,value);
         if(refresh&&value.optJSONArray("employee_codes")!=null){
             ManagedCredential.storeDirectory(c,local.getString("device"),value.getJSONArray("employee_codes"));
             directoryUpdated=now;
@@ -479,6 +481,13 @@ final class ManagedRelay {
             if(!p.edit().putString("app_hash",hash).commit())throw new IllegalStateException("Snapshot cursor failed");
         }
         if(OfflineSessionJournal.reapprovalPending(c))OfflineSessionJournal.setReapproval(c,0);
+        try{DeviceOtpV21.syncProvisioning(c,server,(op,body)->call(c,op,body));}
+        catch(Rejected rejected){
+            if((rejected.status==401||rejected.status==409)&&"PDA_CREDENTIAL_REVOKED".equals(rejected.code))throw rejected;
+            LauncherDiagnostics.recordOperationalEvent(c,"managed_device_otp","provision_deferred");
+        }catch(Exception ignored){
+            LauncherDiagnostics.recordOperationalEvent(c,"managed_device_otp","provision_deferred");
+        }
         reportPolicyReceipt(c,server);
         reportLockReceipt(c,server);
         if(android.os.Build.VERSION.SDK_INT>=29){
