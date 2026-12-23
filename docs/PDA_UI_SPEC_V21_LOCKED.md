@@ -3,6 +3,7 @@
 - **Phiên bản áp dụng:** Desktop Manager Rust `v1.0.17` (`manager/`)
 - **Đồng bộ Backend wire:** `d94766825` (`pda-manager-relay.ts`)
 - **Nguyên tắc ngôn ngữ:** 100% chữ hiển thị trên giao diện là tiếng Việt vận hành sạch sẽ. Tuyệt đối không hiển thị chuỗi kỹ thuật/enum thô (`V2.1`, `KPI V2.1`, `CAS`, `RevisionConflict`, `payload`, `ACTIVE`, `READY`, `UNSUPPORTED`, `PROTECTED_PACKAGES`) lên UI.
+- **Bước 4E:** Bố cục lưu tại `%LOCALAPPDATA%\SUPRA-PDA-Manager\layout.json`; không ghi cạnh `.exe`.
 
 ---
 
@@ -85,7 +86,7 @@
      - Xem chi tiết & Nhật ký
      - Xóa thiết bị
    - Hộp thoại `Khóa`: chọn `5 phút` / `10 phút` / `15 phút` / `30 phút` / `Tự điền` (số nguyên 1–60 phút theo biên độ `timed-lock` của Manager) hoặc `Không giới hạn` (khóa bảo mật, tách riêng). `Mở khóa` chỉ hỏi xác nhận ngắn rồi gửi `timed-lock` với `minutes = 0`.
-   - Hộp thoại `Thêm PDA thủ công`: Serial / ID (bắt buộc), Model, Trạng thái tài sản (`Hư hỏng tại DC`, `Hư hỏng gửi đi sửa chữa`, `Bộ phận khác mượn`, `Khả dụng`), Ngoại quan (`Nguyên vẹn`, `Vỡ màn hình`), Ghi chú. Gọi route `add-asset` rồi `asset/update` (theo serial) cho trạng thái khác `Khả dụng`; chưa có trường Model ở route nên Model được ghi vào đầu Ghi chú.
+   - Hộp thoại `Thêm PDA thủ công`: Serial / ID (bắt buộc), Tình trạng máy (`Hư hỏng tại DC`, `Hư hỏng gửi đi sửa chữa`, `Bộ phận khác mượn`, `Khả dụng`), Ngoại quan (`Nguyên vẹn`, `Vỡ màn hình`), Ghi chú; không yêu cầu Model. `add-asset` nhận model rỗng; trạng thái khác `Khả dụng` gọi tiếp `asset/update`, và phải báo rõ khi PDA đã tạo nhưng bước cập nhật thất bại.
 3. **Quy tắc sáng/mờ theo năng lực thiết bị:**
    - **Tài sản nhập tay chưa cài Launcher (`unenrolled`):** CHỈ sáng `Cập nhật Tài sản & Tình trạng`, `Cập nhật Ngoại quan`, `Xem chi tiết & Nhật ký`, `Xóa thiết bị`. MỜ `Khóa / Mở khóa`, `Gửi thông báo`, `Thoát MNV`, `Cấp Offline OTP`, `Đồng bộ ngay`, `Gỡ ứng dụng từ xa`, `Đặt lại phê duyệt`.
    - **`Cấp Offline OTP`:** CHỈ sáng khi chọn đúng 1 PDA đã cài Launcher (`enrolled`).

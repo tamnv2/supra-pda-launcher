@@ -8,6 +8,8 @@ mod adb_panel;
 // Spec Mục 12 Phase 1: hide remote APK install/remove UI while keeping the
 // signed-package module, routes and legacy commands compiled for compatibility.
 const REMOTE_APK_UI_ENABLED:bool=false;
+const ROW_H1:f32=30.0;
+const ROW_H2:f32=34.0;
 use model::{AppRow,AppState,KpiFilter,apps_for,asset_selection_id,stage,identity,pending};
 use egui::{Color32 as C,RichText as T,Vec2,Align,Layout,Stroke,Sense};
 use crate::lock::{AttemptResult,UnlockMethod};
@@ -364,6 +366,9 @@ fn table_line(ui:&mut egui::Ui,cols:&[(f32,&str,C)],selected:bool,head:bool,chec
     res
 }
 fn checkbox_hit(r:&egui::Response)->bool{r.interact_pointer_pos().is_some_and(|p|p.x<r.rect.left()+36.0)}
+fn manual_add_command(serial:String,condition:String,note:String,state:v2_contract::AssetState)->Cmd{
+    Cmd::AddAsset(serial,condition,note,String::new(),state)
+}
 // Kéo mép cột tiêu đề để đổi độ rộng; nhấp đúp để về mặc định. Trả về true khi bố cục đổi.
 fn resize_cols(ui:&mut egui::Ui,header:&egui::Response,cols:&mut [f32],salt:&str,default:&[f32])->bool{
     let left=header.rect.left()+36.0;let avail=(header.rect.right()-left).max(1.0);
@@ -636,7 +641,7 @@ impl Dashboard{
         if self.review||ui_preview_mode()||ctx.input(|i|i.pointer.any_down()){return;}
         let cur=ui_prefs::Layout{panel_fraction:self.panel_fraction,pda_cols:self.pda_cols.clone(),app_cols:self.app_cols.clone()};
         if cur==self.layout_saved{return;}
-        if let Err(e)=ui_prefs::save(&cur){self.status=format!("Không lưu được bố cục: {e}");}
+        if ui_prefs::save(&cur).is_err(){self.status="Không lưu được bố cục".into();}
         self.layout_saved=cur;
     }
     fn live_locked_keys(&self)->BTreeSet<String>{
@@ -1790,6 +1795,10 @@ impl Dashboard{
             ui.spacing_mut().item_spacing.x=6.0;
             ui.label(bold_text("SUPRA PDA Manager").size(19.0).color(white()));
             ui.label(T::new(COPYRIGHT_NOTICE).size(11.5).color(ui_muted()));
+            #[cfg(feature="test-endpoint")]
+            if supra_pda_manager_core::relay::selected_base_url()!="https://inventory.supra.cc.cd"{
+                egui::Frame::new().fill(red()).corner_radius(4).inner_margin(egui::Margin::symmetric(7,3)).show(ui,|ui|{ui.label(T::new("MÔI TRƯỜNG KIỂM THỬ").size(11.0).strong().color(C::WHITE));});
+            }
             ui.separator();
             if button(ui,"Vận hành PDA",true,!self.adb_panel.open&&self.page==Page::Pda){self.adb_panel.open=false;self.page=Page::Pda;}
             if button(ui,"Setup CMD",self.online||self.review,self.adb_panel.open){self.adb_panel.open=true;}
@@ -1948,7 +1957,7 @@ impl Dashboard{
         card(panel()).show(ui,|ui|{
             ui.spacing_mut().item_spacing.x=6.0;
             ui.set_min_height(h+76.0);
-            self.filter(ui);
+            ui.allocate_ui_with_layout(Vec2::new(ui.available_width(),ROW_H1),Layout::left_to_right(Align::Center),|ui|self.filter(ui));
             let at=now();
             let visible=self.visible();
             let visible_ids:BTreeSet<String>=visible.iter().map(|i|asset_selection_id(&self.rows[*i])).collect();
@@ -1966,7 +1975,7 @@ impl Dashboard{
             let delete_candidates:Vec<(String,String,i64)>=active_rows.iter().filter(|r|!pending(r)).map(|r|(string(r,"device_key").to_owned(),string(r,"serial").to_owned(),number(r,"state_rev"))).collect();
             drop(active_rows);
             // M4 Action Toolbar: Left ([Có MNV] + selection status + Bỏ chọn) | Right (Khóa / Mở khóa, Gửi thông báo, Thoát MNV, Cấp Offline OTP, Nghiệp vụ)
-            ui.horizontal_wrapped(|ui|{
+            ui.allocate_ui_with_layout(Vec2::new(ui.available_width(),ROW_H2),Layout::left_to_right(Align::Center),|ui|{
                 ui.checkbox(&mut self.active_only,"Có MNV").on_hover_text("Hiện PDA đang có nhân viên sử dụng và PDA chờ duyệt");
                 let sel_label=if !self.selected.is_empty(){
                     format!("Đã chọn: {} PDA",self.selected.len())
@@ -2209,8 +2218,13 @@ impl Dashboard{
             ui.spacing_mut().item_spacing.x=6.0;
             ui.set_min_height(h+76.0);
             // Panel Header: Title + primary button `Bật/Tắt hàng loạt` at top-right
-            ui.horizontal(|ui|{
+            ui.allocate_ui_with_layout(Vec2::new(ui.available_width(),ROW_H1),Layout::left_to_right(Align::Center),|ui|{
                 title(ui,"ỨNG DỤNG TRÊN PDA");
+                let rows=self.view_rows();
+                let count=rows.iter().filter(|r|!pending(r)&&!model::is_unenrolled_asset(r)).count();
+                let applied=rows.iter().filter(|r|!pending(r)&&!model::is_unenrolled_asset(r)&&self.revision>=0&&r.get("policy_applied_rev").and_then(Value::as_i64).unwrap_or(-1)>=self.revision).count();
+                let (all_applied,summary)=app_policy_summary(rows.len(),applied,count);
+                ui.label(T::new(summary).size(11.5).strong().color(if all_applied{green()}else{ui_muted()}));
                 ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
                     let batch_ready=self.online&&!self.busy&&!self.rows.is_empty();
                     if button(ui,"Bật/Tắt hàng loạt",batch_ready,true){
@@ -2221,29 +2235,12 @@ impl Dashboard{
                     }
                 });
             });
-            // Selected target bar
-            let rows=self.view_rows();
-            let selected=rows.len();
-            let count=rows.iter().filter(|r|!pending(r)&&!model::is_unenrolled_asset(r)).count();
-            let applied=rows.iter().filter(|r|!pending(r)&&!model::is_unenrolled_asset(r)&&self.revision>=0&&r.get("policy_applied_rev").and_then(Value::as_i64).unwrap_or(-1)>=self.revision).count();
-            let (all_applied,summary)=app_policy_summary(selected,applied,count);
-            egui::Frame::new().fill(status_background(if all_applied{green()}else{amber()}))
-                .stroke(Stroke::new(1.0_f32,border())).corner_radius(4).inner_margin(egui::Margin::symmetric(8,4)).show(ui,|ui|{
-                    ui.horizontal_wrapped(|ui|{
-                        ui.label(T::new(summary).size(12.0).strong().color(if all_applied{green()}else{amber()}));
-                        muted(ui,format!("• {} ứng dụng",self.apps.len()));
-                    });
-                });
-            ui.add_space(3.0);
             // App search bar
-            ui.horizontal(|ui|{
+            ui.allocate_ui_with_layout(Vec2::new(ui.available_width(),ROW_H2),Layout::left_to_right(Align::Center),|ui|{
                 let width=(ui.available_width()-104.0).max(60.0);
                 ui.add_sized([width,26.0],egui::TextEdit::singleline(&mut self.app_search).vertical_align(Align::Center).hint_text("Tìm ứng dụng / package…"));
                 if ui.checkbox(&mut self.common_only,"App chung").changed(){self.rebuild_apps();}
             });
-            if self.draft_rev.is_some_and(|r|r!=self.revision){
-                ui.label(T::new("Chính sách đã thay đổi trên hệ thống. Bấm Hủy và chọn lại để tránh ghi đè.").size(11.5).color(amber()));
-            }
             ui.add_space(2.0);ui.spacing_mut().item_spacing.y=0.0;
             // Exact 4 columns: Checkbox | Tên ứng dụng | Package | Quyền
             let names=["Tên ứng dụng","Package","Quyền"];
@@ -2288,12 +2285,11 @@ impl Dashboard{
             });
             ui.add_space(4.0);
             // Panel footer: Chờ lưu | Hủy | Lưu thay đổi (plus quick Bật/Tắt for checked apps)
-            let selected_apps:Vec<_>=self.apps.iter().filter(|a|self.app_selected.contains(&a.key)&&a.editable()).cloned().collect();
-            let can_toggle=self.can_stage()&&!selected_apps.is_empty();
             ui.horizontal_wrapped(|ui|{
-                if icon_button(ui,"on","Bật ứng dụng đã chọn",can_toggle){for a in &selected_apps{self.stage_app(a,true);}}
-                if icon_button(ui,"off","Tắt ứng dụng đã chọn",can_toggle){for a in &selected_apps{self.stage_app(a,false);}}
                 ui.label(bold_text(format!("Chờ lưu: {}",self.drafts.len())).size(12.5).color(if self.drafts.is_empty(){ui_muted()}else{accent()}));
+                if self.draft_rev.is_some_and(|r|r!=self.revision){
+                    ui.label(T::new("Chính sách đã đổi; Hủy rồi chọn lại để tránh ghi đè.").size(11.5).color(amber()));
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
                     if button(ui,"Lưu thay đổi",self.can_stage()&&!self.drafts.is_empty(),true){self.save();}
                     if button(ui,"Hủy",!self.busy&&!self.drafts.is_empty(),false){self.drafts.clear();self.draft_rev=None;}
@@ -2882,14 +2878,14 @@ impl Dashboard{
         if self.manual_add_open{
             let mut open=true;let mut close=false;let mut add=false;
             centered_window(ctx,"Thêm PDA thủ công",460.0).open(&mut open).resizable(false).show(ctx,|ui|{
+                let available=self.manual_state==v2_contract::AssetState::Available;
+                ui.horizontal(|ui|{ui.label(bold_text("Thêm PDA thủ công").size(14.0));ui.label(T::new(if available{"Tài sản: Khả dụng"}else{"Tài sản: Không khả dụng"}).strong().color(if available{green()}else{amber()}));});
                 ui.label(bold_text("Serial / ID (bắt buộc)").size(12.5));
                 ui.add(egui::TextEdit::singleline(&mut self.manual_serial).char_limit(96).desired_width(f32::INFINITY));
-                ui.label(bold_text("Model").size(12.5));
-                ui.add(egui::TextEdit::singleline(&mut self.manual_model).char_limit(64).desired_width(f32::INFINITY));
-                ui.label(bold_text("Trạng thái tài sản").size(12.5));
-                ui.horizontal_wrapped(|ui|{
-                    for (st,label) in [(v2_contract::AssetState::DamagedAtDc,"Hư hỏng tại DC"),(v2_contract::AssetState::SentForRepair,"Hư hỏng gửi đi sửa chữa"),(v2_contract::AssetState::LentOut,"Bộ phận khác mượn"),(v2_contract::AssetState::Available,"Khả dụng")]{
-                        ui.selectable_value(&mut self.manual_state,st,label);
+                ui.label(bold_text("Tình trạng máy").size(12.5));
+                egui::Grid::new("manual-asset-state").num_columns(2).spacing([8.0,4.0]).show(ui,|ui|{
+                    for (idx,(st,label)) in [(v2_contract::AssetState::DamagedAtDc,"Hư hỏng tại DC"),(v2_contract::AssetState::SentForRepair,"Hư hỏng gửi đi sửa chữa"),(v2_contract::AssetState::LentOut,"Bộ phận khác mượn"),(v2_contract::AssetState::Available,"Khả dụng")].into_iter().enumerate(){
+                        let selected=self.manual_state==st;let response=ui.add(egui::Button::new(T::new(label).color(if selected{C::WHITE}else{ui.visuals().text_color()})).fill(if selected{accent()}else{panel()}));if response.clicked(){self.manual_state=st;}if idx%2==1{ui.end_row();}
                     }
                 });
                 ui.label(bold_text("Ngoại quan").size(12.5));
@@ -2905,7 +2901,7 @@ impl Dashboard{
                 });
             });
             if add{
-                self.send(Cmd::AddAsset(self.manual_serial.trim().to_owned(),self.manual_condition.clone(),self.manual_note.trim().to_owned(),self.manual_model.trim().to_owned(),self.manual_state));
+                self.send(manual_add_command(self.manual_serial.trim().to_owned(),self.manual_condition.clone(),self.manual_note.trim().to_owned(),self.manual_state));
                 self.manual_serial.clear();self.manual_model.clear();self.manual_note.clear();self.manual_state=v2_contract::AssetState::Available;
                 self.manual_add_open=false;
             }else if !open||close{self.manual_add_open=false;}
@@ -4451,5 +4447,19 @@ mod ui_refinement_tests{
         assert!(toolbar.contains("Thêm PDA thủ công")&&toolbar.contains("lock_button_label"));
         assert!(!toolbar.contains("Khóa hẹn giờ"));
         assert!(toolbar.contains("\"Kết nối\",\"Pin\""));
+    }
+    #[test]
+    fn manual_add_payload_omits_model_and_preserves_asset_state(){
+        let cmd=manual_add_command("SN-01".into(),"SCREEN_BROKEN".into(),"note".into(),v2_contract::AssetState::DamagedAtDc);
+        match cmd{
+            Cmd::AddAsset(serial,condition,note,model,state)=>{
+                assert_eq!(serial,"SN-01");
+                assert_eq!(condition,"SCREEN_BROKEN");
+                assert_eq!(note,"note");
+                assert_eq!(model,"");
+                assert_eq!(state,v2_contract::AssetState::DamagedAtDc);
+            }
+            _=>panic!("manual add must use AddAsset payload"),
+        }
     }
 }

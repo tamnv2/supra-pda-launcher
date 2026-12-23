@@ -111,3 +111,12 @@ Branch: `feat/v21-launcher` (branched from `feat/v21-contract` @ `89bd88fe655b6d
 - [x] **11. `Ngoại quan` khi nối Backend cũ:** `Cần đối soát` chỉ hiện khi Backend V2.1 trả `review_required = true` kèm trường tài sản; Backend cũ hiện `Nguyên vẹn` / `Vỡ màn hình`, khớp số lượng hai ô KPI.
 - **Ghi chú:** repo `supra-inventory` không đọc được từ phiên này nên chưa đối chiếu `pda-manager-relay.ts`; biên độ `timed-lock` lấy theo kiểm tra của Manager (`minutes` ≤ 60, `0` = mở khóa) và route thêm tài sản theo client hiện có. `Model` chưa có trường riêng ở route `add-asset` nên được ghi vào đầu Ghi chú.
 - `NOT VERIFIED`: kiểm thử trực quan trên màn hình thật và E2E nối Backend production.
+
+## Bước 4E/6 — Sửa lưu bố cục, modal và endpoint kiểm thử (`feat/v21-manager`)
+
+- [x] Lưu bố cục tại `%LOCALAPPDATA%\SUPRA-PDA-Manager\layout.json`, thay thế file nguyên tử và retry ngắn trên Windows; chỉ lưu sau khi nhả chuột. Nguyên nhân gốc: `fs::rename(tmp, path)` không thay file đích tồn tại theo semantics Windows; thao tác lặp khi drag kết hợp lỗi này gây `os error 5`.
+- [x] Modal thủ công bỏ Model; trạng thái 2×2, badge tình trạng, chữ trắng khi chọn. Lỗi bước cập nhật nêu PDA đã tạo nhưng trạng thái chưa cập nhật.
+- [x] Bố trí hai panel theo hai hàng cố định, bỏ banner riêng và hai nút icon tròn chân panel ứng dụng.
+- [x] Feature `test-endpoint` tùy chọn giữ mặc định production; nhận HTTPS hoặc HTTP loopback có cổng, cảnh báo khi URL khác production.
+- [x] Đối chiếu backend chỉ-đọc: `add-asset` không bắt buộc Model và không nhận trạng thái tài sản nguyên tử; merge serial thủ công ở `mergeManualAsset` trong các luồng enroll/redeem. Nhánh borrow trả 409 khi session hiện có, revision lệch, PDA hỏng, vượt hạn mức nhân viên, xung đột offline, bảo trì đang chạy hoặc gỡ ứng dụng chưa xong.
+- `NOT VERIFIED`: kiểm thử trực quan ở 1366×768 / 1600×900 và E2E staging/loopback.

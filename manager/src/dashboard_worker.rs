@@ -1135,9 +1135,7 @@ impl Worker{
                 if !matches!(condition.as_str(),"INTACT"|"SCREEN_BROKEN"|"DAMAGED"){return Err("Tình trạng máy không hợp lệ".into());}
                 let model=model.trim();
                 if model.encode_utf16().count()>64{return Err("Model tối đa 64 ký tự".into());}
-                // Route add-asset chưa có trường model: gộp vào ghi chú để không mất dữ liệu.
-                let note=match (model.is_empty(),note.trim().is_empty()){(true,_)=>note.trim().to_owned(),(false,true)=>format!("Model: {model}"),(false,false)=>format!("Model: {model} • {}",note.trim())};
-                let note=note.as_str();
+                let note=note.trim();
                 if note.encode_utf16().count()>500{return Err("Ghi chú tối đa 500 ký tự".into());}
                 if note.chars().any(|c|matches!(c as u32,0..=8|11|12|14..=31|127)){return Err("Ghi chú chứa ký tự không hợp lệ".into());}
                 let reply=self.relay()?.add_asset(serial,&condition,note).map_err(err)?;
@@ -1148,7 +1146,7 @@ impl Worker{
                     let rev=asset.get("asset_revision").and_then(Value::as_i64).or_else(||asset.get("state_rev").and_then(Value::as_i64)).unwrap_or(0).max(0);
                     let req=v2_contract::AssetUpdateRequest{device_key:None,serial:Some(serial.to_owned()),request_id:uuid::Uuid::new_v4().to_string(),expected_asset_revision:rev,asset_state:Some(state),exterior:None,physical_state:None,employee_code:None,expected_loan_session_id:None,expected_revision:None,review_required:None};
                     let relay=self.relay()?;
-                    V2Client::new(relay).asset_update(&req).map_err(|_|"Đã thêm PDA nhưng Service chưa nhận trạng thái tài sản; hãy dùng Cập nhật tài sản")?;
+                    V2Client::new(relay).asset_update(&req).map_err(|_|format!("Đã tạo PDA {serial}, nhưng chưa đổi được sang trạng thái không khả dụng. Hãy cập nhật tài sản thủ công."))?;
                 }
                 self.sync()?;out.rows=Some(self.devices()?);
                 let list=self.relay()?.manual_assets().map_err(err)?;
@@ -1425,7 +1423,8 @@ impl EventWatch{
             rt.block_on(async move{
                 let mut retry=2u64;
                 while !end.load(Ordering::Acquire){
-                    let Ok(mut request)="wss://inventory.supra.cc.cd/api/pda-manager/events".into_client_request()else{break;};
+                    let ws_url=supra_pda_manager_core::relay::selected_base_url().replacen("https://","wss://",1).replacen("http://","ws://",1)+"/api/pda-manager/events";
+                    let Ok(mut request)=ws_url.into_client_request()else{break;};
                     let Ok(mut auth)=HeaderValue::from_str(&format!("Bearer {}",token.as_str()))else{break;};auth.set_sensitive(true);
                     request.headers_mut().insert("authorization",auth);
                     if let Ok(Ok((mut ws,_)))=tokio::time::timeout(Duration::from_secs(8),tokio_tungstenite::connect_async(request)).await{

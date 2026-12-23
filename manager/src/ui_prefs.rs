@@ -1,5 +1,5 @@
 //! Bố cục giao diện lưu bền (tỷ lệ chia cụm + độ rộng cột) và vài quy tắc nhỏ của thanh công cụ.
-//! Lưu ở `%APPDATA%\SUPRA-PDA-Manager\layout.json` nên ghi đè `.exe` mới vẫn giữ nguyên.
+//! Lưu trong thư mục dữ liệu người dùng, không cạnh `.exe`.
 use serde_json::{json,Value};
 use std::path::{Path,PathBuf};
 
@@ -47,14 +47,21 @@ impl Layout{
     }
 }
 pub fn layout_path()->Option<PathBuf>{
-    std::env::var_os("APPDATA").map(|d|PathBuf::from(d).join("SUPRA-PDA-Manager").join("layout.json"))
+    std::env::var_os("LOCALAPPDATA").or_else(||std::env::var_os("APPDATA")).map(|d|PathBuf::from(d).join("SUPRA-PDA-Manager").join("layout.json"))
 }
 pub fn load_from(path:&Path)->Layout{std::fs::read_to_string(path).map(|t|Layout::from_json(&t)).unwrap_or_default()}
 pub fn save_to(path:&Path,layout:&Layout)->std::io::Result<()>{
     if let Some(dir)=path.parent(){std::fs::create_dir_all(dir)?;}
-    let tmp=path.with_extension("json.tmp");
+    let tmp=path.with_extension(format!("{}.tmp",std::process::id()));
     std::fs::write(&tmp,layout.to_json())?;
-    std::fs::rename(&tmp,path)
+    for attempt in 0..4{
+        #[cfg(windows)]
+        let result={use std::os::windows::ffi::OsStrExt;use windows_sys::Win32::Storage::FileSystem::{MoveFileExW,MOVEFILE_REPLACE_EXISTING,MOVEFILE_WRITE_THROUGH};let from:Vec<u16>=tmp.as_os_str().encode_wide().chain(Some(0)).collect();let to:Vec<u16>=path.as_os_str().encode_wide().chain(Some(0)).collect();if unsafe{MoveFileExW(from.as_ptr(),to.as_ptr(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)}!=0{Ok(())}else{Err(std::io::Error::last_os_error())}};
+        #[cfg(not(windows))]
+        let result=std::fs::rename(&tmp,path);
+        match result{Ok(())=>return Ok(()),Err(_) if attempt<3=>std::thread::sleep(std::time::Duration::from_millis(40*(attempt+1))),Err(e)=>return Err(e)}
+    }
+    unreachable!()
 }
 pub fn load()->Layout{layout_path().map_or_else(Layout::default,|p|load_from(&p))}
 pub fn save(layout:&Layout)->std::io::Result<()>{
@@ -100,6 +107,9 @@ mod tests{
         let dir=std::env::temp_dir().join(format!("supra-layout-{}",std::process::id()));
         let path=dir.join("layout.json");
         let mut l=Layout::default();l.panel_fraction=0.6;drag_boundary(&mut l.pda_cols,0,0.03);drag_boundary(&mut l.app_cols,1,-0.05);
+        save_to(&path,&l).unwrap();
+        let mut overwritten=Layout::default();overwritten.panel_fraction=0.66;
+        save_to(&path,&overwritten).unwrap();assert!((load_from(&path).panel_fraction-0.66).abs()<1e-6);
         save_to(&path,&l).unwrap();
         let back=load_from(&path);
         assert!((back.panel_fraction-0.6).abs()<1e-6);

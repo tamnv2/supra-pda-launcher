@@ -7,11 +7,31 @@ use serde_json::{json,Value};
 use std::{cell::RefCell,io::Read,time::{Duration,Instant}};
 
 const BASE:&str="https://inventory.supra.cc.cd";
+/// Base used by the event stream; production builds are pinned to HTTPS inventory.
+pub fn selected_base_url()->String{
+    #[cfg(feature="test-endpoint")]
+    if let Ok(raw)=std::env::var("SUPRA_PDA_TEST_BASE_URL"){
+        if valid_test_base_url(&raw){return raw.trim_end_matches('/').to_owned();}
+    }
+    BASE.to_owned()
+}
+#[cfg(feature="test-endpoint")]
+fn valid_test_base_url(raw:&str)->bool{
+    let Ok(url)=reqwest::Url::parse(raw) else{return false;};
+    let host=url.host_str().unwrap_or_default();
+    url.username().is_empty()&&url.password().is_none()&&url.path()=="/"&&url.query().is_none()&&url.fragment().is_none()
+        &&(url.scheme()=="https"||(url.scheme()=="http"&&matches!(host,"127.0.0.1"|"localhost"|"::1")))
+}
 const MAX_BODY:u64=16*1024*1024;
 #[derive(Debug,PartialEq,Eq)]
 pub enum RelayError {Auth,AuthDetail(&'static str,u64,Option<String>),Transport,Http(u16),Malformed,LocalStorage,HistoryBootstrap}
 fn client()->Result<Client,RelayError>{
-    Client::builder().https_only(true).redirect(reqwest::redirect::Policy::none())
+    let builder=Client::builder().redirect(reqwest::redirect::Policy::none());
+    #[cfg(not(feature="test-endpoint"))]
+    let builder=builder.https_only(true);
+    #[cfg(feature="test-endpoint")]
+    let builder=builder.https_only(!selected_base_url().starts_with("http://"));
+    builder
         .connect_timeout(Duration::from_secs(5)).timeout(Duration::from_secs(15))
         .build().map_err(|_|RelayError::Transport)
 }
@@ -157,18 +177,18 @@ impl RelayClient{
     pub fn login_privileged(username:&str,proof:&str,client_id:String)->Result<Self,RelayError>{
         let http=client()?;
         let body=serde_json::to_vec(&json!({"username":username,"password":proof,"remember":true})).map_err(|_|RelayError::Malformed)?;
-        let reply=decode(http.post(format!("{BASE}/api/pda-manager/auth/login"))
+        let reply=decode(http.post(format!("{}/api/pda-manager/auth/login",selected_base_url()))
             .header("Content-Type","application/json").body(body).send().map_err(|_|RelayError::Transport)?)?;
         Ok(Self{http,session:RefCell::new(Session::from_reply(&reply)?),client_id})
     }
     pub fn login_authenticator(username:&str,proof:&str,client_id:String)->Result<Self,RelayError>{
         let http=client()?;
-        let reply=decode(http.post(format!("{BASE}/api/pda-manager/auth/totp-login")).header("Content-Type","application/json").body(json!({"username":username,"password":proof,"remember":true}).to_string()).send().map_err(|_|RelayError::Transport)?)?;
+        let reply=decode(http.post(format!("{}/api/pda-manager/auth/totp-login",selected_base_url())).header("Content-Type","application/json").body(json!({"username":username,"password":proof,"remember":true}).to_string()).send().map_err(|_|RelayError::Transport)?)?;
         Ok(Self{http,session:RefCell::new(Session::from_reply(&reply)?),client_id})
     }
     pub(crate) fn auth_action(&self,operation:&str,body:Value)->Result<Value,RelayError>{
         if !self.session_valid(){return Err(RelayError::Auth);}
-        decode(self.http.post(format!("{BASE}/api/pda-manager/auth/{operation}")).bearer_auth(&self.session.borrow().bearer).header("Content-Type","application/json").body(body.to_string()).send().map_err(|_|RelayError::Transport)?)
+        decode(self.http.post(format!("{}/api/pda-manager/auth/{operation}",selected_base_url())).bearer_auth(&self.session.borrow().bearer).header("Content-Type","application/json").body(body.to_string()).send().map_err(|_|RelayError::Transport)?)
     }
     pub fn begin_authenticator(&self,username:&str,proof:&str)->Result<Value,RelayError>{
         self.auth_action("totp-begin",json!({"username":username,"password":proof}))
@@ -185,27 +205,27 @@ impl RelayClient{
     pub fn resume_session(reply:&Value,client_id:String)->Result<Self,RelayError>{
         let http=client()?;
         let session=if let Some(token)=reply.get("remember_token").and_then(Value::as_str).filter(|v|v.len()==64){
-            let response=decode(http.post(format!("{BASE}/api/pda-manager/auth/restore")).bearer_auth(token).header("Content-Type","application/json").body("{}").send().map_err(|_|RelayError::Transport)?)?;
+            let response=decode(http.post(format!("{}/api/pda-manager/auth/restore",selected_base_url())).bearer_auth(token).header("Content-Type","application/json").body("{}").send().map_err(|_|RelayError::Transport)?)?;
             Session::from_reply(&response)?
         }else{Session::from_reply(reply)?};
         Ok(Self{http,session:RefCell::new(session),client_id})
     }
     pub fn forget_remembered(reply:&Value){
         if let Some(token)=reply.get("remember_token").and_then(Value::as_str).filter(|v|v.len()==64){
-            if let Ok(http)=client(){let _=http.post(format!("{BASE}/api/pda-manager/auth/forget")).bearer_auth(token).header("Content-Type","application/json").body("{}").send();}
+            if let Ok(http)=client(){let _=http.post(format!("{}/api/pda-manager/auth/forget",selected_base_url())).bearer_auth(token).header("Content-Type","application/json").body("{}").send();}
         }
     }
     pub fn realtime_token(&self)->Option<String>{if self.session_valid(){Some(self.session.borrow().bearer.clone())}else{None}}
     pub fn session_valid(&self)->bool{Instant::now()<self.session.borrow().expires}
     pub fn session_deadline(&self)->Instant{self.session.borrow().expires}
     pub fn request_code(username:&str)->Result<Value,RelayError>{
-        decode(client()?.post(format!("{BASE}/api/pda-manager/auth/code")).header("Content-Type","application/json").body(json!({"username":username}).to_string()).send().map_err(|_|RelayError::Transport)?)
+        decode(client()?.post(format!("{}/api/pda-manager/auth/code",selected_base_url())).header("Content-Type","application/json").body(json!({"username":username}).to_string()).send().map_err(|_|RelayError::Transport)?)
     }
     pub fn resend_code(username:&str)->Result<Value,RelayError>{
-        decode(client()?.post(format!("{BASE}/api/pda-manager/auth/resend")).header("Content-Type","application/json").body(json!({"username":username}).to_string()).send().map_err(|_|RelayError::Transport)?)
+        decode(client()?.post(format!("{}/api/pda-manager/auth/resend",selected_base_url())).header("Content-Type","application/json").body(json!({"username":username}).to_string()).send().map_err(|_|RelayError::Transport)?)
     }
     pub fn logout(&self){
-        let _=self.http.post(format!("{BASE}/api/pda-manager/auth/logout")).bearer_auth(&self.session.borrow().bearer).body("{}").send();
+        let _=self.http.post(format!("{}/api/pda-manager/auth/logout",selected_base_url())).bearer_auth(&self.session.borrow().bearer).body("{}").send();
     }
     pub fn fleet_key(&self)->Result<Value,RelayError>{self.call("fleet-key",json!({}))}
     pub fn sweep(&self)->Result<Value,RelayError>{self.call("sweep",json!({}))}
@@ -213,7 +233,7 @@ impl RelayClient{
         if !self.session_valid(){return Err(RelayError::Auth);}
         body["client_id"]=json!(self.client_id);
         let raw=serde_json::to_vec(&body).map_err(|_|RelayError::Malformed)?;
-        decode(self.http.post(format!("{BASE}/api/agent/pda-manager/v1/{operation}"))
+        decode(self.http.post(format!("{}/api/agent/pda-manager/v1/{operation}",selected_base_url()))
             .bearer_auth(&self.session.borrow().bearer).header("Content-Type","application/json")
             .body(raw).send().map_err(|_|RelayError::Transport)?)
     }
@@ -285,7 +305,7 @@ impl RelayClient{
     }
     pub fn manual_assets(&self)->Result<Value,RelayError>{self.call("manual-assets",json!({}))}
     pub fn add_asset(&self,serial:&str,condition_state:&str,note:&str)->Result<Value,RelayError>{
-        self.call("add-asset",json!({"serial":serial,"condition_state":condition_state,"note":note}))
+        self.call("add-asset",json!({"serial":serial,"model":"","condition_state":condition_state,"note":note}))
     }
     pub fn asset_update(&self,body:Value)->Result<Value,RelayError>{
         self.call("asset/update",body)
@@ -331,7 +351,7 @@ impl RelayClient{
     /// without ever receiving the four-digit code.
     fn launcher_password(method:&str,path:&str,body:Option<Value>)->Result<(u16,Value),RelayError>{
         let http=client()?;
-        let mut request=match method{"GET"=>http.get(format!("{BASE}{path}")),"POST"=>http.post(format!("{BASE}{path}")),_=>return Err(RelayError::Malformed)};
+        let base=selected_base_url();let mut request=match method{"GET"=>http.get(format!("{base}{path}")),"POST"=>http.post(format!("{base}{path}")),_=>return Err(RelayError::Malformed)};
         if let Some(b)=body{request=request.header("Content-Type","application/json").body(b.to_string());}
         let response=request.send().map_err(|_|RelayError::Transport)?;
         let status=response.status().as_u16();
@@ -354,7 +374,7 @@ impl RelayClient{
     fn maintenance_call(&self,operation:&str,mut body:Value)->Result<Value,String>{
         if !self.session_valid(){return Err("AUTH_REQUIRED".into());}
         body["client_id"]=json!(self.client_id);
-        let mut response=self.http.post(format!("{BASE}/api/agent/pda-manager/v1/{operation}"))
+        let mut response=self.http.post(format!("{}/api/agent/pda-manager/v1/{operation}",selected_base_url()))
             .bearer_auth(&self.session.borrow().bearer).header("Content-Type","application/json")
             .body(body.to_string()).send().map_err(|_|"OFFLINE".to_string())?;
         let status=response.status().as_u16();
@@ -517,5 +537,11 @@ mod session_tests{
         assert!(Session::from_reply(&json!({"token":"a".repeat(64),"expires_at":now+3600000})).is_ok());
         assert!(Session::from_reply(&json!({"token":"bad","expires_at":now+3600000})).is_err());
         assert!(Session::from_reply(&json!({"token":"a".repeat(64),"expires_at":now-1})).is_err());
+    }
+    #[cfg(feature="test-endpoint")]
+    #[test]
+    fn test_endpoint_accepts_https_and_loopback_only(){
+        for good in ["https://staging.example","https://inventory.supra.cc.cd","http://127.0.0.1:3000","http://localhost:8080"]{assert!(valid_test_base_url(good),"{good}");}
+        for bad in ["http://example.com","ftp://localhost","http://127.0.0.1.evil.test","https://user:pass@example.com","http://localhost/path"]{assert!(!valid_test_base_url(bad),"{bad}");}
     }
 }
