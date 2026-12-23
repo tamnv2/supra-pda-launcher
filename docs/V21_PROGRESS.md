@@ -57,5 +57,8 @@ Branch: `feat/v21-launcher` (branched from `feat/v21-contract` @ `89bd88fe655b6d
   - Hiển thị cột/badge tiếng Việt tự nhiên cho trạng thái tài sản (`asset_state`), tình trạng ngoại hình (`exterior`) và trạng thái thu hồi (`recall_state`) trên bảng thiết bị và danh sách tài sản nhập tay.
   - Nối hộp thoại cập nhật tài sản cho cả thiết bị đã đăng ký và tài sản nhập tay gọi `V2Client::asset_update`; xử lý xung đột phiên bản (`ApiError::RevisionConflict`) bằng cảnh báo rõ ràng và nút tải lại dữ liệu mới nhất thay vì ghi đè mù.
   - Hiển thị cố định dòng bản quyền `"Phát triển hệ thống bởi tamnv2 - Pick Pack 1291"` ở thanh chân trang.
-- [ ] **Mục 5 (L6, M5) — Giao diện Offline OTP Zero-touch & Batch Policy 2 pha**
+- [x] **Mục 5 (L6, M5) — Giao diện Offline OTP Zero-touch & Batch Policy 2 pha**:
+  - Nối `V2Client::otp_provision` (chuẩn bị / xoay khóa / thu hồi / lấy khóa in-memory và zeroize ngay) vào hộp thoại cấp mã mở khóa ngoại tuyến & khôi phục 4→6 số; tự động chọn luồng mới khi thiết bị có khóa hoạt động và tự fallback luồng cũ cho thiết bị `0.4.13`, không hiển thị/sao chép/ghi log secret.
+  - Nối `PolicyBatchSession` vào hộp thoại áp dụng chính sách hàng loạt 2 pha: Xem trước → bảng kết quả phân nhóm tiếng Việt rõ ràng (Sẵn sàng áp dụng / Phiên bản Launcher cũ chưa hỗ trợ / Xung đột cấu hình) → Áp dụng với nút thử lại giữ nguyên `request_id` và tóm tắt kết quả từng phần.
+  - Cho phép cấu hình danh sách ứng dụng bị chặn (`package_deny`) theo thiết bị/nhóm, khóa cứng các gói hệ thống được bảo vệ kèm cảnh báo tiếng Việt trực quan ở cả bảng ứng dụng và hộp thoại chính sách hàng loạt.
 - [ ] **Mục 6 — Nâng Version `1.0.17`, Rà soát chuỗi UI/Bản quyền & Rust Quality Gate**

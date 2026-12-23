@@ -132,6 +132,43 @@ pub fn recall_state_v21(v:&Value)->Option<(supra_pda_manager_core::v2_contract::
         other=>Some((other,other.label())),
     }
 }
+/// Vietnamese display label for `OtpKeyState` (never leaks raw enum names to UI).
+pub fn otp_key_state_label(state:supra_pda_manager_core::v2_contract::OtpKeyState)->&'static str{
+    use supra_pda_manager_core::v2_contract::OtpKeyState;
+    match state{
+        OtpKeyState::Pending=>"Đang chờ cấp xuống thiết bị",
+        OtpKeyState::Provisioned=>"Đã cấp xuống thiết bị, chờ kích hoạt",
+        OtpKeyState::Active=>"Đang hoạt động",
+        OtpKeyState::Retiring=>"Đang chuyển sang khóa mới",
+        OtpKeyState::Revoked=>"Đã thu hồi",
+        OtpKeyState::None=>"Chưa kích hoạt khóa riêng",
+    }
+}
+/// Vietnamese display label for `PolicyBatchItemStatus` (never leaks raw enum names to UI).
+pub fn policy_batch_status_label(status:supra_pda_manager_core::v2_contract::PolicyBatchItemStatus)->&'static str{
+    use supra_pda_manager_core::v2_contract::PolicyBatchItemStatus;
+    match status{
+        PolicyBatchItemStatus::Ready=>"Sẵn sàng áp dụng",
+        PolicyBatchItemStatus::Applied=>"Đã áp dụng",
+        PolicyBatchItemStatus::Unsupported=>"Phiên bản Launcher cũ chưa hỗ trợ",
+        PolicyBatchItemStatus::Conflict=>"Xung đột cấu hình",
+        PolicyBatchItemStatus::NotFound=>"Không tìm thấy thiết bị",
+        PolicyBatchItemStatus::Failed=>"Chưa thể áp dụng",
+    }
+}
+/// Client-side UI guard before staging a package into `package_deny`.
+pub fn can_deny_package_ui(package_name:&str)->Result<String,String>{
+    let pkg=package_name.trim();
+    if pkg.is_empty(){
+        return Err("Vui lòng nhập tên gói ứng dụng cần chặn.".into());
+    }
+    if supra_pda_manager_core::v2_contract::is_protected_package(pkg){
+        return Err(format!("Ứng dụng hệ thống được bảo vệ ({pkg}) — không được phép chặn."));
+    }
+    supra_pda_manager_core::v2_contract::validate_package_deny(&[pkg.to_owned()])
+        .map(|_|pkg.to_owned())
+        .map_err(|_|"Tên gói ứng dụng không hợp lệ (chỉ gồm chữ, số, dấu chấm hoặc gạch dưới).".into())
+}
 fn parse_kpi_v21(stats:Option<&Value>,fallback:&V2Kpi)->Option<V2Kpi>{
     let k=supra_pda_manager_core::v2_contract::KpiV21::from_stats(stats)?;
     let damaged_or_repair=k.damaged_at_dc.saturating_add(k.sent_for_repair);

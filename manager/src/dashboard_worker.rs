@@ -144,6 +144,25 @@ fn night_fleet_idle(rows:&[Value],at:i64)->bool{
     })
 }
 fn valid_apk_job_id(id:&str)->bool{uuid::Uuid::parse_str(id).is_ok_and(|u|u.to_string()==id)}
+struct V21OtpOutcome{
+    code:Option<Zeroizing<String>>,
+    mode_label:&'static str,
+    state_label:&'static str,
+    key_version:Option<u64>,
+    used_legacy_fallback:bool,
+    message:String,
+}
+impl std::fmt::Debug for V21OtpOutcome{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+        f.debug_struct("V21OtpOutcome")
+            .field("code",&self.code.as_ref().map(|_|"[REDACTED]"))
+            .field("mode_label",&self.mode_label)
+            .field("state_label",&self.state_label)
+            .field("key_version",&self.key_version)
+            .field("used_legacy_fallback",&self.used_legacy_fallback)
+            .finish()
+    }
+}
 enum Cmd{
     Guarded(Permit,Box<Cmd>),
     WsConnected,WsLost,WsEvent(ManagerEvent),PresenceSweep,
@@ -155,6 +174,10 @@ enum Cmd{
     V2Batch{op:String,keys:Vec<String>,extra:Value},
     V2UpdateCondition{key:String,serial:String,revision:i64,condition:Condition,code:Zeroizing<String>},
     V2AssetUpdate(v2_contract::AssetUpdateRequest),
+    V21OtpIssue{device_key:String,serial:String,challenge_4:String},
+    V21OtpProvision{device_key:String,serial:String,action:v2_contract::OtpProvisionAction,reason:String},
+    V21PolicyBatchPreview(v2_contract::PolicyBatchSession),
+    V21PolicyBatchApply(v2_contract::PolicyBatchSession),
     V2PollCommands,
     BeginOtpPairing(String),ConfirmOtpPairing(String),RevokeOtpKey(String),
     OfflineExitOtp{device_key:String,challenge:String,employee:String},
@@ -170,7 +193,7 @@ impl Cmd{
     fn is_mutation(&self)->bool{
         match self{
             Cmd::Guarded(_,inner)=>inner.is_mutation(),
-            Cmd::V2SecurityLock(..)|Cmd::V2LockDevice(..)|Cmd::V2RecallLoan(..)|Cmd::V2Unlock(..)|Cmd::V2ReassignRevokeLock{..}|Cmd::V2Batch{..}|Cmd::V2UpdateCondition{..}|Cmd::V2AssetUpdate(..)
+            Cmd::V2SecurityLock(..)|Cmd::V2LockDevice(..)|Cmd::V2RecallLoan(..)|Cmd::V2Unlock(..)|Cmd::V2ReassignRevokeLock{..}|Cmd::V2Batch{..}|Cmd::V2UpdateCondition{..}|Cmd::V2AssetUpdate(..)|Cmd::V21OtpProvision{..}|Cmd::V21PolicyBatchApply(..)
             |Cmd::BeginOtpPairing(..)|Cmd::ConfirmOtpPairing(..)|Cmd::RevokeOtpKey(..)
             |Cmd::TimedLock(..)|Cmd::Return(..)|Cmd::Save(..)|Cmd::NoticeSend(..)
             |Cmd::ApkRemove(..)|Cmd::ApkSend(..)|Cmd::Approve(..)|Cmd::Condition(..)
@@ -191,10 +214,12 @@ struct Update{
     live_presence:Option<BTreeMap<String,Presence>>,
     live_commands:Option<BTreeMap<String,CommandView>>,
     asset_update_result:Option<Result<v2_contract::AssetUpdateResponse,(bool,String)>>,
+    v21_otp_outcome:Option<V21OtpOutcome>,
+    policy_batch_update:Option<Result<v2_contract::PolicyBatchSession,String>>,
 }
 impl Update{
     fn blank()->Self{
-        Self{authenticator:None,operator:None,verifier_session:None,status:String::new(),rows:None,stats:None,auth_delivery:None,policy_preview:None,manual_assets:None,audit:None,launcher_password:None,output:None,offline_exit_code:None,online:false,ws_live:false,authenticated:false,sync_changed:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None,notice:None,apk:None,apk_manifest:None,apk_last_id:None,live_batteries:None,live_presence:None,live_commands:None,asset_update_result:None}
+        Self{authenticator:None,operator:None,verifier_session:None,status:String::new(),rows:None,stats:None,auth_delivery:None,policy_preview:None,manual_assets:None,audit:None,launcher_password:None,output:None,offline_exit_code:None,online:false,ws_live:false,authenticated:false,sync_changed:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None,notice:None,apk:None,apk_manifest:None,apk_last_id:None,live_batteries:None,live_presence:None,live_commands:None,asset_update_result:None,v21_otp_outcome:None,policy_batch_update:None}
     }
 }
 type RuleKey=(String,String,String);
@@ -304,6 +329,17 @@ impl Worker{
             }
         }
         m
+    }
+    fn compute_legacy_otp_fallback(&self,device_key:&str,challenge_4:&str)->Result<String,String>{
+        let fleet=self.fleet.lock().map_err(|_|"Không đọc được khóa mở khóa hiện tại".to_owned())?;
+        let clock=fleet.as_ref().ok_or("Chưa đồng bộ khóa mở khóa — vui lòng đồng bộ lại rồi thử lại".to_owned())?;
+        if challenge_4.is_empty(){
+            let t=(clock.epoch_ms+clock.anchor.elapsed().as_millis() as u64)/30_000;
+            Ok(fleet_totp(&clock.key,t))
+        }else{
+            admin_recovery(&clock.key,device_key,challenge_4)
+                .map_err(|_|"Không tạo được mã khôi phục tương thích; kiểm tra lại thiết bị và mã thử thách 4 số.".to_owned())
+        }
     }
     #[cfg(test)]
     fn persist_fleet_key(&self,operator:&str,key:&[u8;32]){
@@ -655,6 +691,202 @@ impl Worker{
                     Err(e)=>{
                         let msg=v2_err(e);
                         out.asset_update_result=Some(Err((false,msg.clone())));
+                        Err(msg)
+                    }
+                }
+            }
+            Cmd::V21OtpIssue{device_key,serial,challenge_4}=>{
+                let ch=challenge_4.trim().to_owned();
+                if !ch.is_empty()&&(ch.len()!=4||!ch.bytes().all(|b|b.is_ascii_digit())){
+                    return Err("Mã thử thách khôi phục phải gồm đúng 4 chữ số (hoặc để trống để lấy mã theo giờ).".into());
+                }
+                let outcome:Result<V21OtpOutcome,String>=self.gate.run_if_unlocked(||{
+                    let relay=self.relay()?;
+                    let req=v2_contract::OtpProvisionRequest{
+                        device_key:Some(device_key.clone()),
+                        serial:if serial.trim().is_empty(){None}else{Some(serial.trim().to_owned())},
+                        action:None,
+                        otp_key_version:None,
+                        reason:None,
+                        request_id:None,
+                    };
+                    match V2Client::new(relay).otp_provision(&req){
+                        Ok(v2_contract::OtpProvisionResult::ActiveKey(key))=>{
+                            let time_ms=if key.server_now_ms>0{key.server_now_ms as u64}else{now_u64()};
+                            let computed=if ch.is_empty(){
+                                supra_pda_manager_core::offline_otp::v21_device_totp_at_ms(
+                                    key.key_bytes(),
+                                    &key.device_key,
+                                    key.otp_key_version,
+                                    time_ms,
+                                )
+                            }else{
+                                let effective_serial=if !key.serial.trim().is_empty(){key.serial.as_str()}else{serial.trim()};
+                                supra_pda_manager_core::offline_otp::v21_recovery_4to6(
+                                    key.key_bytes(),
+                                    &key.device_key,
+                                    effective_serial,
+                                    key.otp_key_version,
+                                    &ch,
+                                )
+                            };
+                            let ver=key.otp_key_version;
+                            let st_label=crate::gui::model::otp_key_state_label(key.state);
+                            drop(key); // Immediately zeroize key bytes before returning
+                            let code=computed.map_err(|_|"Không tạo được mã mở khóa cho thiết bị này; vui lòng kiểm tra lại số serial và mã thử thách.".to_owned())?;
+                            Ok(V21OtpOutcome{
+                                code:Some(Zeroizing::new(code)),
+                                mode_label:"Khóa tự động riêng theo thiết bị",
+                                state_label:st_label,
+                                key_version:Some(ver),
+                                used_legacy_fallback:false,
+                                message:if ch.is_empty(){
+                                    format!("Đã tạo mã mở khóa 6 số theo giờ (phiên bản khóa #{ver}).")
+                                }else{
+                                    format!("Đã tạo mã khôi phục 6 số cho mã thử thách {ch} (phiên bản khóa #{ver}).")
+                                },
+                            })
+                        }
+                        Ok(v2_contract::OtpProvisionResult::Pending{otp_key_version,state,..})=>{
+                            let st_label=crate::gui::model::otp_key_state_label(state);
+                            let fallback_code=self.compute_legacy_otp_fallback(&device_key,&ch)?;
+                            Ok(V21OtpOutcome{
+                                code:Some(Zeroizing::new(fallback_code)),
+                                mode_label:"Chế độ tương thích thiết bị cũ",
+                                state_label:st_label,
+                                key_version:Some(otp_key_version),
+                                used_legacy_fallback:true,
+                                message:"Khóa riêng mới đang chờ thiết bị xác nhận — đã tự động chuyển sang mã tương thích.".into(),
+                            })
+                        }
+                        Ok(v2_contract::OtpProvisionResult::Revoked{..})=>{
+                            let fallback_code=self.compute_legacy_otp_fallback(&device_key,&ch)?;
+                            Ok(V21OtpOutcome{
+                                code:Some(Zeroizing::new(fallback_code)),
+                                mode_label:"Chế độ tương thích thiết bị cũ",
+                                state_label:"Đã thu hồi",
+                                key_version:None,
+                                used_legacy_fallback:true,
+                                message:"Khóa riêng của thiết bị đã thu hồi — đã tự động chuyển sang mã tương thích.".into(),
+                            })
+                        }
+                        Err(ApiError::Transport)=>Err("Không kết nối được máy chủ".to_owned()),
+                        Err(_)=>{
+                            // Legacy backend or 0.4.13 device without per-device OTP key -> auto fallback
+                            let fallback_code=self.compute_legacy_otp_fallback(&device_key,&ch)?;
+                            Ok(V21OtpOutcome{
+                                code:Some(Zeroizing::new(fallback_code)),
+                                mode_label:"Chế độ tương thích thiết bị cũ",
+                                state_label:"Chưa kích hoạt khóa riêng",
+                                key_version:None,
+                                used_legacy_fallback:true,
+                                message:"Thiết bị hoặc máy chủ đang dùng luồng cũ — đã tự động cấp mã tương thích.".into(),
+                            })
+                        }
+                    }
+                }).map_err(|_|"Phiên đang khóa — không thể cấp mã mở khóa".to_owned())?;
+                let outcome=outcome?;
+                let msg=outcome.message.clone();
+                out.v21_otp_outcome=Some(outcome);
+                Ok(msg)
+            }
+            Cmd::V21OtpProvision{device_key,serial,action,reason}=>{
+                let outcome:V21OtpOutcome=self.gate.run_if_unlocked(||->Result<V21OtpOutcome,String>{
+                    let relay=self.relay()?;
+                    let req=v2_contract::OtpProvisionRequest{
+                        device_key:Some(device_key.clone()),
+                        serial:if serial.trim().is_empty(){None}else{Some(serial.trim().to_owned())},
+                        action:Some(action),
+                        otp_key_version:None,
+                        reason:if reason.trim().is_empty(){None}else{Some(reason.trim().to_owned())},
+                        request_id:Some(uuid::Uuid::new_v4().to_string()),
+                    };
+                    match V2Client::new(relay).otp_provision(&req).map_err(v2_err)?{
+                        v2_contract::OtpProvisionResult::ActiveKey(key)=>{
+                            let ver=key.otp_key_version;
+                            let st_label=crate::gui::model::otp_key_state_label(key.state);
+                            drop(key);
+                            Ok(V21OtpOutcome{
+                                code:None,
+                                mode_label:"Khóa tự động riêng theo thiết bị",
+                                state_label:st_label,
+                                key_version:Some(ver),
+                                used_legacy_fallback:false,
+                                message:format!("Khóa riêng của thiết bị đang hoạt động (phiên bản #{ver})."),
+                            })
+                        }
+                        v2_contract::OtpProvisionResult::Pending{otp_key_version,state,..}=>{
+                            let st_label=crate::gui::model::otp_key_state_label(state);
+                            let action_msg=match action{
+                                v2_contract::OtpProvisionAction::Prepare=>format!("Đã chuẩn bị khóa mới (phiên bản #{otp_key_version}); thiết bị sẽ tự nhận ở lần đồng bộ tiếp theo."),
+                                v2_contract::OtpProvisionAction::Rotate=>format!("Đã tạo lệnh xoay khóa mới (phiên bản #{otp_key_version}); chờ thiết bị xác nhận."),
+                                v2_contract::OtpProvisionAction::Revoke=>"Đã gửi yêu cầu thu hồi khóa.".into(),
+                            };
+                            Ok(V21OtpOutcome{
+                                code:None,
+                                mode_label:"Khóa tự động riêng theo thiết bị",
+                                state_label:st_label,
+                                key_version:Some(otp_key_version),
+                                used_legacy_fallback:false,
+                                message:action_msg,
+                            })
+                        }
+                        v2_contract::OtpProvisionResult::Revoked{..}=>{
+                            Ok(V21OtpOutcome{
+                                code:None,
+                                mode_label:"Khóa tự động riêng theo thiết bị",
+                                state_label:"Đã thu hồi",
+                                key_version:None,
+                                used_legacy_fallback:false,
+                                message:"Đã thu hồi khóa ngoại tuyến riêng của thiết bị.".into(),
+                            })
+                        }
+                    }
+                }).map_err(|_|"Phiên đang khóa — không thể cập nhật khóa thiết bị")??;
+                let msg=outcome.message.clone();
+                out.v21_otp_outcome=Some(outcome);
+                Ok(msg)
+            }
+            Cmd::V21PolicyBatchPreview(mut session)=>{
+                let relay=self.relay()?;
+                match session.run_preview(&V2Client::new(relay)){
+                    Ok(resp)=>{
+                        let s=resp.summary;
+                        let msg=format!(
+                            "Xem trước hoàn tất: {} sẵn sàng • {} phiên bản cũ chưa hỗ trợ • {} xung đột",
+                            s.ready,s.unsupported,s.conflict
+                        );
+                        out.policy_batch_update=Some(Ok(session));
+                        Ok(msg)
+                    }
+                    Err(e)=>{
+                        let msg=v2_err(e);
+                        out.policy_batch_update=Some(Err(msg.clone()));
+                        Err(msg)
+                    }
+                }
+            }
+            Cmd::V21PolicyBatchApply(mut session)=>{
+                let relay=self.relay()?;
+                match session.run_apply(&V2Client::new(relay)){
+                    Ok(resp)=>{
+                        let s=resp.summary;
+                        let msg=if resp.is_partial_success(){
+                            format!(
+                                "Áp dụng thành công một phần: {} đã áp dụng • {} chưa hỗ trợ • {} xung đột • {} thất bại",
+                                s.applied,s.unsupported,s.conflict,s.failed
+                            )
+                        }else{
+                            format!("Đã áp dụng chính sách cho {}/{} thiết bị",s.applied,s.total)
+                        };
+                        let _=self.sync();
+                        if let Ok(rows)=self.devices(){out.rows=Some(rows);}
+                        out.policy_batch_update=Some(Ok(session));
+                        Ok(msg)
+                    }
+                    Err(e)=>{
+                        let msg=v2_err(e);
+                        out.policy_batch_update=Some(Err(msg.clone()));
                         Err(msg)
                     }
                 }
