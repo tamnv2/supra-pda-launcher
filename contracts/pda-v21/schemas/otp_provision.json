@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "$id": "https://supra.cc/contracts/pda-v21/schemas/auth_otp.json",
+  "title": "AUTH_OTP",
+  "request": {
+    "type": "object",
+    "properties": {
+      "username": {
+        "type": "string"
+      },
+      "password": {
+        "type": "string"
+      },
+      "remember": {
+        "type": "boolean"
+      },
+      "code": {
+        "type": "string",
+        "pattern": "^\\d{6}$"
+      }
+    },
+    "required": []
+  },
+  "response": {
+    "type": "object",
+    "properties": {
+      "token": {
+        "type": "string",
+        "pattern": "^[a-f0-9]{64}$"
+      },
+      "expires_at": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "remember_token": {
+        "type": "string"
+      },
+      "remember_expires_at": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "enrolled": {
+        "type": "boolean"
+      }
+    },
+    "required": []
+  }
+}

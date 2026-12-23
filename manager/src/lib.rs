@@ -14,6 +14,7 @@ pub mod offline_otp;
 pub mod v2_contract;
 pub mod realtime;
 pub mod manual_assets;
+pub mod ui_prefs;
 #[cfg(windows)]
 pub mod hello;
 

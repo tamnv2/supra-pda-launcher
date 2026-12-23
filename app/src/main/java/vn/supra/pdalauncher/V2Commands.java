@@ -39,6 +39,7 @@ final class V2Commands {
     private static JSONObject observed(Context c)throws Exception{
         OfflineSessionState state=OfflineSessionJournal.current(c);
         return new JSONObject().put("session",state.active()?state.session:"")
+            .put("employee",state.active()?state.employee:"")
             .put("revision",OfflineSessionJournal.syncState(c).optLong("loan_rev",0L));
     }
     private static String expectedSession(JSONObject command,JSONObject observed)throws Exception{
@@ -80,10 +81,24 @@ final class V2Commands {
             execute(c,command,transport);
         }
     }
+    static boolean isTerminalAckState(JSONObject ackAnswer){
+        if(ackAnswer==null)return false;
+        String state=ackAnswer.optString("state",ackAnswer.optString("status","")).trim().toUpperCase(Locale.ROOT);
+        return "EXECUTED".equals(state)||"FAILED".equals(state)||"EXPIRED".equals(state)||"SUPERSEDED".equals(state);
+    }
+    static boolean shouldExecuteAfterAck(boolean security,JSONObject ackAnswer,boolean tombstoned){
+        if(tombstoned||ackAnswer==null)return false;
+        if(ackAnswer.optBoolean("duplicate",false))return false;
+        if(ackAnswer.has("execute_allowed")&&!ackAnswer.optBoolean("execute_allowed",false))return false;
+        if(!security&&!ackAnswer.optBoolean("condition_matched",true))return false;
+        return true;
+    }
     private static void execute(Context c,JSONObject command,Transport transport)throws Exception{
         String id=command.optString("command_id");if(id.isEmpty())return;
         String type=type(command);boolean security="SECURITY_LOCK".equals(type);
         JSONObject stored=OfflineSessionJournal.commandResult(c,id);
+        boolean tombstoned=OfflineSessionJournal.isCommandTombstoned(c,id);
+        if(stored==null&&tombstoned)return;
         JSONObject observed=stored!=null
             ?new JSONObject().put("session",stored.optString("observed_loan_session_id",""))
                 .put("revision",stored.optLong("observed_revision",0L))
@@ -96,12 +111,15 @@ final class V2Commands {
             // RESULT was already committed with the local revocation. A lost
             // packet must replay that exact idempotent RESULT, not re-check the
             // condition against the now-empty session and report mismatch.
-            transport.call("command-ack",stored);
-            OfflineSessionJournal.clearCommandResult(c,id);
+            if(!isTerminalAckState(ackAnswer))transport.call("command-ack",stored);
+            OfflineSessionJournal.recordCommandTombstone(c,id);
             return;
         }
-        if(!security&&!ackAnswer.optBoolean("condition_matched",true)){
-            LauncherDiagnostics.recordSecurityEvent(c,"command_condition_mismatch",false);
+        if(!shouldExecuteAfterAck(security,ackAnswer,tombstoned)){
+            if(!security&&ackAnswer!=null&&!ackAnswer.optBoolean("condition_matched",true)){
+                LauncherDiagnostics.recordSecurityEvent(c,"command_condition_mismatch",false);
+            }
+            if(isTerminalAckState(ackAnswer))OfflineSessionJournal.recordCommandTombstone(c,id);
             return;
         }
         // Re-read the durable local session/revision AFTER the ACK round-trip.
@@ -110,12 +128,14 @@ final class V2Commands {
         // checks the same expected condition atomically before deleting.
         JSONObject current=observed(c);
         if(!security&&!conditionMatches(command,current)){
-            finish(transport,id,false,"CONDITION_MISMATCH",LockController.FAILED,current);
+            finish(transport,id,type,false,"CONDITION_MISMATCH",LockController.FAILED,current,false,false);
+            OfflineSessionJournal.recordCommandTombstone(c,id);
             return;
         }
         String conditionSession=expectedSession(command,current);
         long conditionRevision=expectedRevision(command,current);
         String layer=LockController.NONE;boolean executed=true;String error="";
+        Boolean sessionRevoked=null,lockApplied=null;
         try{
             if("LOCK".equals(type)){
                 layer=LockController.lock(c,false,id,reason(command));
@@ -129,50 +149,68 @@ final class V2Commands {
                 layer=LockController.unlock(c);
             }else if("REASSIGN_REVOKE_LOCK".equals(type)){
                 boolean revoked=OfflineSessionJournal.revokeSessionIfMatches(c,id,conditionSession,conditionRevision,null);
+                sessionRevoked=revoked;
                 if(!revoked){
-                    executed=false;error="CONDITION_MISMATCH";layer=LockController.FAILED;
+                    lockApplied=false;executed=false;error="CONDITION_MISMATCH";layer=LockController.FAILED;
                 }else{
+                    SessionRevokeHandoff.notifyRevoked(c,type,current.optString("session",""),current.optString("employee",""),id);
                     layer=LockController.lock(c,false,id,reason(command));
-                    executed=LockController.FULL_DO.equals(layer)||LockController.LIMITED_OVERLAY.equals(layer);
-                    if(!executed)error="LOCK_FAILED";
+                    boolean locked=LockController.FULL_DO.equals(layer)||LockController.LIMITED_OVERLAY.equals(layer);
+                    lockApplied=locked;executed=locked;
+                    if(!executed){error="LOCK_FAILED";layer=LockController.FAILED;}
                 }
             }else if("RECALL_LOAN".equals(type)){
                 // Backend recall only revokes the stale loan session. It must
                 // not lock the device or push it into waiting approval. Persist
                 // the RESULT in the same commit as deleting the local session.
-                JSONObject committed=resultPayload(id,true,"",LockController.NONE,current);
+                JSONObject committed=resultPayload(id,type,true,"",LockController.NONE,current,true,false);
                 boolean revoked=OfflineSessionJournal.revokeSessionIfMatches(c,id,conditionSession,conditionRevision,committed);
-                if(!revoked){executed=false;error="CONDITION_MISMATCH";layer=LockController.FAILED;}
+                sessionRevoked=revoked;lockApplied=false;
+                if(revoked){
+                    SessionRevokeHandoff.notifyRevoked(c,type,current.optString("session",""),current.optString("employee",""),id);
+                }else{executed=false;error="CONDITION_MISMATCH";layer=LockController.FAILED;}
             }else if("NOTIFY".equals(type)){
                 deliverNotice(c,id,command.optJSONObject("payload"));
             }
         }catch(RuntimeException e){
             executed=false;error="LOCK_FAILED";
+            if("REASSIGN_REVOKE_LOCK".equals(type)||"RECALL_LOAN".equals(type)){
+                if(sessionRevoked==null)sessionRevoked=false;
+                if(lockApplied==null)lockApplied=false;
+            }
             if("LOCK".equals(type)||"UNLOCK".equals(type)||"SECURITY_LOCK".equals(type)||"REASSIGN_REVOKE_LOCK".equals(type)||"RECALL_LOAN".equals(type))layer=LockController.FAILED;
         }
         if("LOCK".equals(type)||"SECURITY_LOCK".equals(type)||"REASSIGN_REVOKE_LOCK".equals(type)){
             if(executed&&!(LockController.FULL_DO.equals(layer)||LockController.LIMITED_OVERLAY.equals(layer))){
                 executed=false;error="LOCK_FAILED";layer=LockController.FAILED;
+                if("REASSIGN_REVOKE_LOCK".equals(type))lockApplied=false;
             }
         }
         if("SECURITY_LOCK".equals(type)||"LOCK".equals(type)||"REASSIGN_REVOKE_LOCK".equals(type)){
             LauncherDiagnostics.recordSecurityEvent(c,"command_"+type.toLowerCase(Locale.ROOT),executed);
         }
-        finish(transport,id,executed,error,layer,current);
-        if("RECALL_LOAN".equals(type)&&executed)OfflineSessionJournal.clearCommandResult(c,id);
+        finish(transport,id,type,executed,error,layer,current,sessionRevoked,lockApplied);
+        OfflineSessionJournal.recordCommandTombstone(c,id);
     }
-    private static JSONObject resultPayload(String id,boolean executed,String error,String layer,JSONObject observed)throws Exception{
+    static JSONObject resultPayload(String id,String type,boolean executed,String error,String layer,JSONObject observed,Boolean sessionRevoked,Boolean lockApplied)throws Exception{
+        JSONObject inner=new JSONObject().put("lock_level",layer);
         JSONObject result=new JSONObject().put("command_id",id).put("stage","RESULT")
             .put("status",executed?"EXECUTED":"FAILED")
             .put("outcome",executed?"EXECUTED":"FAILED").put("lock_level",layer)
             .put("observed_loan_session_id",observed.getString("session"))
             .put("observed_revision",observed.getLong("revision"))
-            .put("result",new JSONObject().put("lock_level",layer));
+            .put("result",inner);
+        if("RECALL_LOAN".equals(type)||"REASSIGN_REVOKE_LOCK".equals(type)){
+            boolean revoked=sessionRevoked!=null&&sessionRevoked;
+            boolean locked=lockApplied!=null&&lockApplied;
+            inner.put("session_revoked",revoked).put("lock_applied",locked);
+            result.put("session_revoked",revoked).put("lock_applied",locked);
+        }
         if(!executed&&error!=null&&!error.isEmpty())result.put("error_code",error);
         return result;
     }
-    private static void finish(Transport transport,String id,boolean executed,String error,String layer,JSONObject observed)throws Exception{
-        transport.call("command-ack",resultPayload(id,executed,error,layer,observed));
+    private static void finish(Transport transport,String id,String type,boolean executed,String error,String layer,JSONObject observed,Boolean sessionRevoked,Boolean lockApplied)throws Exception{
+        transport.call("command-ack",resultPayload(id,type,executed,error,layer,observed,sessionRevoked,lockApplied));
     }
     static boolean isConditionalRevocation(JSONObject command){
         if(command==null)return false;
@@ -208,26 +246,39 @@ final class V2Commands {
         if(payload==null)throw new IllegalArgumentException("Missing notice payload");
         String text=payload.optString("text",payload.optString("message","")).trim();
         if(text.isEmpty()||text.length()>500)throw new IllegalArgumentException("Invalid notice text");
-        String messageId=payload.optString("message_id","");
-        if(!messageId.matches("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"))
+        String messageId=NoticeInbox.canonicalMessageId(payload.optString("message_id",""));
+        if(!NoticeInbox.validId(messageId))
             messageId=UUID.nameUUIDFromBytes(("notify:"+commandId).getBytes(StandardCharsets.UTF_8)).toString();
+        boolean hasRemaining=payload.has("remaining_ms")||payload.has("ttl_ms");
         long remaining=payload.optLong("remaining_ms",payload.optLong("ttl_ms",60_000L));
-        if(remaining<=0)remaining=60_000L;
+        if(hasRemaining&&remaining<=0)return;
         if(remaining>86_400_000L)remaining=86_400_000L;
-        JSONArray incoming=new JSONArray().put(new JSONObject().put("message_id",messageId)
-            .put("text",text).put("remaining_ms",remaining));
-        NoticeInbox.acceptForDevice(c,OfflineSessionJournal.current(c).deviceKey,incoming);
+        JSONObject incoming=new JSONObject().put("message_id",messageId)
+            .put("text",text).put("remaining_ms",remaining);
+        if(payload.optBoolean("dismissed",false))incoming.put("dismissed",true);
+        NoticeInbox.mergeOneForDevice(c,OfflineSessionJournal.current(c).deviceKey,incoming);
         NoticeOverlayService.refresh(c);
     }
-    /** Flush local EXIT/HANDOVER entries idempotently; a 409 priority guard keeps them. */
+    static boolean isRetryableJournalRejection(int status,String code){
+        if(status==429||status==503)return true;
+        if(status==409){
+            return "SECURITY_LOCK_PRIORITY".equals(code)
+                ||"JOURNAL_SESSION_MISMATCH".equals(code)
+                ||"TRUSTED_TIME_REQUIRED".equals(code);
+        }
+        return false;
+    }
+    /** Flush local EXIT/HANDOVER entries idempotently; retryable 409/429/503 guards keep them durable. */
     static void flushJournal(Context c,Transport transport)throws Exception{
         JSONArray entries=OfflineSessionJournal.offlineJournal(c);if(entries.length()==0)return;
         try{
             JSONObject answer=transport.call("offline-journal",new JSONObject().put("entries",entries));
+            TrustedServerClock.observe(c,answer);
             OfflineSessionJournal.acknowledgeOfflineJournal(c,answer);
         }catch(ManagedRelay.Rejected rejected){
-            if(rejected.status==409&&("SECURITY_LOCK_PRIORITY".equals(rejected.code)||"JOURNAL_SESSION_MISMATCH".equals(rejected.code))){
-                LauncherDiagnostics.recordOperationalEvent(c,"managed_offline_journal",rejected.code);
+            if(isRetryableJournalRejection(rejected.status,rejected.code)){
+                LauncherDiagnostics.recordOperationalEvent(c,"managed_offline_journal",
+                    rejected.code.isEmpty()?("HTTP_"+rejected.status):rejected.code);
                 return;
             }
             throw rejected;

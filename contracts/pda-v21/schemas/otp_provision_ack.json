@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "$id": "https://supra.cc/contracts/pda-v21/schemas/offline_unlock.json",
+  "title": "OFFLINE_UNLOCK",
+  "request": {
+    "type": "object",
+    "properties": {
+      "device_key": {
+        "$ref": "common.json#/$defs/device_key"
+      },
+      "challenge": {
+        "type": "string",
+        "pattern": "^\\d{16}$"
+      },
+      "employee_code": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9._-]{1,64}$"
+      },
+      "code": {
+        "type": "string",
+        "pattern": "^\\d{8}$"
+      }
+    },
+    "required": [
+      "device_key",
+      "challenge",
+      "employee_code",
+      "code"
+    ]
+  },
+  "response": {
+    "type": "object",
+    "properties": {
+      "valid": {
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "valid"
+    ]
+  }
+}

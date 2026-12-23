@@ -8,6 +8,8 @@ public class BootReceiver extends BroadcastReceiver {
     @Override public void onReceive(Context context, Intent intent) {
         if(!Intent.ACTION_BOOT_COMPLETED.equals(intent.getAction()))return;
         try {
+            MaintenanceLease.revokeOnBoot(context);
+            Prefs.clearAdminSession(context);
             LauncherDiagnostics.onSystemClockOrBoot(context);
             if(OfflineSessionJournal.revoked(context))return;
             ChargeEvents.initialize(context);

@@ -1,0 +1,279 @@
+{
+  "$id": "https://supra.cc/contracts/pda-v21/otp-vectors.json",
+  "contract_version": "v2.1",
+  "algorithm_spec": "contracts/pda-v21/otp-algorithm.md",
+  "notes": [
+    "Test-only secrets; never ship production keys.",
+    "Vectors cover AdminOtp fleet/authenticator TOTP and OfflineUnlockCode exit response."
+  ],
+  "totp": [
+    {
+      "id": "totp-001",
+      "secret_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+      "trusted_time_ms": 0,
+      "step": 0,
+      "legacy_hmac": "SHA-256",
+      "authenticator_hmac": "SHA-1",
+      "digits": 6,
+      "period_seconds": 30,
+      "window_steps": 2,
+      "expected_legacy": "973896",
+      "expected_authenticator": "036604"
+    },
+    {
+      "id": "totp-002",
+      "secret_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+      "trusted_time_ms": 29999,
+      "step": 0,
+      "legacy_hmac": "SHA-256",
+      "authenticator_hmac": "SHA-1",
+      "digits": 6,
+      "period_seconds": 30,
+      "window_steps": 2,
+      "expected_legacy": "973896",
+      "expected_authenticator": "036604"
+    },
+    {
+      "id": "totp-003",
+      "secret_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+      "trusted_time_ms": 30000,
+      "step": 1,
+      "legacy_hmac": "SHA-256",
+      "authenticator_hmac": "SHA-1",
+      "digits": 6,
+      "period_seconds": 30,
+      "window_steps": 2,
+      "expected_legacy": "065066",
+      "expected_authenticator": "936007"
+    },
+    {
+      "id": "totp-004",
+      "secret_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+      "trusted_time_ms": 90000,
+      "step": 3,
+      "legacy_hmac": "SHA-256",
+      "authenticator_hmac": "SHA-1",
+      "digits": 6,
+      "period_seconds": 30,
+      "window_steps": 2,
+      "expected_legacy": "802105",
+      "expected_authenticator": "076481"
+    },
+    {
+      "id": "totp-005",
+      "secret_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+      "trusted_time_ms": 60000000,
+      "step": 2000,
+      "legacy_hmac": "SHA-256",
+      "authenticator_hmac": "SHA-1",
+      "digits": 6,
+      "period_seconds": 30,
+      "window_steps": 2,
+      "expected_legacy": "940676",
+      "expected_authenticator": "564023"
+    }
+  ],
+  "offline_exit": [
+    {
+      "id": "exit-001",
+      "secret_hex": "090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728",
+      "device_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "challenge": "0123456789012345",
+      "employee_code": "NV001",
+      "algorithm": "HMAC-SHA256",
+      "digits": 8,
+      "expected_code": "18454063"
+    },
+    {
+      "id": "exit-002",
+      "secret_hex": "090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728",
+      "device_key": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "challenge": "9999999999999999",
+      "employee_code": "NV002",
+      "algorithm": "HMAC-SHA256",
+      "digits": 8,
+      "expected_code": "50730179"
+    },
+    {
+      "id": "exit-003",
+      "secret_hex": "090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728",
+      "device_key": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "challenge": "0000000000000001",
+      "employee_code": "A-1",
+      "algorithm": "HMAC-SHA256",
+      "digits": 8,
+      "expected_code": "17263746"
+    }
+  ],
+  "v21_device_totp": [
+    {
+      "id": "v21-totp-001",
+      "device_otp_key_hex": "a8e83326c4b7bea32c168d7837a7dd721f49157348e73f30f3d796db983e2bd4",
+      "device_key": "0000000000000000000000000000000000000000000000000000000000000001",
+      "otp_key_version": 3,
+      "trusted_time_ms": 0,
+      "step": 0,
+      "algorithm": "HMAC-SHA256",
+      "digits": 6,
+      "period_seconds": 30,
+      "window_steps": 2,
+      "message_prefix": "SUPRA-PDA-OTP-V21-TOTP\\n0000000000000000000000000000000000000000000000000000000000000001\\n3\\n",
+      "expected_code": "088338"
+    },
+    {
+      "id": "v21-totp-002",
+      "device_otp_key_hex": "0e1114171a1d202326292c2f3235383b3e4144474a4d505356595c5f6265686b",
+      "device_key": "0000000000000000000000000000000000000000000000000000000000000002",
+      "otp_key_version": 4,
+      "trusted_time_ms": 30000,
+      "step": 1,
+      "algorithm": "HMAC-SHA256",
+      "digits": 6,
+      "period_seconds": 30,
+      "window_steps": 2,
+      "message_prefix": "SUPRA-PDA-OTP-V21-TOTP\\n0000000000000000000000000000000000000000000000000000000000000002\\n4\\n",
+      "expected_code": "392728"
+    },
+    {
+      "id": "v21-totp-003",
+      "device_otp_key_hex": "15181b1e2124272a2d303336393c3f4245484b4e5154575a5d606366696c6f72",
+      "device_key": "0000000000000000000000000000000000000000000000000000000000000003",
+      "otp_key_version": 5,
+      "trusted_time_ms": 60000,
+      "step": 2,
+      "algorithm": "HMAC-SHA256",
+      "digits": 6,
+      "period_seconds": 30,
+      "window_steps": 2,
+      "message_prefix": "SUPRA-PDA-OTP-V21-TOTP\\n0000000000000000000000000000000000000000000000000000000000000003\\n5\\n",
+      "expected_code": "267145"
+    },
+    {
+      "id": "v21-totp-004",
+      "device_otp_key_hex": "1c1f2225282b2e3134373a3d404346494c4f5255585b5e6164676a6d70737679",
+      "device_key": "0000000000000000000000000000000000000000000000000000000000000004",
+      "otp_key_version": 6,
+      "trusted_time_ms": 123456789,
+      "step": 4115,
+      "algorithm": "HMAC-SHA256",
+      "digits": 6,
+      "period_seconds": 30,
+      "window_steps": 2,
+      "message_prefix": "SUPRA-PDA-OTP-V21-TOTP\\n0000000000000000000000000000000000000000000000000000000000000004\\n6\\n",
+      "expected_code": "342503"
+    },
+    {
+      "id": "v21-totp-005",
+      "device_otp_key_hex": "2326292c2f3235383b3e4144474a4d505356595c5f6265686b6e7174777a7d80",
+      "device_key": "0000000000000000000000000000000000000000000000000000000000000005",
+      "otp_key_version": 7,
+      "trusted_time_ms": 1733300000000,
+      "step": 57776666,
+      "algorithm": "HMAC-SHA256",
+      "digits": 6,
+      "period_seconds": 30,
+      "window_steps": 2,
+      "message_prefix": "SUPRA-PDA-OTP-V21-TOTP\\n0000000000000000000000000000000000000000000000000000000000000005\\n7\\n",
+      "expected_code": "370383"
+    }
+  ],
+  "v21_recovery_4to6": [
+    {
+      "id": "v21-rec4to6-001",
+      "device_otp_key_hex": "488dbee59a593d2a3074e3a7b00b223dca221aa1052fa2bec5c801230e0a8800",
+      "device_key": "000000000000000000000000000000000000000000000000000000000000000b",
+      "serial": "SN-V21-001",
+      "otp_key_version": 1,
+      "challenge_4_digits": "0001",
+      "clock_state": "CLOCK_UNTRUSTED",
+      "algorithm": "HMAC-SHA256",
+      "digits": 6,
+      "preimage": "SUPRA-PDA-OTP-V21-REC4\\n000000000000000000000000000000000000000000000000000000000000000b\\nSN-V21-001\\n1\\n0001",
+      "expected_code": "088380"
+    },
+    {
+      "id": "v21-rec4to6-002",
+      "device_otp_key_hex": "161b20252a2f34393e43484d52575c61666b70757a7f84898e93989da2a7acb1",
+      "device_key": "000000000000000000000000000000000000000000000000000000000000000c",
+      "serial": "SN-V21-002",
+      "otp_key_version": 2,
+      "challenge_4_digits": "0002",
+      "clock_state": "CLOCK_UNTRUSTED",
+      "algorithm": "HMAC-SHA256",
+      "digits": 6,
+      "preimage": "SUPRA-PDA-OTP-V21-REC4\\n000000000000000000000000000000000000000000000000000000000000000c\\nSN-V21-002\\n2\\n0002",
+      "expected_code": "156852"
+    },
+    {
+      "id": "v21-rec4to6-003",
+      "device_otp_key_hex": "21262b30353a3f44494e53585d62676c71767b80858a8f94999ea3a8adb2b7bc",
+      "device_key": "000000000000000000000000000000000000000000000000000000000000000d",
+      "serial": "SN-V21-003",
+      "otp_key_version": 3,
+      "challenge_4_digits": "0003",
+      "clock_state": "CLOCK_UNTRUSTED",
+      "algorithm": "HMAC-SHA256",
+      "digits": 6,
+      "preimage": "SUPRA-PDA-OTP-V21-REC4\\n000000000000000000000000000000000000000000000000000000000000000d\\nSN-V21-003\\n3\\n0003",
+      "expected_code": "808624"
+    },
+    {
+      "id": "v21-rec4to6-004",
+      "device_otp_key_hex": "2c31363b40454a4f54595e63686d72777c81868b90959a9fa4a9aeb3b8bdc2c7",
+      "device_key": "000000000000000000000000000000000000000000000000000000000000000e",
+      "serial": "SN-V21-004",
+      "otp_key_version": 4,
+      "challenge_4_digits": "0004",
+      "clock_state": "CLOCK_UNTRUSTED",
+      "algorithm": "HMAC-SHA256",
+      "digits": 6,
+      "preimage": "SUPRA-PDA-OTP-V21-REC4\\n000000000000000000000000000000000000000000000000000000000000000e\\nSN-V21-004\\n4\\n0004",
+      "expected_code": "646520"
+    },
+    {
+      "id": "v21-rec4to6-005",
+      "device_otp_key_hex": "373c41464b50555a5f64696e73787d82878c91969ba0a5aaafb4b9bec3c8cdd2",
+      "device_key": "000000000000000000000000000000000000000000000000000000000000000f",
+      "serial": "SN-V21-005",
+      "otp_key_version": 5,
+      "challenge_4_digits": "0005",
+      "clock_state": "CLOCK_UNTRUSTED",
+      "algorithm": "HMAC-SHA256",
+      "digits": 6,
+      "preimage": "SUPRA-PDA-OTP-V21-REC4\\n000000000000000000000000000000000000000000000000000000000000000f\\nSN-V21-005\\n5\\n0005",
+      "expected_code": "710664"
+    }
+  ],
+  "legacy_admin_recovery": [
+    {
+      "id": "legacy-admin-recovery-001",
+      "fleet_key_hex": "faaecafe22411a786408db4cb0b3365393cca395cc79f2cda569ea78871271d1",
+      "device_key": "0000000000000000000000000000000000000000000000000000000000000015",
+      "challenge_4_digits": "0317",
+      "algorithm": "HMAC-SHA256",
+      "digits": 6,
+      "preimage": "SUPRA-PDA-ADMIN-RECOVERY-V2\\n0000000000000000000000000000000000000000000000000000000000000015\\n0317",
+      "expected_code": "078957"
+    },
+    {
+      "id": "legacy-admin-recovery-002",
+      "fleet_key_hex": "1a21282f363d444b525960676e757c838a91989fa6adb4bbc2c9d0d7dee5ecf3",
+      "device_key": "0000000000000000000000000000000000000000000000000000000000000016",
+      "challenge_4_digits": "0634",
+      "algorithm": "HMAC-SHA256",
+      "digits": 6,
+      "preimage": "SUPRA-PDA-ADMIN-RECOVERY-V2\\n0000000000000000000000000000000000000000000000000000000000000016\\n0634",
+      "expected_code": "839706"
+    },
+    {
+      "id": "legacy-admin-recovery-003",
+      "fleet_key_hex": "272e353c434a51585f666d747b828990979ea5acb3bac1c8cfd6dde4ebf2f900",
+      "device_key": "0000000000000000000000000000000000000000000000000000000000000017",
+      "challenge_4_digits": "0951",
+      "algorithm": "HMAC-SHA256",
+      "digits": 6,
+      "preimage": "SUPRA-PDA-ADMIN-RECOVERY-V2\\n0000000000000000000000000000000000000000000000000000000000000017\\n0951",
+      "expected_code": "070220"
+    }
+  ]
+}

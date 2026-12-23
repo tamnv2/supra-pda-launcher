@@ -7,15 +7,140 @@
 //! * Used codes are remembered only as SHA-256 digests (cap 200, like the Launcher's `used_otps`).
 //! * Comparisons are constant-time; nothing here logs or formats a secret.
 use crate::{authenticator_fleet_seed, authenticator_totp, fleet_totp, offline_response};
+use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
+use zeroize::Zeroizing;
 
 pub const STEP_SECS: u64 = 30;
+pub const STEP_MS: u64 = 30_000;
 pub const WINDOW_STEPS: u64 = 2;
 pub const MAX_USED_OTPS: usize = 200;
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
+}
+
+fn is_hex_64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Decodes a 64-char hex string into a zeroizing 32-byte key buffer.
+pub fn decode_hex_32(hex: &str) -> Result<Zeroizing<[u8; 32]>, &'static str> {
+    if hex.len() != 64 { return Err("invalid key hex length"); }
+    let mut out = Zeroizing::new([0u8; 32]);
+    let bytes = hex.as_bytes();
+    for i in 0..32 {
+        let hi = match bytes[i * 2] {
+            b'0'..=b'9' => bytes[i * 2] - b'0',
+            b'a'..=b'f' => bytes[i * 2] - b'a' + 10,
+            b'A'..=b'F' => bytes[i * 2] - b'A' + 10,
+            _ => return Err("invalid key hex"),
+        };
+        let lo = match bytes[i * 2 + 1] {
+            b'0'..=b'9' => bytes[i * 2 + 1] - b'0',
+            b'a'..=b'f' => bytes[i * 2 + 1] - b'a' + 10,
+            b'A'..=b'F' => bytes[i * 2 + 1] - b'A' + 10,
+            _ => return Err("invalid key hex"),
+        };
+        out[i] = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+fn rfc4226_truncate_6(digest: &[u8; 32]) -> String {
+    let offset = (digest[31] & 0x0f) as usize;
+    let bin_code = u32::from_be_bytes([
+        digest[offset] & 0x7f,
+        digest[offset + 1],
+        digest[offset + 2],
+        digest[offset + 3],
+    ]);
+    format!("{:06}", bin_code % 1_000_000)
+}
+
+/// V2.1 L6 Device TOTP (6 digits, zero-padded):
+/// `HMAC-SHA256(device_otp_key, "SUPRA-PDA-OTP-V21-TOTP\n<device_key>\n<otp_key_version>\n" || uint64_be(step))`
+/// followed by RFC 4226 dynamic truncation modulo 1,000,000.
+pub fn v21_device_totp(
+    device_otp_key: &[u8; 32],
+    device_key: &str,
+    otp_key_version: u64,
+    step: u64,
+) -> Result<String, &'static str> {
+    if !is_hex_64(device_key) || otp_key_version == 0 {
+        return Err("invalid v21 totp input");
+    }
+    let mut mac = Hmac::<Sha256>::new_from_slice(device_otp_key).map_err(|_| "invalid key")?;
+    let prefix = format!("SUPRA-PDA-OTP-V21-TOTP\n{device_key}\n{otp_key_version}\n");
+    mac.update(prefix.as_bytes());
+    mac.update(&step.to_be_bytes());
+    let digest: [u8; 32] = mac.finalize().into_bytes().into();
+    Ok(rfc4226_truncate_6(&digest))
+}
+
+/// V2.1 L6 Device TOTP from `trusted_time_ms` (`step = floor(trusted_time_ms / 30000)`).
+pub fn v21_device_totp_at_ms(
+    device_otp_key: &[u8; 32],
+    device_key: &str,
+    otp_key_version: u64,
+    trusted_time_ms: u64,
+) -> Result<String, &'static str> {
+    v21_device_totp(device_otp_key, device_key, otp_key_version, trusted_time_ms / STEP_MS)
+}
+
+/// Verifies a V2.1 6-digit Device TOTP within ±2 steps (±60s) with strict replay fence (`step > last_step`).
+pub fn verify_v21_device_totp(
+    device_otp_key: &[u8; 32],
+    device_key: &str,
+    otp_key_version: u64,
+    code: &str,
+    trusted_time_ms: u64,
+    last_step: Option<u64>,
+) -> Option<u64> {
+    if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let center = trusted_time_ms / STEP_MS;
+    let mut hit = None;
+    for n in center.saturating_sub(WINDOW_STEPS)..=center.saturating_add(WINDOW_STEPS) {
+        let Ok(expected) = v21_device_totp(device_otp_key, device_key, otp_key_version, n) else {
+            return None;
+        };
+        if ct_eq(expected.as_bytes(), code.as_bytes())
+            && last_step.map_or(true, |l| n > l)
+            && hit.map_or(true, |h| n > h)
+        {
+            hit = Some(n);
+        }
+    }
+    hit
+}
+
+/// V2.1 L6 Recovery 4-to-6 (`CLOCK_UNTRUSTED`):
+/// `HMAC-SHA256(device_otp_key, "SUPRA-PDA-OTP-V21-REC4\n<device_key>\n<serial>\n<otp_key_version>\n<challenge_4_digits>")`
+/// followed by RFC 4226 dynamic truncation modulo 1,000,000, zero-padded to 6 digits.
+pub fn v21_recovery_4to6(
+    device_otp_key: &[u8; 32],
+    device_key: &str,
+    serial: &str,
+    otp_key_version: u64,
+    challenge_4_digits: &str,
+) -> Result<String, &'static str> {
+    let serial = serial.trim();
+    if !is_hex_64(device_key)
+        || serial.is_empty()
+        || otp_key_version == 0
+        || challenge_4_digits.len() != 4
+        || !challenge_4_digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err("invalid v21 recovery input");
+    }
+    let mut mac = Hmac::<Sha256>::new_from_slice(device_otp_key).map_err(|_| "invalid key")?;
+    let msg = format!("SUPRA-PDA-OTP-V21-REC4\n{device_key}\n{serial}\n{otp_key_version}\n{challenge_4_digits}");
+    mac.update(msg.as_bytes());
+    let digest: [u8; 32] = mac.finalize().into_bytes().into();
+    Ok(rfc4226_truncate_6(&digest))
 }
 
 /// Accepts a 6-digit code within ±60s. Returns the accepted step so the caller can persist `last_step`.
@@ -153,5 +278,95 @@ mod tests {
         assert_eq!(verify_authenticator_totp(&key, &auth_code, now, Some(step)), None, "same step replay must be rejected");
         let older = authenticator_totp(&seed, n - 1);
         assert_eq!(verify_authenticator_totp(&key, &older, now, Some(step)), None, "older step replay must be rejected");
+    }
+    #[test] fn v21_contract_otp_vectors_all_five_arrays_match_100_percent() {
+        let raw = include_str!("../../contracts/pda-v21/otp-vectors.json");
+        let root: serde_json::Value = serde_json::from_str(raw).expect("parse otp-vectors.json");
+
+        // 1. totp (legacy fleet SHA-256 + authenticator SHA-1)
+        let totp_arr = root["totp"].as_array().expect("totp array");
+        assert!(!totp_arr.is_empty());
+        for v in totp_arr {
+            let key = decode_hex_32(v["secret_hex"].as_str().unwrap()).unwrap();
+            let ms = v["trusted_time_ms"].as_u64().unwrap();
+            let step = v["step"].as_u64().unwrap();
+            assert_eq!(ms / STEP_MS, step, "id={}", v["id"]);
+            let legacy = fleet_totp(&key, step);
+            assert_eq!(legacy, v["expected_legacy"].as_str().unwrap(), "legacy id={}", v["id"]);
+            let seed = authenticator_fleet_seed(&key);
+            let auth = authenticator_totp(&seed, step);
+            assert_eq!(auth, v["expected_authenticator"].as_str().unwrap(), "auth id={}", v["id"]);
+        }
+
+        // 2. offline_exit (8-digit OfflineUnlockCode)
+        let exit_arr = root["offline_exit"].as_array().expect("offline_exit array");
+        assert!(!exit_arr.is_empty());
+        for v in exit_arr {
+            let key = decode_hex_32(v["secret_hex"].as_str().unwrap()).unwrap();
+            let code = exit_response(
+                &key,
+                v["device_key"].as_str().unwrap(),
+                v["challenge"].as_str().unwrap(),
+                v["employee_code"].as_str().unwrap(),
+            ).unwrap();
+            assert_eq!(code.len(), 8);
+            assert_eq!(code, v["expected_code"].as_str().unwrap(), "exit id={}", v["id"]);
+        }
+
+        // 3. legacy_admin_recovery (6-digit SUPRA-PDA-ADMIN-RECOVERY-V2)
+        let legacy_rec = root["legacy_admin_recovery"].as_array().expect("legacy_admin_recovery array");
+        assert!(!legacy_rec.is_empty());
+        for v in legacy_rec {
+            let key = decode_hex_32(v["fleet_key_hex"].as_str().unwrap()).unwrap();
+            let code = crate::admin_recovery(
+                &key,
+                v["device_key"].as_str().unwrap(),
+                v["challenge_4_digits"].as_str().unwrap(),
+            ).unwrap();
+            assert_eq!(code.len(), 6);
+            assert_eq!(code, v["expected_code"].as_str().unwrap(), "legacy_rec id={}", v["id"]);
+        }
+
+        // 4. v21_device_totp (6-digit per-device TOTP with leading zero preservation)
+        let v21_totp = root["v21_device_totp"].as_array().expect("v21_device_totp array");
+        assert!(!v21_totp.is_empty());
+        for v in v21_totp {
+            let key = decode_hex_32(v["device_otp_key_hex"].as_str().unwrap()).unwrap();
+            let dk = v["device_key"].as_str().unwrap();
+            let ver = v["otp_key_version"].as_u64().unwrap();
+            let ms = v["trusted_time_ms"].as_u64().unwrap();
+            let step = v["step"].as_u64().unwrap();
+            let expected = v["expected_code"].as_str().unwrap();
+            assert_eq!(v21_device_totp(&key, dk, ver, step).unwrap(), expected, "v21_totp id={}", v["id"]);
+            assert_eq!(v21_device_totp_at_ms(&key, dk, ver, ms).unwrap(), expected, "v21_totp_ms id={}", v["id"]);
+            assert_eq!(verify_v21_device_totp(&key, dk, ver, expected, ms, None), Some(step));
+            assert_eq!(verify_v21_device_totp(&key, dk, ver, expected, ms, Some(step)), None, "replay must fail");
+        }
+
+        // 5. v21_recovery_4to6 (6-digit CLOCK_UNTRUSTED recovery with leading zero preservation)
+        let v21_rec = root["v21_recovery_4to6"].as_array().expect("v21_recovery_4to6 array");
+        assert!(!v21_rec.is_empty());
+        for v in v21_rec {
+            let key = decode_hex_32(v["device_otp_key_hex"].as_str().unwrap()).unwrap();
+            let code = v21_recovery_4to6(
+                &key,
+                v["device_key"].as_str().unwrap(),
+                v["serial"].as_str().unwrap(),
+                v["otp_key_version"].as_u64().unwrap(),
+                v["challenge_4_digits"].as_str().unwrap(),
+            ).unwrap();
+            assert_eq!(code.len(), 6);
+            assert_eq!(code, v["expected_code"].as_str().unwrap(), "v21_rec id={}", v["id"]);
+        }
+    }
+    #[test] fn v21_otp_rejects_invalid_inputs() {
+        let key = [0x42u8; 32];
+        let dk = "a".repeat(64);
+        assert!(v21_device_totp(&key, "short", 1, 0).is_err());
+        assert!(v21_device_totp(&key, &dk, 0, 0).is_err());
+        assert!(v21_recovery_4to6(&key, &dk, "", 1, "0001").is_err());
+        assert!(v21_recovery_4to6(&key, &dk, "SN-1", 0, "0001").is_err());
+        assert!(v21_recovery_4to6(&key, &dk, "SN-1", 1, "123").is_err());
+        assert!(v21_recovery_4to6(&key, &dk, "SN-1", 1, "12ab").is_err());
     }
 }

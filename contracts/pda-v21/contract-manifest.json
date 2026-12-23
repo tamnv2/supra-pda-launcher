@@ -1,0 +1,191 @@
+{
+  "name": "V2.1 PDA/Manager contract",
+  "contract_version": "v2.1",
+  "generated_by": "gen-manifest.js",
+  "contract_dir": "contracts/pda-v21/",
+  "baseline": {
+    "supra-inventory": {
+      "branch": "feat/v21-contract",
+      "head": "3aee1e3a88c7f62f08251d31ed725b617f03590f",
+      "note": "HEAD at manifest generation (this branch)."
+    },
+    "supra-pda-launcher": {
+      "branch": "feat/v21-contract",
+      "head": "1a4c6f8201bd6a88d8e3f56b5d0fa1ad33031e53",
+      "note": "HEAD at manifest generation; contracts are mirrored to this repo's contracts/pda-v21/."
+    }
+  },
+  "layout": {
+    "schemas": "JSON-Schema 2020-12 request/response per endpoint + common.json shared defs.",
+    "otp-algorithm.md": "Locked AdminOtp TOTP + OfflineUnlockCode byte/encoding algorithm.",
+    "otp-vectors.json": "Deterministic test vectors (test-only secrets); Java/Rust must match 100%.",
+    "fixtures": "Success + error fixtures, machine-validated against the schemas."
+  },
+  "files": {
+    "fixtures/asset_update.cas_conflict.json": {
+      "sha256": "9e31565ed3e60e86918d924b6250fe9360e8fb71bccfe73a7a43a2e319f277df",
+      "size_bytes": 123
+    },
+    "fixtures/asset_update.request.json": {
+      "sha256": "d7fb03c30ad0b519945b146090c3c1f08f00c44d283af1a5f70ceec64953618b",
+      "size_bytes": 240
+    },
+    "fixtures/asset_update.success.json": {
+      "sha256": "f60f07f689eaa61f6fe99d80ae933e196928dbc2af3b7c02ff35e0436416c2db",
+      "size_bytes": 311
+    },
+    "fixtures/command_ack.backpressure.json": {
+      "sha256": "102163ad515c9970bb279df7d4bf838cc5c16a6d6261e07cf6f80c73e74709c4",
+      "size_bytes": 122
+    },
+    "fixtures/command_ack.request.json": {
+      "sha256": "f2ad1c90e572de31775bebb469583da5be9a1b54b6e044fd4325e1f09dd370f9",
+      "size_bytes": 151
+    },
+    "fixtures/command_ack.success.json": {
+      "sha256": "46d39949af141caa7cc2addba74252a818f3380d4fe466e677020ab29da5e9ed",
+      "size_bytes": 222
+    },
+    "fixtures/command_result.cas_conflict.json": {
+      "sha256": "c458c40bf6cc732a6ef3cb664945cbca830f03cf7830d3638c037d4685f4c7eb",
+      "size_bytes": 119
+    },
+    "fixtures/command_result.success.json": {
+      "sha256": "347ece43107995f22ae058990f7a6b9e24e17ee427a6ff6a8e592c32fee8bf29",
+      "size_bytes": 233
+    },
+    "fixtures/dashboard_snapshot.registry_unavailable.json": {
+      "sha256": "1f1238fbebe0d329f1a31894b269a2a1e5ffad8282563185d752a8478e20f3d2",
+      "size_bytes": 124
+    },
+    "fixtures/dashboard_snapshot.success.json": {
+      "sha256": "5a4e993b95c956311c95e6670fa928dc56e2dcf0c4ec4dbf98f01a6ae8f77049",
+      "size_bytes": 280
+    },
+    "fixtures/device-keys.json": {
+      "sha256": "8750ad88cd010eae566b133ab76248142abcb70d1243e53fa764e57e5bf23979",
+      "size_bytes": 233
+    },
+    "fixtures/device_sync.protected_package_deny_forbidden.json": {
+      "sha256": "b4c41df2803c922b312a7973d5827dc5ae24e2105189ba4ffa62f79e2b2f7d8b",
+      "size_bytes": 116
+    },
+    "fixtures/device_sync.request.json": {
+      "sha256": "b358030111423354b12d0a64b8c24839c0adfb3a458492a67169dfe55abb4e91",
+      "size_bytes": 125
+    },
+    "fixtures/device_sync.success.json": {
+      "sha256": "864e6ee697355fab8043af77ea73d257adebde8581f6b30b2ec77a46faf1c673",
+      "size_bytes": 943
+    },
+    "fixtures/offline_journal.request.json": {
+      "sha256": "e42a404c3277c84bfb8a1d3a9d77d0cee394479cae7ca7f1980f6723c03ce8d7",
+      "size_bytes": 398
+    },
+    "fixtures/offline_journal.success.json": {
+      "sha256": "f697ea8af1519f9e1a4fa3a30610e84f8764a0a6811cbcbcbc417875c5c5a40c",
+      "size_bytes": 46
+    },
+    "fixtures/offline_journal.trusted_time_required.json": {
+      "sha256": "7b9d2cccff4b3fcbff0d38cf43a08e19e791cc87b0febf5f7da24330a028f556",
+      "size_bytes": 126
+    },
+    "fixtures/otp_provision.key_version_mismatch.json": {
+      "sha256": "89425d0833fed4f29d7dd784ffd489ec6f335dd5575ed486b3b99dff9130ea23",
+      "size_bytes": 121
+    },
+    "fixtures/otp_provision.request.json": {
+      "sha256": "ae377e9951efdfc5ed147b4212c96522a219e93ceb0d2e6048cf34fa6cc49c09",
+      "size_bytes": 81
+    },
+    "fixtures/otp_provision.success.json": {
+      "sha256": "e8c252e8414bec027043817cf74ca4494df3099747cee0a89519be24b8a37761",
+      "size_bytes": 117
+    },
+    "fixtures/otp_provision_ack.request.json": {
+      "sha256": "5469deb438a3d36dea10dec1097fc90330f2bcfe89f9aa09cb41a5f6853a18ca",
+      "size_bytes": 178
+    },
+    "fixtures/otp_provision_ack.success.json": {
+      "sha256": "06d58075a654816f4764429bef41eaf4d07941d7941c7d8f9402156cac77385d",
+      "size_bytes": 23
+    },
+    "fixtures/policy_batch.apply_success.json": {
+      "sha256": "3f903ad5c40d5fca9adb73c9d241e3b953305775ae3a72bc592023a34e724fca",
+      "size_bytes": 431
+    },
+    "fixtures/policy_batch.preview_unsupported.json": {
+      "sha256": "ec6035505f26b3f7cfd90ef40194462be625643724cb317c8305ce879421f46e",
+      "size_bytes": 113
+    },
+    "fixtures/policy_batch.protected_package_deny_forbidden.json": {
+      "sha256": "b4c41df2803c922b312a7973d5827dc5ae24e2105189ba4ffa62f79e2b2f7d8b",
+      "size_bytes": 116
+    },
+    "fixtures/policy_batch.request.json": {
+      "sha256": "22133222e73b9e6423707189c9ee4193b1967ac0cf6fe0faddb766fbc2653182",
+      "size_bytes": 285
+    },
+    "gen-fixtures.js": {
+      "sha256": "4589205892808d0211c347b14d718f89e0f566fd63f50e01b56f8bfc86169adc",
+      "size_bytes": 14829
+    },
+    "gen-manifest.js": {
+      "sha256": "b0eda4779d50dc3f7d1d87670d0571e57a5814ce2ae2ef10213ce908f61381be",
+      "size_bytes": 3141
+    },
+    "gen-otp-vectors.js": {
+      "sha256": "9b0104b91b12c547af1650819792cd0b3217b264b8eba4476d387020fe4c55e9",
+      "size_bytes": 8707
+    },
+    "otp-algorithm.md": {
+      "sha256": "4d6eb74951b9ffc67d615687b4efe298db66bd413ecfab1952b96061ff61ce8a",
+      "size_bytes": 3251
+    },
+    "otp-vectors.json": {
+      "sha256": "6d8573b2eac1e06cc1aaedd8647380acde5524dab5f3bba05ae0d4dd704051f1",
+      "size_bytes": 10973
+    },
+    "schemas/asset_update.json": {
+      "sha256": "6e03f2cee7324e9cdc1743a6de4f7d84891d76fd0476a7330e8b65a791ad25af",
+      "size_bytes": 2109
+    },
+    "schemas/command_ack.json": {
+      "sha256": "7c3001ed7d3678c3c019bcb2ca134841baf35ec5c015ec438cf42523214a50a0",
+      "size_bytes": 1763
+    },
+    "schemas/command_result.json": {
+      "sha256": "58e133b5e451535cc6cf5272328c25a604618714face57705213e1b7b013d880",
+      "size_bytes": 1226
+    },
+    "schemas/common.json": {
+      "sha256": "6add8e3422cb5a1d9b8c31ea246e2bf25ffd2a0d6910b61a6aa06a2decb3e2ae",
+      "size_bytes": 2140
+    },
+    "schemas/dashboard_snapshot.json": {
+      "sha256": "0184755c4ff831ccb132774b931f43a2cbffaf094a7ce20f5b2668364825d80a",
+      "size_bytes": 1262
+    },
+    "schemas/device_sync.json": {
+      "sha256": "3c65594b3a4574d784f75310b55790154e91292de1692e76ea1c5e8d7ecbd28f",
+      "size_bytes": 1988
+    },
+    "schemas/offline_journal.json": {
+      "sha256": "ade05ddcbb40aa091c8aa15626762c92165a83499f108a46eecca7cc8da9f7ce",
+      "size_bytes": 714
+    },
+    "schemas/otp_provision.json": {
+      "sha256": "57164d1b2789a58b026cb53df25d4fea4bcf6fbc9225dc97ef8d08b2b09382e4",
+      "size_bytes": 1014
+    },
+    "schemas/otp_provision_ack.json": {
+      "sha256": "9f60e8adb6cd7025b305de2c6d6e3ebf8b767b73d4dab10d2042f993da05343a",
+      "size_bytes": 908
+    },
+    "schemas/policy_batch.json": {
+      "sha256": "b81a2f7747a072df1241e1c0e00f7f025dfda22850874554d9b9492485037012",
+      "size_bytes": 1223
+    }
+  },
+  "file_count": 41
+}

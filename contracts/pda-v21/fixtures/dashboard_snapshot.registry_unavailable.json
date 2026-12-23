@@ -1,0 +1,6 @@
+{
+  "ok": false,
+  "error_code": "PDA_REGISTRY_NOT_READY",
+  "http_status": 409,
+  "message": "Operation rejected."
+}

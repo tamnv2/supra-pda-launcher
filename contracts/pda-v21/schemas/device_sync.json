@@ -1,0 +1,100 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "$id": "https://supra.cc/contracts/pda-v21/schemas/device_sync.json",
+  "title": "DEVICE_SYNC",
+  "request": {
+    "type": "object",
+    "properties": {
+      "state_cursor": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "policy_rev": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "delete_v1": {
+        "type": "boolean"
+      },
+      "archive_cursor": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "archive_after_session": {
+        "type": "string"
+      }
+    },
+    "required": []
+  },
+  "response": {
+    "type": "object",
+    "properties": {
+      "archive": {
+        "type": [
+          "array",
+          "null"
+        ]
+      },
+      "events": {
+        "type": "array",
+        "maxItems": 100
+      },
+      "devices": {
+        "type": "array",
+        "maxItems": 100
+      },
+      "state_cursor": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "policy_rev": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "policy": {
+        "type": [
+          "array",
+          "null"
+        ]
+      },
+      "history_floor": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "history_gap": {
+        "type": "boolean"
+      },
+      "more": {
+        "type": "boolean"
+      },
+      "stats": {
+        "type": "object"
+      },
+      "kpi_snapshot": {
+        "type": "object"
+      },
+      "kpi_v2": {
+        "type": "object"
+      },
+      "connectivity": {
+        "type": "object"
+      },
+      "policy_exceptions": {
+        "type": "object"
+      },
+      "manual_assets": {
+        "type": "object"
+      }
+    },
+    "required": [
+      "events",
+      "devices",
+      "state_cursor",
+      "policy_rev",
+      "history_floor",
+      "history_gap",
+      "more"
+    ]
+  }
+}

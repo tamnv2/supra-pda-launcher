@@ -1,12 +1,13 @@
 [package]
 name = "supra-pda-manager-core"
-version = "1.0.16"
+version = "1.0.17"
 edition = "2021"
 publish = false
 
 [features]
 default = []
 ui-preview = []
+test-endpoint = []
 
 [dependencies]
 hmac = "0.12"
@@ -30,11 +31,11 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 wgpu = { version = "24", features = ["dx12", "wgsl"] }
 log = "0.4"
 env_logger = "0.11"
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_Storage_FileSystem", "Win32_UI_WindowsAndMessaging"] }
 rand = "0.8"
 qrcode = { version = "0.14", default-features = false }
 uuid = { version = "1", features = ["v4"] }
-windows = { version = "0.58", default-features = false, features = ["Security_Credentials_UI", "Foundation"] }
+windows = { version = "0.58", default-features = false, features = ["Security_Credentials_UI", "Foundation", "Win32_Foundation", "Win32_System_WinRT"] }
 chrono = "0.4"
 rust_xlsxwriter = "0.90"
 tray-icon = "0.19"

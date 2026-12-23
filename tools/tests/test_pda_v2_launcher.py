@@ -239,7 +239,7 @@ class PdaV2LauncherTests(unittest.TestCase):
         self.assertNotIn("pending.length()!=0", borrow)
         self.assertIn("queue.length()>=MAX_PENDING", borrow)
         self.assertIn("long expected=nextJournalRevision(j);", borrow)
-        self.assertIn("appendBorrow(j,after.session,canonical,expected);", borrow)
+        self.assertIn("appendBorrow(c,j,after.session,canonical,expected);", borrow)
         self.assertLess(borrow.index("appendBorrow("), borrow.index("save(c,j,after);"))
         helper = journal[journal.index("private static long nextJournalRevision"):journal.index("static synchronized void acknowledgeVerified")]
         self.assertIn('revision+="HANDOVER".equals(entryType)?2L:1L;', helper)
@@ -283,12 +283,12 @@ class PdaV2LauncherTests(unittest.TestCase):
         self.assertIn('put("stage","RESULT")', commands)
         # The RESULT (status=EXECUTED + observed_*) is stored atomically with
         # the local session revocation and replayed idempotently if lost.
-        self.assertIn("JSONObject committed=resultPayload(id,true,\"\",LockController.NONE,current);", branch)
+        self.assertIn("JSONObject committed=resultPayload(id,type,true,\"\",LockController.NONE,current,true,false);", branch)
         self.assertIn("JSONObject stored=OfflineSessionJournal.commandResult(c,id);", execute)
         self.assertIn("transport.call(\"command-ack\",stored);", execute)
-        self.assertIn("OfflineSessionJournal.clearCommandResult(c,id);", execute)
+        self.assertIn("OfflineSessionJournal.recordCommandTombstone(c,id);", execute)
         self.assertLess(execute.index("if(stored!=null){"), execute.index("if(!security&&!conditionMatches(command,current))"))
-        result = commands[commands.index("private static JSONObject resultPayload"):commands.index("private static void finish")]
+        result = commands[commands.index("static JSONObject resultPayload"):commands.index("private static void finish")]
         self.assertIn('.put("status",executed?"EXECUTED":"FAILED")', result)
         self.assertIn('"observed_loan_session_id"', result)
         self.assertIn('"observed_revision"', result)
@@ -355,7 +355,9 @@ class PdaV2LauncherTests(unittest.TestCase):
         # BORROW and EXIT are appended to the same v2_journal with one monotonic
         # sequence, so an offline chain A -> B -> C is never split into two queues.
         append = journal[journal.index("private static void appendBorrow"):journal.index("static synchronized void acknowledgeVerified")]
-        self.assertIn('queue.put(new JSONObject().put("entry_id"', append)
+        self.assertIn('JSONObject entry=new JSONObject().put("entry_id"', append)
+        self.assertIn('TrustedServerClock.stampEntry(c,entry);', append)
+        self.assertIn('queue.put(entry);', append)
         self.assertIn('.put("entry_type","BORROW").put("sequence",seq)', append)
         self.assertIn('j.put("v2_journal",queue).put("journal_seq",seq);', append)
         exit_block = journal[journal.index("static synchronized boolean confirmOfflineExit"):journal.index("static synchronized boolean revokeSessionIfMatches")]

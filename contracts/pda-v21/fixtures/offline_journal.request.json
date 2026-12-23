@@ -1,0 +1,16 @@
+{
+  "entries": [
+    {
+      "entry_id": "entry-0001",
+      "sequence": 1,
+      "entry_type": "EXIT",
+      "at": 1733300000000,
+      "session": "offline:abc",
+      "employee_code": "NV001",
+      "status": "PENDING",
+      "pending_reconciliation": 1,
+      "payload_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  ],
+  "pending_only": true
+}

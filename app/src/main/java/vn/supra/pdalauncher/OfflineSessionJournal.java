@@ -23,8 +23,10 @@ final class OfflineSessionJournal {
     private static final String RECORD = "state";
     private static final int MAX_PENDING = 100;
     private static final int MAX_USED_OTPS = 200;
+    private static final int MAX_COMMAND_TOMBSTONES = 200;
     private static volatile OfflineSessionState cached;
     private static volatile java.util.Set<String> cachedApprovals;
+    private static volatile java.util.Set<String> cachedPackageDeny;
     private static volatile boolean cachedConflict;
     private OfflineSessionJournal() {}
 
@@ -51,7 +53,7 @@ final class OfflineSessionJournal {
         try { keyStore().deleteEntry(ALIAS); } catch (Exception ignored) { }
         if (!prefs(c).edit().clear().commit())
             throw new IllegalStateException("Revocation cleanup failed");
-        cached = null; cachedApprovals = null; cachedConflict = false;
+        cached = null; cachedApprovals = null; cachedPackageDeny = null; cachedConflict = false;
     }
     private static KeyStore keyStore() throws Exception {
         KeyStore ks=KeyStore.getInstance("AndroidKeyStore");
@@ -173,6 +175,7 @@ final class OfflineSessionJournal {
         OfflineSessionState prior=cached;boolean priorConflict=cachedConflict;
         cached=s;
         cachedApprovals=approvalSet(j);
+        cachedPackageDeny=packageDenySet(j);
         cachedConflict=j.optBoolean("conflict",false);
         // Queue local logout reconciliation only on a real loan/gate edge.
         // The Binder call runs outside this journal monitor.
@@ -187,9 +190,11 @@ final class OfflineSessionJournal {
             throw new IllegalArgumentException("Enrollment mismatch");
         if(prefs(c).contains(RECORD))throw new IllegalStateException("Already enrolled");
         long revision=initial.getLong("policy_rev");
+        long devPolicyRev=Math.max(0L,initial.optLong("device_policy_revision",0L));
+        java.util.Set<String> deny=AppAccessDecision.parsePackageDeny(initial.optJSONArray("package_deny"));
         JSONArray policy=initial.getJSONArray("policy");
         if(revision<0||!device.equals(initial.getString("device_key")))throw new IllegalArgumentException("Initial policy mismatch");
-        java.util.Set<String> approved=ManagedApps.approved(device,policy,apps);
+        java.util.Set<String> approved=ManagedApps.approved(device,policy,apps,deny);
         KeyStore ks=keyStore();
         try {
             ks.setEntry(ALIAS,new KeyStore.SecretKeyEntry(new SecretKeySpec(secret,"HmacSHA256")),
@@ -197,7 +202,9 @@ final class OfflineSessionJournal {
                         .setDigests(KeyProperties.DIGEST_SHA256).build());
             JSONObject record=new JSONObject();
             record.put("pending",new JSONArray()).put("policy",policy)
-                .put("approved",new JSONArray(approved)).put("policy_rev",revision).put("loan_rev",0)
+                .put("approved",new JSONArray(approved)).put("policy_rev",revision)
+                .put("device_policy_revision",devPolicyRev).put("package_deny",new JSONArray(deny))
+                .put("loan_rev",0)
                 .put("session_revision",initial.optLong("session_revision",0L))
                 .put("v2_journal",new JSONArray()).put("used_otps",new JSONArray()).put("journal_seq",0L);
             save(c,record,OfflineSessionState.empty(device));
@@ -210,7 +217,7 @@ final class OfflineSessionJournal {
 
     static synchronized OfflineSessionState current(Context c) throws Exception {
         OfflineSessionState value=cached;
-        if(value==null) {JSONObject j=read(c);value=state(j);cachedApprovals=approvalSet(j);cachedConflict=j.optBoolean("conflict",false);cached=value;}
+        if(value==null) {JSONObject j=read(c);value=state(j);cachedApprovals=approvalSet(j);cachedPackageDeny=packageDenySet(j);cachedConflict=j.optBoolean("conflict",false);cached=value;}
         if(!value.deviceKey.equals(Prefs.getRegistryDeviceKey(c)))
             throw new IllegalStateException("Device identity changed");
         return value;
@@ -240,7 +247,7 @@ final class OfflineSessionJournal {
         keyStore().deleteEntry(ALIAS);
         if(!prefs(c).edit().clear().putLong("reapproval_revision",revision).commit())
             throw new IllegalStateException("Deletion local state persist failed");
-        cached=null;cachedApprovals=null;cachedConflict=false;
+        cached=null;cachedApprovals=null;cachedPackageDeny=null;cachedConflict=false;
     }
     static synchronized void setReapproval(Context c,long revision)throws Exception{
         if(revision<0)throw new IllegalArgumentException("Invalid reapproval revision");
@@ -279,7 +286,7 @@ final class OfflineSessionJournal {
         JSONObject j=read(c),m=j.getJSONObject("owner_maintenance");
         if(!m.optBoolean("repair_v2")||!m.optBoolean("receipt_confirmed")||!m.optBoolean("credentials_cleared")||!"REVOKE_PASS".equals(m.getString("phase"))||state(j).active()||!EnterprisePolicy.isOwner(c))throw new IllegalStateException("Repair setup not authorized");
         if(!prefs(c).edit().remove(RECORD).remove("maintenance_lock").commit())throw new IllegalStateException("Repair setup journal reset failed");
-        cached=null;cachedApprovals=null;cachedConflict=false;
+        cached=null;cachedApprovals=null;cachedPackageDeny=null;cachedConflict=false;
     }
     static synchronized void finishRepairCredentialCleanup(Context c,String id)throws Exception{
         JSONObject j=read(c),m=j.getJSONObject("owner_maintenance");
@@ -314,7 +321,7 @@ final class OfflineSessionJournal {
         long expected=nextJournalRevision(j);
         // Chain A -> B -> C even while previous EXIT/borrow events are not yet
         // acknowledged: one monotonic queue keeps EXIT/BORROW order for the relay.
-        appendBorrow(j,after.session,canonical,expected);
+        appendBorrow(c,j,after.session,canonical,expected);
         save(c,j,after);
         return after;
     }
@@ -342,7 +349,7 @@ final class OfflineSessionJournal {
         OfflineSessionState after=before.verify(key,response,SystemClock.elapsedRealtime());
         if(!before.active()&&after.active()) {
             long expected=nextJournalRevision(j);
-            appendBorrow(j,after.session,after.employee,expected);
+            appendBorrow(c,j,after.session,after.employee,expected);
         }
         // One synchronous commit consumes challenge and creates event/session.
         save(c,j,after);
@@ -354,9 +361,19 @@ final class OfflineSessionJournal {
         if(a!=null)for(int i=0;i<a.length();i++)result.add(a.getString(i));
         return java.util.Collections.unmodifiableSet(result);
     }
+    private static java.util.Set<String> packageDenySet(JSONObject j) {
+        return AppAccessDecision.parsePackageDeny(j.optJSONArray("package_deny"));
+    }
     static java.util.Set<String> approved(Context c){
         try{current(c);return cachedApprovals==null?java.util.Collections.emptySet():cachedApprovals;}
         catch(Exception e){return java.util.Collections.emptySet();}
+    }
+    static java.util.Set<String> packageDeny(Context c){
+        try{current(c);return cachedPackageDeny==null?java.util.Collections.emptySet():cachedPackageDeny;}
+        catch(Exception e){return java.util.Collections.emptySet();}
+    }
+    static synchronized long devicePolicyRevision(Context c)throws Exception{
+        return read(c).optLong("device_policy_revision",0L);
     }
     static synchronized JSONObject syncState(Context c)throws Exception{return read(c);}
     private static JSONArray localPolicyQueue(JSONObject j)throws Exception{
@@ -399,7 +416,7 @@ final class OfflineSessionJournal {
         queue.put(new JSONObject().put("event_id",java.util.UUID.randomUUID().toString()).put("package_name",pkg)
             .put("cert_hash",cert).put("expected",expected).put("allowed",allowed));
         j.put("pending_policy",queue);
-        j.put("approved",new JSONArray(ManagedApps.approved(j.getString("device"),policyWithLocal(j,j.getJSONArray("policy")),apps)));
+        j.put("approved",new JSONArray(ManagedApps.approved(j.getString("device"),policyWithLocal(j,j.getJSONArray("policy")),apps,packageDenySet(j))));
         save(c,j,state(j));
     }
     static synchronized JSONArray pendingPolicy(Context c)throws Exception{return localPolicyQueue(read(c));}
@@ -412,25 +429,36 @@ final class OfflineSessionJournal {
             next.put(e);
         }
         long revision=remote.getLong("policy_rev");
+        long prevDevRev=j.optLong("device_policy_revision",0L);
+        long devRev=remote.has("device_policy_revision")?remote.optLong("device_policy_revision",prevDevRev):prevDevRev;
+        if(devRev<prevDevRev)throw new IllegalStateException("Stale device policy");
+        java.util.Set<String> deny=remote.has("package_deny")?AppAccessDecision.parsePackageDeny(remote.optJSONArray("package_deny")):packageDenySet(j);
         JSONArray policy=remote.optJSONArray("policy");
         if(revision<j.getLong("policy_rev")||(policy==null&&revision!=j.getLong("policy_rev")))
             throw new IllegalStateException("Missing policy revision");
         if(policy==null)policy=j.getJSONArray("policy");
         j.put("pending_policy",next).put("policy",policy).put("policy_rev",revision)
-            .put("approved",new JSONArray(ManagedApps.approved(j.getString("device"),policyWithLocal(j,policy),apps)));
+            .put("device_policy_revision",devRev).put("package_deny",new JSONArray(deny))
+            .put("approved",new JSONArray(ManagedApps.approved(j.getString("device"),policyWithLocal(j,policy),apps,deny)));
         save(c,j,state(j));
     }
     static synchronized void applyPolicy(Context c,JSONObject response,JSONArray apps)throws Exception{
         JSONObject j=read(c);long rev=response.getLong("policy_rev");
         if(rev<j.optLong("policy_rev",-1))throw new IllegalStateException("Stale policy");
+        long prevDevRev=j.optLong("device_policy_revision",0L);
+        long devRev=response.has("device_policy_revision")?response.optLong("device_policy_revision",prevDevRev):prevDevRev;
+        if(devRev<prevDevRev)throw new IllegalStateException("Stale device policy");
+        java.util.Set<String> prevDeny=packageDenySet(j);
+        java.util.Set<String> deny=response.has("package_deny")?AppAccessDecision.parsePackageDeny(response.optJSONArray("package_deny")):prevDeny;
         JSONArray policy=response.optJSONArray("policy");
         if(policy==null){
             if(rev!=j.optLong("policy_rev",-1))throw new IllegalStateException("Missing policy");
             policy=j.getJSONArray("policy");
         }
-        java.util.Set<String> allowed=ManagedApps.approved(j.getString("device"),policyWithLocal(j,policy),apps);
-        if(rev==j.optLong("policy_rev",-1)&&allowed.equals(approvalSet(j)))return;
-        j.put("policy",policy).put("policy_rev",rev).put("approved",new JSONArray(allowed));
+        java.util.Set<String> allowed=ManagedApps.approved(j.getString("device"),policyWithLocal(j,policy),apps,deny);
+        if(rev==j.optLong("policy_rev",-1)&&devRev==prevDevRev&&deny.equals(prevDeny)&&allowed.equals(approvalSet(j)))return;
+        j.put("policy",policy).put("policy_rev",rev).put("device_policy_revision",devRev)
+            .put("package_deny",new JSONArray(deny)).put("approved",new JSONArray(allowed));
         save(c,j,state(j));
     }
     static synchronized void markConflict(Context c)throws Exception{
@@ -593,12 +621,14 @@ final class OfflineSessionJournal {
         }
         return seq+1L;
     }
-    private static void appendBorrow(JSONObject j,String session,String employee,long expected)throws Exception{
+    private static void appendBorrow(Context c,JSONObject j,String session,String employee,long expected)throws Exception{
         long seq=nextJournalSequence(j);
         JSONArray queue=journal(j);
-        queue.put(new JSONObject().put("entry_id",java.util.UUID.randomUUID().toString())
-            .put("entry_type","BORROW").put("sequence",seq).put("at",System.currentTimeMillis())
-            .put("session",session).put("employee_code",employee).put("expected_revision",expected));
+        JSONObject entry=new JSONObject().put("entry_id",java.util.UUID.randomUUID().toString())
+            .put("entry_type","BORROW").put("sequence",seq)
+            .put("session",session).put("employee_code",employee).put("expected_revision",expected);
+        TrustedServerClock.stampEntry(c,entry);
+        queue.put(entry);
         j.put("v2_journal",queue).put("journal_seq",seq);
     }
     static synchronized void acknowledgeVerified(Context c,String session,long revision) throws Exception {
@@ -747,9 +777,11 @@ final class OfflineSessionJournal {
         }
         JSONArray pendingJournal=journal(j);
         long seq=nextJournalSequence(j);
-        pendingJournal.put(new JSONObject().put("entry_id",java.util.UUID.randomUUID().toString())
-            .put("entry_type","EXIT").put("sequence",seq).put("at",System.currentTimeMillis())
-            .put("session",s.session).put("employee_code",s.employee));
+        JSONObject exitEntry=new JSONObject().put("entry_id",java.util.UUID.randomUUID().toString())
+            .put("entry_type","EXIT").put("sequence",seq)
+            .put("session",s.session).put("employee_code",s.employee);
+        TrustedServerClock.stampEntry(c,exitEntry);
+        pendingJournal.put(exitEntry);
         JSONArray used=usedOtps(j);used.put(usedKey);
         while(used.length()>MAX_USED_OTPS)used.remove(0);
         j.put("v2_journal",pendingJournal).put("journal_seq",seq).put("used_otps",used);
@@ -874,6 +906,31 @@ final class OfflineSessionJournal {
         results.remove(commandId);
         if(results.length()==0)j.remove("v2_results");else j.put("v2_results",results);
         save(c,j,state(j));
+    }
+    /** Durable tombstone set preventing replay of already-settled commands. */
+    static synchronized boolean isCommandTombstoned(Context c,String commandId)throws Exception{
+        if(commandId==null||commandId.isEmpty())return false;
+        return contains(read(c).optJSONArray("v2_command_tombstones"),commandId);
+    }
+    static synchronized void recordCommandTombstone(Context c,String commandId)throws Exception{
+        if(commandId==null||commandId.isEmpty())return;
+        JSONObject j=read(c);
+        JSONArray tombstones=j.optJSONArray("v2_command_tombstones");
+        if(tombstones==null)tombstones=new JSONArray();
+        boolean changed=false;
+        if(!contains(tombstones,commandId)){
+            tombstones.put(commandId);
+            while(tombstones.length()>MAX_COMMAND_TOMBSTONES)tombstones.remove(0);
+            j.put("v2_command_tombstones",tombstones);
+            changed=true;
+        }
+        JSONObject results=j.optJSONObject("v2_results");
+        if(results!=null&&results.has(commandId)){
+            results.remove(commandId);
+            if(results.length()==0)j.remove("v2_results");else j.put("v2_results",results);
+            changed=true;
+        }
+        if(changed)save(c,j,state(j));
     }
 
 }

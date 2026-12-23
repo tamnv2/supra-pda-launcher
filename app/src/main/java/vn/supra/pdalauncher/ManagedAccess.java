@@ -27,18 +27,28 @@ final class ManagedAccess {
         }
         Set<String> result=new HashSet<>();
         Set<String> approved=OfflineSessionJournal.approved(c);
+        Set<String> deny=OfflineSessionJournal.packageDeny(c);
         for(String id:approved){
             int colon=id.lastIndexOf(':');
             if(colon>0){
                 String pkg=id.substring(0,colon);
-                if(ManagedApps.stillMatches(c,pkg,approved))result.add(pkg);
+                if(!AppAccessDecision.isDeniedPackage(pkg,deny)&&ManagedApps.stillMatches(c,pkg,approved))result.add(pkg);
             }
         }
         return result;
     }
     static boolean mayLaunch(Context c,String pkg) {
-        if(!sessionAllows(c)||!AndroidAppState.launchable(c,pkg))return false;
-        return OfflineSessionJournal.enrolled(c)?
-            ManagedApps.stillMatches(c,pkg,OfflineSessionJournal.approved(c)):Prefs.getAllowed(c).contains(pkg);
+        boolean enrolled=OfflineSessionJournal.enrolled(c);
+        boolean approvedByPolicy=enrolled
+            ?ManagedApps.stillMatches(c,pkg,OfflineSessionJournal.approved(c))
+            :Prefs.getAllowed(c).contains(pkg);
+        Set<String> deny=enrolled?OfflineSessionJournal.packageDeny(c):Collections.emptySet();
+        return AppAccessDecision.evaluate(
+            pkg,
+            sessionAllows(c),
+            AndroidAppState.launchable(c,pkg),
+            approvedByPolicy,
+            deny
+        ).allowed;
     }
 }

@@ -1,0 +1,50 @@
+{
+  "archive": [],
+  "events": [],
+  "devices": [
+    {
+      "device_key": "3a5341dd63718e6c4d6ae72d1897e5c7084c1a92a720e0befe16afe20ad08f2b",
+      "state_rev": 1,
+      "serial": "SN0001",
+      "model": "PDA",
+      "session": "",
+      "lifecycle": "AVAILABLE",
+      "condition_state": "INTACT",
+      "online": true
+    }
+  ],
+  "state_cursor": 1,
+  "policy_rev": 0,
+  "policy": [],
+  "history_floor": 0,
+  "history_gap": false,
+  "more": false,
+  "stats": {
+    "total": 1,
+    "available": 1
+  },
+  "kpi_snapshot": {
+    "as_of": 1733300000000,
+    "revision": 1,
+    "values": {
+      "available": 1
+    }
+  },
+  "kpi_v2": {
+    "total": 1,
+    "available": 1,
+    "in_use": 0
+  },
+  "connectivity": {
+    "as_of": 1733300000000,
+    "online": 1,
+    "offline": 0
+  },
+  "policy_exceptions": {
+    "total_devices": 1
+  },
+  "manual_assets": {
+    "unmerged": 0,
+    "total": 0
+  }
+}

@@ -7,15 +7,14 @@ import android.content.Context;
 import android.os.SystemClock;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.atomic.AtomicBoolean;
 
-/** One bounded network worker; no work on legacy unenrolled devices. */
+/** One bounded network worker; single-flight serialized sync with coalesced dirty triggers. */
 final class ManagedSync {
     static final int JOB_ID=12910400;
-    private static final AtomicBoolean RUNNING=new AtomicBoolean(),DIRTY=new AtomicBoolean();
     private static final ExecutorService IO=Executors.newSingleThreadExecutor(r->{
         Thread t=new Thread(r,"pda-manager-sync");t.setDaemon(true);return t;
     });
+    private static final SingleFlightCoordinator FLIGHT=new SingleFlightCoordinator(IO);
     // Keep the healthy socket reconciliation at 60s until the relay's
     // existing 120s timed-lock freshness contract has an approved successor.
     private static final long ACTIVE_INTERVAL_MS=15000L;
@@ -42,9 +41,9 @@ final class ManagedSync {
     static void cancelRetired(Context c){
         JobScheduler scheduler=(JobScheduler)c.getSystemService(Context.JOB_SCHEDULER_SERVICE);
         if(scheduler!=null)scheduler.cancel(JOB_ID);
-        DIRTY.set(false);
+        FLIGHT.resetDirty();
     }
-    static void invalidate(Context c){if(OfflineSessionJournal.revoked(c))return;DIRTY.set(true);run(c,true,null);}
+    static void invalidate(Context c){if(OfflineSessionJournal.revoked(c))return;run(c,true,null);}
     static boolean networkAvailable(Context c){
         try{
             android.net.ConnectivityManager m=(android.net.ConnectivityManager)c.getSystemService(Context.CONNECTIVITY_SERVICE);
@@ -63,22 +62,25 @@ final class ManagedSync {
         long now=SystemClock.elapsedRealtime();
         long interval=(ManagedEvents.connected()?Math.max(retryInterval,60_000L):retryInterval)+retryJitter;
         if(!manual&&now-lastAttempt>=0&&now-lastAttempt<interval)return false;
-        if(!RUNNING.compareAndSet(false,true))return false;
-        DIRTY.set(false);lastAttempt=now;
-        IO.execute(()->{
+        return FLIGHT.submit(manual,false,()->{
+            lastAttempt=SystemClock.elapsedRealtime();
             boolean ok=false;
-            try{ManagedRelay.sync(c);ok=true;retryInterval=ACTIVE_INTERVAL_MS;retryJitter=0;}
-            catch(Exception e){retryInterval=Math.min(60_000L,Math.max(ACTIVE_INTERVAL_MS,retryInterval*2));retryJitter=failureJitter(retryInterval);LauncherDiagnostics.recordOperationalEvent(c,"managed_sync","retry_required");}
-            finally{
+            try{
+                ManagedRelay.sync(c);
+                ok=true;
+                retryInterval=ACTIVE_INTERVAL_MS;
+                retryJitter=0;
+            }catch(Exception e){
+                retryInterval=Math.min(60_000L,Math.max(ACTIVE_INTERVAL_MS,retryInterval*2));
+                retryJitter=failureJitter(retryInterval);
+                LauncherDiagnostics.recordOperationalEvent(c,"managed_sync","retry_required");
+            }finally{
                 if(!OfflineSessionJournal.revoked(c)){
                     try{EnterprisePolicy.sync(c);}catch(RuntimeException ignored){}
                     TimedLock.reconcile(c);
                 }
-                RUNNING.set(false);
-                if(done!=null)done.completed(ok);
-                if(ok&&DIRTY.get())run(c,true,null);
             }
-        });
-        return true;
+            return ok;
+        },done==null?null:done::completed);
     }
 }

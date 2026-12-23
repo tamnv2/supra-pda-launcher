@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "$id": "https://supra.cc/contracts/pda-v21/schemas/sync_snapshot.json",
+  "title": "SYNC_SNAPSHOT",
+  "request": {
+    "type": "object",
+    "properties": {
+      "state_cursor": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "policy_rev": {
+        "type": "integer",
+        "minimum": 0
+      }
+    },
+    "required": []
+  },
+  "response": {
+    "type": "object",
+    "properties": {
+      "archive": {
+        "type": [
+          "array",
+          "null"
+        ]
+      },
+      "events": {
+        "type": "array"
+      },
+      "devices": {
+        "type": "array"
+      },
+      "state_cursor": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "policy_rev": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "history_floor": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "stats": {
+        "type": "object"
+      },
+      "kpi_v2": {
+        "type": "object"
+      },
+      "connectivity": {
+        "type": "object"
+      }
+    },
+    "required": [
+      "events",
+      "devices",
+      "state_cursor",
+      "policy_rev"
+    ]
+  }
+}

@@ -7,11 +7,31 @@ use serde_json::{json,Value};
 use std::{cell::RefCell,io::Read,time::{Duration,Instant}};
 
 const BASE:&str="https://inventory.supra.cc.cd";
+/// Base used by the event stream; production builds are pinned to HTTPS inventory.
+pub fn selected_base_url()->String{
+    #[cfg(feature="test-endpoint")]
+    if let Ok(raw)=std::env::var("SUPRA_PDA_TEST_BASE_URL"){
+        if valid_test_base_url(&raw){return raw.trim_end_matches('/').to_owned();}
+    }
+    BASE.to_owned()
+}
+#[cfg(feature="test-endpoint")]
+fn valid_test_base_url(raw:&str)->bool{
+    let Ok(url)=reqwest::Url::parse(raw) else{return false;};
+    let host=url.host_str().unwrap_or_default();
+    url.username().is_empty()&&url.password().is_none()&&url.path()=="/"&&url.query().is_none()&&url.fragment().is_none()
+        &&(url.scheme()=="https"||(url.scheme()=="http"&&matches!(host,"127.0.0.1"|"localhost"|"::1")))
+}
 const MAX_BODY:u64=16*1024*1024;
 #[derive(Debug,PartialEq,Eq)]
 pub enum RelayError {Auth,AuthDetail(&'static str,u64,Option<String>),Transport,Http(u16),Malformed,LocalStorage,HistoryBootstrap}
 fn client()->Result<Client,RelayError>{
-    Client::builder().https_only(true).redirect(reqwest::redirect::Policy::none())
+    let builder=Client::builder().redirect(reqwest::redirect::Policy::none());
+    #[cfg(not(feature="test-endpoint"))]
+    let builder=builder.https_only(true);
+    #[cfg(feature="test-endpoint")]
+    let builder=builder.https_only(!selected_base_url().starts_with("http://"));
+    builder
         .connect_timeout(Duration::from_secs(5)).timeout(Duration::from_secs(15))
         .build().map_err(|_|RelayError::Transport)
 }
@@ -21,7 +41,7 @@ fn decode(r:reqwest::blocking::Response)->Result<Value,RelayError>{
         let mut bytes=Vec::new();let _=r.take(8192).read_to_end(&mut bytes);
         if let Ok(v)=serde_json::from_slice::<Value>(&bytes){
             let retry=v.get("retry_after_seconds").and_then(Value::as_u64).unwrap_or(0).min(86400);
-            if let Some(code)=v.get("error").and_then(Value::as_str){
+            if let Some(code)=v.get("error").or_else(||v.get("error_code")).and_then(Value::as_str){
                 let known=match code{
                     "INVALID_CREDENTIALS"=>Some("INVALID_CREDENTIALS"),
                     "PRIVILEGED_CODE_EMAIL_FAILED"=>Some("PRIVILEGED_CODE_EMAIL_FAILED"),
@@ -59,6 +79,24 @@ fn decode(r:reqwest::blocking::Response)->Result<Value,RelayError>{
                     "OWNER_REQUIRED"=>Some("OWNER_REQUIRED"),
                     "AUTH_DENIED"=>Some("AUTH_DENIED"),
                     "AUTH_REQUIRED"=>Some("AUTH_REQUIRED"),
+                    "CAS_CONFLICT"=>Some("CAS_CONFLICT"),
+                    "INVALID_ASSET_STATE"=>Some("INVALID_ASSET_STATE"),
+                    "NOT_FOUND"=>Some("NOT_FOUND"),
+                    "INVALID_REQUEST_ID"=>Some("INVALID_REQUEST_ID"),
+                    "INVALID_EXPECTED_ASSET_REVISION"=>Some("INVALID_EXPECTED_ASSET_REVISION"),
+                    "OTP_KEY_NOT_ACKED"=>Some("OTP_KEY_NOT_ACKED"),
+                    "KEY_VERSION_MISMATCH"=>Some("KEY_VERSION_MISMATCH"),
+                    "INVALID_POLICY_BATCH"=>Some("INVALID_POLICY_BATCH"),
+                    "INVALID_POLICY_BATCH_SCOPE"=>Some("INVALID_POLICY_BATCH_SCOPE"),
+                    "PREVIEW_REQUIRED"=>Some("PREVIEW_REQUIRED"),
+                    "PREVIEW_NOT_FOUND"=>Some("PREVIEW_NOT_FOUND"),
+                    "PREVIEW_ACTOR_OR_SITE_MISMATCH"=>Some("PREVIEW_ACTOR_OR_SITE_MISMATCH"),
+                    "PREVIEW_EXPIRED"=>Some("PREVIEW_EXPIRED"),
+                    "PREVIEW_PAYLOAD_MISMATCH"=>Some("PREVIEW_PAYLOAD_MISMATCH"),
+                    "SKIPPED_SCOPE_CHANGED"=>Some("SKIPPED_SCOPE_CHANGED"),
+                    "PROTECTED_PACKAGE_DENY_FORBIDDEN"=>Some("PROTECTED_PACKAGE_DENY_FORBIDDEN"),
+                    "POLICY_REVISION_CONFLICT"=>Some("POLICY_REVISION_CONFLICT"),
+                    "UNSUPPORTED"=>Some("UNSUPPORTED"),
                     _=>None,
                 };
                 if let Some(code)=known{
@@ -99,8 +137,9 @@ struct WireLoan {
 }
 #[derive(Deserialize)]
 struct SyncPage {#[serde(default)] archive:Option<Vec<Value>>,events:Vec<WireEvent>,devices:Vec<Value>,state_cursor:i64,policy_rev:i64,policy:Option<Vec<Value>>,history_floor:i64,history_gap:bool,more:bool,stats:Option<Value>,pending_repair:Option<Value>,
-    #[serde(default)] kpi_snapshot:Option<Value>,#[serde(default)] kpi_v2:Option<Value>,#[serde(default)] connectivity:Option<Value>,
-    #[serde(default)] policy_exceptions:Option<Value>,#[serde(default)] manual_assets:Option<Value>}
+    #[serde(default)] kpi_snapshot:Option<Value>,#[serde(default)] kpi_v2:Option<Value>,#[serde(default)] kpi_v21:Option<Value>,#[serde(default)] connectivity:Option<Value>,
+    #[serde(default)] policy_exceptions:Option<Value>,#[serde(default)] manual_assets:Option<Value>,
+    #[serde(default)] global_policy_revision:Option<i64>,#[serde(default)] global_package_deny:Option<Vec<String>>}
 const KPI_KEYS:[&str;8]=["available","borrowed","broken","damaged","locked","pending_approval","pending_repair","total"];
 /// The KPI snapshot is a readback assertion: only trust it when it describes
 /// exactly the cursor this sync page returned. Anything else is a legacy or
@@ -138,18 +177,18 @@ impl RelayClient{
     pub fn login_privileged(username:&str,proof:&str,client_id:String)->Result<Self,RelayError>{
         let http=client()?;
         let body=serde_json::to_vec(&json!({"username":username,"password":proof,"remember":true})).map_err(|_|RelayError::Malformed)?;
-        let reply=decode(http.post(format!("{BASE}/api/pda-manager/auth/login"))
+        let reply=decode(http.post(format!("{}/api/pda-manager/auth/login",selected_base_url()))
             .header("Content-Type","application/json").body(body).send().map_err(|_|RelayError::Transport)?)?;
         Ok(Self{http,session:RefCell::new(Session::from_reply(&reply)?),client_id})
     }
     pub fn login_authenticator(username:&str,proof:&str,client_id:String)->Result<Self,RelayError>{
         let http=client()?;
-        let reply=decode(http.post(format!("{BASE}/api/pda-manager/auth/totp-login")).header("Content-Type","application/json").body(json!({"username":username,"password":proof,"remember":true}).to_string()).send().map_err(|_|RelayError::Transport)?)?;
+        let reply=decode(http.post(format!("{}/api/pda-manager/auth/totp-login",selected_base_url())).header("Content-Type","application/json").body(json!({"username":username,"password":proof,"remember":true}).to_string()).send().map_err(|_|RelayError::Transport)?)?;
         Ok(Self{http,session:RefCell::new(Session::from_reply(&reply)?),client_id})
     }
     pub(crate) fn auth_action(&self,operation:&str,body:Value)->Result<Value,RelayError>{
         if !self.session_valid(){return Err(RelayError::Auth);}
-        decode(self.http.post(format!("{BASE}/api/pda-manager/auth/{operation}")).bearer_auth(&self.session.borrow().bearer).header("Content-Type","application/json").body(body.to_string()).send().map_err(|_|RelayError::Transport)?)
+        decode(self.http.post(format!("{}/api/pda-manager/auth/{operation}",selected_base_url())).bearer_auth(&self.session.borrow().bearer).header("Content-Type","application/json").body(body.to_string()).send().map_err(|_|RelayError::Transport)?)
     }
     pub fn begin_authenticator(&self,username:&str,proof:&str)->Result<Value,RelayError>{
         self.auth_action("totp-begin",json!({"username":username,"password":proof}))
@@ -166,27 +205,27 @@ impl RelayClient{
     pub fn resume_session(reply:&Value,client_id:String)->Result<Self,RelayError>{
         let http=client()?;
         let session=if let Some(token)=reply.get("remember_token").and_then(Value::as_str).filter(|v|v.len()==64){
-            let response=decode(http.post(format!("{BASE}/api/pda-manager/auth/restore")).bearer_auth(token).header("Content-Type","application/json").body("{}").send().map_err(|_|RelayError::Transport)?)?;
+            let response=decode(http.post(format!("{}/api/pda-manager/auth/restore",selected_base_url())).bearer_auth(token).header("Content-Type","application/json").body("{}").send().map_err(|_|RelayError::Transport)?)?;
             Session::from_reply(&response)?
         }else{Session::from_reply(reply)?};
         Ok(Self{http,session:RefCell::new(session),client_id})
     }
     pub fn forget_remembered(reply:&Value){
         if let Some(token)=reply.get("remember_token").and_then(Value::as_str).filter(|v|v.len()==64){
-            if let Ok(http)=client(){let _=http.post(format!("{BASE}/api/pda-manager/auth/forget")).bearer_auth(token).header("Content-Type","application/json").body("{}").send();}
+            if let Ok(http)=client(){let _=http.post(format!("{}/api/pda-manager/auth/forget",selected_base_url())).bearer_auth(token).header("Content-Type","application/json").body("{}").send();}
         }
     }
     pub fn realtime_token(&self)->Option<String>{if self.session_valid(){Some(self.session.borrow().bearer.clone())}else{None}}
     pub fn session_valid(&self)->bool{Instant::now()<self.session.borrow().expires}
     pub fn session_deadline(&self)->Instant{self.session.borrow().expires}
     pub fn request_code(username:&str)->Result<Value,RelayError>{
-        decode(client()?.post(format!("{BASE}/api/pda-manager/auth/code")).header("Content-Type","application/json").body(json!({"username":username}).to_string()).send().map_err(|_|RelayError::Transport)?)
+        decode(client()?.post(format!("{}/api/pda-manager/auth/code",selected_base_url())).header("Content-Type","application/json").body(json!({"username":username}).to_string()).send().map_err(|_|RelayError::Transport)?)
     }
     pub fn resend_code(username:&str)->Result<Value,RelayError>{
-        decode(client()?.post(format!("{BASE}/api/pda-manager/auth/resend")).header("Content-Type","application/json").body(json!({"username":username}).to_string()).send().map_err(|_|RelayError::Transport)?)
+        decode(client()?.post(format!("{}/api/pda-manager/auth/resend",selected_base_url())).header("Content-Type","application/json").body(json!({"username":username}).to_string()).send().map_err(|_|RelayError::Transport)?)
     }
     pub fn logout(&self){
-        let _=self.http.post(format!("{BASE}/api/pda-manager/auth/logout")).bearer_auth(&self.session.borrow().bearer).body("{}").send();
+        let _=self.http.post(format!("{}/api/pda-manager/auth/logout",selected_base_url())).bearer_auth(&self.session.borrow().bearer).body("{}").send();
     }
     pub fn fleet_key(&self)->Result<Value,RelayError>{self.call("fleet-key",json!({}))}
     pub fn sweep(&self)->Result<Value,RelayError>{self.call("sweep",json!({}))}
@@ -194,7 +233,7 @@ impl RelayClient{
         if !self.session_valid(){return Err(RelayError::Auth);}
         body["client_id"]=json!(self.client_id);
         let raw=serde_json::to_vec(&body).map_err(|_|RelayError::Malformed)?;
-        decode(self.http.post(format!("{BASE}/api/agent/pda-manager/v1/{operation}"))
+        decode(self.http.post(format!("{}/api/agent/pda-manager/v1/{operation}",selected_base_url()))
             .bearer_auth(&self.session.borrow().bearer).header("Content-Type","application/json")
             .body(raw).send().map_err(|_|RelayError::Transport)?)
     }
@@ -265,8 +304,27 @@ impl RelayClient{
         self.call("resolve-conflict",json!({"device_key":device_key,"session":session,"expected_revision":expected_revision}))
     }
     pub fn manual_assets(&self)->Result<Value,RelayError>{self.call("manual-assets",json!({}))}
-    pub fn add_asset(&self,serial:&str,condition_state:&str,note:&str)->Result<Value,RelayError>{
-        self.call("add-asset",json!({"serial":serial,"condition_state":condition_state,"note":note}))
+    pub fn add_asset(
+        &self,
+        serial: &str,
+        condition_state: &str,
+        note: &str,
+        asset_state: Option<&str>,
+        exterior: Option<&str>,
+    ) -> Result<Value, RelayError> {
+        self.call(
+            "add-asset",
+            add_asset_payload(serial, condition_state, note, asset_state, exterior),
+        )
+    }
+    pub fn asset_update(&self,body:Value)->Result<Value,RelayError>{
+        self.call("asset/update",body)
+    }
+    pub fn otp_provision(&self,body:Value)->Result<Value,RelayError>{
+        self.call("otp/provision",body)
+    }
+    pub fn policy_batch(&self,body:Value)->Result<Value,RelayError>{
+        self.call("policy/batch",body)
     }
     pub fn policy_preview(&self,package_name:&str,cert_hash:&str)->Result<Value,RelayError>{
         self.call("policy-preview",json!({"package_name":package_name,"cert_hash":cert_hash}))
@@ -303,7 +361,7 @@ impl RelayClient{
     /// without ever receiving the four-digit code.
     fn launcher_password(method:&str,path:&str,body:Option<Value>)->Result<(u16,Value),RelayError>{
         let http=client()?;
-        let mut request=match method{"GET"=>http.get(format!("{BASE}{path}")),"POST"=>http.post(format!("{BASE}{path}")),_=>return Err(RelayError::Malformed)};
+        let base=selected_base_url();let mut request=match method{"GET"=>http.get(format!("{base}{path}")),"POST"=>http.post(format!("{base}{path}")),_=>return Err(RelayError::Malformed)};
         if let Some(b)=body{request=request.header("Content-Type","application/json").body(b.to_string());}
         let response=request.send().map_err(|_|RelayError::Transport)?;
         let status=response.status().as_u16();
@@ -326,7 +384,7 @@ impl RelayClient{
     fn maintenance_call(&self,operation:&str,mut body:Value)->Result<Value,String>{
         if !self.session_valid(){return Err("AUTH_REQUIRED".into());}
         body["client_id"]=json!(self.client_id);
-        let mut response=self.http.post(format!("{BASE}/api/agent/pda-manager/v1/{operation}"))
+        let mut response=self.http.post(format!("{}/api/agent/pda-manager/v1/{operation}",selected_base_url()))
             .bearer_auth(&self.session.borrow().bearer).header("Content-Type","application/json")
             .body(body.to_string()).send().map_err(|_|"OFFLINE".to_string())?;
         let status=response.status().as_u16();
@@ -385,10 +443,11 @@ impl RelayClient{
             "offline":c.get("offline").cloned().unwrap_or(Value::Null),
             "truncated":c.get("truncated").cloned().unwrap_or(Value::Null),
         }));
-        let stats=if page.stats.is_some()||page.pending_repair.is_some()||kpi.is_some()||page.kpi_v2.is_some()||connectivity.is_some()
-            ||page.policy_exceptions.is_some()||page.manual_assets.is_some(){
-            Some(json!({"stats":page.stats,"pending_repair":page.pending_repair,"kpi_snapshot":kpi,"kpi_v2":page.kpi_v2,
-                "connectivity":connectivity,"policy_exceptions":page.policy_exceptions,"manual_assets":page.manual_assets}))
+        let stats=if page.stats.is_some()||page.pending_repair.is_some()||kpi.is_some()||page.kpi_v2.is_some()||page.kpi_v21.is_some()||connectivity.is_some()
+            ||page.policy_exceptions.is_some()||page.manual_assets.is_some()||page.global_policy_revision.is_some()||page.global_package_deny.is_some(){
+            Some(json!({"stats":page.stats,"pending_repair":page.pending_repair,"kpi_snapshot":kpi,"kpi_v2":page.kpi_v2,"kpi_v21":page.kpi_v21,
+                "connectivity":connectivity,"policy_exceptions":page.policy_exceptions,"manual_assets":page.manual_assets,
+                "global_policy_revision":page.global_policy_revision,"global_package_deny":page.global_package_deny}))
         }else{None};
         if let Some(archive)=&page.archive{if archive.len()>100{return Err(RelayError::Malformed);}store.apply_archive(archive).map_err(|_|RelayError::LocalStorage)?;}
         if let Some(rules)=&page.policy{
@@ -453,6 +512,75 @@ impl RelayClient{
     }
 }
 
+/// Build the `add-asset` JSON payload matching Backend `ed1581b8f` validation rules:
+/// - Sends `asset_state` and `exterior` atomically alongside `model: ""`.
+/// - Keeps `condition_state` consistent with `exterior` and `asset_state` so Backend
+///   never rejects with 400 `INVALID_EXTERIOR` or `INVALID_ASSET_STATE`.
+pub fn add_asset_payload(
+    serial: &str,
+    condition_state: &str,
+    note: &str,
+    asset_state: Option<&str>,
+    exterior: Option<&str>,
+) -> Value {
+    let norm_state = asset_state
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty())
+        .map(|s| match s.as_str() {
+            "DAMAGED_SENT_REPAIR" | "SENT_FOR_REPAIR" => "SENT_FOR_REPAIR".to_owned(),
+            _ => s,
+        });
+    let norm_exterior = exterior
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty())
+        .map(|s| match s.as_str() {
+            "INTACT" | "GOOD" => "GOOD".to_owned(),
+            "BROKEN_SCREEN" | "SCREEN_BROKEN" => "SCREEN_BROKEN".to_owned(),
+            _ => s,
+        });
+    let raw_cond = condition_state.trim().to_ascii_uppercase();
+    let effective_cond = match norm_exterior.as_deref() {
+        Some("SCREEN_BROKEN") => "SCREEN_BROKEN",
+        Some("GOOD") => {
+            if raw_cond == "DAMAGED"
+                && !matches!(norm_state.as_deref(), Some("AVAILABLE") | Some("LENT_OUT"))
+            {
+                "DAMAGED"
+            } else {
+                "INTACT"
+            }
+        }
+        _ => {
+            if raw_cond == "DAMAGED"
+                && matches!(norm_state.as_deref(), Some("AVAILABLE") | Some("LENT_OUT"))
+            {
+                "INTACT"
+            } else {
+                match raw_cond.as_str() {
+                    "SCREEN_BROKEN" => "SCREEN_BROKEN",
+                    "DAMAGED" => "DAMAGED",
+                    _ => "INTACT",
+                }
+            }
+        }
+    };
+    let mut body = json!({
+        "serial": serial,
+        "model": "",
+        "condition_state": effective_cond,
+        "note": note,
+    });
+    if let Some(obj) = body.as_object_mut() {
+        if let Some(st) = norm_state {
+            obj.insert("asset_state".into(), Value::String(st));
+        }
+        if let Some(ext) = norm_exterior {
+            obj.insert("exterior".into(), Value::String(ext));
+        }
+    }
+    body
+}
+
 #[cfg(test)]
 mod session_tests{
     use super::*;
@@ -488,5 +616,11 @@ mod session_tests{
         assert!(Session::from_reply(&json!({"token":"a".repeat(64),"expires_at":now+3600000})).is_ok());
         assert!(Session::from_reply(&json!({"token":"bad","expires_at":now+3600000})).is_err());
         assert!(Session::from_reply(&json!({"token":"a".repeat(64),"expires_at":now-1})).is_err());
+    }
+    #[cfg(feature="test-endpoint")]
+    #[test]
+    fn test_endpoint_accepts_https_and_loopback_only(){
+        for good in ["https://staging.example","https://inventory.supra.cc.cd","http://127.0.0.1:3000","http://localhost:8080"]{assert!(valid_test_base_url(good),"{good}");}
+        for bad in ["http://example.com","ftp://localhost","http://127.0.0.1.evil.test","https://user:pass@example.com","http://localhost/path"]{assert!(!valid_test_base_url(bad),"{bad}");}
     }
 }

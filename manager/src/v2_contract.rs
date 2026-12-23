@@ -1,7 +1,10 @@
 //! PDA V2 Contract (Backend B2): command lifecycle, condition/status models, battery revisions,
 //! manager WebSocket events and the V2 command client. Pure data + an `Api` seam, no I/O.
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use zeroize::Zeroizing;
 
 // ---------- Tình trạng máy / Trạng thái (độc lập nhau) ----------
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,6 +21,726 @@ impl DeviceStatus {
         match s { "PENDING_APPROVAL" => Some(Self::PendingApproval), "AVAILABLE" => Some(Self::Available), "IN_USE" => Some(Self::InUse), "DAMAGED" => Some(Self::Damaged), "IN_REPAIR" => Some(Self::InRepair), _ => None }
     }
     pub fn label(self) -> &'static str { match self { Self::PendingApproval => "Chờ duyệt", Self::Available => "Khả dụng", Self::InUse => "Đang mượn", Self::Damaged => "Hư hỏng", Self::InRepair => "Gửi sửa chữa" } }
+}
+
+// ---------- V2.1 M2: Tài sản canonical `pdam_asset` & `kpi_v21` ----------
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum AssetState { Available, LentOut, SentForRepair, DamagedAtDc }
+impl AssetState {
+    pub fn wire(self) -> &'static str {
+        match self {
+            Self::Available => "AVAILABLE",
+            Self::LentOut => "LENT_OUT",
+            Self::SentForRepair => "SENT_FOR_REPAIR",
+            Self::DamagedAtDc => "DAMAGED_AT_DC",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Available => "Khả dụng",
+            Self::LentOut => "Bộ phận khác mượn",
+            Self::SentForRepair => "Gửi sửa chữa",
+            Self::DamagedAtDc => "Hư hỏng tại DC",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "AVAILABLE" => Some(Self::Available),
+            "LENT_OUT" => Some(Self::LentOut),
+            "SENT_FOR_REPAIR" => Some(Self::SentForRepair),
+            "DAMAGED_AT_DC" => Some(Self::DamagedAtDc),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Exterior {
+    #[serde(alias = "INTACT")]
+    Good,
+    ScreenBroken,
+}
+impl Exterior {
+    pub fn wire(self) -> &'static str {
+        match self { Self::Good => "GOOD", Self::ScreenBroken => "SCREEN_BROKEN" }
+    }
+    pub fn label(self) -> &'static str {
+        match self { Self::Good => "Nguyên vẹn", Self::ScreenBroken => "Vỡ màn hình" }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "GOOD" | "INTACT" => Some(Self::Good),
+            "SCREEN_BROKEN" => Some(Self::ScreenBroken),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum RecallState {
+    #[default]
+    Idle,
+    RecallPending,
+    RecallAck,
+    Recalled,
+}
+impl RecallState {
+    pub fn wire(self) -> &'static str {
+        match self {
+            Self::Idle => "IDLE",
+            Self::RecallPending => "RECALL_PENDING",
+            Self::RecallAck => "RECALL_ACK",
+            Self::Recalled => "RECALLED",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "Bình thường",
+            Self::RecallPending => "Đang thu hồi",
+            Self::RecallAck => "Đã nhận lệnh thu hồi",
+            Self::Recalled => "Đã thu hồi",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "IDLE" => Some(Self::Idle),
+            "RECALL_PENDING" => Some(Self::RecallPending),
+            "RECALL_ACK" => Some(Self::RecallAck),
+            "RECALLED" => Some(Self::Recalled),
+            _ => None,
+        }
+    }
+}
+
+/// Canonical `launcher_capabilities` reported by Backend `d94766825` (safe fallback on older backends).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LauncherCapabilities {
+    #[serde(default)]
+    pub reported: bool,
+    #[serde(default)]
+    pub launcher_mode: Option<String>,
+    #[serde(default)]
+    pub enforcement_health: Option<String>,
+    #[serde(default)]
+    pub lock_level: Option<String>,
+    #[serde(default)]
+    pub home_verified: Option<bool>,
+    #[serde(default)]
+    pub guard_connected: Option<bool>,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+impl LauncherCapabilities {
+    pub fn from_row(v: &Value) -> Self {
+        let mut cap = v
+            .get("launcher_capabilities")
+            .and_then(|c| serde_json::from_value::<Self>(c.clone()).ok())
+            .unwrap_or_default();
+        let top_str = |k: &str| v.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+        if cap.launcher_mode.is_none() { cap.launcher_mode = top_str("launcher_mode"); }
+        if cap.enforcement_health.is_none() { cap.enforcement_health = top_str("enforcement_health"); }
+        if cap.lock_level.is_none() { cap.lock_level = top_str("lock_level"); }
+        if cap.home_verified.is_none() { cap.home_verified = v.get("home_verified").and_then(Value::as_bool); }
+        if cap.guard_connected.is_none() { cap.guard_connected = v.get("guard_connected").and_then(Value::as_bool); }
+        if !cap.reported
+            && (cap.launcher_mode.is_some()
+                || cap.enforcement_health.is_some()
+                || cap.home_verified.is_some()
+                || cap.guard_connected.is_some())
+        {
+            cap.reported = true;
+        }
+        cap
+    }
+    pub fn is_owner_mode(&self, row: &Value) -> bool {
+        if let Some(mode) = self.launcher_mode.as_deref() {
+            let up = mode.to_ascii_uppercase();
+            if up.contains("OWNER") || up == "DO" || up == "FULL_DO" {
+                return true;
+            }
+            if up.contains("STANDARD") || up.contains("NORMAL") || up.contains("USER") || up.contains("OVERLAY") {
+                return false;
+            }
+        }
+        row.pointer("/device_info/owner")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("Có") || s.eq_ignore_ascii_case("true"))
+    }
+    pub fn has_health_warning(&self) -> bool {
+        if self.home_verified == Some(false) || self.guard_connected == Some(false) {
+            return true;
+        }
+        self.enforcement_health.as_deref().is_some_and(|h| {
+            let up = h.to_ascii_uppercase();
+            up.contains("DEGRADED") || up.contains("BROKEN") || up.contains("FAIL") || up.contains("WARN") || up.contains("UNHEALTHY")
+        })
+    }
+}
+
+/// Canonical `pdam_asset` + V2.1 policy fields on a device/asset row.
+/// All V2.1 fields default safely when deserializing legacy backend payloads.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CanonicalAsset {
+    #[serde(default)]
+    pub asset_id: String,
+    #[serde(default)]
+    pub device_key: String,
+    #[serde(default)]
+    pub serial: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub asset_state: Option<AssetState>,
+    #[serde(default)]
+    pub exterior: Option<Exterior>,
+    #[serde(default)]
+    pub physical_state: Option<String>,
+    #[serde(default)]
+    pub employee_code: Option<String>,
+    #[serde(default)]
+    pub loan_session_id: Option<String>,
+    #[serde(default)]
+    pub recall_state: RecallState,
+    #[serde(default)]
+    pub review_required: bool,
+    #[serde(default)]
+    pub asset_revision: i64,
+    #[serde(default)]
+    pub device_policy_revision: i64,
+    #[serde(default)]
+    pub package_deny: Vec<String>,
+}
+impl CanonicalAsset {
+    pub fn from_row(v: &Value) -> Self {
+        serde_json::from_value(v.clone()).unwrap_or_default()
+    }
+    pub fn is_manual(&self) -> bool {
+        self.device_key.is_empty() || self.asset_id.starts_with("manual:")
+    }
+}
+
+/// V2.1 canonical KPI block (`total = available + in_use + damaged_at_dc + sent_for_repair`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KpiV21 {
+    #[serde(default)]
+    pub as_of: Option<i64>,
+    #[serde(default)]
+    pub total: usize,
+    #[serde(default)]
+    pub available: usize,
+    #[serde(default)]
+    pub in_use: usize,
+    #[serde(default)]
+    pub damaged_at_dc: usize,
+    #[serde(default)]
+    pub sent_for_repair: usize,
+    #[serde(default)]
+    pub idle: usize,
+    #[serde(default)]
+    pub launcher_locked: usize,
+    #[serde(default)]
+    pub ota_outdated: usize,
+    #[serde(default)]
+    pub formula: Option<String>,
+    #[serde(default)]
+    pub revision: Option<i64>,
+}
+impl KpiV21 {
+    /// Parses `kpi_v21` from a sync/stats object, returning `None` for legacy backends
+    /// that do not include `kpi_v21` or when required core buckets are missing.
+    pub fn from_stats(stats: Option<&Value>) -> Option<Self> {
+        let obj = stats?.get("kpi_v21")?.as_object()?;
+        if !obj.contains_key("available") || !obj.contains_key("in_use") {
+            return None;
+        }
+        let mut parsed: Self = serde_json::from_value(Value::Object(obj.clone())).ok()?;
+        let computed_total = parsed
+            .available
+            .saturating_add(parsed.in_use)
+            .saturating_add(parsed.damaged_at_dc)
+            .saturating_add(parsed.sent_for_repair);
+        if parsed.total == 0 && computed_total > 0 {
+            parsed.total = computed_total;
+        }
+        Some(parsed)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetUpdateRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial: Option<String>,
+    pub request_id: String,
+    pub expected_asset_revision: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_state: Option<AssetState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exterior: Option<Exterior>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub employee_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_loan_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_required: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetUpdateResponse {
+    pub ok: bool,
+    pub request_id: String,
+    #[serde(default)]
+    pub applied_rule: Option<String>,
+    pub asset_state: AssetState,
+    pub exterior: Exterior,
+    #[serde(default)]
+    pub recall_state: RecallState,
+    #[serde(default)]
+    pub review_required: bool,
+    pub asset_revision: i64,
+    #[serde(default)]
+    pub loan_session_revoked: bool,
+    #[serde(default)]
+    pub tombstone_id: Option<String>,
+    #[serde(default)]
+    pub server_now_ms: Option<i64>,
+}
+
+// ---------- V2.1 L6: Zero-touch Offline OTP Provisioning ----------
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OtpProvisionAction { Prepare, Rotate, Revoke }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum OtpKeyState { Pending, Provisioned, Active, Retiring, Revoked, None }
+impl OtpKeyState {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "PENDING" => Some(Self::Pending),
+            "PROVISIONED" => Some(Self::Provisioned),
+            "ACTIVE" => Some(Self::Active),
+            "RETIRING" => Some(Self::Retiring),
+            "REVOKED" => Some(Self::Revoked),
+            "NONE" => Some(Self::None),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OtpProvisionRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<OtpProvisionAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub otp_key_version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}
+
+/// In-memory V2.1 per-device OTP key returned by `POST /api/agent/pda-manager/v1/otp/provision`.
+/// Key bytes live exclusively in a `Zeroizing<[u8; 32]>` buffer and are redacted in `Debug`.
+pub struct ProvisionedDeviceOtpKey {
+    pub device_key: String,
+    pub serial: String,
+    pub otp_key_version: u64,
+    pub state: OtpKeyState,
+    pub acked_at: i64,
+    pub server_now_ms: i64,
+    key: Zeroizing<[u8; 32]>,
+}
+impl ProvisionedDeviceOtpKey {
+    pub fn key_bytes(&self) -> &[u8; 32] {
+        &self.key
+    }
+}
+impl std::fmt::Debug for ProvisionedDeviceOtpKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProvisionedDeviceOtpKey")
+            .field("device_key", &self.device_key)
+            .field("serial", &self.serial)
+            .field("otp_key_version", &self.otp_key_version)
+            .field("state", &self.state)
+            .field("acked_at", &self.acked_at)
+            .field("server_now_ms", &self.server_now_ms)
+            .field("key", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Debug)]
+pub enum OtpProvisionResult {
+    ActiveKey(ProvisionedDeviceOtpKey),
+    Pending {
+        device_key: String,
+        serial: String,
+        otp_key_version: u64,
+        state: OtpKeyState,
+        server_now_ms: i64,
+    },
+    Revoked {
+        device_key: String,
+        serial: String,
+        server_now_ms: i64,
+    },
+}
+
+// ---------- V2.1 M5: Batch Policy 2 pha & Package-level Deny ----------
+/// Protected packages that MUST NEVER be placed into `package_deny` or denied via policy rules.
+/// Matches `AppAccessDecision.PROTECTED_PACKAGES` (Launcher) and `PROTECTED_PACKAGES` (Backend).
+pub const PROTECTED_PACKAGES: &[&str] = &[
+    "vn.supra.pdalauncher",
+    "vn.supra.inventory",
+    "com.supra.inventory",
+    "com.android.systemui",
+    "com.android.settings",
+    "com.android.providers.settings",
+    "com.android.phone",
+    "com.android.packageinstaller",
+    "com.google.android.packageinstaller",
+    "android",
+];
+
+pub fn is_protected_package(pkg: &str) -> bool {
+    let trimmed = pkg.trim();
+    PROTECTED_PACKAGES.iter().any(|p| *p == trimmed)
+}
+
+fn is_valid_package_name(pkg: &str) -> bool {
+    let p = pkg.trim();
+    !p.is_empty()
+        && p.len() <= 200
+        && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_')
+}
+
+/// Client-side guard rejecting any protected package or invalid package name in `package_deny`.
+pub fn validate_package_deny(packages: &[String]) -> Result<(), ApiError> {
+    if packages.len() > 200 {
+        return Err(ApiError::Invalid("package_deny_limit"));
+    }
+    for raw in packages {
+        let pkg = raw.trim();
+        if is_protected_package(pkg) {
+            return Err(ApiError::ProtectedPackageForbidden(pkg.to_owned()));
+        }
+        if !is_valid_package_name(pkg) {
+            return Err(ApiError::Invalid("package_name"));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum PolicyBatchPhase { Preview, Apply }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyRuleInput {
+    pub package_name: String,
+    pub cert_hash: String,
+    pub allowed: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyBatchTarget {
+    pub device_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_device_policy_revision: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<PolicyRuleInput>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub package_deny: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub package_deny_remove: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyBatchRequest {
+    pub phase: PolicyBatchPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub targets: Vec<PolicyBatchTarget>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum PolicyBatchItemStatus {
+    Ready,
+    Applied,
+    Updated,
+    Unchanged,
+    Unsupported,
+    SkippedScopeChanged,
+    Conflict,
+    NotFound,
+    Failed,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyDeliveryState {
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub sent_rev: i64,
+    #[serde(default)]
+    pub received_rev: i64,
+    #[serde(default)]
+    pub applied_rev: i64,
+    #[serde(default)]
+    pub target_policy_rev: i64,
+    #[serde(default)]
+    pub device_policy_revision: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyBatchItemResult {
+    pub device_key: String,
+    pub status: PolicyBatchItemStatus,
+    #[serde(default)]
+    pub applied: bool,
+    #[serde(default)]
+    pub changed: Option<bool>,
+    #[serde(default)]
+    pub will_change: Option<bool>,
+    #[serde(default)]
+    pub error_code: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub launcher_version: Option<String>,
+    #[serde(default)]
+    pub current_device_policy_revision: Option<i64>,
+    #[serde(default)]
+    pub expected_device_policy_revision: Option<i64>,
+    #[serde(default)]
+    pub next_device_policy_revision: Option<i64>,
+    #[serde(default)]
+    pub device_policy_revision: Option<i64>,
+    #[serde(default)]
+    pub policy_rev: Option<i64>,
+    #[serde(default)]
+    pub policy_applied_rev: Option<i64>,
+    #[serde(default)]
+    pub policy_delivery: Option<PolicyDeliveryState>,
+    #[serde(default)]
+    pub package_deny: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyBatchSummary {
+    #[serde(default)]
+    pub selected: usize,
+    #[serde(default)]
+    pub total: usize,
+    #[serde(default)]
+    pub applied: usize,
+    #[serde(default)]
+    pub updated: usize,
+    #[serde(default)]
+    pub unchanged: usize,
+    #[serde(default)]
+    pub skipped: usize,
+    #[serde(default)]
+    pub ready: usize,
+    #[serde(default)]
+    pub unsupported: usize,
+    #[serde(default)]
+    pub scope_changed: usize,
+    #[serde(default)]
+    pub conflict: usize,
+    #[serde(default)]
+    pub failed: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyBatchResponse {
+    pub phase: PolicyBatchPhase,
+    #[serde(default)]
+    pub preview_id: Option<String>,
+    #[serde(default)]
+    pub preview_digest: Option<String>,
+    #[serde(default)]
+    pub expires_at: Option<i64>,
+    #[serde(default)]
+    pub request_id: Option<String>,
+    #[serde(default)]
+    pub policy_rev: i64,
+    #[serde(default)]
+    pub global_policy_revision: i64,
+    #[serde(default)]
+    pub idempotent_replay: bool,
+    #[serde(default)]
+    pub summary: PolicyBatchSummary,
+    #[serde(default)]
+    pub results: Vec<PolicyBatchItemResult>,
+}
+impl PolicyBatchResponse {
+    pub fn saved_count(&self) -> usize {
+        if self.summary.applied > 0 {
+            self.summary.applied
+        } else {
+            self.summary.updated.saturating_add(self.summary.unchanged)
+        }
+    }
+    pub fn applied_on_device_count(&self) -> usize {
+        self.results.iter().filter(|r| {
+            if let Some(del) = &r.policy_delivery {
+                del.state == "APPLIED_ON_DEVICE" || (del.target_policy_rev > 0 && del.applied_rev >= del.target_policy_rev)
+            } else {
+                matches!(r.policy_applied_rev, Some(app) if app >= self.policy_rev && self.policy_rev > 0)
+            }
+        }).count()
+    }
+    pub fn is_partial_success(&self) -> bool {
+        self.saved_count() > 0
+            && (self.summary.conflict > 0
+                || self.summary.unsupported > 0
+                || self.summary.scope_changed > 0
+                || self.summary.failed > 0)
+    }
+    pub fn unsupported_devices(&self) -> Vec<&PolicyBatchItemResult> {
+        self.results.iter().filter(|r| r.status == PolicyBatchItemStatus::Unsupported).collect()
+    }
+    pub fn scope_changed_devices(&self) -> Vec<&PolicyBatchItemResult> {
+        self.results.iter().filter(|r| r.status == PolicyBatchItemStatus::SkippedScopeChanged).collect()
+    }
+    pub fn conflicted_devices(&self) -> Vec<&PolicyBatchItemResult> {
+        self.results.iter().filter(|r| r.status == PolicyBatchItemStatus::Conflict).collect()
+    }
+    pub fn applied_devices(&self) -> Vec<&PolicyBatchItemResult> {
+        self.results.iter().filter(|r| matches!(r.status, PolicyBatchItemStatus::Applied | PolicyBatchItemStatus::Updated | PolicyBatchItemStatus::Unchanged)).collect()
+    }
+}
+
+static BATCH_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_policy_batch_request_id() -> String {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = BATCH_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("pb-{ms}-{seq}")
+}
+
+/// Stateful 2-phase batch policy coordinator (`PREVIEW` -> `APPLY`).
+/// Generates one idempotent `request_id` per batch and preserves it across retries.
+#[derive(Clone, Debug)]
+pub struct PolicyBatchSession {
+    request_id: String,
+    preview_id: Option<String>,
+    reason: String,
+    targets: Vec<PolicyBatchTarget>,
+    preview: Option<PolicyBatchResponse>,
+    applied: Option<PolicyBatchResponse>,
+}
+impl PolicyBatchSession {
+    pub fn new(targets: Vec<PolicyBatchTarget>, reason: impl Into<String>) -> Result<Self, ApiError> {
+        validate_policy_batch_targets(&targets)?;
+        Ok(Self {
+            request_id: next_policy_batch_request_id(),
+            preview_id: None,
+            reason: reason.into(),
+            targets,
+            preview: None,
+            applied: None,
+        })
+    }
+    pub fn with_request_id(mut self, request_id: impl Into<String>) -> Result<Self, ApiError> {
+        let id = request_id.into();
+        if !is_request_id(&id) {
+            return Err(ApiError::Invalid("request_id"));
+        }
+        self.request_id = id;
+        Ok(self)
+    }
+    pub fn request_id(&self) -> &str { &self.request_id }
+    pub fn preview_id(&self) -> Option<&str> { self.preview_id.as_deref() }
+    pub fn preview_result(&self) -> Option<&PolicyBatchResponse> { self.preview.as_ref() }
+    pub fn apply_result(&self) -> Option<&PolicyBatchResponse> { self.applied.as_ref() }
+
+    pub fn run_preview<A: Api>(&mut self, client: &V2Client<'_, A>) -> Result<&PolicyBatchResponse, ApiError> {
+        let req = PolicyBatchRequest {
+            phase: PolicyBatchPhase::Preview,
+            preview_id: None,
+            request_id: Some(self.request_id.clone()),
+            reason: if self.reason.trim().is_empty() { None } else { Some(self.reason.trim().to_owned()) },
+            targets: self.targets.clone(),
+        };
+        let resp = client.policy_batch(&req)?;
+        self.preview_id = resp.preview_id.clone();
+        self.preview = Some(resp);
+        Ok(self.preview.as_ref().expect("preview stored"))
+    }
+
+    /// Executes `APPLY` after `PREVIEW`, sending `preview_id` and preserving the exact same `request_id` on every retry.
+    pub fn run_apply<A: Api>(&mut self, client: &V2Client<'_, A>) -> Result<&PolicyBatchResponse, ApiError> {
+        if self.preview.is_none() {
+            return Err(ApiError::Invalid("preview_required_before_apply"));
+        }
+        let req = PolicyBatchRequest {
+            phase: PolicyBatchPhase::Apply,
+            preview_id: self.preview_id.clone(),
+            request_id: Some(self.request_id.clone()),
+            reason: if self.reason.trim().is_empty() { None } else { Some(self.reason.trim().to_owned()) },
+            targets: self.targets.clone(),
+        };
+        let resp = client.policy_batch(&req)?;
+        self.applied = Some(resp);
+        Ok(self.applied.as_ref().expect("apply stored"))
+    }
+}
+
+fn validate_policy_batch_targets(targets: &[PolicyBatchTarget]) -> Result<(), ApiError> {
+    if targets.is_empty() || targets.len() > 200 {
+        return Err(ApiError::Invalid("policy_batch_targets"));
+    }
+    let mut seen = HashSet::with_capacity(targets.len());
+    for t in targets {
+        if !is_key(&t.device_key) || !seen.insert(t.device_key.as_str()) {
+            return Err(ApiError::Invalid("device_key"));
+        }
+        if t.expected_device_policy_revision.is_some_and(|r| r < 0) {
+            return Err(ApiError::Invalid("expected_device_policy_revision"));
+        }
+        if t.rules.len() > 200 || t.package_deny_remove.len() > 200 {
+            return Err(ApiError::Invalid("policy_rules_limit"));
+        }
+        for r in &t.rules {
+            let pkg = r.package_name.trim();
+            if !r.allowed && is_protected_package(pkg) {
+                return Err(ApiError::ProtectedPackageForbidden(pkg.to_owned()));
+            }
+            if !is_valid_package_name(pkg) || !is_key(&r.cert_hash) {
+                return Err(ApiError::Invalid("policy_rule"));
+            }
+        }
+        validate_package_deny(&t.package_deny)?;
+        for raw in &t.package_deny_remove {
+            if !is_valid_package_name(raw) {
+                return Err(ApiError::Invalid("package_name"));
+            }
+        }
+    }
+    Ok(())
 }
 
 // ---------- Lệnh & vòng đời 3 bước ----------
@@ -143,20 +866,46 @@ pub fn parse_event(text: &str) -> ManagerEvent {
 }
 
 // ---------- Client lệnh V2 ----------
+pub const REVISION_CONFLICT_PROMPT: &str = "Dữ liệu đã thay đổi trên hệ thống (xung đột phiên bản). Vui lòng tải lại trạng thái mới nhất trước khi thao tác lại.";
+
 #[derive(Debug, PartialEq, Eq)]
-pub enum ApiError { Transport, Rejected(String), Invalid(&'static str), Locked }
+pub enum ApiError {
+    Transport,
+    Rejected(String),
+    Invalid(&'static str),
+    Locked,
+    RevisionConflict(String),
+    ProtectedPackageForbidden(String),
+    PreviewExpired,
+    PreviewPayloadMismatch,
+}
 pub trait Api {
     fn call(&self, op: &str, body: Value) -> Result<Value, ApiError>;
     fn auth_call(&self, op: &str, body: Value) -> Result<Value, ApiError> {
         self.call(op, body)
     }
 }
+fn map_relay_error(e: crate::relay::RelayError) -> ApiError {
+    match e {
+        crate::relay::RelayError::Transport => ApiError::Transport,
+        crate::relay::RelayError::AuthDetail("CAS_CONFLICT" | "PDA_STATE_CHANGED" | "POLICY_REVISION_CONFLICT", _, _) => {
+            ApiError::RevisionConflict(REVISION_CONFLICT_PROMPT.into())
+        }
+        crate::relay::RelayError::AuthDetail("PREVIEW_EXPIRED" | "PREVIEW_NOT_FOUND", _, _) => {
+            ApiError::PreviewExpired
+        }
+        crate::relay::RelayError::AuthDetail("PREVIEW_PAYLOAD_MISMATCH" | "PREVIEW_ACTOR_OR_SITE_MISMATCH", _, _) => {
+            ApiError::PreviewPayloadMismatch
+        }
+        other => ApiError::Rejected(format!("{other:?}")),
+    }
+}
 impl Api for crate::relay::RelayClient {
     fn call(&self, op: &str, body: Value) -> Result<Value, ApiError> {
-        crate::relay::RelayClient::call(self, op, body).map_err(|e| match e { crate::relay::RelayError::Transport => ApiError::Transport, other => ApiError::Rejected(format!("{other:?}")) })
+        crate::relay::RelayClient::call(self, op, body).map_err(map_relay_error)
     }
     fn auth_call(&self, op: &str, body: Value) -> Result<Value, ApiError> {
-        crate::relay::RelayClient::auth_action(self, op, body).map_err(|e| match e { crate::relay::RelayError::Transport => ApiError::Transport, other => ApiError::Rejected(format!("{other:?}")) })
+        crate::relay::RelayClient::auth_action(self, op, body).map_err(map_relay_error)
     }
 }
 fn is_key(k: &str) -> bool { k.len() == 64 && k.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) }
@@ -186,6 +935,7 @@ pub fn recall_batch_extra(targets: &[(String, String, i64, i64)], reason: &str) 
         "expected_loan_revisions": loans,
     }))
 }
+fn is_request_id(k: &str) -> bool { (1..=128).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b)) }
 fn is_idem(k: &str) -> bool { (8..=128).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b)) }
 fn is_uuid(k: &str) -> bool {
     k.len() == 36 && k.bytes().enumerate().all(|(i, b)| if [8, 13, 18, 23].contains(&i) { b == b'-' } else { b.is_ascii_digit() || (b'a'..=b'f').contains(&b) })
@@ -261,6 +1011,148 @@ impl<'a, A: Api> V2Client<'a, A> {
         let reply = self.api.call("command-status", json!({"command_id": command_id}))?;
         let view = reply.get("command").or(Some(&reply)).and_then(CommandView::parse).ok_or(ApiError::Invalid("command-status reply"))?;
         Ok(tracker.apply(view))
+    }
+    /// V2.1 M2 canonical asset update (`POST /api/agent/pda-manager/v1/asset/update`).
+    /// Supports both enrolled devices (via `device_key`) and manual assets (via `serial`)
+    /// with strict CAS `expected_asset_revision` and returns `recall_state`.
+    pub fn asset_update(&self, req: &AssetUpdateRequest) -> Result<AssetUpdateResponse, ApiError> {
+        if !is_request_id(&req.request_id) {
+            return Err(ApiError::Invalid("request_id"));
+        }
+        if req.expected_asset_revision < 0 {
+            return Err(ApiError::Invalid("expected_asset_revision"));
+        }
+        let has_key = match req.device_key.as_deref() {
+            Some(k) if !k.is_empty() => {
+                if !is_key(k) { return Err(ApiError::Invalid("device_key")); }
+                true
+            }
+            _ => false,
+        };
+        let has_serial = req.serial.as_deref().is_some_and(|s| !s.trim().is_empty());
+        if !has_key && !has_serial {
+            return Err(ApiError::Invalid("device_key_or_serial"));
+        }
+        if let Some(p) = req.physical_state.as_deref() {
+            if Condition::parse(p).is_none() {
+                return Err(ApiError::Invalid("physical_state"));
+            }
+        }
+        if req.expected_revision.is_some_and(|r| r < 0) {
+            return Err(ApiError::Invalid("expected_revision"));
+        }
+        let body = serde_json::to_value(req).map_err(|_| ApiError::Invalid("asset_update_body"))?;
+        let reply = match self.api.call("asset/update", body) {
+            Ok(v) => v,
+            Err(ApiError::RevisionConflict(msg)) => return Err(ApiError::RevisionConflict(msg)),
+            Err(ApiError::Rejected(msg)) if msg.contains("CAS_CONFLICT") || msg.contains("PDA_STATE_CHANGED") => {
+                return Err(ApiError::RevisionConflict(REVISION_CONFLICT_PROMPT.into()));
+            }
+            Err(e) => return Err(e),
+        };
+        if reply.get("ok").and_then(Value::as_bool) == Some(false) {
+            let code = reply.get("error_code").or_else(|| reply.get("error")).and_then(Value::as_str).unwrap_or("");
+            if matches!(code, "CAS_CONFLICT" | "PDA_STATE_CHANGED") {
+                return Err(ApiError::RevisionConflict(REVISION_CONFLICT_PROMPT.into()));
+            }
+            return Err(ApiError::Rejected(code.to_owned()));
+        }
+        let parsed: AssetUpdateResponse = serde_json::from_value(reply).map_err(|_| ApiError::Invalid("asset_update_reply"))?;
+        if !parsed.ok || parsed.asset_revision < 1 {
+            return Err(ApiError::Invalid("asset_update_reply"));
+        }
+        Ok(parsed)
+    }
+    /// V2.1 L6 zero-touch OTP provisioning (`POST /api/agent/pda-manager/v1/otp/provision`).
+    /// Never logs or persists plaintext key material; active keys are returned solely in a
+    /// `Zeroizing<[u8; 32]>` wrapper with redacted `Debug`.
+    pub fn otp_provision(&self, req: &OtpProvisionRequest) -> Result<OtpProvisionResult, ApiError> {
+        let has_key = match req.device_key.as_deref() {
+            Some(k) if !k.is_empty() => {
+                if !is_key(k) { return Err(ApiError::Invalid("device_key")); }
+                true
+            }
+            _ => false,
+        };
+        let has_serial = req.serial.as_deref().is_some_and(|s| !s.trim().is_empty());
+        if !has_key && !has_serial {
+            return Err(ApiError::Invalid("device_key_or_serial"));
+        }
+        if let Some(id) = req.request_id.as_deref() {
+            if !is_request_id(id) { return Err(ApiError::Invalid("request_id")); }
+        }
+        let body = serde_json::to_value(req).map_err(|_| ApiError::Invalid("otp_provision_body"))?;
+        let mut reply = self.api.call("otp/provision", body)?;
+        if reply.get("ok").and_then(Value::as_bool) == Some(false) {
+            let code = reply.get("error_code").or_else(|| reply.get("error")).and_then(Value::as_str).unwrap_or("OTP_PROVISION_FAILED");
+            return Err(ApiError::Rejected(code.to_owned()));
+        }
+        let device_key = reply.get("device_key").and_then(Value::as_str).filter(|k| is_key(k)).ok_or(ApiError::Invalid("otp_provision_device_key"))?.to_owned();
+        let serial = reply.get("serial").and_then(Value::as_str).unwrap_or("").to_owned();
+        let server_now_ms = reply.get("server_now_ms").and_then(Value::as_i64).unwrap_or(0);
+        if reply.get("revoked").and_then(Value::as_bool) == Some(true) {
+            return Ok(OtpProvisionResult::Revoked { device_key, serial, server_now_ms });
+        }
+        let otp_key_version = reply.get("otp_key_version").and_then(Value::as_u64).filter(|v| *v >= 1).ok_or(ApiError::Invalid("otp_key_version"))?;
+        let state = reply.get("state").and_then(Value::as_str).and_then(OtpKeyState::parse).ok_or(ApiError::Invalid("otp_key_state"))?;
+        if let Some(hex_val) = reply.as_object_mut().and_then(|m| m.remove("device_otp_key_hex")) {
+            let hex = Zeroizing::new(hex_val.as_str().unwrap_or("").to_owned());
+            let key = crate::offline_otp::decode_hex_32(&hex).map_err(|_| ApiError::Invalid("device_otp_key_hex"))?;
+            let acked_at = reply.get("acked_at").and_then(Value::as_i64).unwrap_or(0);
+            return Ok(OtpProvisionResult::ActiveKey(ProvisionedDeviceOtpKey {
+                device_key,
+                serial,
+                otp_key_version,
+                state,
+                acked_at,
+                server_now_ms,
+                key,
+            }));
+        }
+        Ok(OtpProvisionResult::Pending {
+            device_key,
+            serial,
+            otp_key_version,
+            state,
+            server_now_ms,
+        })
+    }
+    /// V2.1 M5 two-phase batch policy (`POST /api/agent/pda-manager/v1/policy/batch`).
+    /// Enforces client-side protected-package guard before touching the network.
+    pub fn policy_batch(&self, req: &PolicyBatchRequest) -> Result<PolicyBatchResponse, ApiError> {
+        validate_policy_batch_targets(&req.targets)?;
+        if req.phase == PolicyBatchPhase::Apply {
+            let id = req.request_id.as_deref().unwrap_or("");
+            if !is_request_id(id) {
+                return Err(ApiError::Invalid("request_id"));
+            }
+        } else if let Some(id) = req.request_id.as_deref() {
+            if !is_request_id(id) {
+                return Err(ApiError::Invalid("request_id"));
+            }
+        }
+        let body = serde_json::to_value(req).map_err(|_| ApiError::Invalid("policy_batch_body"))?;
+        let reply = self.api.call("policy/batch", body)?;
+        if reply.get("ok").and_then(Value::as_bool) == Some(false) || reply.get("error_code").is_some() || reply.get("error").is_some() {
+            let code = reply.get("error_code").or_else(|| reply.get("error")).and_then(Value::as_str).unwrap_or("POLICY_BATCH_REJECTED");
+            if code == "PROTECTED_PACKAGE_DENY_FORBIDDEN" {
+                let pkg = reply.get("package_name").and_then(Value::as_str).unwrap_or("protected").to_owned();
+                return Err(ApiError::ProtectedPackageForbidden(pkg));
+            }
+            if matches!(code, "CAS_CONFLICT" | "POLICY_REVISION_CONFLICT") {
+                return Err(ApiError::RevisionConflict(REVISION_CONFLICT_PROMPT.into()));
+            }
+            if matches!(code, "PREVIEW_EXPIRED" | "PREVIEW_NOT_FOUND") {
+                return Err(ApiError::PreviewExpired);
+            }
+            if matches!(code, "PREVIEW_PAYLOAD_MISMATCH" | "PREVIEW_ACTOR_OR_SITE_MISMATCH") {
+                return Err(ApiError::PreviewPayloadMismatch);
+            }
+            if reply.get("phase").is_none() {
+                return Err(ApiError::Rejected(code.to_owned()));
+            }
+        }
+        serde_json::from_value(reply).map_err(|_| ApiError::Invalid("policy_batch_reply"))
     }
 }
 
@@ -392,5 +1284,149 @@ pub(crate) mod tests {
         assert_eq!(c.poll_command(&mut t, "c1"), Ok(Track::New)); assert_eq!(t.open_ids(), ["c1"]);
         assert_eq!(c.poll_command(&mut t, "c1"), Ok(Track::Advanced)); assert_eq!(t.get("c1").unwrap().lock_level, Some(LockLevel::FullDo));
         assert_eq!(c.poll_command(&mut t, "c1"), Err(ApiError::Transport)); assert_eq!(t.get("c1").unwrap().state, CommandState::Executed);
+    }
+    #[test] fn canonical_asset_and_kpi_v21_fallback_safely_on_legacy_rows() {
+        let legacy_row = json!({"device_key": k('a'), "serial": "SN-01"});
+        let asset = CanonicalAsset::from_row(&legacy_row);
+        assert_eq!(asset.device_key, k('a'));
+        assert_eq!(asset.serial, "SN-01");
+        assert_eq!(asset.asset_state, None);
+        assert_eq!(asset.exterior, None);
+        assert_eq!(asset.recall_state, RecallState::Idle);
+        assert_eq!(asset.asset_revision, 0);
+        assert_eq!(asset.device_policy_revision, 0);
+        assert!(asset.package_deny.is_empty());
+        assert!(!asset.is_manual());
+
+        let v21_row = json!({
+            "asset_id": "manual:SN-99",
+            "serial": "SN-99",
+            "asset_state": "DAMAGED_AT_DC",
+            "exterior": "SCREEN_BROKEN",
+            "recall_state": "RECALL_PENDING",
+            "asset_revision": 4,
+            "device_policy_revision": 2,
+            "package_deny": ["com.blocked.app"]
+        });
+        let a2 = CanonicalAsset::from_row(&v21_row);
+        assert!(a2.is_manual());
+        assert_eq!(a2.asset_state, Some(AssetState::DamagedAtDc));
+        assert_eq!(a2.exterior, Some(Exterior::ScreenBroken));
+        assert_eq!(a2.recall_state, RecallState::RecallPending);
+        assert_eq!(a2.asset_revision, 4);
+        assert_eq!(a2.device_policy_revision, 2);
+        assert_eq!(a2.package_deny, vec!["com.blocked.app"]);
+        assert_eq!(Exterior::parse("INTACT"), Some(Exterior::Good));
+
+        assert_eq!(KpiV21::from_stats(None), None);
+        assert_eq!(KpiV21::from_stats(Some(&json!({"kpi_v2": {"total": 2, "available": 2}}))), None);
+        let kpi = KpiV21::from_stats(Some(&json!({"kpi_v21": {"available": 3, "in_use": 2, "damaged_at_dc": 1, "sent_for_repair": 1, "launcher_locked": 1}}))).unwrap();
+        assert_eq!(kpi.total, 7);
+        assert_eq!((kpi.available, kpi.in_use, kpi.damaged_at_dc, kpi.sent_for_repair, kpi.launcher_locked), (3, 2, 1, 1, 1));
+    }
+    #[test] fn asset_update_supports_enrolled_manual_cas_conflict_and_recall_state() {
+        let f = Fake::new(vec![
+            Ok(json!({
+                "ok": true, "request_id": "req-au-1", "applied_rule": "ASSET_UPDATE",
+                "asset_state": "AVAILABLE", "exterior": "GOOD", "recall_state": "IDLE",
+                "review_required": false, "asset_revision": 3, "loan_session_revoked": false,
+                "tombstone_id": null, "server_now_ms": 1733300003000i64
+            })),
+            Ok(json!({
+                "ok": true, "request_id": "req-au-2", "applied_rule": "ASSET_UPDATE_RECALL",
+                "asset_state": "DAMAGED_AT_DC", "exterior": "SCREEN_BROKEN", "recall_state": "RECALLED",
+                "review_required": true, "asset_revision": 5, "loan_session_revoked": true,
+                "tombstone_id": null, "server_now_ms": 1733300004000i64
+            })),
+            Err(ApiError::RevisionConflict(REVISION_CONFLICT_PROMPT.into())),
+            Ok(json!({"ok": false, "error_code": "CAS_CONFLICT", "http_status": 409})),
+        ]);
+        let c = V2Client::new(&f);
+        let enrolled_req = AssetUpdateRequest {
+            device_key: Some(k('a')), serial: None, request_id: "req-au-1".into(),
+            expected_asset_revision: 2, asset_state: Some(AssetState::Available),
+            exterior: Some(Exterior::Good), physical_state: Some("INTACT".into()),
+            employee_code: None, expected_loan_session_id: None, expected_revision: None, review_required: None,
+        };
+        let res1 = c.asset_update(&enrolled_req).unwrap();
+        assert_eq!(res1.asset_revision, 3);
+        assert_eq!(res1.recall_state, RecallState::Idle);
+        assert!(!res1.loan_session_revoked);
+
+        let manual_req = AssetUpdateRequest {
+            device_key: None, serial: Some("SN-MANUAL-01".into()), request_id: "req-au-2".into(),
+            expected_asset_revision: 4, asset_state: Some(AssetState::DamagedAtDc),
+            exterior: Some(Exterior::ScreenBroken), physical_state: Some("DAMAGED".into()),
+            employee_code: None, expected_loan_session_id: Some("sess-1".into()), expected_revision: Some(2), review_required: Some(true),
+        };
+        let res2 = c.asset_update(&manual_req).unwrap();
+        assert_eq!(res2.asset_state, AssetState::DamagedAtDc);
+        assert_eq!(res2.recall_state, RecallState::Recalled);
+        assert!(res2.loan_session_revoked);
+
+        let err1 = c.asset_update(&enrolled_req).unwrap_err();
+        assert!(matches!(err1, ApiError::RevisionConflict(ref m) if m.contains("tải lại")));
+        let err2 = c.asset_update(&enrolled_req).unwrap_err();
+        assert!(matches!(err2, ApiError::RevisionConflict(ref m) if m.contains("tải lại")));
+
+        let calls = f.calls.borrow();
+        assert_eq!(calls[0].0, "asset/update");
+        assert_eq!(calls[1].0, "asset/update");
+        assert_eq!(calls[1].1["serial"], "SN-MANUAL-01");
+        assert!(calls[1].1.get("device_key").is_none());
+
+        // Invalid input never hits network
+        let empty_fake = Fake::new(vec![]);
+        let c_empty = V2Client::new(&empty_fake);
+        let mut bad = enrolled_req.clone();
+        bad.device_key = None;
+        bad.serial = None;
+        assert_eq!(c_empty.asset_update(&bad), Err(ApiError::Invalid("device_key_or_serial")));
+        assert!(empty_fake.calls.borrow().is_empty());
+    }
+    #[test] fn otp_provision_in_memory_lifecycle_and_secret_redaction() {
+        let dk = k('c');
+        let secret_hex = "a8e83326c4b7bea32c168d7837a7dd721f49157348e73f30f3d796db983e2bd4";
+        let f = Fake::new(vec![
+            Ok(json!({"device_key": dk, "serial": "SN-01", "otp_key_version": 1, "state": "PENDING", "acked": false, "server_now_ms": 100})),
+            Ok(json!({"device_key": dk, "serial": "SN-01", "otp_key_version": 1, "device_otp_key_hex": secret_hex, "state": "ACTIVE", "acked_at": 150, "server_now_ms": 200})),
+            Ok(json!({"device_key": dk, "serial": "SN-01", "revoked": true, "server_now_ms": 300})),
+            Ok(json!({"ok": false, "error_code": "KEY_VERSION_MISMATCH"})),
+        ]);
+        let c = V2Client::new(&f);
+        let p1 = c.otp_provision(&OtpProvisionRequest {
+            device_key: Some(dk.clone()), action: Some(OtpProvisionAction::Prepare), ..Default::default()
+        }).unwrap();
+        assert!(matches!(p1, OtpProvisionResult::Pending { otp_key_version: 1, state: OtpKeyState::Pending, .. }));
+
+        let p2 = c.otp_provision(&OtpProvisionRequest {
+            device_key: Some(dk.clone()), otp_key_version: Some(1), ..Default::default()
+        }).unwrap();
+        let dbg = format!("{p2:?}");
+        assert!(!dbg.contains(secret_hex), "Debug output must NEVER leak OTP secret hex");
+        assert!(dbg.contains("[REDACTED]"));
+        match p2 {
+            OtpProvisionResult::ActiveKey(active) => {
+                assert_eq!(active.otp_key_version, 1);
+                assert_eq!(active.state, OtpKeyState::Active);
+                assert_eq!(active.acked_at, 150);
+                // Verify we can immediately compute V2.1 recovery from the zeroizing key
+                let code = crate::offline_otp::v21_recovery_4to6(active.key_bytes(), &active.device_key, &active.serial, active.otp_key_version, "0001").unwrap();
+                assert_eq!(code.len(), 6);
+            }
+            _ => panic!("expected ActiveKey"),
+        }
+
+        let p3 = c.otp_provision(&OtpProvisionRequest {
+            serial: Some("SN-01".into()), action: Some(OtpProvisionAction::Revoke), ..Default::default()
+        }).unwrap();
+        assert!(matches!(p3, OtpProvisionResult::Revoked { .. }));
+
+        let err = c.otp_provision(&OtpProvisionRequest {
+            device_key: Some(dk), otp_key_version: Some(99), ..Default::default()
+        }).unwrap_err();
+        assert_eq!(err, ApiError::Rejected("KEY_VERSION_MISMATCH".into()));
+
+        assert_eq!(f.calls.borrow()[0].0, "otp/provision");
     }
 }

@@ -5,7 +5,7 @@ plugins {
 import java.util.Properties
 import java.util.Base64
 
-final def candidateVersion = rootProject.file('release/version.txt').text.trim()
+final def candidateVersion = '0.4.14'
 final def versionNameProp = project.findProperty('VERSION_NAME') ?: candidateVersion
 final def qaCert = (System.getenv('SESSION_LINK_QA_CERT') ?: '').trim().toLowerCase(java.util.Locale.ROOT)
 if (!qaCert.isEmpty() && !(qaCert ==~ /[a-f0-9]{64}/)) throw new GradleException('Invalid Session Link QA certificate pin')
@@ -96,6 +96,8 @@ dependencies {
     implementation 'androidx.core:core:1.15.0'
     implementation 'com.squareup.okhttp3:okhttp:4.12.0'
     implementation 'com.google.zxing:core:3.5.3'
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.json:json:20231013'
     androidTestImplementation 'androidx.test:runner:1.6.2'
     androidTestImplementation 'androidx.test.ext:junit:1.2.1'
 }

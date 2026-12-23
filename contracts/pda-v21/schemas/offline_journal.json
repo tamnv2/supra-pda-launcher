@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "$id": "https://supra.cc/contracts/pda-v21/schemas/offline_journal.json",
+  "title": "OFFLINE_JOURNAL",
+  "request": {
+    "type": "object",
+    "properties": {
+      "entries": {
+        "type": "array",
+        "maxItems": 100
+      },
+      "pending_only": {
+        "type": "boolean"
+      }
+    },
+    "required": []
+  },
+  "response": {
+    "type": "object",
+    "properties": {
+      "entries": {
+        "type": "array"
+      },
+      "pending_count": {
+        "type": "integer",
+        "minimum": 0
+      }
+    },
+    "required": [
+      "entries",
+      "pending_count"
+    ]
+  }
+}

@@ -87,15 +87,15 @@ try{
         $c=Get-Content -LiteralPath $cap -Raw | ConvertFrom-Json
         if($c.protocol -ne 'OWNER_MAINTENANCE_GUI_V1' -or [version]$c.version -lt [version]'1.0.3'){throw 'UNSUPPORTED'}
     }finally{Remove-Item -LiteralPath $cap -ErrorAction SilentlyContinue}
-    Write-Host 'Use the verified Manager EXE. Select exactly one returned PDA; reauthenticate OWNER; request maintenance and check result.'
-    Write-Host 'Only paste fresh results copied from the authenticated Manager UI. A local JSON file is not an independent service authorization.'
-    $receipt=(Read-Host 'Paste result JSON') | ConvertFrom-Json
-    $target=(Read-Host 'Paste target mapping JSON') | ConvertFrom-Json
+    Write-Host 'Su dung phan mem SUPRA PDA Manager da xac minh. Chon dung 1 PDA da tra may; xac thuc lai OWNER; gui yeu cau bao tri va kiem tra ket qua.'
+    Write-Host 'Chi dan ket qua moi sao chep truc tiep tu giao dien Manager da xac thuc.'
+    $receipt=(Read-Host 'Dan JSON ket qua (result JSON)') | ConvertFrom-Json
+    $target=(Read-Host 'Dan JSON anh xa thiet bi (target mapping JSON)') | ConvertFrom-Json
     if($receipt.requestId -notmatch '^[a-f0-9-]{36}$' -or $receipt.requestId -cne $target.requestId -or
         $receipt.status -ne 'REVOKE_PASS' -or $receipt.errorCode -ne '' -or $target.device_key -notmatch '^[a-f0-9]{64}$'){
         throw 'REVOKE_NOT_CONFIRMED'
     }
-    if((Read-Host 'Type the request ID shown in Manager to confirm this exact operation') -cne $receipt.requestId){throw 'CANCELLED'}
+    if((Read-Host 'Nhap dung ma request ID hien thi tren Manager de xac nhan') -cne $receipt.requestId){throw 'CANCELLED'}
     Assert-Target $target
     Assert-Released
     $homes=@(Get-SystemHomes)
@@ -109,12 +109,12 @@ try{
         else{
             for($i=0;$i -lt $homes.Count;$i++){Write-Host "$($i+1): $($homes[$i])"}
             $choice=0
-            if(![int]::TryParse((Read-Host 'Select system HOME or cancel'),[ref]$choice) -or $choice -lt 1 -or $choice -gt $homes.Count){throw 'CANCELLED'}
+            if(![int]::TryParse((Read-Host 'Chon man hinh chinh he thong (so thu tu) hoac de trong de huy'),[ref]$choice) -or $choice -lt 1 -or $choice -gt $homes.Count){throw 'CANCELLED'}
             $HomeComponent=$homes[$choice-1]
         }
     }
     if($homes -notcontains $HomeComponent){throw 'HOME_NOT_VERIFIED'}
-    if((Read-Host 'Type UNINSTALL LAUNCHER to remove only this APK and restore selected HOME') -cne 'UNINSTALL LAUNCHER'){throw 'CANCELLED'}
+    if((Read-Host 'Nhap UNINSTALL LAUNCHER de go rieng APK nay va khoi phuc man hinh chinh he thong') -cne 'UNINSTALL LAUNCHER'){throw 'CANCELLED'}
     Assert-Target $target
     Assert-Released
     if(@(Get-SystemHomes) -cnotcontains $HomeComponent){throw 'HOME_NOT_VERIFIED'}

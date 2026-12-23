@@ -1,0 +1,103 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://supra.cc/contracts/pda-v21/schemas/common.json",
+  "title": "Live PDA Manager shared definitions",
+  "$defs": {
+    "device_key": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "id_short": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._:-]{8,128}$"
+    },
+    "epoch_ms": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "command_type": {
+      "type": "string",
+      "enum": [
+        "LOCK_DEVICE",
+        "SECURITY_LOCK",
+        "RECALL_LOAN",
+        "REASSIGN_REVOKE_LOCK"
+      ]
+    },
+    "command_state": {
+      "type": "string",
+      "enum": [
+        "QUEUED",
+        "SENT",
+        "ACKED",
+        "EXECUTED",
+        "FAILED",
+        "EXPIRED",
+        "SUPERSEDED"
+      ]
+    },
+    "lock_level": {
+      "type": "string",
+      "enum": [
+        "FULL_DO",
+        "LIMITED_OVERLAY",
+        "FAILED"
+      ]
+    },
+    "condition_state": {
+      "type": "string",
+      "enum": [
+        "INTACT",
+        "SCREEN_BROKEN",
+        "DAMAGED"
+      ]
+    },
+    "display_status": {
+      "type": "string",
+      "enum": [
+        "PENDING_APPROVAL",
+        "AVAILABLE",
+        "IN_USE",
+        "DAMAGED",
+        "IN_REPAIR"
+      ]
+    },
+    "error_code": {
+      "type": "string",
+      "pattern": "^[A-Z0-9_]{1,64}$"
+    },
+    "error_envelope": {
+      "type": "object",
+      "properties": {
+        "ok": {
+          "const": false
+        },
+        "error_code": {
+          "$ref": "common.json#/$defs/error_code"
+        },
+        "http_status": {
+          "type": "integer"
+        },
+        "message": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "retry_after_seconds": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "ok",
+        "error_code",
+        "http_status"
+      ]
+    }
+  }
+}

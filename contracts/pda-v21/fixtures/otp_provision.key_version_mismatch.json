@@ -1,0 +1,6 @@
+{
+  "ok": false,
+  "error_code": "INVALID_CREDENTIALS",
+  "http_status": 401,
+  "message": "Operation rejected."
+}

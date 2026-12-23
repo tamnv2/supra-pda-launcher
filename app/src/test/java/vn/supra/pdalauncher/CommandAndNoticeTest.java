@@ -1,0 +1,125 @@
+package vn.supra.pdalauncher;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+import org.junit.Test;
+
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.Set;
+
+import static org.junit.Assert.*;
+
+public class CommandAndNoticeTest {
+
+    @Test
+    public void ackDecisionHandlesConditionMatchedExecuteAllowedDuplicateAndTombstone() throws Exception {
+        JSONObject ok = new JSONObject()
+                .put("condition_matched", true)
+                .put("execute_allowed", true)
+                .put("duplicate", false);
+        assertTrue(V2Commands.shouldExecuteAfterAck(false, ok, false));
+        assertFalse(V2Commands.shouldExecuteAfterAck(false, ok, true));
+
+        JSONObject dup = new JSONObject()
+                .put("condition_matched", true)
+                .put("execute_allowed", false)
+                .put("duplicate", true);
+        assertFalse(V2Commands.shouldExecuteAfterAck(false, dup, false));
+        assertFalse(V2Commands.shouldExecuteAfterAck(true, dup, false));
+
+        JSONObject blocked = new JSONObject()
+                .put("condition_matched", true)
+                .put("execute_allowed", false)
+                .put("duplicate", false);
+        assertFalse(V2Commands.shouldExecuteAfterAck(false, blocked, false));
+        assertFalse(V2Commands.shouldExecuteAfterAck(true, blocked, false));
+
+        JSONObject mismatch = new JSONObject()
+                .put("condition_matched", false)
+                .put("execute_allowed", true)
+                .put("duplicate", false);
+        assertFalse(V2Commands.shouldExecuteAfterAck(false, mismatch, false));
+        assertTrue(V2Commands.shouldExecuteAfterAck(true, mismatch, false));
+
+        // Legacy server without execute_allowed/duplicate remains compatible
+        JSONObject legacy = new JSONObject().put("condition_matched", true);
+        assertTrue(V2Commands.shouldExecuteAfterAck(false, legacy, false));
+    }
+
+    @Test
+    public void recallAndReassignResultPayloadsIncludeSessionRevokedAndLockApplied() throws Exception {
+        JSONObject observed = new JSONObject().put("session", "loan-xyz").put("revision", 7L);
+
+        JSONObject recallOk = V2Commands.resultPayload(
+                "123e4567-e89b-12d3-a456-426614174000", "RECALL_LOAN",
+                true, "", LockController.NONE, observed, true, false);
+        assertEquals("RESULT", recallOk.getString("stage"));
+        assertEquals("EXECUTED", recallOk.getString("status"));
+        assertTrue(recallOk.getBoolean("session_revoked"));
+        assertFalse(recallOk.getBoolean("lock_applied"));
+        assertTrue(recallOk.getJSONObject("result").getBoolean("session_revoked"));
+        assertFalse(recallOk.getJSONObject("result").getBoolean("lock_applied"));
+
+        JSONObject reassignOk = V2Commands.resultPayload(
+                "123e4567-e89b-12d3-a456-426614174001", "REASSIGN_REVOKE_LOCK",
+                true, "", LockController.FULL_DO, observed, true, true);
+        assertTrue(reassignOk.getBoolean("session_revoked"));
+        assertTrue(reassignOk.getBoolean("lock_applied"));
+        assertTrue(reassignOk.getJSONObject("result").getBoolean("session_revoked"));
+        assertTrue(reassignOk.getJSONObject("result").getBoolean("lock_applied"));
+
+        JSONObject reassignLockFailed = V2Commands.resultPayload(
+                "123e4567-e89b-12d3-a456-426614174002", "REASSIGN_REVOKE_LOCK",
+                false, "LOCK_FAILED", LockController.FAILED, observed, true, false);
+        assertEquals("FAILED", reassignLockFailed.getString("status"));
+        assertEquals("LOCK_FAILED", reassignLockFailed.getString("error_code"));
+        assertTrue(reassignLockFailed.getBoolean("session_revoked"));
+        assertFalse(reassignLockFailed.getBoolean("lock_applied"));
+    }
+
+    @Test
+    public void noticeMergeCanonicalizesIdKeepsDismissedTerminalAndSkipsExpired() throws Exception {
+        String upperId = "  11111111-AAAA-4BBB-8CCC-222222222222  ";
+        String canonicalId = "11111111-aaaa-4bbb-8ccc-222222222222";
+        String expiredZeroId = "22222222-aaaa-4bbb-8ccc-333333333333";
+        String expiredNegId = "33333333-aaaa-4bbb-8ccc-444444444444";
+
+        JSONArray incoming = new JSONArray()
+                .put(new JSONObject().put("message_id", upperId).put("text", "Thông báo kiểm kê").put("remaining_ms", 60_000L))
+                .put(new JSONObject().put("message_id", expiredZeroId).put("text", "Hết hạn 0").put("remaining_ms", 0L))
+                .put(new JSONObject().put("message_id", expiredNegId).put("text", "Hết hạn âm").put("remaining_ms", -500L));
+
+        NoticeInbox.MergeResult first = NoticeInbox.mergeSnapshot(
+                new JSONArray(), Collections.emptySet(), incoming, 10_000L, 1, true);
+        assertEquals(1, first.items.length());
+        assertEquals(canonicalId, first.items.getJSONObject(0).getString("message_id"));
+        assertEquals(0, first.items.getJSONObject(0).getInt("stage"));
+
+        // Dismissed is terminal even after an empty snapshot drops the row from items
+        Set<String> dismissed = new HashSet<>();
+        dismissed.add(canonicalId);
+        NoticeInbox.MergeResult afterEmpty = NoticeInbox.mergeSnapshot(
+                new JSONArray(), dismissed, new JSONArray(), 12_000L, 1, true);
+        assertEquals(0, afterEmpty.items.length());
+        assertTrue(afterEmpty.dismissedIds.contains(canonicalId));
+
+        // Re-delivering the same canonical ID (even uppercase) must stay dismissed (stage=2)
+        JSONArray redeliver = new JSONArray()
+                .put(new JSONObject().put("message_id", upperId).put("text", "Thông báo kiểm kê").put("remaining_ms", 60_000L));
+        NoticeInbox.MergeResult afterRedeliver = NoticeInbox.mergeSnapshot(
+                afterEmpty.items, afterEmpty.dismissedIds, redeliver, 15_000L, 1, true);
+        assertEquals(1, afterRedeliver.items.length());
+        assertEquals(2, afterRedeliver.items.getJSONObject(0).getInt("stage"));
+        assertTrue(afterRedeliver.dismissedIds.contains(canonicalId));
+
+        // Incoming dismissed=true marks terminal and does not display
+        String serverDismissedId = "44444444-aaaa-4bbb-8ccc-555555555555";
+        JSONArray incomingDismissed = new JSONArray()
+                .put(new JSONObject().put("message_id", serverDismissedId).put("text", "Đã đóng").put("remaining_ms", 60_000L).put("dismissed", true));
+        NoticeInbox.MergeResult afterServerDismissed = NoticeInbox.mergeSnapshot(
+                new JSONArray(), Collections.emptySet(), incomingDismissed, 20_000L, 1, true);
+        assertEquals(0, afterServerDismissed.items.length());
+        assertTrue(afterServerDismissed.dismissedIds.contains(serverDismissedId));
+    }
+}

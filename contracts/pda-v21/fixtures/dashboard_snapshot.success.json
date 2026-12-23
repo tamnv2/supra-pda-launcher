@@ -1,0 +1,19 @@
+{
+  "archive": [],
+  "events": [],
+  "devices": [],
+  "state_cursor": 1,
+  "policy_rev": 0,
+  "history_floor": 0,
+  "stats": {
+    "total": 0
+  },
+  "kpi_v2": {
+    "total": 0,
+    "available": 0
+  },
+  "connectivity": {
+    "online": 0,
+    "offline": 0
+  }
+}

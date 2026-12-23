@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "$id": "https://supra.cc/contracts/pda-v21/schemas/policy.json",
+  "title": "POLICY",
+  "request": {
+    "type": "object",
+    "properties": {
+      "operation": {
+        "type": "string"
+      },
+      "device_key": {
+        "$ref": "common.json#/$defs/device_key"
+      },
+      "package_name": {
+        "type": "string"
+      },
+      "cert_hash": {
+        "$ref": "common.json#/$defs/sha256"
+      },
+      "allowed": {
+        "type": "boolean"
+      },
+      "expected_revision": {
+        "type": "integer",
+        "minimum": 0
+      }
+    },
+    "required": [
+      "operation"
+    ]
+  },
+  "response": {
+    "type": "object",
+    "properties": {
+      "device_key": {
+        "$ref": "common.json#/$defs/device_key"
+      },
+      "policy_rev": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "rules": {
+        "type": "array"
+      },
+      "affected_count": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "global_rule": {
+        "type": [
+          "object",
+          "null"
+        ]
+      }
+    },
+    "required": []
+  }
+}

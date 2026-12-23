@@ -1,10 +1,18 @@
-SUPRA PDA SETUP (Windows)
-1. Extract the signed release bundle to a local folder. ADB is required. Use an existing platform-tools folder or download official Android SDK Platform-Tools:
-https://developer.android.com/tools/releases/platform-tools
-2. Run SETUP_PDA.cmd. Select USB/existing ADB or Wi-Fi debugging. Pairing and connection ports are different on Android wireless debugging.
-3. Follow the requested Inventory administrator proof once to authorize the short-lived serial-bound setup ticket. No manual pairing in the app/EXE.
-4. Inspect setup-logs/*.log. Exit 0 means setup was confirmed; exit 2 means one or more checks were not confirmed. Device Owner cannot be forced on incompatible or already managed hardware.
-5. Existing production APK signature must match; the script never uninstalls, factory resets, removes accounts/other device owners, or disables security controls.
-Use -SkipEnrollment for installation/diagnostics only. For a deliberately chosen candidate, pass -Apk PATH explicitly.
+HƯỚNG DẪN CÀI ĐẶT SUPRA PDA LAUNCHER (Windows — v0.4.14)
 
-Silent setup for a previously authorized ADB connection: SETUP_PDA.cmd -Silent -SkipEnrollment. Use -Device SERIAL if more than one device, -Connect IP:PORT for a known debugging port, -SkipDebloat to preserve all apps. Silent mode does not defeat Android verification or initial ADB approval. Enrollment requires a verified Manager login. Optional consumer apps are disabled only, with restore commands logged. Auto time/zone flags are verified; actual time correction requires working Android network time.
+1. Giải nén gói phát hành đã ký vào một thư mục cục bộ. Cần có ADB (thư mục platform-tools đi kèm hoặc tải Android SDK Platform-Tools chính thức):
+   https://developer.android.com/tools/releases/platform-tools
+2. Chạy SETUP_PDA.cmd. Chọn kết nối USB/ADB có sẵn hoặc Gỡ lỗi không dây (lưu ý cổng ghép nối và cổng kết nối khác nhau trên Android).
+3. Script tự động đọc và xác minh cả Serial (ro.serialno) và Model (ro.product.model), cài APK 0.4.14, bật Device Owner/Guard, đặt Màn hình chính mặc định và đăng ký PDA qua phiếu setup/redeem (tự động ghép với tài sản nhập tay theo Serial và điền bù Model trên hệ thống).
+4. Đăng nhập tài khoản quản trị một lần khi được hỏi để cấp phiếu đăng ký ngắn hạn gắn chặt với Serial. Không lưu hoặc ghi log mật khẩu/token/phiếu cài đặt.
+5. Kiểm tra nhật ký trong thư mục setup-logs\*.log:
+   - Mã thoát 0: tất cả kiểm tra đều đạt.
+   - Mã thoát 1: lỗi nghiêm trọng (ADB ngắt kết nối, sai checksum APK, thiếu Serial/Model...) — script dừng an toàn (fail-closed).
+   - Mã thoát 2: một hoặc nhiều mục chưa xác nhận (ví dụ Device Owner chưa khả dụng hoặc chưa hoàn tất đăng ký mạng).
+6. Không tự ý gỡ ứng dụng cũ, không reset máy, không xóa tài khoản hay tắt cơ chế bảo mật.
+
+Tham số nâng cao:
+- Chỉ cài đặt/kiểm tra không đăng ký: SETUP_PDA.cmd -SkipEnrollment
+- Chọn file APK cụ thể: SETUP_PDA.cmd -Apk "C:\duong\dan\SUPRA-PDA-Launcher-v0.4.14.apk"
+- Chạy không tương tác trên ADB đã cấp quyền: SETUP_PDA.cmd -Silent -SkipEnrollment -Device <SERIAL>
+- Kết nối thẳng IP:Port đã biết: SETUP_PDA.cmd -Connect <IP:PORT>

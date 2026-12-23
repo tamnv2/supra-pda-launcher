@@ -1,0 +1,14 @@
+{
+  "device_key": "3a5341dd63718e6c4d6ae72d1897e5c7084c1a92a720e0befe16afe20ad08f2b",
+  "policy_rev": 1,
+  "rules": [
+    {
+      "device_key": "3a5341dd63718e6c4d6ae72d1897e5c7084c1a92a720e0befe16afe20ad08f2b",
+      "package_name": "com.example.app",
+      "cert_hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "allowed": 1
+    }
+  ],
+  "affected_count": 1,
+  "global_rule": null
+}

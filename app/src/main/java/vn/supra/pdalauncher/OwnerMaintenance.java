@@ -106,7 +106,7 @@ final class OwnerMaintenance {
         if(m==null||!m.optBoolean("repair_v2")||!m.optBoolean("receipt_confirmed")||!"REVOKE_PASS".equals(m.optString("phase")))return false;
         if(!m.optBoolean("credentials_cleared")){
             ManagedEvents.stop();
-            AdminOtp.clearForDeletion(c);ManagedCredential.clearForDeletion(c);
+            AdminOtp.clearForDeletion(c);DeviceOtpV21.clearForDeletion(c);ManagedCredential.clearForDeletion(c);
             OfflineSessionJournal.finishRepairCredentialCleanup(c,m.getString("requestId"));
         }
         ManagedSync.cancelRetired(c);
