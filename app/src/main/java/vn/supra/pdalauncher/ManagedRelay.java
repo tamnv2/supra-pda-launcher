@@ -131,6 +131,7 @@ final class ManagedRelay {
         long now=SystemClock.elapsedRealtime();
         boolean refresh=now-directoryUpdated<0||now-directoryUpdated>=DIRECTORY_PERIOD;
         JSONObject request=new JSONObject().put("policy_rev",local.optLong("policy_rev",-1))
+            .put("device_policy_revision",local.optLong("device_policy_revision",0L))
             .put("reapproval_v1",true).put("delete_v1",true).put("delete_local_idle",deletionLocalIdle(c)).put("reapproval_local_idle",OfflineSessionJournal.reapprovalLocalIdle(c))
             .put("employee_directory",refresh).put("fleet_version",AdminOtp.version(c)).put("notice_v1",true).put("timed_lock_v1",true).put("lock_received_revision",TimedLock.revision(c));
         // Offline EXIT/HANDOVER entries block non-security commands on the relay

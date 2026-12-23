@@ -104,6 +104,10 @@ final class ManagedApps {
         }catch(Exception e){return false;}
     }
     static Set<String> approved(String device,JSONArray policy,JSONArray apps)throws Exception{
+        return approved(device,policy,apps,Collections.emptySet());
+    }
+    static Set<String> approved(String device,JSONArray policy,JSONArray apps,Set<String> packageDeny)throws Exception{
+        Set<String> deny=AppAccessDecision.sanitizePackageDeny(packageDeny);
         Map<String,Boolean> global=new HashMap<>(),local=new HashMap<>();
         for(int i=0;i<policy.length();i++){
             JSONObject p=policy.getJSONObject(i);String scope=p.getString("device_key");
@@ -118,6 +122,7 @@ final class ManagedApps {
         for(int i=0;i<apps.length();i++){
             JSONObject a=apps.getJSONObject(i);
             String pkg=a.getString("package_name"),id=pkg+":"+a.getString("cert_hash");
+            if(deny.contains(pkg))continue;
             if(Boolean.TRUE.equals(local.containsKey(id)?local.get(id):global.containsKey(id)?global.get(id):defaultBusinessApp(pkg,a.getString("cert_hash"))))out.add(id);
         }
         return out;

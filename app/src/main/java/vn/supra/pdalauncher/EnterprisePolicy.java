@@ -45,7 +45,7 @@ final class EnterprisePolicy {
     /** Only user-installed launchable packages; never system apps, current home, IME or device admins. */
     static Set<String> candidates(Context c) {
         PackageManager pm=c.getPackageManager();
-        Set<String> protectedPkgs=new HashSet<>(); protectedPkgs.add(c.getPackageName());
+        Set<String> protectedPkgs=new HashSet<>(AppAccessDecision.PROTECTED_PACKAGES); protectedPkgs.add(c.getPackageName());
         List<ComponentName> admins=dpm(c).getActiveAdmins();
         if(admins!=null) for(ComponentName a:admins) protectedPkgs.add(a.getPackageName());
         for(ResolveInfo r:pm.queryIntentActivities(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME),0))
