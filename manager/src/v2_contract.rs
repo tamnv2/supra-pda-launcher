@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use zeroize::Zeroizing;
 
 // ---------- Tình trạng máy / Trạng thái (độc lập nhau) ----------
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -245,6 +246,91 @@ pub struct AssetUpdateResponse {
     pub tombstone_id: Option<String>,
     #[serde(default)]
     pub server_now_ms: Option<i64>,
+}
+
+// ---------- V2.1 L6: Zero-touch Offline OTP Provisioning ----------
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OtpProvisionAction { Prepare, Rotate, Revoke }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum OtpKeyState { Pending, Provisioned, Active, Retiring, Revoked, None }
+impl OtpKeyState {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "PENDING" => Some(Self::Pending),
+            "PROVISIONED" => Some(Self::Provisioned),
+            "ACTIVE" => Some(Self::Active),
+            "RETIRING" => Some(Self::Retiring),
+            "REVOKED" => Some(Self::Revoked),
+            "NONE" => Some(Self::None),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OtpProvisionRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<OtpProvisionAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub otp_key_version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}
+
+/// In-memory V2.1 per-device OTP key returned by `POST /api/agent/pda-manager/v1/otp/provision`.
+/// Key bytes live exclusively in a `Zeroizing<[u8; 32]>` buffer and are redacted in `Debug`.
+pub struct ProvisionedDeviceOtpKey {
+    pub device_key: String,
+    pub serial: String,
+    pub otp_key_version: u64,
+    pub state: OtpKeyState,
+    pub acked_at: i64,
+    pub server_now_ms: i64,
+    key: Zeroizing<[u8; 32]>,
+}
+impl ProvisionedDeviceOtpKey {
+    pub fn key_bytes(&self) -> &[u8; 32] {
+        &self.key
+    }
+}
+impl std::fmt::Debug for ProvisionedDeviceOtpKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProvisionedDeviceOtpKey")
+            .field("device_key", &self.device_key)
+            .field("serial", &self.serial)
+            .field("otp_key_version", &self.otp_key_version)
+            .field("state", &self.state)
+            .field("acked_at", &self.acked_at)
+            .field("server_now_ms", &self.server_now_ms)
+            .field("key", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Debug)]
+pub enum OtpProvisionResult {
+    ActiveKey(ProvisionedDeviceOtpKey),
+    Pending {
+        device_key: String,
+        serial: String,
+        otp_key_version: u64,
+        state: OtpKeyState,
+        server_now_ms: i64,
+    },
+    Revoked {
+        device_key: String,
+        serial: String,
+        server_now_ms: i64,
+    },
 }
 
 // ---------- Lệnh & vòng đời 3 bước ----------
@@ -552,6 +638,60 @@ impl<'a, A: Api> V2Client<'a, A> {
         }
         Ok(parsed)
     }
+    /// V2.1 L6 zero-touch OTP provisioning (`POST /api/agent/pda-manager/v1/otp/provision`).
+    /// Never logs or persists plaintext key material; active keys are returned solely in a
+    /// `Zeroizing<[u8; 32]>` wrapper with redacted `Debug`.
+    pub fn otp_provision(&self, req: &OtpProvisionRequest) -> Result<OtpProvisionResult, ApiError> {
+        let has_key = match req.device_key.as_deref() {
+            Some(k) if !k.is_empty() => {
+                if !is_key(k) { return Err(ApiError::Invalid("device_key")); }
+                true
+            }
+            _ => false,
+        };
+        let has_serial = req.serial.as_deref().is_some_and(|s| !s.trim().is_empty());
+        if !has_key && !has_serial {
+            return Err(ApiError::Invalid("device_key_or_serial"));
+        }
+        if let Some(id) = req.request_id.as_deref() {
+            if !is_request_id(id) { return Err(ApiError::Invalid("request_id")); }
+        }
+        let body = serde_json::to_value(req).map_err(|_| ApiError::Invalid("otp_provision_body"))?;
+        let mut reply = self.api.call("otp/provision", body)?;
+        if reply.get("ok").and_then(Value::as_bool) == Some(false) {
+            let code = reply.get("error_code").or_else(|| reply.get("error")).and_then(Value::as_str).unwrap_or("OTP_PROVISION_FAILED");
+            return Err(ApiError::Rejected(code.to_owned()));
+        }
+        let device_key = reply.get("device_key").and_then(Value::as_str).filter(|k| is_key(k)).ok_or(ApiError::Invalid("otp_provision_device_key"))?.to_owned();
+        let serial = reply.get("serial").and_then(Value::as_str).unwrap_or("").to_owned();
+        let server_now_ms = reply.get("server_now_ms").and_then(Value::as_i64).unwrap_or(0);
+        if reply.get("revoked").and_then(Value::as_bool) == Some(true) {
+            return Ok(OtpProvisionResult::Revoked { device_key, serial, server_now_ms });
+        }
+        let otp_key_version = reply.get("otp_key_version").and_then(Value::as_u64).filter(|v| *v >= 1).ok_or(ApiError::Invalid("otp_key_version"))?;
+        let state = reply.get("state").and_then(Value::as_str).and_then(OtpKeyState::parse).ok_or(ApiError::Invalid("otp_key_state"))?;
+        if let Some(hex_val) = reply.as_object_mut().and_then(|m| m.remove("device_otp_key_hex")) {
+            let hex = Zeroizing::new(hex_val.as_str().unwrap_or("").to_owned());
+            let key = crate::offline_otp::decode_hex_32(&hex).map_err(|_| ApiError::Invalid("device_otp_key_hex"))?;
+            let acked_at = reply.get("acked_at").and_then(Value::as_i64).unwrap_or(0);
+            return Ok(OtpProvisionResult::ActiveKey(ProvisionedDeviceOtpKey {
+                device_key,
+                serial,
+                otp_key_version,
+                state,
+                acked_at,
+                server_now_ms,
+                key,
+            }));
+        }
+        Ok(OtpProvisionResult::Pending {
+            device_key,
+            serial,
+            otp_key_version,
+            state,
+            server_now_ms,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -781,5 +921,50 @@ pub(crate) mod tests {
         bad.serial = None;
         assert_eq!(c_empty.asset_update(&bad), Err(ApiError::Invalid("device_key_or_serial")));
         assert!(empty_fake.calls.borrow().is_empty());
+    }
+    #[test] fn otp_provision_in_memory_lifecycle_and_secret_redaction() {
+        let dk = k('c');
+        let secret_hex = "a8e83326c4b7bea32c168d7837a7dd721f49157348e73f30f3d796db983e2bd4";
+        let f = Fake::new(vec![
+            Ok(json!({"device_key": dk, "serial": "SN-01", "otp_key_version": 1, "state": "PENDING", "acked": false, "server_now_ms": 100})),
+            Ok(json!({"device_key": dk, "serial": "SN-01", "otp_key_version": 1, "device_otp_key_hex": secret_hex, "state": "ACTIVE", "acked_at": 150, "server_now_ms": 200})),
+            Ok(json!({"device_key": dk, "serial": "SN-01", "revoked": true, "server_now_ms": 300})),
+            Ok(json!({"ok": false, "error_code": "KEY_VERSION_MISMATCH"})),
+        ]);
+        let c = V2Client::new(&f);
+        let p1 = c.otp_provision(&OtpProvisionRequest {
+            device_key: Some(dk.clone()), action: Some(OtpProvisionAction::Prepare), ..Default::default()
+        }).unwrap();
+        assert!(matches!(p1, OtpProvisionResult::Pending { otp_key_version: 1, state: OtpKeyState::Pending, .. }));
+
+        let p2 = c.otp_provision(&OtpProvisionRequest {
+            device_key: Some(dk.clone()), otp_key_version: Some(1), ..Default::default()
+        }).unwrap();
+        let dbg = format!("{p2:?}");
+        assert!(!dbg.contains(secret_hex), "Debug output must NEVER leak OTP secret hex");
+        assert!(dbg.contains("[REDACTED]"));
+        match p2 {
+            OtpProvisionResult::ActiveKey(active) => {
+                assert_eq!(active.otp_key_version, 1);
+                assert_eq!(active.state, OtpKeyState::Active);
+                assert_eq!(active.acked_at, 150);
+                // Verify we can immediately compute V2.1 recovery from the zeroizing key
+                let code = crate::offline_otp::v21_recovery_4to6(active.key_bytes(), &active.device_key, &active.serial, active.otp_key_version, "0001").unwrap();
+                assert_eq!(code.len(), 6);
+            }
+            _ => panic!("expected ActiveKey"),
+        }
+
+        let p3 = c.otp_provision(&OtpProvisionRequest {
+            serial: Some("SN-01".into()), action: Some(OtpProvisionAction::Revoke), ..Default::default()
+        }).unwrap();
+        assert!(matches!(p3, OtpProvisionResult::Revoked { .. }));
+
+        let err = c.otp_provision(&OtpProvisionRequest {
+            device_key: Some(dk), otp_key_version: Some(99), ..Default::default()
+        }).unwrap_err();
+        assert_eq!(err, ApiError::Rejected("KEY_VERSION_MISMATCH".into()));
+
+        assert_eq!(f.calls.borrow()[0].0, "otp/provision");
     }
 }

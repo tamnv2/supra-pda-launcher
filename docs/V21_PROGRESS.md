@@ -41,5 +41,8 @@ Branch: `feat/v21-launcher` (branched from `feat/v21-contract` @ `89bd88fe655b6d
   - Bổ sung serde structs/enums `AssetState`, `Exterior`, `RecallState`, `CanonicalAsset`, `KpiV21`, `AssetUpdateRequest`, `AssetUpdateResponse` trong `manager/src/v2_contract.rs` với fallback an toàn cho backend cũ (chưa có trường V2.1).
   - Mở rộng `SyncPage` & `decode` trong `manager/src/relay.rs` (hỗ trợ `kpi_v21`, `global_policy_revision`, `global_package_deny`, và mã lỗi `error_code` V2.1) cùng tích hợp fallback `parse_kpi_v21` trong `manager/src/dashboard_model.rs`.
   - Triển khai `V2Client::asset_update` (`POST /api/agent/pda-manager/v1/asset/update`) hỗ trợ CAS `expected_asset_revision` cho cả máy đã enroll lẫn manual asset, xử lý rõ `ApiError::RevisionConflict` (yêu cầu tải lại trạng thái mới nhất) và nhận `recall_state`.
-- [ ] **Mục 2 (L6) — Zero-touch Offline OTP Provisioning & Recovery 4-to-6**
+- [x] **Mục 2 (L6) — Zero-touch Offline OTP Provisioning & Recovery 4-to-6**:
+  - Triển khai `V2Client::otp_provision` (`POST /api/agent/pda-manager/v1/otp/provision`) hỗ trợ đầy đủ vòng đời (`prepare`, `rotate`, `revoke`, lấy khóa `ACTIVE` thuần in-memory trong `Zeroizing<[u8; 32]>`, redact `Debug`, không ghi log/file tạm secret).
+  - Cài đặt thuật toán `v21_device_totp`, `v21_device_totp_at_ms`, `verify_v21_device_totp` (±2 bước, `step > last_step`) và `v21_recovery_4to6` (padding `%06d`) trong `manager/src/offline_otp.rs`, giữ nguyên hoàn toàn các đường `totp`, `offline_exit`, `legacy_admin_recovery` cho máy `0.4.13`.
+  - Bổ sung unit test đối chiếu 100% toàn bộ 5 mảng vector trong `contracts/pda-v21/otp-vectors.json` (`totp`, `offline_exit`, `legacy_admin_recovery`, `v21_device_totp`, `v21_recovery_4to6`).
 - [ ] **Mục 3 (M5) — Batch Policy 2 pha & Package-level Deny + Contract Tests**
