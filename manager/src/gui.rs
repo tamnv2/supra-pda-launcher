@@ -4289,9 +4289,9 @@ mod telemetry_tests {
         let _legacy:Option<Cmd>=Some(Cmd::ApkInspect(PathBuf::new(),PathBuf::new(),PathBuf::new(),PathBuf::new(),Arc::new(AtomicBool::new(false))));
     }
     #[test]
-    fn copyright_notice_and_version_1017_match_contract(){
+    fn copyright_notice_and_version_1018_match_contract(){
         assert_eq!(COPYRIGHT_NOTICE,"Phát triển hệ thống bởi tamnv2 - Pick Pack 1291");
-        assert_eq!(env!("CARGO_PKG_VERSION"),"1.0.17");
+        assert_eq!(env!("CARGO_PKG_VERSION"),"1.0.18");
     }
     #[test]
     fn asset_update_dialog_handles_enrolled_manual_and_revision_conflict_reload(){
