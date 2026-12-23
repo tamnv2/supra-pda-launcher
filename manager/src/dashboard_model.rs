@@ -339,7 +339,7 @@ pub fn classify_row(r:&Value,at_ms:i64,live_locked:bool)->Option<RowClassificati
     let status=if asset_st==Some(AssetState::SentForRepair)
         || status_v2==Some(DeviceStatus::InRepair)
         || repair_active
-        || (matches!(life,"PENDING_REPAIR"|"IN_REPAIR") && !is_damaged)
+        || (asset_st.is_none() && matches!(life,"PENDING_REPAIR"|"IN_REPAIR") && !is_damaged)
     {
         OperationalStatus::SentForRepair
     }else if asset_st==Some(AssetState::DamagedAtDc) || is_damaged{
@@ -471,6 +471,10 @@ pub fn row_matches_kpi_filter(r:&Value,filter:KpiFilter,at_ms:i64,live_locked:bo
 /// 3) `total = available + unavailable`
 /// 4) `intact + screen_broken = total`
 /// 5) manual (unenrolled) assets never count toward `launcher_locked` or `ota_outdated`.
+fn normalized_serial_key(v:&Value)->String{
+    text(v,"serial").chars().filter(|c|c.is_ascii_alphanumeric()).map(|c|c.to_ascii_uppercase()).collect()
+}
+
 pub fn compute_kpi_12(
     rows:&[Value],
     stats:Option<&Value>,
@@ -479,6 +483,11 @@ pub fn compute_kpi_12(
 )->Kpi12{
     let mut kpi=Kpi12::default();
     if !rows.is_empty(){
+        let enrolled_serials:BTreeSet<String>=rows.iter()
+            .filter(|r|!pending(r)&&!is_unenrolled_asset(r))
+            .map(normalized_serial_key)
+            .filter(|s|!s.is_empty())
+            .collect();
         let mut seen:BTreeSet<String>=BTreeSet::new();
         for r in rows{
             let id=asset_selection_id(r);
@@ -486,6 +495,10 @@ pub fn compute_kpi_12(
             if pending(r){
                 kpi.pending_approval+=1;
                 continue;
+            }
+            if is_unenrolled_asset(r){
+                let serial=normalized_serial_key(r);
+                if !serial.is_empty()&&enrolled_serials.contains(&serial){continue;}
             }
             let dk=text(r,"device_key");
             let live_locked=!dk.is_empty()&&live_locked_keys.contains(dk);
@@ -984,5 +997,61 @@ mod tests{
         assert_eq!(can_deny_package_ui("  com.example.game  ").unwrap(),"com.example.game");
         assert!(can_deny_package_ui("").is_err());
         assert!(can_deny_package_ui("bad package!").is_err());
+    }
+    #[test]fn manual_add_damaged_at_dc_increments_total_and_damaged_at_dc_without_double_count(){
+        let enrolled=json!({
+            "device_key":"a".repeat(64),
+            "serial":"SYNTHETIC-A",
+            "lifecycle":"AVAILABLE",
+            "condition_state":"INTACT",
+            "broken":false,
+            "damaged":false,
+            "session":""
+        });
+        let before=compute_kpi_12(&[enrolled.clone()],None,&BTreeSet::new(),1_000_000);
+        assert_eq!((before.total,before.available,before.idle,before.damaged_at_dc,before.sent_for_repair),(1,1,1,0,0));
+
+        // Exact projected row shape from backend after adding manual serial with DAMAGED_AT_DC + GOOD exterior:
+        // condition_state="INTACT", damaged=false, lifecycle="PENDING_REPAIR", asset_state="DAMAGED_AT_DC".
+        let manual_damaged=json!({
+            "device_key":"b".repeat(64),
+            "asset_id":"manual:MANUALDMG01",
+            "serial":"MANUALDMG01",
+            "manual_asset_only":true,
+            "asset_state":"DAMAGED_AT_DC",
+            "exterior":"GOOD",
+            "condition_state":"INTACT",
+            "broken":false,
+            "damaged":false,
+            "lifecycle":"PENDING_REPAIR",
+            "session":"",
+            "lock_until_ms":9_999_999_999_999i64,
+            "ota_outdated":true
+        });
+        let after=compute_kpi_12(&[enrolled.clone(),manual_damaged.clone()],None,&BTreeSet::new(),1_000_000);
+        assert_eq!(after.total,before.total+1,"Tổng PDA must increment by 1");
+        assert_eq!(after.damaged_at_dc,before.damaged_at_dc+1,"Hư hỏng tại DC must increment by 1");
+        assert_eq!(after.sent_for_repair,0,"DAMAGED_AT_DC must not be misclassified as SentForRepair");
+        // Verify all 5 M2 hard identities:
+        assert_eq!(after.available,after.idle+after.in_use);
+        assert_eq!(after.unavailable,after.lent_out+after.damaged_at_dc+after.sent_for_repair);
+        assert_eq!(after.total,after.available+after.unavailable);
+        assert_eq!(after.intact+after.screen_broken,after.total);
+        assert_eq!((after.launcher_locked,after.ota_outdated),(0,0),"manual asset must never count toward launcher_locked or ota_outdated");
+
+        // No double-counting if an enrolled device with the same normalized serial is already in rows:
+        let enrolled_same_serial=json!({
+            "device_key":"c".repeat(64),
+            "serial":"MANUAL-DMG-01",
+            "lifecycle":"AVAILABLE",
+            "condition_state":"INTACT",
+            "broken":false,
+            "damaged":false,
+            "session":""
+        });
+        let deduped=compute_kpi_12(&[enrolled,enrolled_same_serial,manual_damaged],None,&BTreeSet::new(),1_000_000);
+        assert_eq!(deduped.total,2,"manual placeholder must not double-count an already-enrolled serial");
+        assert_eq!(deduped.available,2);
+        assert_eq!(deduped.damaged_at_dc,0);
     }
 }

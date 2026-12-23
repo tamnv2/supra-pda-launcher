@@ -2872,7 +2872,11 @@ impl Dashboard{
                     if button(ui,"Đóng",true,false){close=true;}
                 });
             });
-            if add{self.manual_error.clear();self.send(Cmd::AddAsset(self.manual_serial.trim().to_owned(),self.manual_condition.clone(),self.manual_note.trim().to_owned(),String::new(),v2_contract::AssetState::Available));}
+            if add{
+                self.manual_error.clear();
+                let state=if self.manual_condition=="DAMAGED"{v2_contract::AssetState::DamagedAtDc}else{v2_contract::AssetState::Available};
+                self.send(manual_add_command(self.manual_serial.trim().to_owned(),self.manual_condition.clone(),self.manual_note.trim().to_owned(),state));
+            }
             if !open||close{self.manual_open=false;}
         }
         if self.manual_add_open{
@@ -4285,9 +4289,9 @@ mod telemetry_tests {
         let _legacy:Option<Cmd>=Some(Cmd::ApkInspect(PathBuf::new(),PathBuf::new(),PathBuf::new(),PathBuf::new(),Arc::new(AtomicBool::new(false))));
     }
     #[test]
-    fn copyright_notice_and_version_1017_match_contract(){
+    fn copyright_notice_and_version_1018_match_contract(){
         assert_eq!(COPYRIGHT_NOTICE,"Phát triển hệ thống bởi tamnv2 - Pick Pack 1291");
-        assert_eq!(env!("CARGO_PKG_VERSION"),"1.0.17");
+        assert_eq!(env!("CARGO_PKG_VERSION"),"1.0.18");
     }
     #[test]
     fn asset_update_dialog_handles_enrolled_manual_and_revision_conflict_reload(){
