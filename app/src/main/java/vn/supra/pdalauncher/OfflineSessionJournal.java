@@ -23,6 +23,7 @@ final class OfflineSessionJournal {
     private static final String RECORD = "state";
     private static final int MAX_PENDING = 100;
     private static final int MAX_USED_OTPS = 200;
+    private static final int MAX_COMMAND_TOMBSTONES = 200;
     private static volatile OfflineSessionState cached;
     private static volatile java.util.Set<String> cachedApprovals;
     private static volatile boolean cachedConflict;
@@ -874,6 +875,31 @@ final class OfflineSessionJournal {
         results.remove(commandId);
         if(results.length()==0)j.remove("v2_results");else j.put("v2_results",results);
         save(c,j,state(j));
+    }
+    /** Durable tombstone set preventing replay of already-settled commands. */
+    static synchronized boolean isCommandTombstoned(Context c,String commandId)throws Exception{
+        if(commandId==null||commandId.isEmpty())return false;
+        return contains(read(c).optJSONArray("v2_command_tombstones"),commandId);
+    }
+    static synchronized void recordCommandTombstone(Context c,String commandId)throws Exception{
+        if(commandId==null||commandId.isEmpty())return;
+        JSONObject j=read(c);
+        JSONArray tombstones=j.optJSONArray("v2_command_tombstones");
+        if(tombstones==null)tombstones=new JSONArray();
+        boolean changed=false;
+        if(!contains(tombstones,commandId)){
+            tombstones.put(commandId);
+            while(tombstones.length()>MAX_COMMAND_TOMBSTONES)tombstones.remove(0);
+            j.put("v2_command_tombstones",tombstones);
+            changed=true;
+        }
+        JSONObject results=j.optJSONObject("v2_results");
+        if(results!=null&&results.has(commandId)){
+            results.remove(commandId);
+            if(results.length()==0)j.remove("v2_results");else j.put("v2_results",results);
+            changed=true;
+        }
+        if(changed)save(c,j,state(j));
     }
 
 }
