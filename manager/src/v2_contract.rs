@@ -2,7 +2,8 @@
 //! manager WebSocket events and the V2 command client. Pure data + an `Api` seam, no I/O.
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use zeroize::Zeroizing;
 
 // ---------- Tình trạng máy / Trạng thái (độc lập nhau) ----------
@@ -333,6 +334,279 @@ pub enum OtpProvisionResult {
     },
 }
 
+// ---------- V2.1 M5: Batch Policy 2 pha & Package-level Deny ----------
+/// Protected packages that MUST NEVER be placed into `package_deny` or denied via policy rules.
+/// Matches `AppAccessDecision.PROTECTED_PACKAGES` (Launcher) and `PROTECTED_PACKAGES` (Backend).
+pub const PROTECTED_PACKAGES: &[&str] = &[
+    "vn.supra.pdalauncher",
+    "vn.supra.inventory",
+    "com.supra.inventory",
+    "com.android.systemui",
+    "com.android.settings",
+    "com.android.providers.settings",
+    "com.android.phone",
+    "com.android.packageinstaller",
+    "com.google.android.packageinstaller",
+    "android",
+];
+
+pub fn is_protected_package(pkg: &str) -> bool {
+    let trimmed = pkg.trim();
+    PROTECTED_PACKAGES.iter().any(|p| *p == trimmed)
+}
+
+fn is_valid_package_name(pkg: &str) -> bool {
+    let p = pkg.trim();
+    !p.is_empty()
+        && p.len() <= 200
+        && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_')
+}
+
+/// Client-side guard rejecting any protected package or invalid package name in `package_deny`.
+pub fn validate_package_deny(packages: &[String]) -> Result<(), ApiError> {
+    if packages.len() > 200 {
+        return Err(ApiError::Invalid("package_deny_limit"));
+    }
+    for raw in packages {
+        let pkg = raw.trim();
+        if is_protected_package(pkg) {
+            return Err(ApiError::ProtectedPackageForbidden(pkg.to_owned()));
+        }
+        if !is_valid_package_name(pkg) {
+            return Err(ApiError::Invalid("package_name"));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum PolicyBatchPhase { Preview, Apply }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyRuleInput {
+    pub package_name: String,
+    pub cert_hash: String,
+    pub allowed: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyBatchTarget {
+    pub device_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_device_policy_revision: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<PolicyRuleInput>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub package_deny: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub package_deny_remove: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyBatchRequest {
+    pub phase: PolicyBatchPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub targets: Vec<PolicyBatchTarget>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum PolicyBatchItemStatus {
+    Ready,
+    Applied,
+    Unsupported,
+    Conflict,
+    NotFound,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyBatchItemResult {
+    pub device_key: String,
+    pub status: PolicyBatchItemStatus,
+    #[serde(default)]
+    pub applied: bool,
+    #[serde(default)]
+    pub changed: Option<bool>,
+    #[serde(default)]
+    pub will_change: Option<bool>,
+    #[serde(default)]
+    pub error_code: Option<String>,
+    #[serde(default)]
+    pub launcher_version: Option<String>,
+    #[serde(default)]
+    pub current_device_policy_revision: Option<i64>,
+    #[serde(default)]
+    pub expected_device_policy_revision: Option<i64>,
+    #[serde(default)]
+    pub next_device_policy_revision: Option<i64>,
+    #[serde(default)]
+    pub device_policy_revision: Option<i64>,
+    #[serde(default)]
+    pub policy_rev: Option<i64>,
+    #[serde(default)]
+    pub package_deny: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyBatchSummary {
+    #[serde(default)]
+    pub total: usize,
+    #[serde(default)]
+    pub applied: usize,
+    #[serde(default)]
+    pub ready: usize,
+    #[serde(default)]
+    pub unsupported: usize,
+    #[serde(default)]
+    pub conflict: usize,
+    #[serde(default)]
+    pub failed: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyBatchResponse {
+    pub phase: PolicyBatchPhase,
+    #[serde(default)]
+    pub request_id: Option<String>,
+    #[serde(default)]
+    pub policy_rev: i64,
+    #[serde(default)]
+    pub global_policy_revision: i64,
+    #[serde(default)]
+    pub idempotent_replay: bool,
+    #[serde(default)]
+    pub summary: PolicyBatchSummary,
+    #[serde(default)]
+    pub results: Vec<PolicyBatchItemResult>,
+}
+impl PolicyBatchResponse {
+    pub fn is_partial_success(&self) -> bool {
+        self.summary.applied > 0
+            && (self.summary.conflict > 0 || self.summary.unsupported > 0 || self.summary.failed > 0)
+    }
+    pub fn unsupported_devices(&self) -> Vec<&PolicyBatchItemResult> {
+        self.results.iter().filter(|r| r.status == PolicyBatchItemStatus::Unsupported).collect()
+    }
+    pub fn conflicted_devices(&self) -> Vec<&PolicyBatchItemResult> {
+        self.results.iter().filter(|r| r.status == PolicyBatchItemStatus::Conflict).collect()
+    }
+    pub fn applied_devices(&self) -> Vec<&PolicyBatchItemResult> {
+        self.results.iter().filter(|r| r.status == PolicyBatchItemStatus::Applied).collect()
+    }
+}
+
+static BATCH_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_policy_batch_request_id() -> String {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = BATCH_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("pb-{ms}-{seq}")
+}
+
+/// Stateful 2-phase batch policy coordinator (`PREVIEW` -> `APPLY`).
+/// Generates one idempotent `request_id` per batch and preserves it across retries.
+#[derive(Clone, Debug)]
+pub struct PolicyBatchSession {
+    request_id: String,
+    reason: String,
+    targets: Vec<PolicyBatchTarget>,
+    preview: Option<PolicyBatchResponse>,
+    applied: Option<PolicyBatchResponse>,
+}
+impl PolicyBatchSession {
+    pub fn new(targets: Vec<PolicyBatchTarget>, reason: impl Into<String>) -> Result<Self, ApiError> {
+        validate_policy_batch_targets(&targets)?;
+        Ok(Self {
+            request_id: next_policy_batch_request_id(),
+            reason: reason.into(),
+            targets,
+            preview: None,
+            applied: None,
+        })
+    }
+    pub fn with_request_id(mut self, request_id: impl Into<String>) -> Result<Self, ApiError> {
+        let id = request_id.into();
+        if !is_request_id(&id) {
+            return Err(ApiError::Invalid("request_id"));
+        }
+        self.request_id = id;
+        Ok(self)
+    }
+    pub fn request_id(&self) -> &str { &self.request_id }
+    pub fn preview_result(&self) -> Option<&PolicyBatchResponse> { self.preview.as_ref() }
+    pub fn apply_result(&self) -> Option<&PolicyBatchResponse> { self.applied.as_ref() }
+
+    pub fn run_preview<A: Api>(&mut self, client: &V2Client<'_, A>) -> Result<&PolicyBatchResponse, ApiError> {
+        let req = PolicyBatchRequest {
+            phase: PolicyBatchPhase::Preview,
+            request_id: Some(self.request_id.clone()),
+            reason: if self.reason.trim().is_empty() { None } else { Some(self.reason.trim().to_owned()) },
+            targets: self.targets.clone(),
+        };
+        let resp = client.policy_batch(&req)?;
+        self.preview = Some(resp);
+        Ok(self.preview.as_ref().expect("preview stored"))
+    }
+
+    /// Executes `APPLY` after `PREVIEW`, preserving the exact same `request_id` on every retry.
+    pub fn run_apply<A: Api>(&mut self, client: &V2Client<'_, A>) -> Result<&PolicyBatchResponse, ApiError> {
+        if self.preview.is_none() {
+            return Err(ApiError::Invalid("preview_required_before_apply"));
+        }
+        let req = PolicyBatchRequest {
+            phase: PolicyBatchPhase::Apply,
+            request_id: Some(self.request_id.clone()),
+            reason: if self.reason.trim().is_empty() { None } else { Some(self.reason.trim().to_owned()) },
+            targets: self.targets.clone(),
+        };
+        let resp = client.policy_batch(&req)?;
+        self.applied = Some(resp);
+        Ok(self.applied.as_ref().expect("apply stored"))
+    }
+}
+
+fn validate_policy_batch_targets(targets: &[PolicyBatchTarget]) -> Result<(), ApiError> {
+    if targets.is_empty() || targets.len() > 200 {
+        return Err(ApiError::Invalid("policy_batch_targets"));
+    }
+    let mut seen = HashSet::with_capacity(targets.len());
+    for t in targets {
+        if !is_key(&t.device_key) || !seen.insert(t.device_key.as_str()) {
+            return Err(ApiError::Invalid("device_key"));
+        }
+        if t.expected_device_policy_revision.is_some_and(|r| r < 0) {
+            return Err(ApiError::Invalid("expected_device_policy_revision"));
+        }
+        if t.rules.len() > 200 || t.package_deny_remove.len() > 200 {
+            return Err(ApiError::Invalid("policy_rules_limit"));
+        }
+        for r in &t.rules {
+            let pkg = r.package_name.trim();
+            if !r.allowed && is_protected_package(pkg) {
+                return Err(ApiError::ProtectedPackageForbidden(pkg.to_owned()));
+            }
+            if !is_valid_package_name(pkg) || !is_key(&r.cert_hash) {
+                return Err(ApiError::Invalid("policy_rule"));
+            }
+        }
+        validate_package_deny(&t.package_deny)?;
+        for raw in &t.package_deny_remove {
+            if !is_valid_package_name(raw) {
+                return Err(ApiError::Invalid("package_name"));
+            }
+        }
+    }
+    Ok(())
+}
+
 // ---------- Lệnh & vòng đời 3 bước ----------
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandType { LockDevice, SecurityLock, RecallLoan, ReassignRevokeLock }
@@ -459,7 +733,7 @@ pub fn parse_event(text: &str) -> ManagerEvent {
 pub const REVISION_CONFLICT_PROMPT: &str = "Dữ liệu đã thay đổi trên hệ thống (xung đột phiên bản). Vui lòng tải lại trạng thái mới nhất trước khi thao tác lại.";
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum ApiError { Transport, Rejected(String), Invalid(&'static str), Locked, RevisionConflict(String) }
+pub enum ApiError { Transport, Rejected(String), Invalid(&'static str), Locked, RevisionConflict(String), ProtectedPackageForbidden(String) }
 pub trait Api {
     fn call(&self, op: &str, body: Value) -> Result<Value, ApiError>;
     fn auth_call(&self, op: &str, body: Value) -> Result<Value, ApiError> {
@@ -691,6 +965,35 @@ impl<'a, A: Api> V2Client<'a, A> {
             state,
             server_now_ms,
         })
+    }
+    /// V2.1 M5 two-phase batch policy (`POST /api/agent/pda-manager/v1/policy/batch`).
+    /// Enforces client-side protected-package guard before touching the network.
+    pub fn policy_batch(&self, req: &PolicyBatchRequest) -> Result<PolicyBatchResponse, ApiError> {
+        validate_policy_batch_targets(&req.targets)?;
+        if req.phase == PolicyBatchPhase::Apply {
+            let id = req.request_id.as_deref().unwrap_or("");
+            if !is_request_id(id) {
+                return Err(ApiError::Invalid("request_id"));
+            }
+        } else if let Some(id) = req.request_id.as_deref() {
+            if !is_request_id(id) {
+                return Err(ApiError::Invalid("request_id"));
+            }
+        }
+        let body = serde_json::to_value(req).map_err(|_| ApiError::Invalid("policy_batch_body"))?;
+        let reply = self.api.call("policy/batch", body)?;
+        if reply.get("ok").and_then(Value::as_bool) == Some(false) {
+            let code = reply.get("error_code").or_else(|| reply.get("error")).and_then(Value::as_str).unwrap_or("POLICY_BATCH_REJECTED");
+            if code == "PROTECTED_PACKAGE_DENY_FORBIDDEN" {
+                let pkg = reply.get("package_name").and_then(Value::as_str).unwrap_or("protected").to_owned();
+                return Err(ApiError::ProtectedPackageForbidden(pkg));
+            }
+            if matches!(code, "CAS_CONFLICT" | "POLICY_REVISION_CONFLICT") {
+                return Err(ApiError::RevisionConflict(REVISION_CONFLICT_PROMPT.into()));
+            }
+            return Err(ApiError::Rejected(code.to_owned()));
+        }
+        serde_json::from_value(reply).map_err(|_| ApiError::Invalid("policy_batch_reply"))
     }
 }
 

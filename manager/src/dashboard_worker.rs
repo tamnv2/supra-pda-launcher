@@ -26,6 +26,7 @@ fn v2_err(e:ApiError)->String{match e{
     ApiError::Invalid(why)=>format!("Tham số lệnh V2 không hợp lệ ({why})"),
     ApiError::Rejected(msg)=>format!("Service từ chối lệnh V2 ({msg})"),
     ApiError::RevisionConflict(msg)=>msg,
+    ApiError::ProtectedPackageForbidden(pkg)=>format!("Không được phép chặn gói hệ thống/bảo vệ ({pkg})"),
 }}
 fn err(e:RelayError)->String{match e{
     RelayError::Auth=>"Cần xác thực lại tài khoản quản trị".into(),

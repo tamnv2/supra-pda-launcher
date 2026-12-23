@@ -286,6 +286,9 @@ impl RelayClient{
     pub fn otp_provision(&self,body:Value)->Result<Value,RelayError>{
         self.call("otp/provision",body)
     }
+    pub fn policy_batch(&self,body:Value)->Result<Value,RelayError>{
+        self.call("policy/batch",body)
+    }
     pub fn policy_preview(&self,package_name:&str,cert_hash:&str)->Result<Value,RelayError>{
         self.call("policy-preview",json!({"package_name":package_name,"cert_hash":cert_hash}))
     }
