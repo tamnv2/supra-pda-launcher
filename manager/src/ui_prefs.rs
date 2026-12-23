@@ -103,9 +103,29 @@ mod tests{
         assert_eq!(parse_lock_minutes("60"),Ok(60));
         for bad in ["","0","61","-5","1.5","abc","99999999999"]{assert!(parse_lock_minutes(bad).is_err(),"{bad}");}
     }
+    struct TestTempDir{path:PathBuf,cleanup_parent:bool}
+    impl TestTempDir{
+        fn new(prefix:&str)->Self{
+            let name=format!("{prefix}-{}",uuid::Uuid::new_v4());
+            let primary=std::env::temp_dir().join(&name);
+            if std::fs::create_dir_all(&primary).is_ok(){return Self{path:primary,cleanup_parent:false}}
+            let fallback=std::env::current_dir().expect("test working directory").join(".tmp").join(&name);
+            std::fs::create_dir_all(&fallback).expect("create test fallback directory");
+            Self{path:fallback,cleanup_parent:true}
+        }
+        fn path(&self)->&Path{&self.path}
+    }
+    impl Drop for TestTempDir{
+        fn drop(&mut self){
+            let _=std::fs::remove_dir_all(&self.path);
+            if self.cleanup_parent{
+                if let Some(parent)=self.path.parent(){let _=std::fs::remove_dir(parent);}
+            }
+        }
+    }
     #[test]fn layout_roundtrips_and_survives_bad_input(){
-        let dir=std::env::temp_dir().join(format!("supra-layout-{}",std::process::id()));
-        let path=dir.join("layout.json");
+        let dir=TestTempDir::new("supra-layout");
+        let path=dir.path().join("layout.json");
         let mut l=Layout::default();l.panel_fraction=0.6;drag_boundary(&mut l.pda_cols,0,0.03);drag_boundary(&mut l.app_cols,1,-0.05);
         save_to(&path,&l).unwrap();
         let mut overwritten=Layout::default();overwritten.panel_fraction=0.66;
@@ -119,8 +139,7 @@ mod tests{
         assert!(back.to_json().contains("\"schema_version\":1"));
         std::fs::write(&path,"{broken").unwrap();assert_eq!(load_from(&path),Layout::default());
         std::fs::write(&path,"{\"schema_version\":99,\"panel_fraction\":0.5}").unwrap();assert_eq!(load_from(&path),Layout::default());
-        assert_eq!(load_from(&dir.join("missing.json")),Layout::default());
-        let _=std::fs::remove_dir_all(&dir);
+        assert_eq!(load_from(&dir.path().join("missing.json")),Layout::default());
     }
     #[test]fn drag_keeps_minimum_and_total(){
         let mut c=DEFAULT_APP.to_vec();drag_boundary(&mut c,0,5.0);

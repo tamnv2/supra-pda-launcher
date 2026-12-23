@@ -4387,8 +4387,26 @@ mod telemetry_tests {
         assert!(dbg.contains("[REDACTED]"));
 
         // Verify legacy 0.4.13 fallback path (both TOTP and 4->6 recovery)
-        let dir=std::env::temp_dir().join(format!("supra-v21-otp-fallback-{}",uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+        struct TestTempDir{path:std::path::PathBuf,cleanup_parent:bool}
+        impl TestTempDir{
+            fn new(prefix:&str)->Self{
+                let name=format!("{prefix}-{}",uuid::Uuid::new_v4());
+                let primary=std::env::temp_dir().join(&name);
+                if std::fs::create_dir_all(&primary).is_ok(){return Self{path:primary,cleanup_parent:false}}
+                let fallback=std::env::current_dir().expect("test working directory").join(".tmp").join(&name);
+                std::fs::create_dir_all(&fallback).expect("create test fallback directory");
+                Self{path:fallback,cleanup_parent:true}
+            }
+        }
+        impl Drop for TestTempDir{
+            fn drop(&mut self){
+                let _=std::fs::remove_dir_all(&self.path);
+                if self.cleanup_parent{
+                    if let Some(parent)=self.path.parent(){let _=std::fs::remove_dir(parent);}
+                }
+            }
+        }
+        let dir=TestTempDir::new("supra-v21-otp-fallback");
         let fleet:FleetState=Arc::new(Mutex::new(Some(FleetClock{
             key:Zeroizing::new([7u8;32]),
             epoch_ms:1_704_067_200_000,
@@ -4396,7 +4414,7 @@ mod telemetry_tests {
             deadline:Instant::now()+Duration::from_secs(600),
         })));
         let worker=Worker::open(
-            dir.join("test.sqlite"),
+            dir.path.join("test.sqlite"),
             fleet,
             Arc::new(FleetKeyCache::new(Dpapi)),
             Arc::new(SessionGate::new(crate::lock::idle_policy_from_minutes(15),now_u64())),
@@ -4407,7 +4425,7 @@ mod telemetry_tests {
         assert_eq!(totp.len(),6);
         let rec=worker.compute_legacy_otp_fallback(&dk,"1234").unwrap();
         assert_eq!(rec,admin_recovery(&[7u8;32],&dk,"1234").unwrap());
-        let _=std::fs::remove_dir_all(&dir);
+        drop(worker);
     }
 }
 
