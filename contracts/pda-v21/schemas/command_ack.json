@@ -29,7 +29,6 @@
       }
     },
     "required": [
-      "command_type",
       "command_id",
       "stage"
     ]

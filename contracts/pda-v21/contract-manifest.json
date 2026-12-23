@@ -6,12 +6,12 @@
   "baseline": {
     "supra-inventory": {
       "branch": "feat/v21-contract",
-      "head": "826da58b56d7d3d59dd748da8b15a61f2f440ff6",
+      "head": "3aee1e3a88c7f62f08251d31ed725b617f03590f",
       "note": "HEAD at manifest generation (this branch)."
     },
     "supra-pda-launcher": {
       "branch": "feat/v21-contract",
-      "head": "ff993de7a61bf1f182528e697f4a2d91c26393da",
+      "head": "1a4c6f8201bd6a88d8e3f56b5d0fa1ad33031e53",
       "note": "HEAD at manifest generation; contracts are mirrored to this repo's contracts/pda-v21/."
     }
   },
@@ -23,16 +23,16 @@
   },
   "files": {
     "fixtures/asset_update.cas_conflict.json": {
-      "sha256": "8560dd785283819b3c8561559ad85a268f3a09c07b6b085f7340b9b4c09219a9",
-      "size_bytes": 117
+      "sha256": "9e31565ed3e60e86918d924b6250fe9360e8fb71bccfe73a7a43a2e319f277df",
+      "size_bytes": 123
     },
     "fixtures/asset_update.request.json": {
-      "sha256": "7053b30731db8739344778a9db91c598276039cde509b52b2cf397d032d7bc1a",
-      "size_bytes": 232
+      "sha256": "d7fb03c30ad0b519945b146090c3c1f08f00c44d283af1a5f70ceec64953618b",
+      "size_bytes": 240
     },
     "fixtures/asset_update.success.json": {
-      "sha256": "f90ce28422d867398a49f7a726be6861e1da1c204ecfacad19f4328a0802a984",
-      "size_bytes": 298
+      "sha256": "f60f07f689eaa61f6fe99d80ae933e196928dbc2af3b7c02ff35e0436416c2db",
+      "size_bytes": 311
     },
     "fixtures/command_ack.backpressure.json": {
       "sha256": "102163ad515c9970bb279df7d4bf838cc5c16a6d6261e07cf6f80c73e74709c4",
@@ -63,8 +63,8 @@
       "size_bytes": 280
     },
     "fixtures/device-keys.json": {
-      "sha256": "fb94abeef0b3a9d4901329427598b7fb939a31cee1cc9205a0bda7c747ceb705",
-      "size_bytes": 228
+      "sha256": "8750ad88cd010eae566b133ab76248142abcb70d1243e53fa764e57e5bf23979",
+      "size_bytes": 233
     },
     "fixtures/device_sync.protected_package_deny_forbidden.json": {
       "sha256": "b4c41df2803c922b312a7973d5827dc5ae24e2105189ba4ffa62f79e2b2f7d8b",
@@ -143,7 +143,7 @@
       "size_bytes": 3251
     },
     "otp-vectors.json": {
-      "sha256": "eeb3391ca40ec83d27207a504c7c06e4235f9c33930916568babc43dd791cff7",
+      "sha256": "6d8573b2eac1e06cc1aaedd8647380acde5524dab5f3bba05ae0d4dd704051f1",
       "size_bytes": 10973
     },
     "schemas/asset_update.json": {
@@ -151,8 +151,8 @@
       "size_bytes": 2109
     },
     "schemas/command_ack.json": {
-      "sha256": "779dbc23380c936ffa0b54343b64ce4375d154f45e4f9a3fcad8a6a43efa0dc9",
-      "size_bytes": 1786
+      "sha256": "7c3001ed7d3678c3c019bcb2ca134841baf35ec5c015ec438cf42523214a50a0",
+      "size_bytes": 1763
     },
     "schemas/command_result.json": {
       "sha256": "58e133b5e451535cc6cf5272328c25a604618714face57705213e1b7b013d880",

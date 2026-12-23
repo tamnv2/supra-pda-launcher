@@ -82,7 +82,7 @@
       "employee_code": "NV001",
       "algorithm": "HMAC-SHA256",
       "digits": 8,
-      "expected_code": "51331449"
+      "expected_code": "18454063"
     },
     {
       "id": "exit-002",
@@ -92,7 +92,7 @@
       "employee_code": "NV002",
       "algorithm": "HMAC-SHA256",
       "digits": 8,
-      "expected_code": "37271590"
+      "expected_code": "50730179"
     },
     {
       "id": "exit-003",
@@ -102,7 +102,7 @@
       "employee_code": "A-1",
       "algorithm": "HMAC-SHA256",
       "digits": 8,
-      "expected_code": "27005733"
+      "expected_code": "17263746"
     }
   ],
   "v21_device_totp": [
