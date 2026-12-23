@@ -2872,7 +2872,11 @@ impl Dashboard{
                     if button(ui,"Đóng",true,false){close=true;}
                 });
             });
-            if add{self.manual_error.clear();self.send(Cmd::AddAsset(self.manual_serial.trim().to_owned(),self.manual_condition.clone(),self.manual_note.trim().to_owned(),String::new(),v2_contract::AssetState::Available));}
+            if add{
+                self.manual_error.clear();
+                let state=if self.manual_condition=="DAMAGED"{v2_contract::AssetState::DamagedAtDc}else{v2_contract::AssetState::Available};
+                self.send(manual_add_command(self.manual_serial.trim().to_owned(),self.manual_condition.clone(),self.manual_note.trim().to_owned(),state));
+            }
             if !open||close{self.manual_open=false;}
         }
         if self.manual_add_open{
