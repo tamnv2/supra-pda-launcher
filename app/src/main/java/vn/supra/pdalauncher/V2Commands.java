@@ -39,6 +39,7 @@ final class V2Commands {
     private static JSONObject observed(Context c)throws Exception{
         OfflineSessionState state=OfflineSessionJournal.current(c);
         return new JSONObject().put("session",state.active()?state.session:"")
+            .put("employee",state.active()?state.employee:"")
             .put("revision",OfflineSessionJournal.syncState(c).optLong("loan_rev",0L));
     }
     private static String expectedSession(JSONObject command,JSONObject observed)throws Exception{
@@ -152,6 +153,7 @@ final class V2Commands {
                 if(!revoked){
                     lockApplied=false;executed=false;error="CONDITION_MISMATCH";layer=LockController.FAILED;
                 }else{
+                    SessionRevokeHandoff.notifyRevoked(c,type,current.optString("session",""),current.optString("employee",""),id);
                     layer=LockController.lock(c,false,id,reason(command));
                     boolean locked=LockController.FULL_DO.equals(layer)||LockController.LIMITED_OVERLAY.equals(layer);
                     lockApplied=locked;executed=locked;
@@ -164,7 +166,9 @@ final class V2Commands {
                 JSONObject committed=resultPayload(id,type,true,"",LockController.NONE,current,true,false);
                 boolean revoked=OfflineSessionJournal.revokeSessionIfMatches(c,id,conditionSession,conditionRevision,committed);
                 sessionRevoked=revoked;lockApplied=false;
-                if(!revoked){executed=false;error="CONDITION_MISMATCH";layer=LockController.FAILED;}
+                if(revoked){
+                    SessionRevokeHandoff.notifyRevoked(c,type,current.optString("session",""),current.optString("employee",""),id);
+                }else{executed=false;error="CONDITION_MISMATCH";layer=LockController.FAILED;}
             }else if("NOTIFY".equals(type)){
                 deliverNotice(c,id,command.optJSONObject("payload"));
             }
@@ -255,15 +259,26 @@ final class V2Commands {
         NoticeInbox.mergeOneForDevice(c,OfflineSessionJournal.current(c).deviceKey,incoming);
         NoticeOverlayService.refresh(c);
     }
-    /** Flush local EXIT/HANDOVER entries idempotently; a 409 priority guard keeps them. */
+    static boolean isRetryableJournalRejection(int status,String code){
+        if(status==429||status==503)return true;
+        if(status==409){
+            return "SECURITY_LOCK_PRIORITY".equals(code)
+                ||"JOURNAL_SESSION_MISMATCH".equals(code)
+                ||"TRUSTED_TIME_REQUIRED".equals(code);
+        }
+        return false;
+    }
+    /** Flush local EXIT/HANDOVER entries idempotently; retryable 409/429/503 guards keep them durable. */
     static void flushJournal(Context c,Transport transport)throws Exception{
         JSONArray entries=OfflineSessionJournal.offlineJournal(c);if(entries.length()==0)return;
         try{
             JSONObject answer=transport.call("offline-journal",new JSONObject().put("entries",entries));
+            TrustedServerClock.observe(c,answer);
             OfflineSessionJournal.acknowledgeOfflineJournal(c,answer);
         }catch(ManagedRelay.Rejected rejected){
-            if(rejected.status==409&&("SECURITY_LOCK_PRIORITY".equals(rejected.code)||"JOURNAL_SESSION_MISMATCH".equals(rejected.code))){
-                LauncherDiagnostics.recordOperationalEvent(c,"managed_offline_journal",rejected.code);
+            if(isRetryableJournalRejection(rejected.status,rejected.code)){
+                LauncherDiagnostics.recordOperationalEvent(c,"managed_offline_journal",
+                    rejected.code.isEmpty()?("HTTP_"+rejected.status):rejected.code);
                 return;
             }
             throw rejected;

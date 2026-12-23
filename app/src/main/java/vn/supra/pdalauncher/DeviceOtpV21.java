@@ -212,9 +212,9 @@ final class DeviceOtpV21 {
 
     static synchronized void observeClock(Context c, JSONObject remote) {
         if (remote == null) return;
-        long epoch = remote.optLong("server_now_ms", 0L);
+        long epoch = TrustedServerClock.extractServerEpochMs(remote);
         int b = boot(c);
-        if (epoch >= 1704067200000L && epoch <= 4102444800000L && b >= 0) {
+        if (epoch > 0L && b >= 0) {
             prefs(c).edit()
                     .putLong("anchor", epoch)
                     .putLong("anchor_elapsed", SystemClock.elapsedRealtime())

@@ -321,7 +321,7 @@ final class OfflineSessionJournal {
         long expected=nextJournalRevision(j);
         // Chain A -> B -> C even while previous EXIT/borrow events are not yet
         // acknowledged: one monotonic queue keeps EXIT/BORROW order for the relay.
-        appendBorrow(j,after.session,canonical,expected);
+        appendBorrow(c,j,after.session,canonical,expected);
         save(c,j,after);
         return after;
     }
@@ -349,7 +349,7 @@ final class OfflineSessionJournal {
         OfflineSessionState after=before.verify(key,response,SystemClock.elapsedRealtime());
         if(!before.active()&&after.active()) {
             long expected=nextJournalRevision(j);
-            appendBorrow(j,after.session,after.employee,expected);
+            appendBorrow(c,j,after.session,after.employee,expected);
         }
         // One synchronous commit consumes challenge and creates event/session.
         save(c,j,after);
@@ -621,12 +621,14 @@ final class OfflineSessionJournal {
         }
         return seq+1L;
     }
-    private static void appendBorrow(JSONObject j,String session,String employee,long expected)throws Exception{
+    private static void appendBorrow(Context c,JSONObject j,String session,String employee,long expected)throws Exception{
         long seq=nextJournalSequence(j);
         JSONArray queue=journal(j);
-        queue.put(new JSONObject().put("entry_id",java.util.UUID.randomUUID().toString())
-            .put("entry_type","BORROW").put("sequence",seq).put("at",System.currentTimeMillis())
-            .put("session",session).put("employee_code",employee).put("expected_revision",expected));
+        JSONObject entry=new JSONObject().put("entry_id",java.util.UUID.randomUUID().toString())
+            .put("entry_type","BORROW").put("sequence",seq)
+            .put("session",session).put("employee_code",employee).put("expected_revision",expected);
+        TrustedServerClock.stampEntry(c,entry);
+        queue.put(entry);
         j.put("v2_journal",queue).put("journal_seq",seq);
     }
     static synchronized void acknowledgeVerified(Context c,String session,long revision) throws Exception {
@@ -775,9 +777,11 @@ final class OfflineSessionJournal {
         }
         JSONArray pendingJournal=journal(j);
         long seq=nextJournalSequence(j);
-        pendingJournal.put(new JSONObject().put("entry_id",java.util.UUID.randomUUID().toString())
-            .put("entry_type","EXIT").put("sequence",seq).put("at",System.currentTimeMillis())
-            .put("session",s.session).put("employee_code",s.employee));
+        JSONObject exitEntry=new JSONObject().put("entry_id",java.util.UUID.randomUUID().toString())
+            .put("entry_type","EXIT").put("sequence",seq)
+            .put("session",s.session).put("employee_code",s.employee);
+        TrustedServerClock.stampEntry(c,exitEntry);
+        pendingJournal.put(exitEntry);
         JSONArray used=usedOtps(j);used.put(usedKey);
         while(used.length()>MAX_USED_OTPS)used.remove(0);
         j.put("v2_journal",pendingJournal).put("journal_seq",seq).put("used_otps",used);

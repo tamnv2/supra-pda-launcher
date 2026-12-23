@@ -90,7 +90,7 @@ final class ManagedRelay {
         NoticeOverlayService.stop(c);
         ManagedEvents.stop();
         ManagedCredential.clearForDeletion(c);AdminOtp.clearForDeletion(c);DeviceOtpV21.clearForDeletion(c);
-        for(String name:new String[]{"managed_relay_sync","managed_timed_lock","managed_notice_v1","remote_apk_v1","managed_charge_v1","managed_device_condition","managed_operational_state_v1"}){
+        for(String name:new String[]{"managed_relay_sync","managed_timed_lock","managed_notice_v1","remote_apk_v1","managed_charge_v1","managed_device_condition","managed_operational_state_v1","managed_trusted_clock_v21"}){
             if(!c.getSharedPreferences(name,Context.MODE_PRIVATE).edit().clear().commit())throw new IllegalStateException("Deletion cache cleanup failed");
         }
         Prefs.resetRegistryForDeletion(c);
@@ -109,7 +109,7 @@ final class ManagedRelay {
         ManagedCredential.clearForDeletion(c);
         AdminOtp.clearForDeletion(c);
         DeviceOtpV21.clearForDeletion(c);
-        for(String name:new String[]{"managed_relay_sync","managed_timed_lock","managed_notice_v1","remote_apk_v1","managed_charge_v1","managed_device_condition","managed_operational_state_v1"}){
+        for(String name:new String[]{"managed_relay_sync","managed_timed_lock","managed_notice_v1","remote_apk_v1","managed_charge_v1","managed_device_condition","managed_operational_state_v1","managed_trusted_clock_v21"}){
             c.getSharedPreferences(name,Context.MODE_PRIVATE).edit().clear().apply();
         }
         Prefs.resetRegistryForDeletion(c);
@@ -133,6 +133,7 @@ final class ManagedRelay {
         boolean refresh=now-directoryUpdated<0||now-directoryUpdated>=DIRECTORY_PERIOD;
         JSONObject request=new JSONObject().put("policy_rev",local.optLong("policy_rev",-1))
             .put("device_policy_revision",local.optLong("device_policy_revision",0L))
+            .put("launcher_version",BuildConfig.VERSION_NAME).put("client_version",BuildConfig.VERSION_NAME)
             .put("reapproval_v1",true).put("delete_v1",true).put("delete_local_idle",deletionLocalIdle(c)).put("reapproval_local_idle",OfflineSessionJournal.reapprovalLocalIdle(c))
             .put("employee_directory",refresh).put("fleet_version",AdminOtp.version(c)).put("notice_v1",true).put("timed_lock_v1",true).put("lock_received_revision",TimedLock.revision(c));
         // Offline EXIT/HANDOVER entries block non-security commands on the relay
@@ -208,6 +209,7 @@ final class ManagedRelay {
         NoticeOverlayService.refresh(c);
         AdminOtp.observe(c,value);
         DeviceOtpV21.observeClock(c,value);
+        TrustedServerClock.observe(c,value);
         if(refresh&&value.optJSONArray("employee_codes")!=null){
             ManagedCredential.storeDirectory(c,local.getString("device"),value.getJSONArray("employee_codes"));
             directoryUpdated=now;
@@ -308,7 +310,7 @@ final class ManagedRelay {
         completeEnrollment(c,device,token);
     }
     private static void completeEnrollment(Context c,String device,String token)throws Exception{
-        JSONObject result=call(c,device,token,"sync",new JSONObject().put("policy_rev",-1).put("employee_directory",true).put("fleet_version",0).put("timed_lock_v1",true));
+        JSONObject result=call(c,device,token,"sync",new JSONObject().put("policy_rev",-1).put("launcher_version",BuildConfig.VERSION_NAME).put("client_version",BuildConfig.VERSION_NAME).put("employee_directory",true).put("fleet_version",0).put("timed_lock_v1",true));
         if(syncRevoked(result)){
             revoke(c);
             throw new Rejected(401,"PDA_CREDENTIAL_REVOKED");
@@ -318,6 +320,8 @@ final class ManagedRelay {
         if(result.optLong("fleet_version",0)<=0||result.optJSONArray("employee_codes")==null)
             throw new IllegalStateException("Managed directory or OTP key unavailable");
         AdminOtp.observe(c,result);
+        DeviceOtpV21.observeClock(c,result);
+        TrustedServerClock.observe(c,result);
         ManagedCredential.storeDirectory(c,device,result.getJSONArray("employee_codes"));
         directoryUpdated=SystemClock.elapsedRealtime();
         byte[] localKey=new byte[32];new java.security.SecureRandom().nextBytes(localKey);
@@ -356,6 +360,8 @@ final class ManagedRelay {
                 OfflineSessionJournal.applyServerSession(c,result);
             }
             AdminOtp.observe(c,result);
+        DeviceOtpV21.observeClock(c,result);
+        TrustedServerClock.observe(c,result);
             if(result.optJSONArray("employee_codes")!=null){
                 ManagedCredential.storeDirectory(c,device,result.getJSONArray("employee_codes"));
                 directoryUpdated=SystemClock.elapsedRealtime();
