@@ -143,3 +143,9 @@ Branch: `feat/v21-launcher` (branched from `feat/v21-contract` @ `89bd88fe655b6d
 - [x] `Store::open` dùng `%LOCALAPPDATA%\SUPRA PDA Manager\manager.sqlite` (tạo thư mục trước khi mở); giữ nguyên đường dẫn hiện hữu để tránh làm rơi DB của bản cũ. Không có kiểm chứng runtime về quyền ACL/khóa DB trên máy AnyDesk.
 - [x] Lỗi mở Store/worker được ghi fail-soft vào `%LOCALAPPDATA%\SUPRA-PDA-Manager\worker-startup.log` sau redact; UI giữ nguyên nguyên nhân đã phân loại và chỉ dẫn nhật ký thay vì thông báo kênh chung.
 - [x] Unit regression tests cho lỗi UI và redact startup log.
+
+## Gate G2 (`BLOCKER-1`) — `add-asset` nguyên tử & tương thích ngược (`feat/v21-client`)
+
+- [x] Mở rộng `Relay::add_asset` (`add_asset_payload`) gửi trực tiếp `asset_state` và `exterior` nguyên tử trong `POST /api/agent/pda-manager/v1/add-asset` kèm `model: ""`, chuẩn hóa `condition_state` khớp quy tắc Backend `ed1581b8f` (tránh 400 `INVALID_ASSET_STATE` / `INVALID_EXTERIOR`).
+- [x] Cập nhật nhánh `Cmd::AddAsset` (`reconcile_add_asset_fallback`) trong `dashboard_worker.rs`: bỏ qua bước 2 khi response `add-asset` đã khớp `asset_state`, dùng `expected_asset_revision >= 1` (mặc định `1`) khi fallback với Backend cũ, xử lý an toàn trường hợp `ed1581b8f` đã ghi nguyên tử (`CAS_CONFLICT` trên tài sản mới tạo) và trả thông báo tiếng Việt sạch nếu Backend cũ chưa hỗ trợ.
+- [x] Bổ sung contract/unit tests (`g2_add_asset_payload_atomic_for_all_four_states_and_valid_exteriors` + 3 unit test fallback trong `dashboard_worker.rs`); xác minh `cargo test --all-targets` (default + `test-endpoint`), `cargo clippy --all-targets`, `cargo build --release` đều PASS (0 FAILED, 0 clippy error). Chốt **12/12 Gate PASS (`GO FOR STEP 6`)**.

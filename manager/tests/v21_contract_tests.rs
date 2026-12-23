@@ -340,3 +340,57 @@ fn m5_policy_batch_d94766825_preview_id_errors_and_scope_changed() {
     assert_eq!(calls[3].1["preview_id"], preview_uuid);
     assert_eq!(calls[3].1["request_id"], "req-pb-d947");
 }
+
+#[test]
+fn g2_add_asset_payload_atomic_for_all_four_states_and_valid_exteriors() {
+    use supra_pda_manager_core::relay::add_asset_payload;
+
+    let states = [
+        AssetState::Available,
+        AssetState::LentOut,
+        AssetState::DamagedAtDc,
+        AssetState::SentForRepair,
+    ];
+    let exteriors = [
+        (Exterior::Good, "INTACT"),
+        (Exterior::ScreenBroken, "SCREEN_BROKEN"),
+    ];
+
+    for state in states {
+        for (ext, cond) in exteriors {
+            let payload = add_asset_payload(
+                "SN-G2-001",
+                cond,
+                "ghi chú kiểm thử",
+                Some(state.wire()),
+                Some(ext.wire()),
+            );
+            assert_eq!(payload["serial"], "SN-G2-001");
+            assert_eq!(payload["model"], "");
+            assert_eq!(payload["note"], "ghi chú kiểm thử");
+            assert_eq!(payload["asset_state"], state.wire());
+            assert_eq!(payload["exterior"], ext.wire());
+            let cs = payload["condition_state"].as_str().unwrap();
+            // Verify Backend ed1581b8f invariants:
+            // 1. (condition_state == SCREEN_BROKEN) == (exterior == SCREEN_BROKEN)
+            assert_eq!(cs == "SCREEN_BROKEN", ext == Exterior::ScreenBroken);
+            // 2. condition_state == DAMAGED is forbidden for AVAILABLE / LENT_OUT
+            assert!(!(cs == "DAMAGED" && matches!(state, AssetState::Available | AssetState::LentOut)));
+        }
+    }
+
+    // Contradictory combinations are normalized so Backend ed1581b8f never returns 400
+    let p_avail_dmg = add_asset_payload("SN-1", "DAMAGED", "", Some("AVAILABLE"), Some("GOOD"));
+    assert_eq!(p_avail_dmg["condition_state"], "INTACT");
+    assert_eq!(p_avail_dmg["asset_state"], "AVAILABLE");
+    assert_eq!(p_avail_dmg["exterior"], "GOOD");
+
+    let p_lent_dmg = add_asset_payload("SN-2", "DAMAGED", "", Some("LENT_OUT"), Some("INTACT"));
+    assert_eq!(p_lent_dmg["condition_state"], "INTACT");
+    assert_eq!(p_lent_dmg["exterior"], "GOOD");
+
+    let p_broken_alias = add_asset_payload("SN-3", "DAMAGED", "", Some("DAMAGED_SENT_REPAIR"), Some("BROKEN_SCREEN"));
+    assert_eq!(p_broken_alias["asset_state"], "SENT_FOR_REPAIR");
+    assert_eq!(p_broken_alias["exterior"], "SCREEN_BROKEN");
+    assert_eq!(p_broken_alias["condition_state"], "SCREEN_BROKEN");
+}

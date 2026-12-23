@@ -1157,16 +1157,16 @@ impl Worker{
                 let note=note.trim();
                 if note.encode_utf16().count()>500{return Err("Ghi chú tối đa 500 ký tự".into());}
                 if note.chars().any(|c|matches!(c as u32,0..=8|11|12|14..=31|127)){return Err("Ghi chú chứa ký tự không hợp lệ".into());}
-                let reply=self.relay()?.add_asset(serial,&condition,note).map_err(err)?;
+                let effective_state=if condition=="DAMAGED"&&state==v2_contract::AssetState::Available{
+                    v2_contract::AssetState::DamagedAtDc
+                }else{state};
+                let exterior=if condition=="SCREEN_BROKEN"{v2_contract::Exterior::ScreenBroken}else{v2_contract::Exterior::Good};
+                let reply=self.relay()?.add_asset(serial,&condition,note,Some(effective_state.wire()),Some(exterior.wire())).map_err(err)?;
                 let created=reply.get("created").and_then(Value::as_bool).ok_or("Service chưa xác nhận đã thêm tài sản")?;
                 let asset=reply.get("asset").filter(|a|a.is_object()).ok_or("Phản hồi tài sản nhập tay không hợp lệ")?;
                 if !string(asset,"device_key").is_empty(){return Err("Service đã gán device_key cho tài sản chưa ghép".into());}
-                if state!=v2_contract::AssetState::Available{
-                    let rev=asset.get("asset_revision").and_then(Value::as_i64).or_else(||asset.get("state_rev").and_then(Value::as_i64)).unwrap_or(0).max(0);
-                    let req=v2_contract::AssetUpdateRequest{device_key:None,serial:Some(serial.to_owned()),request_id:uuid::Uuid::new_v4().to_string(),expected_asset_revision:rev,asset_state:Some(state),exterior:None,physical_state:None,employee_code:None,expected_loan_session_id:None,expected_revision:None,review_required:None};
-                    let relay=self.relay()?;
-                    V2Client::new(relay).asset_update(&req).map_err(|_|format!("Đã tạo PDA {serial}, nhưng chưa đổi được sang trạng thái không khả dụng. Hãy cập nhật tài sản thủ công."))?;
-                }
+                let relay=self.relay()?;
+                reconcile_add_asset_fallback(&V2Client::new(relay),serial,created,&reply,asset,effective_state,exterior)?;
                 self.sync()?;out.rows=Some(self.devices()?);
                 let list=self.relay()?.manual_assets().map_err(err)?;
                 if list.get("assets").and_then(Value::as_array).is_none(){return Err("Đã lưu nhưng chưa tải lại được danh sách".into());}
@@ -1628,6 +1628,56 @@ fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,ctx:egui::
     if let Ok(mut f)=fleet.lock(){*f=None;}
 }
 
+fn reconcile_add_asset_fallback<A:v2_contract::Api>(
+    client:&V2Client<'_,A>,
+    serial:&str,
+    created:bool,
+    reply:&Value,
+    asset:&Value,
+    desired_state:v2_contract::AssetState,
+    exterior:v2_contract::Exterior,
+)->Result<(),String>{
+    let reply_asset_state=asset
+        .get("asset_state")
+        .and_then(Value::as_str)
+        .or_else(||reply.get("asset_state").and_then(Value::as_str))
+        .and_then(v2_contract::AssetState::parse);
+    if reply_asset_state==Some(desired_state){return Ok(());}
+    if desired_state==v2_contract::AssetState::Available&&reply_asset_state.is_none(){return Ok(());}
+    let reply_rev=asset
+        .get("asset_revision")
+        .and_then(Value::as_i64)
+        .or_else(||reply.get("asset_revision").and_then(Value::as_i64))
+        .or_else(||asset.get("state_rev").and_then(Value::as_i64))
+        .filter(|r|*r>=1);
+    let expected_rev=reply_rev.unwrap_or(1);
+    let req=v2_contract::AssetUpdateRequest{
+        device_key:None,
+        serial:Some(serial.to_owned()),
+        request_id:uuid::Uuid::new_v4().to_string(),
+        expected_asset_revision:expected_rev,
+        asset_state:Some(desired_state),
+        exterior:Some(exterior),
+        physical_state:None,
+        employee_code:None,
+        expected_loan_session_id:None,
+        expected_revision:None,
+        review_required:None,
+    };
+    match client.asset_update(&req){
+        Ok(_)=>Ok(()),
+        // Backend ed1581b8f applies asset_state atomically inside add-asset (bumping rev 1 -> 2)
+        // while manualAssetView omits asset_state/asset_revision. For a newly created asset,
+        // CAS_CONFLICT against expected_rev=1 indicates add-asset already applied the V2.1 state.
+        Err(v2_contract::ApiError::RevisionConflict(_))
+            if created&&reply_asset_state.is_none()&&reply_rev.is_none()=>Ok(()),
+        Err(_)=>Err(format!(
+            "Đã tạo PDA {serial}, nhưng chưa đổi được sang trạng thái {}. Máy chủ cũ có thể chưa hỗ trợ; hãy cập nhật tài sản thủ công.",
+            desired_state.label()
+        )),
+    }
+}
+
 #[cfg(test)]
 mod account_id_tests{
     use super::*;
@@ -1854,6 +1904,85 @@ mod account_id_tests{
         w.action(Cmd::OfflineExitOtp{device_key:"a".repeat(64),challenge:"0123456789012345".into(),employee:"NV.001".into()},&mut out).unwrap();
         let expected=supra_pda_manager_core::offline_response(&key,&"a".repeat(64),"0123456789012345","nv.001").unwrap();
         assert_eq!(out.offline_exit_code.as_deref(),Some(expected.as_str()));
+    }
+
+    struct StubV2Api{
+        calls:std::cell::RefCell<Vec<(String,Value)>>,
+        replies:std::cell::RefCell<Vec<Result<Value,v2_contract::ApiError>>>,
+    }
+    impl StubV2Api{
+        fn new(replies:Vec<Result<Value,v2_contract::ApiError>>)->Self{
+            Self{calls:std::cell::RefCell::new(Vec::new()),replies:std::cell::RefCell::new(replies)}
+        }
+    }
+    impl v2_contract::Api for StubV2Api{
+        fn call(&self,op:&str,body:Value)->Result<Value,v2_contract::ApiError>{
+            self.calls.borrow_mut().push((op.to_owned(),body));
+            self.replies.borrow_mut().remove(0)
+        }
+    }
+
+    #[test]fn add_asset_v21_matching_state_skips_step2_no_cas_conflict(){
+        for state in [
+            v2_contract::AssetState::Available,
+            v2_contract::AssetState::LentOut,
+            v2_contract::AssetState::DamagedAtDc,
+            v2_contract::AssetState::SentForRepair,
+        ]{
+            let api=StubV2Api::new(vec![]);
+            let client=V2Client::new(&api);
+            let reply=serde_json::json!({
+                "created":true,
+                "device_key":"",
+                "asset":{"serial":"SN-V21","device_key":"","asset_state":state.wire(),"asset_revision":2}
+            });
+            reconcile_add_asset_fallback(&client,"SN-V21",true,&reply,&reply["asset"],state,v2_contract::Exterior::Good).unwrap();
+            assert!(api.calls.borrow().is_empty(),"must not call asset/update when add-asset already returned matching asset_state");
+        }
+    }
+
+    #[test]fn add_asset_legacy_fallback_uses_revision_at_least_one(){
+        let ok_reply=serde_json::json!({
+            "ok":true,"request_id":"r1","asset_state":"DAMAGED_AT_DC","exterior":"SCREEN_BROKEN",
+            "recall_state":"IDLE","review_required":false,"asset_revision":2,"loan_session_revoked":false
+        });
+        // 1) Missing asset_state and missing asset_revision -> defaults to expected_asset_revision = 1 (never 0)
+        let api1=StubV2Api::new(vec![Ok(ok_reply.clone())]);
+        let reply1=serde_json::json!({"created":true,"device_key":"","asset":{"serial":"SN-OLD1","device_key":""}});
+        reconcile_add_asset_fallback(&V2Client::new(&api1),"SN-OLD1",true,&reply1,&reply1["asset"],v2_contract::AssetState::DamagedAtDc,v2_contract::Exterior::ScreenBroken).unwrap();
+        assert_eq!(api1.calls.borrow().len(),1);
+        assert_eq!(api1.calls.borrow()[0].0,"asset/update");
+        assert_eq!(api1.calls.borrow()[0].1["expected_asset_revision"],1);
+        assert_eq!(api1.calls.borrow()[0].1["asset_state"],"DAMAGED_AT_DC");
+        assert_eq!(api1.calls.borrow()[0].1["exterior"],"SCREEN_BROKEN");
+
+        // 2) Zero asset_revision in reply -> clamped to >= 1
+        let api2=StubV2Api::new(vec![Ok(ok_reply.clone())]);
+        let reply2=serde_json::json!({"created":true,"device_key":"","asset":{"serial":"SN-OLD2","device_key":"","asset_revision":0}});
+        reconcile_add_asset_fallback(&V2Client::new(&api2),"SN-OLD2",true,&reply2,&reply2["asset"],v2_contract::AssetState::SentForRepair,v2_contract::Exterior::Good).unwrap();
+        assert_eq!(api2.calls.borrow()[0].1["expected_asset_revision"],1);
+
+        // 3) Explicit revision >= 1 with mismatched asset_state -> preserves exact revision
+        let api3=StubV2Api::new(vec![Ok(ok_reply)]);
+        let reply3=serde_json::json!({"created":false,"device_key":"","asset":{"serial":"SN-OLD3","device_key":"","asset_state":"AVAILABLE","asset_revision":4}});
+        reconcile_add_asset_fallback(&V2Client::new(&api3),"SN-OLD3",false,&reply3,&reply3["asset"],v2_contract::AssetState::LentOut,v2_contract::Exterior::Good).unwrap();
+        assert_eq!(api3.calls.borrow()[0].1["expected_asset_revision"],4);
+    }
+
+    #[test]fn add_asset_ed1581b8f_atomic_cas_conflict_and_legacy_unsupported_error(){
+        // Backend ed1581b8f returns manualAssetView (no asset_state/asset_revision) after atomically bumping rev 1 -> 2.
+        let api_ed=StubV2Api::new(vec![Err(v2_contract::ApiError::RevisionConflict("CAS_CONFLICT".into()))]);
+        let reply_ed=serde_json::json!({"created":true,"device_key":"","asset":{"serial":"SN-ED15","device_key":"","condition_state":"INTACT"}});
+        reconcile_add_asset_fallback(&V2Client::new(&api_ed),"SN-ED15",true,&reply_ed,&reply_ed["asset"],v2_contract::AssetState::DamagedAtDc,v2_contract::Exterior::Good).unwrap();
+        assert_eq!(api_ed.calls.borrow().len(),1);
+        assert_eq!(api_ed.calls.borrow()[0].1["expected_asset_revision"],1);
+
+        // Very old backend without asset/update -> clean Vietnamese error message.
+        let api_old=StubV2Api::new(vec![Err(v2_contract::ApiError::Rejected("NOT_FOUND".into()))]);
+        let err=reconcile_add_asset_fallback(&V2Client::new(&api_old),"SN-V20",true,&reply_ed,&reply_ed["asset"],v2_contract::AssetState::SentForRepair,v2_contract::Exterior::Good).unwrap_err();
+        assert!(err.contains("SN-V20"),"unexpected error: {err}");
+        assert!(err.contains("Gửi sửa chữa"),"unexpected error: {err}");
+        assert!(err.contains("thủ công"),"unexpected error: {err}");
     }
 }
 

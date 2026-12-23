@@ -304,8 +304,18 @@ impl RelayClient{
         self.call("resolve-conflict",json!({"device_key":device_key,"session":session,"expected_revision":expected_revision}))
     }
     pub fn manual_assets(&self)->Result<Value,RelayError>{self.call("manual-assets",json!({}))}
-    pub fn add_asset(&self,serial:&str,condition_state:&str,note:&str)->Result<Value,RelayError>{
-        self.call("add-asset",json!({"serial":serial,"model":"","condition_state":condition_state,"note":note}))
+    pub fn add_asset(
+        &self,
+        serial: &str,
+        condition_state: &str,
+        note: &str,
+        asset_state: Option<&str>,
+        exterior: Option<&str>,
+    ) -> Result<Value, RelayError> {
+        self.call(
+            "add-asset",
+            add_asset_payload(serial, condition_state, note, asset_state, exterior),
+        )
     }
     pub fn asset_update(&self,body:Value)->Result<Value,RelayError>{
         self.call("asset/update",body)
@@ -500,6 +510,75 @@ impl RelayClient{
         let (more,_cursor,rev,_devices,stats)=self.pull_v2(store)?;
         Ok((more,rev,stats))
     }
+}
+
+/// Build the `add-asset` JSON payload matching Backend `ed1581b8f` validation rules:
+/// - Sends `asset_state` and `exterior` atomically alongside `model: ""`.
+/// - Keeps `condition_state` consistent with `exterior` and `asset_state` so Backend
+///   never rejects with 400 `INVALID_EXTERIOR` or `INVALID_ASSET_STATE`.
+pub fn add_asset_payload(
+    serial: &str,
+    condition_state: &str,
+    note: &str,
+    asset_state: Option<&str>,
+    exterior: Option<&str>,
+) -> Value {
+    let norm_state = asset_state
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty())
+        .map(|s| match s.as_str() {
+            "DAMAGED_SENT_REPAIR" | "SENT_FOR_REPAIR" => "SENT_FOR_REPAIR".to_owned(),
+            _ => s,
+        });
+    let norm_exterior = exterior
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty())
+        .map(|s| match s.as_str() {
+            "INTACT" | "GOOD" => "GOOD".to_owned(),
+            "BROKEN_SCREEN" | "SCREEN_BROKEN" => "SCREEN_BROKEN".to_owned(),
+            _ => s,
+        });
+    let raw_cond = condition_state.trim().to_ascii_uppercase();
+    let effective_cond = match norm_exterior.as_deref() {
+        Some("SCREEN_BROKEN") => "SCREEN_BROKEN",
+        Some("GOOD") => {
+            if raw_cond == "DAMAGED"
+                && !matches!(norm_state.as_deref(), Some("AVAILABLE") | Some("LENT_OUT"))
+            {
+                "DAMAGED"
+            } else {
+                "INTACT"
+            }
+        }
+        _ => {
+            if raw_cond == "DAMAGED"
+                && matches!(norm_state.as_deref(), Some("AVAILABLE") | Some("LENT_OUT"))
+            {
+                "INTACT"
+            } else {
+                match raw_cond.as_str() {
+                    "SCREEN_BROKEN" => "SCREEN_BROKEN",
+                    "DAMAGED" => "DAMAGED",
+                    _ => "INTACT",
+                }
+            }
+        }
+    };
+    let mut body = json!({
+        "serial": serial,
+        "model": "",
+        "condition_state": effective_cond,
+        "note": note,
+    });
+    if let Some(obj) = body.as_object_mut() {
+        if let Some(st) = norm_state {
+            obj.insert("asset_state".into(), Value::String(st));
+        }
+        if let Some(ext) = norm_exterior {
+            obj.insert("exterior".into(), Value::String(ext));
+        }
+    }
+    body
 }
 
 #[cfg(test)]
