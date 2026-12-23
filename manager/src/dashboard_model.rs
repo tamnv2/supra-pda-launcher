@@ -149,12 +149,440 @@ pub fn policy_batch_status_label(status:supra_pda_manager_core::v2_contract::Pol
     use supra_pda_manager_core::v2_contract::PolicyBatchItemStatus;
     match status{
         PolicyBatchItemStatus::Ready=>"Sẵn sàng áp dụng",
-        PolicyBatchItemStatus::Applied=>"Đã áp dụng",
+        PolicyBatchItemStatus::Applied|PolicyBatchItemStatus::Updated=>"Đã lưu trên hệ thống",
+        PolicyBatchItemStatus::Unchanged=>"Không có thay đổi",
         PolicyBatchItemStatus::Unsupported=>"Phiên bản Launcher cũ chưa hỗ trợ",
+        PolicyBatchItemStatus::SkippedScopeChanged=>"Bỏ qua do phạm vi đã thay đổi",
         PolicyBatchItemStatus::Conflict=>"Xung đột cấu hình",
         PolicyBatchItemStatus::NotFound=>"Không tìm thấy thiết bị",
         PolicyBatchItemStatus::Failed=>"Chưa thể áp dụng",
     }
+}
+
+/// Canonical selection key based on `asset_id`, with safe fallback to `device_key` / `manual:<serial>`.
+pub fn asset_selection_id(v:&Value)->String{
+    let aid=text(v,"asset_id").trim();
+    if !aid.is_empty(){return aid.to_owned();}
+    if pending(v){
+        return format!("pending:{}:{}",text(v,"device_key"),text(v,"credential_hash"));
+    }
+    if manual_asset_only(v){
+        let s=text(v,"serial").trim();
+        if !s.is_empty(){return format!("manual:{}",s.to_ascii_uppercase());}
+    }
+    let dk=text(v,"device_key").trim();
+    if !dk.is_empty(){return dk.to_owned();}
+    format!("serial:{}",text(v,"serial").trim().to_ascii_uppercase())
+}
+
+pub fn is_unenrolled_asset(v:&Value)->bool{
+    manual_asset_only(v)
+        || text(v,"asset_id").starts_with("manual:")
+        || (text(v,"device_key").len()!=64 && !pending(v))
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum OperationalStatus{
+    Idle,          // Đang rảnh (Khả dụng)
+    InUse,         // Đang dùng (Khả dụng)
+    LentOut,       // Cho mượn (Không khả dụng)
+    DamagedAtDc,   // Hư hỏng tại DC (Không khả dụng)
+    SentForRepair, // Hư hỏng gửi sửa (Không khả dụng)
+}
+impl OperationalStatus{
+    pub fn table_label(self)->&'static str{
+        match self{
+            Self::Idle=>"Đang rảnh",
+            Self::InUse=>"Đang dùng",
+            Self::LentOut=>"Cho mượn",
+            Self::DamagedAtDc=>"Hư hỏng tại DC",
+            Self::SentForRepair=>"Hư hỏng gửi sửa",
+        }
+    }
+    pub fn is_available(self)->bool{
+        matches!(self,Self::Idle|Self::InUse)
+    }
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ExteriorTone{Intact,Broken,Review}
+
+/// Column 4 (`Ngoại quan`): NEVER prints "Hư hỏng". Legacy `DAMAGED` rows flagged with
+/// `review_required=true` display "Cần đối soát"; otherwise maps to "Vỡ màn hình" or "Nguyên vẹn".
+pub fn exterior_column_display(v:&Value)->(&'static str,ExteriorTone){
+    let review_required=v.get("review_required").and_then(Value::as_bool)==Some(true);
+    if review_required{
+        return ("Cần đối soát",ExteriorTone::Review);
+    }
+    if is_row_screen_broken(v){
+        ("Vỡ màn hình",ExteriorTone::Broken)
+    }else{
+        ("Nguyên vẹn",ExteriorTone::Intact)
+    }
+}
+
+pub fn is_row_screen_broken(v:&Value)->bool{
+    if let Some(ext)=v.get("exterior").and_then(Value::as_str).and_then(supra_pda_manager_core::v2_contract::Exterior::parse){
+        return ext==supra_pda_manager_core::v2_contract::Exterior::ScreenBroken;
+    }
+    match condition_state(v){
+        Some("SCREEN_BROKEN")=>true,
+        Some("INTACT")=>false,
+        Some("DAMAGED")=>v.get("broken").and_then(Value::as_bool)==Some(true),
+        _=>broken(v),
+    }
+}
+
+fn parse_semver3(raw:&str)->Option<(u32,u32,u32)>{
+    let s=raw.trim().trim_start_matches(['v','V']);
+    let mut parts=s.split('.');
+    let a=parts.next()?.parse::<u32>().ok()?;
+    let b=parts.next()?.parse::<u32>().ok()?;
+    let c_raw=parts.next()?;
+    let c_digits:String=c_raw.chars().take_while(|ch|ch.is_ascii_digit()).collect();
+    let c=c_digits.parse::<u32>().ok()?;
+    Some((a,b,c))
+}
+
+pub fn row_launcher_version(v:&Value)->String{
+    let direct=text(v,"launcher_version").trim();
+    if !direct.is_empty(){return direct.to_owned();}
+    let nested=v.pointer("/device_info/launcher_version").and_then(Value::as_str).unwrap_or("").trim();
+    nested.to_owned()
+}
+
+pub fn is_row_ota_outdated(v:&Value)->bool{
+    if pending(v)||is_unenrolled_asset(v){return false;}
+    if let Some(flag)=v.get("ota_outdated").and_then(Value::as_bool){
+        return flag;
+    }
+    let ver=row_launcher_version(v);
+    if let Some(parsed)=parse_semver3(&ver){
+        return parsed<(0,4,14);
+    }
+    false
+}
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct LauncherCellInfo{
+    pub label:String,
+    pub ota_outdated:bool,
+    pub locked:bool,
+    pub health_warning:bool,
+    pub capabilities:supra_pda_manager_core::v2_contract::LauncherCapabilities,
+}
+
+pub fn launcher_column_display(v:&Value,at_ms:i64,live_locked:bool)->LauncherCellInfo{
+    let capabilities=supra_pda_manager_core::v2_contract::LauncherCapabilities::from_row(v);
+    if is_unenrolled_asset(v){
+        return LauncherCellInfo{
+            label:"Chưa cài".into(),
+            ota_outdated:false,
+            locked:false,
+            health_warning:false,
+            capabilities,
+        };
+    }
+    let mode_prefix=if capabilities.is_owner_mode(v){"Owner"}else{"Thường"};
+    let ver=row_launcher_version(v);
+    let clean_ver=ver.trim().trim_start_matches(['v','V']);
+    let label=if clean_ver.is_empty(){
+        mode_prefix.to_owned()
+    }else{
+        format!("{mode_prefix}_v{clean_ver}")
+    };
+    let locked=live_locked||row_locked_from_snapshot(v,at_ms);
+    let ota_outdated=is_row_ota_outdated(v);
+    let health_warning=capabilities.has_health_warning();
+    LauncherCellInfo{label,ota_outdated,locked,health_warning,capabilities}
+}
+
+pub fn row_locked_from_snapshot(v:&Value,at_ms:i64)->bool{
+    if pending(v)||is_unenrolled_asset(v){return false;}
+    let lock_until=v.get("lock_until_ms").and_then(Value::as_i64).unwrap_or(0);
+    if lock_until>at_ms{return true;}
+    if matches!(v.get("lifecycle").and_then(Value::as_str),Some("LOCKED")){return true;}
+    matches!(
+        v.get("lock_level").and_then(Value::as_str).and_then(supra_pda_manager_core::v2_contract::LockLevel::parse),
+        Some(supra_pda_manager_core::v2_contract::LockLevel::FullDo|supra_pda_manager_core::v2_contract::LockLevel::LimitedOverlay)
+    )
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct RowClassification{
+    pub is_manual:bool,
+    pub status:OperationalStatus,
+    pub asset_available:bool,
+    pub screen_broken:bool,
+    pub review_required:bool,
+    pub launcher_locked:bool,
+    pub ota_outdated:bool,
+}
+
+/// Classifies one non-pending PDA row into the 5 mutually exclusive operational statuses
+/// and orthogonal exterior / lock / OTA flags so all 5 M2 identities hold identically.
+pub fn classify_row(r:&Value,at_ms:i64,live_locked:bool)->Option<RowClassification>{
+    use supra_pda_manager_core::v2_contract::{AssetState,DeviceStatus};
+    if pending(r){return None;}
+    let is_manual=is_unenrolled_asset(r);
+    let has_session=!text(r,"session").is_empty();
+    let status_v2=r.get("status").and_then(Value::as_str).and_then(DeviceStatus::parse);
+    let asset_st=r.get("asset_state").and_then(Value::as_str).and_then(AssetState::parse);
+    let repair_active=r.get("repair_v2").is_some_and(|m|!matches!(m.get("status").and_then(Value::as_str),Some("CANCELLED"|"EXPIRED"|"REENROLLED")));
+    let is_damaged=damaged(r)||status_v2==Some(DeviceStatus::Damaged);
+    let life=text(r,"lifecycle");
+
+    let status=if asset_st==Some(AssetState::SentForRepair)
+        || status_v2==Some(DeviceStatus::InRepair)
+        || repair_active
+        || (matches!(life,"PENDING_REPAIR"|"IN_REPAIR") && !is_damaged)
+    {
+        OperationalStatus::SentForRepair
+    }else if asset_st==Some(AssetState::DamagedAtDc) || is_damaged{
+        OperationalStatus::DamagedAtDc
+    }else if asset_st==Some(AssetState::LentOut) && !has_session{
+        OperationalStatus::LentOut
+    }else if has_session || status_v2==Some(DeviceStatus::InUse) || matches!(life,"BORROWED"|"IN_USE"){
+        OperationalStatus::InUse
+    }else{
+        OperationalStatus::Idle
+    };
+
+    let screen_broken=is_row_screen_broken(r);
+    let review_required=r.get("review_required").and_then(Value::as_bool)==Some(true);
+    let launcher_locked=!is_manual&&(live_locked||row_locked_from_snapshot(r,at_ms));
+    let ota_outdated=!is_manual&&is_row_ota_outdated(r);
+    Some(RowClassification{
+        is_manual,
+        status,
+        asset_available:status.is_available(),
+        screen_broken,
+        review_required,
+        launcher_locked,
+        ota_outdated,
+    })
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum KpiFilter{
+    All,
+    Available,
+    Unavailable,
+    LentOut,
+    DamagedAtDc,
+    SentForRepair,
+    ExteriorIntact,
+    ExteriorBroken,
+    Idle,
+    InUse,
+    LauncherLocked,
+    OtaOutdated,
+}
+impl KpiFilter{
+    pub fn label(self)->&'static str{
+        match self{
+            Self::All=>"Tổng PDA",
+            Self::Available=>"Khả dụng",
+            Self::Unavailable=>"Không khả dụng",
+            Self::LentOut=>"Cho mượn",
+            Self::DamagedAtDc=>"Hư hỏng tại DC",
+            Self::SentForRepair=>"Hư hỏng gửi đi sửa chữa",
+            Self::ExteriorIntact=>"Nguyên vẹn",
+            Self::ExteriorBroken=>"Vỡ màn hình",
+            Self::Idle=>"Đang rảnh",
+            Self::InUse=>"Đang sử dụng",
+            Self::LauncherLocked=>"Khóa Launcher",
+            Self::OtaOutdated=>"Chưa cập nhật OTA",
+        }
+    }
+    pub fn cluster(self)->u8{
+        match self{
+            Self::All|Self::Available|Self::Unavailable=>1,
+            Self::LentOut|Self::DamagedAtDc|Self::SentForRepair=>2,
+            Self::ExteriorIntact|Self::ExteriorBroken=>3,
+            Self::Idle|Self::InUse=>4,
+            Self::LauncherLocked=>5,
+            Self::OtaOutdated=>6,
+        }
+    }
+}
+
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct Kpi12{
+    pub total:usize,
+    pub available:usize,
+    pub unavailable:usize,
+    pub lent_out:usize,
+    pub damaged_at_dc:usize,
+    pub sent_for_repair:usize,
+    pub intact:usize,
+    pub screen_broken:usize,
+    pub idle:usize,
+    pub in_use:usize,
+    pub launcher_locked:usize,
+    pub ota_outdated:usize,
+    pub pending_approval:usize,
+}
+impl Kpi12{
+    pub fn count_for(self,f:KpiFilter)->usize{
+        match f{
+            KpiFilter::All=>self.total,
+            KpiFilter::Available=>self.available,
+            KpiFilter::Unavailable=>self.unavailable,
+            KpiFilter::LentOut=>self.lent_out,
+            KpiFilter::DamagedAtDc=>self.damaged_at_dc,
+            KpiFilter::SentForRepair=>self.sent_for_repair,
+            KpiFilter::ExteriorIntact=>self.intact,
+            KpiFilter::ExteriorBroken=>self.screen_broken,
+            KpiFilter::Idle=>self.idle,
+            KpiFilter::InUse=>self.in_use,
+            KpiFilter::LauncherLocked=>self.launcher_locked,
+            KpiFilter::OtaOutdated=>self.ota_outdated,
+        }
+    }
+}
+
+pub fn row_matches_kpi_filter(r:&Value,filter:KpiFilter,at_ms:i64,live_locked:bool)->bool{
+    if filter==KpiFilter::All{return true;}
+    let Some(c)=classify_row(r,at_ms,live_locked) else{return false;};
+    match filter{
+        KpiFilter::All=>true,
+        KpiFilter::Available=>c.asset_available,
+        KpiFilter::Unavailable=>!c.asset_available,
+        KpiFilter::LentOut=>c.status==OperationalStatus::LentOut,
+        KpiFilter::DamagedAtDc=>c.status==OperationalStatus::DamagedAtDc,
+        KpiFilter::SentForRepair=>c.status==OperationalStatus::SentForRepair,
+        KpiFilter::ExteriorIntact=>!c.screen_broken,
+        KpiFilter::ExteriorBroken=>c.screen_broken,
+        KpiFilter::Idle=>c.status==OperationalStatus::Idle,
+        KpiFilter::InUse=>c.status==OperationalStatus::InUse,
+        KpiFilter::LauncherLocked=>c.launcher_locked,
+        KpiFilter::OtaOutdated=>c.ota_outdated,
+    }
+}
+
+/// Computes the 12-tile KPI block obeying all 5 M2 hard identities:
+/// 1) `available = idle + in_use`
+/// 2) `unavailable = lent_out + damaged_at_dc + sent_for_repair`
+/// 3) `total = available + unavailable`
+/// 4) `intact + screen_broken = total`
+/// 5) manual (unenrolled) assets never count toward `launcher_locked` or `ota_outdated`.
+pub fn compute_kpi_12(
+    rows:&[Value],
+    stats:Option<&Value>,
+    live_locked_keys:&BTreeSet<String>,
+    at_ms:i64,
+)->Kpi12{
+    let mut kpi=Kpi12::default();
+    if !rows.is_empty(){
+        let mut seen:BTreeSet<String>=BTreeSet::new();
+        for r in rows{
+            let id=asset_selection_id(r);
+            if !seen.insert(id){continue;}
+            if pending(r){
+                kpi.pending_approval+=1;
+                continue;
+            }
+            let dk=text(r,"device_key");
+            let live_locked=!dk.is_empty()&&live_locked_keys.contains(dk);
+            let Some(c)=classify_row(r,at_ms,live_locked) else{continue;};
+            match c.status{
+                OperationalStatus::Idle=>kpi.idle+=1,
+                OperationalStatus::InUse=>kpi.in_use+=1,
+                OperationalStatus::LentOut=>kpi.lent_out+=1,
+                OperationalStatus::DamagedAtDc=>kpi.damaged_at_dc+=1,
+                OperationalStatus::SentForRepair=>kpi.sent_for_repair+=1,
+            }
+            if c.screen_broken{kpi.screen_broken+=1;}else{kpi.intact+=1;}
+            if c.launcher_locked{kpi.launcher_locked+=1;}
+            if c.ota_outdated{kpi.ota_outdated+=1;}
+        }
+        kpi.available=kpi.idle+kpi.in_use;
+        kpi.unavailable=kpi.lent_out+kpi.damaged_at_dc+kpi.sent_for_repair;
+        kpi.total=kpi.available+kpi.unavailable;
+        return kpi;
+    }
+    if let Some(k)=supra_pda_manager_core::v2_contract::KpiV21::from_stats(stats){
+        kpi.idle=k.idle.min(k.available);
+        kpi.in_use=k.in_use;
+        kpi.available=kpi.idle+kpi.in_use;
+        kpi.damaged_at_dc=k.damaged_at_dc;
+        kpi.sent_for_repair=k.sent_for_repair;
+        kpi.unavailable=kpi.lent_out+kpi.damaged_at_dc+kpi.sent_for_repair;
+        kpi.total=kpi.available+kpi.unavailable;
+        kpi.intact=kpi.total;
+        kpi.screen_broken=0;
+        kpi.launcher_locked=k.launcher_locked;
+        kpi.ota_outdated=k.ota_outdated;
+    }
+    kpi
+}
+
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct SelectionCapabilities{
+    pub total_selected:usize,
+    pub enrolled_count:usize,
+    pub manual_count:usize,
+    pub active_loan_count:usize,
+    pub reapproval_eligible_count:usize,
+    pub can_lock_unlock:bool,
+    pub can_notice:bool,
+    pub can_exit_mnv:bool,
+    pub can_offline_otp:bool,
+    pub can_timed_lock:bool,
+    pub can_update_asset:bool,
+    pub can_update_exterior:bool,
+    pub can_sync_now:bool,
+    pub can_remote_uninstall:bool,
+    pub can_reset_approval:bool,
+    pub can_view_detail_log:bool,
+    pub can_delete_device:bool,
+}
+
+/// M4 capability gating: unenrolled manual assets enable ONLY
+/// `Cập nhật Tài sản & Tình trạng`, `Cập nhật Ngoại quan`, `Xem chi tiết & Nhật ký`, `Xóa thiết bị`.
+/// `Cấp Offline OTP` is enabled ONLY when exactly 1 enrolled PDA is selected.
+pub fn compute_selection_capabilities(
+    targets:&[&Value],
+    online:bool,
+    authenticated:bool,
+    busy:bool,
+    is_owner:bool,
+    at_ms:i64,
+)->SelectionCapabilities{
+    let mut cap=SelectionCapabilities{total_selected:targets.len(),..Default::default()};
+    for r in targets{
+        if pending(r){continue;}
+        if is_unenrolled_asset(r){
+            cap.manual_count+=1;
+        }else{
+            cap.enrolled_count+=1;
+            let has_session=!text(r,"session").is_empty();
+            let return_pending=r.get("return_pending").and_then(Value::as_i64).unwrap_or(0)!=0;
+            if has_session&&!return_pending{cap.active_loan_count+=1;}
+            let lock_until=r.get("lock_until_ms").and_then(Value::as_i64).unwrap_or(0);
+            if !has_session&&!return_pending&&text(r,"conflict_session").is_empty()&&lock_until<=at_ms
+                &&r.get("reapproval_supported").and_then(Value::as_bool)==Some(true)
+            {
+                cap.reapproval_eligible_count+=1;
+            }
+        }
+    }
+    let active=online&&!busy;
+    let only_enrolled=cap.enrolled_count>0&&cap.manual_count==0;
+    cap.can_lock_unlock=active&&only_enrolled&&cap.enrolled_count<=100;
+    cap.can_notice=active&&only_enrolled&&cap.enrolled_count<=100;
+    cap.can_exit_mnv=active&&cap.manual_count==0&&cap.active_loan_count>0&&cap.active_loan_count<=100;
+    cap.can_offline_otp=(online||authenticated)&&!busy&&cap.total_selected==1&&cap.enrolled_count==1&&cap.manual_count==0;
+    cap.can_timed_lock=active&&only_enrolled&&cap.enrolled_count<=100;
+    cap.can_update_asset=active&&cap.total_selected==1&&(cap.enrolled_count==1||cap.manual_count==1);
+    cap.can_update_exterior=active&&cap.total_selected==1&&(cap.enrolled_count==1||cap.manual_count==1);
+    cap.can_sync_now=active&&only_enrolled;
+    cap.can_remote_uninstall=active&&is_owner&&only_enrolled;
+    cap.can_reset_approval=active&&cap.manual_count==0&&cap.reapproval_eligible_count>0;
+    cap.can_view_detail_log=cap.total_selected==1&&(cap.enrolled_count==1||cap.manual_count==1);
+    cap.can_delete_device=active&&is_owner&&cap.total_selected>0&&(cap.enrolled_count>0||cap.manual_count>0);
+    cap
 }
 /// Client-side UI guard before staging a package into `package_deny`.
 pub fn can_deny_package_ui(package_name:&str)->Result<String,String>{
@@ -359,7 +787,7 @@ impl AppRow{
     pub fn editable(&self)->bool{self.total>0&&self.devices.len()==self.total&&self.devices.values().all(Option::is_some)}
 }
 pub fn apps_for(rows:&[Value],selected:&BTreeSet<String>,common_only:bool)->Vec<AppRow>{
-    let devices:Vec<_>=rows.iter().filter(|r|!pending(r)&&selected.contains(&identity(r))).collect();
+    let devices:Vec<_>=rows.iter().filter(|r|!pending(r)&&(selected.contains(&asset_selection_id(r))||selected.contains(&identity(r)))).collect();
     let total=devices.len();let mut groups:BTreeMap<AppKey,AppRow>=BTreeMap::new();
     for r in devices{
         let d=text(r,"device_key");

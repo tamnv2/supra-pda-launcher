@@ -268,3 +268,75 @@ fn l6_otp_leading_zero_vectors_spot_check() {
     let rec = v21_recovery_4to6(&k_rec, "000000000000000000000000000000000000000000000000000000000000000b", "SN-V21-001", 1, "0001").unwrap();
     assert_eq!(rec, "088380");
 }
+
+#[test]
+fn m5_policy_batch_d94766825_preview_id_errors_and_scope_changed() {
+    let d1 = key_hex('1');
+    let d2 = key_hex('2');
+    let targets = vec![
+        PolicyBatchTarget {
+            device_key: d1.clone(),
+            expected_device_policy_revision: Some(1),
+            rules: vec![],
+            package_deny: vec!["com.blocked.app".into()],
+            package_deny_remove: vec![],
+        },
+        PolicyBatchTarget {
+            device_key: d2.clone(),
+            expected_device_policy_revision: Some(1),
+            rules: vec![],
+            package_deny: vec!["com.blocked.app".into()],
+            package_deny_remove: vec![],
+        },
+    ];
+    let preview_uuid = "11111111-2222-3333-4444-555555555555";
+    let api = FakeApi::new(vec![
+        Ok(json!({
+            "phase": "PREVIEW",
+            "preview_id": preview_uuid,
+            "policy_rev": 10,
+            "global_policy_revision": 2,
+            "summary": {"selected": 2, "total": 2, "ready": 2, "unsupported": 0, "scope_changed": 0, "conflict": 0, "failed": 0},
+            "results": [
+                {"device_key": d1, "status": "READY", "applied": false, "will_change": true},
+                {"device_key": d2, "status": "READY", "applied": false, "will_change": true}
+            ]
+        })),
+        Ok(json!({"error": "PREVIEW_EXPIRED", "error_code": "PREVIEW_EXPIRED"})),
+        Ok(json!({"error": "PREVIEW_PAYLOAD_MISMATCH", "error_code": "PREVIEW_PAYLOAD_MISMATCH"})),
+        Ok(json!({
+            "phase": "APPLY",
+            "preview_id": preview_uuid,
+            "request_id": "req-pb-d947",
+            "policy_rev": 11,
+            "global_policy_revision": 2,
+            "summary": {"selected": 2, "total": 2, "updated": 1, "unchanged": 0, "applied": 1, "skipped": 1, "scope_changed": 1, "unsupported": 0, "conflict": 0, "failed": 0},
+            "results": [
+                {"device_key": d1, "status": "UPDATED", "applied": true, "changed": true, "policy_applied_rev": 10, "policy_delivery": {"state": "PENDING_DELIVERY", "sent_rev": 10, "received_rev": 10, "applied_rev": 10, "target_policy_rev": 11, "device_policy_revision": 2}},
+                {"device_key": d2, "status": "SKIPPED_SCOPE_CHANGED", "error_code": "SKIPPED_SCOPE_CHANGED", "reason": "SCOPE_ASSET_STATE_MISMATCH", "applied": false}
+            ]
+        })),
+    ]);
+    let client = V2Client::new(&api);
+    let mut session = PolicyBatchSession::new(targets, "sync d94766825")
+        .unwrap()
+        .with_request_id("req-pb-d947")
+        .unwrap();
+    let prev = session.run_preview(&client).unwrap();
+    assert_eq!(prev.preview_id.as_deref(), Some(preview_uuid));
+    assert_eq!(session.preview_id(), Some(preview_uuid));
+
+    assert_eq!(session.run_apply(&client), Err(ApiError::PreviewExpired));
+    assert_eq!(session.run_apply(&client), Err(ApiError::PreviewPayloadMismatch));
+    let applied = session.run_apply(&client).unwrap();
+    assert_eq!(applied.saved_count(), 1);
+    assert_eq!(applied.applied_on_device_count(), 0, "saved on server != applied on device yet");
+    assert_eq!(applied.scope_changed_devices().len(), 1);
+    assert_eq!(applied.scope_changed_devices()[0].status, PolicyBatchItemStatus::SkippedScopeChanged);
+
+    let calls = api.calls.borrow();
+    assert_eq!(calls[1].1["preview_id"], preview_uuid);
+    assert_eq!(calls[2].1["preview_id"], preview_uuid);
+    assert_eq!(calls[3].1["preview_id"], preview_uuid);
+    assert_eq!(calls[3].1["request_id"], "req-pb-d947");
+}

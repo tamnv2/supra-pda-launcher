@@ -67,3 +67,31 @@ Branch: `feat/v21-launcher` (branched from `feat/v21-contract` @ `89bd88fe655b6d
   - Bổ sung 6 unit test mới (mapping nhãn tiếng Việt sạch, `AssetUpdateDialogState` enrolled/manual + reload sau `RevisionConflict`, khóa cứng `PROTECTED_PACKAGES` trên UI, fallback `0.4.13` và redact mã OTP trong `Debug`, kiểm tra bản quyền & version `1.0.17`).
   - Xác minh đủ 5 lệnh Rust Quality Gate trong `manager/`: `cargo fmt --check` (chỉ còn diff baseline toàn repo theo style gọn sẵn có, không refactor thừa ngoài phạm vi), `cargo check` PASS, `cargo clippy --all-targets` PASS (0 lỗi, 0 warning mới; tồn đọng baseline: 28 lib / 82 bin), `cargo test` PASS (`131 lib + 99 bin + 5 contract = 235 passed`, 0 failed, 1 ignored baseline), `cargo build --release` PASS (`manager/target/release/SUPRA-PDA-Manager.exe`, `21,417,984` bytes / `20.43 MB`).
   - `NOT VERIFIED`: kiểm thử runtime E2E nối trực tiếp Backend V2.1 và kiểm thử giao diện thủ công trên Windows ở các độ phân giải 1280/1366/1600 (Light/Dark).
+
+## Step 4C/6 — Khóa UI Spec & Đại tu toàn diện Desktop Manager Rust (`feat/v21-manager`)
+
+- [x] **Phần 1 — Khóa tài liệu đặc tả UI (`docs/PDA_UI_SPEC_V21_LOCKED.md`):**
+  - Lưu khóa đầy đủ 6 mục đặc tả giao diện, nghiệp vụ M1–M5, L6 và đồng bộ wire Backend `d94766825` làm căn cứ kiểm thử và nghiệm thu.
+- [x] **Mục 1 — Top Header (~38px), Bản quyền & Xóa hoàn toàn Footer đáy:**
+  - Đặt chính xác `"Phát triển hệ thống bởi tamnv2 - Pick Pack 1291"` ngay cạnh tiêu đề `SUPRA PDA Manager` trên thanh Top Header (bỏ pill `Pick Pack 1291` trùng lặp, không ghi `V2.1`).
+  - Xóa hoàn toàn `TopBottomPanel::bottom("copyright-footer")` và dòng `Phiên bản 1.0.17` thừa ở góc dưới phải; phiên bản `v1.0.17` chỉ còn tại thẻ `ĐĂNG NHẬP QUẢN TRỊ`.
+- [x] **Mục 2 — Dải 4 thẻ hàng trên & 12 ô KPI / 6 cụm màu (M2, M3):**
+  - Bố cục 1 hàng ngang 4 thẻ tỷ lệ `15.5% | 52.5% | 15.0% | 17.0%` trên màn hình rộng (tự chuyển bố cục 2 hàng khi hẹp/DPI cao).
+  - Khối `THỐNG KÊ PDA` 12 ô (2×6) chia 6 cụm màu nền riêng biệt kèm chú giải 6 cụm màu, pill lọc đang bật + nút `×`, lọc bảng PDA khớp 100% số lượng KPI và đảm bảo đủ 5 đẳng thức cứng M2 (bao gồm fallback backend cũ và loại trừ manual asset khỏi `Khóa Launcher` & `Chưa cập nhật OTA`).
+- [x] **Mục 3 — Vùng chia đôi 71% | 29% & Bảng `DANH SÁCH PDA` đúng 10 cột (M3):**
+  - Xóa hoàn toàn cột `Thao tác` trên từng dòng; giữ chính xác 10 cột (`[Checkbox]`, `Serial / ID`, `Tài sản`, `Ngoại quan`, `Tình trạng`, `Launcher & Version`, `Kết nối & Pin`, `Mã nhân viên`, `NCC`, `Họ và tên`).
+  - Cột `Ngoại quan` tuyệt đối không hiện `Hư hỏng`, hiển thị `Cần đối soát` khi `review_required=true`; cột `Launcher & Version` parse `launcher_capabilities` (`launcher_mode`, `enforcement_health`, `lock_level`, `home_verified`, `guard_connected`) với fallback an toàn cho backend cũ.
+  - Panel phải `ỨNG DỤNG TRÊN PDA` (29%): nút chính `Bật/Tắt hàng loạt` góc trên phải, thanh đối tượng đang chọn, tìm app, bảng 4 cột (`✓ | Tên ứng dụng | Package | Quyền`), chân panel (`Chờ lưu` / `Hủy` / `Lưu thay đổi`).
+- [x] **Mục 4 — Selection định danh `asset_id` & Thanh thao tác theo năng lực (M4):**
+  - Dùng `asset_id` (fallback `device_key`/`manual:<serial>`) làm khóa chọn; click dòng khi đã tích checkbox không xóa tập checkbox; cảnh báo rõ số máy đang chọn nằm ngoài bộ lọc.
+  - Thanh thao tác phía trên bảng (`Khóa / Mở khóa`, `Gửi thông báo`, `Thoát MNV`, `Cấp Offline OTP`, menu `Nghiệp vụ ▾`) sáng/mờ đúng năng lực từng loại thiết bị; `Khóa / Mở khóa` luôn mở hộp thoại chọn rõ `Khóa Launcher` / `Mở khóa Launcher`; thao tác phá hủy hiển thị rõ danh sách & số máy bị tác động.
+- [x] **Mục 5 — Modal Batch Policy 2 pha (`d94766825`) & Bảo mật Offline OTP (L6):**
+  - `policy/batch` pha `APPLY` gửi kèm đúng `preview_id` từ pha `PREVIEW`, giữ nguyên `request_id` khi thử lại, xử lý rõ `PREVIEW_EXPIRED`, `PREVIEW_PAYLOAD_MISMATCH`, `SKIPPED_SCOPE_CHANGED`, và tách bạch `Đã lưu trên hệ thống` với `Đã áp dụng trên PDA` (`policy_applied_rev`).
+  - Modal `Bật/Tắt ứng dụng hàng loạt` có đủ Bước 1 (chọn app + BẬT/TẮT, khóa cứng gói bảo vệ) và Bước 2 (phạm vi `Toàn bộ PDA` + `Bỏ qua máy Không khả dụng` / `Các PDA đang có MNV` / `Danh sách tích chọn`).
+  - Offline OTP (L6) giữ DPAPI `CurrentUser`, hỗ trợ cả TOTP 6 số và khôi phục 4→6 số, nạp khóa đúng PDA đang chọn và zeroize ngay khi khóa/đăng xuất.
+- [x] **Mục 6 — Windows Hello gắn HWND an toàn (M1 — `manager/src/hello.rs` & `gui.rs`):**
+  - Dùng `IUserConsentVerifierInterop::RequestVerificationForWindowAsync(hwnd, ...)` trên Windows 11 khi có HWND hợp lệ, fallback an toàn trên Windows 10; tạm hạ và khôi phục `WS_EX_TOPMOST`; không dùng `AllowSetForegroundWindow(ASFW_ANY)`.
+  - `HelloAttemptTracker` giới hạn tối đa 1 yêu cầu active mỗi phiên khóa và gắn kết quả với `(unlock_attempt_id, lock_generation)`.
+- [x] **Kiểm thử & Quality Gate Rust:**
+  - `cargo check --all-targets`, `cargo clippy --all-targets`, `cargo test`, `cargo build --release` (`manager/target/release/SUPRA-PDA-Manager.exe`, version `1.0.17`) đều PASS.
+  - `NOT VERIFIED`: kiểm thử trực quan thủ công trên màn hình Windows 1366×768 / 1600×900 / 1920×1080 (DPI 100/125/150%, Light/Dark) và E2E nối trực tiếp Backend `d94766825`.

@@ -27,6 +27,8 @@ fn v2_err(e:ApiError)->String{match e{
     ApiError::Rejected(_)=>"Máy chủ từ chối thao tác; vui lòng đồng bộ lại rồi thử lại".into(),
     ApiError::RevisionConflict(msg)=>msg,
     ApiError::ProtectedPackageForbidden(pkg)=>format!("Không được phép chặn ứng dụng hệ thống được bảo vệ ({pkg})"),
+    ApiError::PreviewExpired=>"Bản xem trước đã hết hạn — vui lòng bấm Xem trước lại trước khi áp dụng.".into(),
+    ApiError::PreviewPayloadMismatch=>"Danh sách máy hoặc ứng dụng đã thay đổi so với bản xem trước — vui lòng bấm Xem trước lại.".into(),
 }}
 fn err(e:RelayError)->String{match e{
     RelayError::Auth=>"Cần xác thực lại tài khoản quản trị".into(),
@@ -65,6 +67,9 @@ fn err(e:RelayError)->String{match e{
         "DEVICE_MISMATCH"=>"Thông tin PDA không khớp; đồng bộ lại rồi thử lại".into(),
         "MAINTENANCE_ALREADY_PENDING"=>"PDA đã có yêu cầu bàn giao đang chờ".into(),
         "POLICY_REVISION_CONFLICT"=>"Chính sách đã thay đổi; đồng bộ lại rồi thử lại".into(),
+        "PREVIEW_REQUIRED"|"PREVIEW_NOT_FOUND"|"PREVIEW_EXPIRED"=>"Bản xem trước đã hết hạn hoặc không tồn tại; vui lòng xem trước lại".into(),
+        "PREVIEW_PAYLOAD_MISMATCH"|"PREVIEW_ACTOR_OR_SITE_MISMATCH"=>"Nội dung áp dụng không khớp bản xem trước; vui lòng xem trước lại".into(),
+        "SKIPPED_SCOPE_CHANGED"=>"Thiết bị đã thay đổi phạm vi; bỏ qua an toàn".into(),
         "UNSUPPORTED"=>"PDA hoặc service không hỗ trợ thao tác này".into(),
         "OFFLINE"=>"PDA đang ngoại tuyến; thao tác này cần PDA trực tuyến".into(),
         "ACTION_NOT_FOUND"=>"Không tìm thấy yêu cầu".into(),
@@ -853,8 +858,8 @@ impl Worker{
                     Ok(resp)=>{
                         let s=resp.summary;
                         let msg=format!(
-                            "Xem trước hoàn tất: {} sẵn sàng • {} phiên bản cũ chưa hỗ trợ • {} xung đột",
-                            s.ready,s.unsupported,s.conflict
+                            "Xem trước hoàn tất: {} sẵn sàng • {} bản cũ chưa hỗ trợ • {} bỏ qua đổi phạm vi • {} xung đột",
+                            s.ready,s.unsupported,s.scope_changed,s.conflict
                         );
                         out.policy_batch_update=Some(Ok(session));
                         Ok(msg)
@@ -871,13 +876,15 @@ impl Worker{
                 match session.run_apply(&V2Client::new(relay)){
                     Ok(resp)=>{
                         let s=resp.summary;
+                        let saved=resp.saved_count();
+                        let on_device=resp.applied_on_device_count();
                         let msg=if resp.is_partial_success(){
                             format!(
-                                "Áp dụng thành công một phần: {} đã áp dụng • {} chưa hỗ trợ • {} xung đột • {} thất bại",
-                                s.applied,s.unsupported,s.conflict,s.failed
+                                "Đã lưu trên hệ thống {saved}/{} • Đã áp dụng trên PDA {on_device} • Bỏ qua đổi phạm vi: {} • Chưa hỗ trợ: {} • Xung đột: {}",
+                                s.total,s.scope_changed,s.unsupported,s.conflict
                             )
                         }else{
-                            format!("Đã áp dụng chính sách cho {}/{} thiết bị",s.applied,s.total)
+                            format!("Đã lưu trên hệ thống {saved}/{} PDA (đã áp dụng trên PDA: {on_device})",s.total)
                         };
                         let _=self.sync();
                         if let Ok(rows)=self.devices(){out.rows=Some(rows);}

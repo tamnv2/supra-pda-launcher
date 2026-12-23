@@ -34,7 +34,7 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Securit
 rand = "0.8"
 qrcode = { version = "0.14", default-features = false }
 uuid = { version = "1", features = ["v4"] }
-windows = { version = "0.58", default-features = false, features = ["Security_Credentials_UI", "Foundation"] }
+windows = { version = "0.58", default-features = false, features = ["Security_Credentials_UI", "Foundation", "Win32_Foundation", "Win32_System_WinRT"] }
 chrono = "0.4"
 rust_xlsxwriter = "0.90"
 tray-icon = "0.19"
