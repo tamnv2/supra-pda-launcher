@@ -21,7 +21,7 @@ fn decode(r:reqwest::blocking::Response)->Result<Value,RelayError>{
         let mut bytes=Vec::new();let _=r.take(8192).read_to_end(&mut bytes);
         if let Ok(v)=serde_json::from_slice::<Value>(&bytes){
             let retry=v.get("retry_after_seconds").and_then(Value::as_u64).unwrap_or(0).min(86400);
-            if let Some(code)=v.get("error").and_then(Value::as_str){
+            if let Some(code)=v.get("error").or_else(||v.get("error_code")).and_then(Value::as_str){
                 let known=match code{
                     "INVALID_CREDENTIALS"=>Some("INVALID_CREDENTIALS"),
                     "PRIVILEGED_CODE_EMAIL_FAILED"=>Some("PRIVILEGED_CODE_EMAIL_FAILED"),
@@ -59,6 +59,17 @@ fn decode(r:reqwest::blocking::Response)->Result<Value,RelayError>{
                     "OWNER_REQUIRED"=>Some("OWNER_REQUIRED"),
                     "AUTH_DENIED"=>Some("AUTH_DENIED"),
                     "AUTH_REQUIRED"=>Some("AUTH_REQUIRED"),
+                    "CAS_CONFLICT"=>Some("CAS_CONFLICT"),
+                    "INVALID_ASSET_STATE"=>Some("INVALID_ASSET_STATE"),
+                    "NOT_FOUND"=>Some("NOT_FOUND"),
+                    "INVALID_REQUEST_ID"=>Some("INVALID_REQUEST_ID"),
+                    "INVALID_EXPECTED_ASSET_REVISION"=>Some("INVALID_EXPECTED_ASSET_REVISION"),
+                    "OTP_KEY_NOT_ACKED"=>Some("OTP_KEY_NOT_ACKED"),
+                    "KEY_VERSION_MISMATCH"=>Some("KEY_VERSION_MISMATCH"),
+                    "INVALID_POLICY_BATCH"=>Some("INVALID_POLICY_BATCH"),
+                    "PROTECTED_PACKAGE_DENY_FORBIDDEN"=>Some("PROTECTED_PACKAGE_DENY_FORBIDDEN"),
+                    "POLICY_REVISION_CONFLICT"=>Some("POLICY_REVISION_CONFLICT"),
+                    "UNSUPPORTED"=>Some("UNSUPPORTED"),
                     _=>None,
                 };
                 if let Some(code)=known{
@@ -99,8 +110,9 @@ struct WireLoan {
 }
 #[derive(Deserialize)]
 struct SyncPage {#[serde(default)] archive:Option<Vec<Value>>,events:Vec<WireEvent>,devices:Vec<Value>,state_cursor:i64,policy_rev:i64,policy:Option<Vec<Value>>,history_floor:i64,history_gap:bool,more:bool,stats:Option<Value>,pending_repair:Option<Value>,
-    #[serde(default)] kpi_snapshot:Option<Value>,#[serde(default)] kpi_v2:Option<Value>,#[serde(default)] connectivity:Option<Value>,
-    #[serde(default)] policy_exceptions:Option<Value>,#[serde(default)] manual_assets:Option<Value>}
+    #[serde(default)] kpi_snapshot:Option<Value>,#[serde(default)] kpi_v2:Option<Value>,#[serde(default)] kpi_v21:Option<Value>,#[serde(default)] connectivity:Option<Value>,
+    #[serde(default)] policy_exceptions:Option<Value>,#[serde(default)] manual_assets:Option<Value>,
+    #[serde(default)] global_policy_revision:Option<i64>,#[serde(default)] global_package_deny:Option<Vec<String>>}
 const KPI_KEYS:[&str;8]=["available","borrowed","broken","damaged","locked","pending_approval","pending_repair","total"];
 /// The KPI snapshot is a readback assertion: only trust it when it describes
 /// exactly the cursor this sync page returned. Anything else is a legacy or
@@ -268,6 +280,9 @@ impl RelayClient{
     pub fn add_asset(&self,serial:&str,condition_state:&str,note:&str)->Result<Value,RelayError>{
         self.call("add-asset",json!({"serial":serial,"condition_state":condition_state,"note":note}))
     }
+    pub fn asset_update(&self,body:Value)->Result<Value,RelayError>{
+        self.call("asset/update",body)
+    }
     pub fn policy_preview(&self,package_name:&str,cert_hash:&str)->Result<Value,RelayError>{
         self.call("policy-preview",json!({"package_name":package_name,"cert_hash":cert_hash}))
     }
@@ -385,10 +400,11 @@ impl RelayClient{
             "offline":c.get("offline").cloned().unwrap_or(Value::Null),
             "truncated":c.get("truncated").cloned().unwrap_or(Value::Null),
         }));
-        let stats=if page.stats.is_some()||page.pending_repair.is_some()||kpi.is_some()||page.kpi_v2.is_some()||connectivity.is_some()
-            ||page.policy_exceptions.is_some()||page.manual_assets.is_some(){
-            Some(json!({"stats":page.stats,"pending_repair":page.pending_repair,"kpi_snapshot":kpi,"kpi_v2":page.kpi_v2,
-                "connectivity":connectivity,"policy_exceptions":page.policy_exceptions,"manual_assets":page.manual_assets}))
+        let stats=if page.stats.is_some()||page.pending_repair.is_some()||kpi.is_some()||page.kpi_v2.is_some()||page.kpi_v21.is_some()||connectivity.is_some()
+            ||page.policy_exceptions.is_some()||page.manual_assets.is_some()||page.global_policy_revision.is_some()||page.global_package_deny.is_some(){
+            Some(json!({"stats":page.stats,"pending_repair":page.pending_repair,"kpi_snapshot":kpi,"kpi_v2":page.kpi_v2,"kpi_v21":page.kpi_v21,
+                "connectivity":connectivity,"policy_exceptions":page.policy_exceptions,"manual_assets":page.manual_assets,
+                "global_policy_revision":page.global_policy_revision,"global_package_deny":page.global_package_deny}))
         }else{None};
         if let Some(archive)=&page.archive{if archive.len()>100{return Err(RelayError::Malformed);}store.apply_archive(archive).map_err(|_|RelayError::LocalStorage)?;}
         if let Some(rules)=&page.policy{

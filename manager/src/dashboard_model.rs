@@ -106,6 +106,23 @@ pub struct V2Kpi{
     pub damaged_or_repair:usize,
     pub low_battery:usize,
 }
+fn parse_kpi_v21(stats:Option<&Value>,fallback:&V2Kpi)->Option<V2Kpi>{
+    let k=supra_pda_manager_core::v2_contract::KpiV21::from_stats(stats)?;
+    let damaged_or_repair=k.damaged_at_dc.saturating_add(k.sent_for_repair);
+    let total=k.available.saturating_add(k.in_use).saturating_add(damaged_or_repair);
+    Some(V2Kpi{
+        total,
+        available:k.available,
+        borrowed:k.in_use,
+        pending_approval:fallback.pending_approval,
+        online:fallback.online,
+        offline:fallback.offline,
+        locked:k.launcher_locked.max(fallback.locked),
+        screen_broken:fallback.screen_broken,
+        damaged_or_repair,
+        low_battery:fallback.low_battery,
+    })
+}
 fn parse_kpi_v2(stats:Option<&Value>,fallback:&V2Kpi)->Option<V2Kpi>{
     let v=stats?.get("kpi_v2")?.as_object()?;
     let u=|k:&str|v.get(k).and_then(Value::as_u64).and_then(|n|usize::try_from(n).ok());
@@ -217,6 +234,10 @@ pub fn compute_v2_kpi(
     kpi.pending_approval=backend.pending_approval.unwrap_or(pending_app);
     kpi.locked=backend.locked.unwrap_or(locked);
     kpi.screen_broken=backend.broken.unwrap_or(broken_n);
+    if let Some(v21)=parse_kpi_v21(stats,&kpi){
+        // Canonical `kpi_v21` already aggregates both enrolled devices and manual assets from `pdam_asset`.
+        return v21;
+    }
     if let Some(mut v2)=parse_kpi_v2(stats,&kpi){
         // Backend `kpi_v2` counts only enrolled `pdam_device` rows. Manual
         // assets are Manager-only and must remain visible in the KPI strip.
@@ -399,5 +420,17 @@ mod tests{
         assert_eq!(kpi.screen_broken,2);
         assert_eq!((kpi.online,kpi.offline,kpi.low_battery),(3,2,1),"manual assets never affect connectivity or low-battery samples");
         assert_eq!(kpi.total,kpi.available+kpi.borrowed+kpi.damaged_or_repair);
+    }
+    #[test]fn kpi_v21_preferred_over_kpi_v2_and_falls_back_cleanly(){
+        let stats=json!({
+            "kpi_v21":{"total":9,"available":4,"in_use":2,"damaged_at_dc":1,"sent_for_repair":2,"idle":3,"launcher_locked":2,"ota_outdated":1},
+            "kpi_v2":{"total":1,"available":1,"borrowed":0,"damaged":0,"in_repair":0}
+        });
+        let kpi=compute_v2_kpi(&[],Some(&stats),&BTreeMap::new(),&BTreeMap::new(),1_000_000);
+        assert_eq!((kpi.total,kpi.available,kpi.borrowed,kpi.damaged_or_repair,kpi.locked),(9,4,2,3,2));
+        // Legacy backend without kpi_v21 falls back to kpi_v2 cleanly
+        let legacy=json!({"kpi_v2":{"total":3,"available":2,"borrowed":1,"damaged":0,"in_repair":0}});
+        let kpi_legacy=compute_v2_kpi(&[],Some(&legacy),&BTreeMap::new(),&BTreeMap::new(),1_000_000);
+        assert_eq!((kpi_legacy.total,kpi_legacy.available,kpi_legacy.borrowed),(3,2,1));
     }
 }

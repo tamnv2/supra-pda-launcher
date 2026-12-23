@@ -34,3 +34,12 @@ Branch: `feat/v21-launcher` (branched from `feat/v21-contract` @ `89bd88fe655b6d
   - Bổ sung 3 bộ unit test Java (`OperationalStateAndOtpUiTest`, `TrustedClockAndJournalTest`, `SessionRevokeAndConcurrencyTest`) phủ L2/L3 UI & recovery challenge, L7 trusted clock & `offline-journal`, L8 revoke handoff, và L9 single-flight concurrency.
   - Xác minh thực tế `:app:testDebugUnitTest --rerun-tasks --no-daemon` PASS, `:app:assembleDebug --no-daemon` PASS (`app/build/outputs/apk/debug/app-debug.apk`), `:app:lintDebug --no-daemon` có 0 Error mới trong code V2.1 (28 Error / 100 Warning là tồn đọng sẵn từ baseline `0.4.13` trên `minSdk 23`, `DeviceIdentifier`, `AndroidManifest`).
   - `NOT VERIFIED`: `androidTest` trên thiết bị thật (MT90/DT50) và ký bản release (`assembleRelease` / keystore).
+
+## Step 4A/6 — Lõi Desktop Manager Rust V2.1 (`feat/v21-manager`)
+
+- [x] **Mục 1 (M2) — Wire Contract, Tài sản canonical `pdam_asset` & `kpi_v21`**:
+  - Bổ sung serde structs/enums `AssetState`, `Exterior`, `RecallState`, `CanonicalAsset`, `KpiV21`, `AssetUpdateRequest`, `AssetUpdateResponse` trong `manager/src/v2_contract.rs` với fallback an toàn cho backend cũ (chưa có trường V2.1).
+  - Mở rộng `SyncPage` & `decode` trong `manager/src/relay.rs` (hỗ trợ `kpi_v21`, `global_policy_revision`, `global_package_deny`, và mã lỗi `error_code` V2.1) cùng tích hợp fallback `parse_kpi_v21` trong `manager/src/dashboard_model.rs`.
+  - Triển khai `V2Client::asset_update` (`POST /api/agent/pda-manager/v1/asset/update`) hỗ trợ CAS `expected_asset_revision` cho cả máy đã enroll lẫn manual asset, xử lý rõ `ApiError::RevisionConflict` (yêu cầu tải lại trạng thái mới nhất) và nhận `recall_state`.
+- [ ] **Mục 2 (L6) — Zero-touch Offline OTP Provisioning & Recovery 4-to-6**
+- [ ] **Mục 3 (M5) — Batch Policy 2 pha & Package-level Deny + Contract Tests**

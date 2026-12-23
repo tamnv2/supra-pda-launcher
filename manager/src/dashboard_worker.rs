@@ -25,6 +25,7 @@ fn v2_err(e:ApiError)->String{match e{
     ApiError::Locked=>"Phiên đang khóa — đã hủy lệnh".into(),
     ApiError::Invalid(why)=>format!("Tham số lệnh V2 không hợp lệ ({why})"),
     ApiError::Rejected(msg)=>format!("Service từ chối lệnh V2 ({msg})"),
+    ApiError::RevisionConflict(msg)=>msg,
 }}
 fn err(e:RelayError)->String{match e{
     RelayError::Auth=>"Cần xác thực lại tài khoản quản trị".into(),

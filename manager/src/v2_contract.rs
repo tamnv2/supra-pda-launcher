@@ -1,5 +1,6 @@
 //! PDA V2 Contract (Backend B2): command lifecycle, condition/status models, battery revisions,
 //! manager WebSocket events and the V2 command client. Pure data + an `Api` seam, no I/O.
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
@@ -18,6 +19,232 @@ impl DeviceStatus {
         match s { "PENDING_APPROVAL" => Some(Self::PendingApproval), "AVAILABLE" => Some(Self::Available), "IN_USE" => Some(Self::InUse), "DAMAGED" => Some(Self::Damaged), "IN_REPAIR" => Some(Self::InRepair), _ => None }
     }
     pub fn label(self) -> &'static str { match self { Self::PendingApproval => "Chờ duyệt", Self::Available => "Khả dụng", Self::InUse => "Đang mượn", Self::Damaged => "Hư hỏng", Self::InRepair => "Gửi sửa chữa" } }
+}
+
+// ---------- V2.1 M2: Tài sản canonical `pdam_asset` & `kpi_v21` ----------
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum AssetState { Available, LentOut, SentForRepair, DamagedAtDc }
+impl AssetState {
+    pub fn wire(self) -> &'static str {
+        match self {
+            Self::Available => "AVAILABLE",
+            Self::LentOut => "LENT_OUT",
+            Self::SentForRepair => "SENT_FOR_REPAIR",
+            Self::DamagedAtDc => "DAMAGED_AT_DC",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Available => "Khả dụng",
+            Self::LentOut => "Đang mượn",
+            Self::SentForRepair => "Gửi sửa chữa",
+            Self::DamagedAtDc => "Hư hỏng tại DC",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "AVAILABLE" => Some(Self::Available),
+            "LENT_OUT" => Some(Self::LentOut),
+            "SENT_FOR_REPAIR" => Some(Self::SentForRepair),
+            "DAMAGED_AT_DC" => Some(Self::DamagedAtDc),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Exterior {
+    #[serde(alias = "INTACT")]
+    Good,
+    ScreenBroken,
+}
+impl Exterior {
+    pub fn wire(self) -> &'static str {
+        match self { Self::Good => "GOOD", Self::ScreenBroken => "SCREEN_BROKEN" }
+    }
+    pub fn label(self) -> &'static str {
+        match self { Self::Good => "Nguyên vẹn", Self::ScreenBroken => "Vỡ màn hình" }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "GOOD" | "INTACT" => Some(Self::Good),
+            "SCREEN_BROKEN" => Some(Self::ScreenBroken),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum RecallState {
+    #[default]
+    Idle,
+    RecallPending,
+    RecallAck,
+    Recalled,
+}
+impl RecallState {
+    pub fn wire(self) -> &'static str {
+        match self {
+            Self::Idle => "IDLE",
+            Self::RecallPending => "RECALL_PENDING",
+            Self::RecallAck => "RECALL_ACK",
+            Self::Recalled => "RECALLED",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "Bình thường",
+            Self::RecallPending => "Đang thu hồi",
+            Self::RecallAck => "Đã nhận lệnh thu hồi",
+            Self::Recalled => "Đã thu hồi",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "IDLE" => Some(Self::Idle),
+            "RECALL_PENDING" => Some(Self::RecallPending),
+            "RECALL_ACK" => Some(Self::RecallAck),
+            "RECALLED" => Some(Self::Recalled),
+            _ => None,
+        }
+    }
+}
+
+/// Canonical `pdam_asset` + V2.1 policy fields on a device/asset row.
+/// All V2.1 fields default safely when deserializing legacy backend payloads.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CanonicalAsset {
+    #[serde(default)]
+    pub asset_id: String,
+    #[serde(default)]
+    pub device_key: String,
+    #[serde(default)]
+    pub serial: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub asset_state: Option<AssetState>,
+    #[serde(default)]
+    pub exterior: Option<Exterior>,
+    #[serde(default)]
+    pub physical_state: Option<String>,
+    #[serde(default)]
+    pub employee_code: Option<String>,
+    #[serde(default)]
+    pub loan_session_id: Option<String>,
+    #[serde(default)]
+    pub recall_state: RecallState,
+    #[serde(default)]
+    pub review_required: bool,
+    #[serde(default)]
+    pub asset_revision: i64,
+    #[serde(default)]
+    pub device_policy_revision: i64,
+    #[serde(default)]
+    pub package_deny: Vec<String>,
+}
+impl CanonicalAsset {
+    pub fn from_row(v: &Value) -> Self {
+        serde_json::from_value(v.clone()).unwrap_or_default()
+    }
+    pub fn is_manual(&self) -> bool {
+        self.device_key.is_empty() || self.asset_id.starts_with("manual:")
+    }
+}
+
+/// V2.1 canonical KPI block (`total = available + in_use + damaged_at_dc + sent_for_repair`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KpiV21 {
+    #[serde(default)]
+    pub as_of: Option<i64>,
+    #[serde(default)]
+    pub total: usize,
+    #[serde(default)]
+    pub available: usize,
+    #[serde(default)]
+    pub in_use: usize,
+    #[serde(default)]
+    pub damaged_at_dc: usize,
+    #[serde(default)]
+    pub sent_for_repair: usize,
+    #[serde(default)]
+    pub idle: usize,
+    #[serde(default)]
+    pub launcher_locked: usize,
+    #[serde(default)]
+    pub ota_outdated: usize,
+    #[serde(default)]
+    pub formula: Option<String>,
+    #[serde(default)]
+    pub revision: Option<i64>,
+}
+impl KpiV21 {
+    /// Parses `kpi_v21` from a sync/stats object, returning `None` for legacy backends
+    /// that do not include `kpi_v21` or when required core buckets are missing.
+    pub fn from_stats(stats: Option<&Value>) -> Option<Self> {
+        let obj = stats?.get("kpi_v21")?.as_object()?;
+        if !obj.contains_key("available") || !obj.contains_key("in_use") {
+            return None;
+        }
+        let mut parsed: Self = serde_json::from_value(Value::Object(obj.clone())).ok()?;
+        let computed_total = parsed
+            .available
+            .saturating_add(parsed.in_use)
+            .saturating_add(parsed.damaged_at_dc)
+            .saturating_add(parsed.sent_for_repair);
+        if parsed.total == 0 && computed_total > 0 {
+            parsed.total = computed_total;
+        }
+        Some(parsed)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetUpdateRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial: Option<String>,
+    pub request_id: String,
+    pub expected_asset_revision: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_state: Option<AssetState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exterior: Option<Exterior>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub employee_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_loan_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_required: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetUpdateResponse {
+    pub ok: bool,
+    pub request_id: String,
+    #[serde(default)]
+    pub applied_rule: Option<String>,
+    pub asset_state: AssetState,
+    pub exterior: Exterior,
+    #[serde(default)]
+    pub recall_state: RecallState,
+    #[serde(default)]
+    pub review_required: bool,
+    pub asset_revision: i64,
+    #[serde(default)]
+    pub loan_session_revoked: bool,
+    #[serde(default)]
+    pub tombstone_id: Option<String>,
+    #[serde(default)]
+    pub server_now_ms: Option<i64>,
 }
 
 // ---------- Lệnh & vòng đời 3 bước ----------
@@ -143,20 +370,31 @@ pub fn parse_event(text: &str) -> ManagerEvent {
 }
 
 // ---------- Client lệnh V2 ----------
+pub const REVISION_CONFLICT_PROMPT: &str = "Dữ liệu đã thay đổi trên hệ thống (xung đột phiên bản). Vui lòng tải lại trạng thái mới nhất trước khi thao tác lại.";
+
 #[derive(Debug, PartialEq, Eq)]
-pub enum ApiError { Transport, Rejected(String), Invalid(&'static str), Locked }
+pub enum ApiError { Transport, Rejected(String), Invalid(&'static str), Locked, RevisionConflict(String) }
 pub trait Api {
     fn call(&self, op: &str, body: Value) -> Result<Value, ApiError>;
     fn auth_call(&self, op: &str, body: Value) -> Result<Value, ApiError> {
         self.call(op, body)
     }
 }
+fn map_relay_error(e: crate::relay::RelayError) -> ApiError {
+    match e {
+        crate::relay::RelayError::Transport => ApiError::Transport,
+        crate::relay::RelayError::AuthDetail("CAS_CONFLICT" | "PDA_STATE_CHANGED" | "POLICY_REVISION_CONFLICT", _, _) => {
+            ApiError::RevisionConflict(REVISION_CONFLICT_PROMPT.into())
+        }
+        other => ApiError::Rejected(format!("{other:?}")),
+    }
+}
 impl Api for crate::relay::RelayClient {
     fn call(&self, op: &str, body: Value) -> Result<Value, ApiError> {
-        crate::relay::RelayClient::call(self, op, body).map_err(|e| match e { crate::relay::RelayError::Transport => ApiError::Transport, other => ApiError::Rejected(format!("{other:?}")) })
+        crate::relay::RelayClient::call(self, op, body).map_err(map_relay_error)
     }
     fn auth_call(&self, op: &str, body: Value) -> Result<Value, ApiError> {
-        crate::relay::RelayClient::auth_action(self, op, body).map_err(|e| match e { crate::relay::RelayError::Transport => ApiError::Transport, other => ApiError::Rejected(format!("{other:?}")) })
+        crate::relay::RelayClient::auth_action(self, op, body).map_err(map_relay_error)
     }
 }
 fn is_key(k: &str) -> bool { k.len() == 64 && k.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) }
@@ -186,6 +424,7 @@ pub fn recall_batch_extra(targets: &[(String, String, i64, i64)], reason: &str) 
         "expected_loan_revisions": loans,
     }))
 }
+fn is_request_id(k: &str) -> bool { (1..=128).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b)) }
 fn is_idem(k: &str) -> bool { (8..=128).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b)) }
 fn is_uuid(k: &str) -> bool {
     k.len() == 36 && k.bytes().enumerate().all(|(i, b)| if [8, 13, 18, 23].contains(&i) { b == b'-' } else { b.is_ascii_digit() || (b'a'..=b'f').contains(&b) })
@@ -261,6 +500,57 @@ impl<'a, A: Api> V2Client<'a, A> {
         let reply = self.api.call("command-status", json!({"command_id": command_id}))?;
         let view = reply.get("command").or(Some(&reply)).and_then(CommandView::parse).ok_or(ApiError::Invalid("command-status reply"))?;
         Ok(tracker.apply(view))
+    }
+    /// V2.1 M2 canonical asset update (`POST /api/agent/pda-manager/v1/asset/update`).
+    /// Supports both enrolled devices (via `device_key`) and manual assets (via `serial`)
+    /// with strict CAS `expected_asset_revision` and returns `recall_state`.
+    pub fn asset_update(&self, req: &AssetUpdateRequest) -> Result<AssetUpdateResponse, ApiError> {
+        if !is_request_id(&req.request_id) {
+            return Err(ApiError::Invalid("request_id"));
+        }
+        if req.expected_asset_revision < 0 {
+            return Err(ApiError::Invalid("expected_asset_revision"));
+        }
+        let has_key = match req.device_key.as_deref() {
+            Some(k) if !k.is_empty() => {
+                if !is_key(k) { return Err(ApiError::Invalid("device_key")); }
+                true
+            }
+            _ => false,
+        };
+        let has_serial = req.serial.as_deref().is_some_and(|s| !s.trim().is_empty());
+        if !has_key && !has_serial {
+            return Err(ApiError::Invalid("device_key_or_serial"));
+        }
+        if let Some(p) = req.physical_state.as_deref() {
+            if Condition::parse(p).is_none() {
+                return Err(ApiError::Invalid("physical_state"));
+            }
+        }
+        if req.expected_revision.is_some_and(|r| r < 0) {
+            return Err(ApiError::Invalid("expected_revision"));
+        }
+        let body = serde_json::to_value(req).map_err(|_| ApiError::Invalid("asset_update_body"))?;
+        let reply = match self.api.call("asset/update", body) {
+            Ok(v) => v,
+            Err(ApiError::RevisionConflict(msg)) => return Err(ApiError::RevisionConflict(msg)),
+            Err(ApiError::Rejected(msg)) if msg.contains("CAS_CONFLICT") || msg.contains("PDA_STATE_CHANGED") => {
+                return Err(ApiError::RevisionConflict(REVISION_CONFLICT_PROMPT.into()));
+            }
+            Err(e) => return Err(e),
+        };
+        if reply.get("ok").and_then(Value::as_bool) == Some(false) {
+            let code = reply.get("error_code").or_else(|| reply.get("error")).and_then(Value::as_str).unwrap_or("");
+            if matches!(code, "CAS_CONFLICT" | "PDA_STATE_CHANGED") {
+                return Err(ApiError::RevisionConflict(REVISION_CONFLICT_PROMPT.into()));
+            }
+            return Err(ApiError::Rejected(code.to_owned()));
+        }
+        let parsed: AssetUpdateResponse = serde_json::from_value(reply).map_err(|_| ApiError::Invalid("asset_update_reply"))?;
+        if !parsed.ok || parsed.asset_revision < 1 {
+            return Err(ApiError::Invalid("asset_update_reply"));
+        }
+        Ok(parsed)
     }
 }
 
@@ -392,5 +682,104 @@ pub(crate) mod tests {
         assert_eq!(c.poll_command(&mut t, "c1"), Ok(Track::New)); assert_eq!(t.open_ids(), ["c1"]);
         assert_eq!(c.poll_command(&mut t, "c1"), Ok(Track::Advanced)); assert_eq!(t.get("c1").unwrap().lock_level, Some(LockLevel::FullDo));
         assert_eq!(c.poll_command(&mut t, "c1"), Err(ApiError::Transport)); assert_eq!(t.get("c1").unwrap().state, CommandState::Executed);
+    }
+    #[test] fn canonical_asset_and_kpi_v21_fallback_safely_on_legacy_rows() {
+        let legacy_row = json!({"device_key": k('a'), "serial": "SN-01"});
+        let asset = CanonicalAsset::from_row(&legacy_row);
+        assert_eq!(asset.device_key, k('a'));
+        assert_eq!(asset.serial, "SN-01");
+        assert_eq!(asset.asset_state, None);
+        assert_eq!(asset.exterior, None);
+        assert_eq!(asset.recall_state, RecallState::Idle);
+        assert_eq!(asset.asset_revision, 0);
+        assert_eq!(asset.device_policy_revision, 0);
+        assert!(asset.package_deny.is_empty());
+        assert!(!asset.is_manual());
+
+        let v21_row = json!({
+            "asset_id": "manual:SN-99",
+            "serial": "SN-99",
+            "asset_state": "DAMAGED_AT_DC",
+            "exterior": "SCREEN_BROKEN",
+            "recall_state": "RECALL_PENDING",
+            "asset_revision": 4,
+            "device_policy_revision": 2,
+            "package_deny": ["com.blocked.app"]
+        });
+        let a2 = CanonicalAsset::from_row(&v21_row);
+        assert!(a2.is_manual());
+        assert_eq!(a2.asset_state, Some(AssetState::DamagedAtDc));
+        assert_eq!(a2.exterior, Some(Exterior::ScreenBroken));
+        assert_eq!(a2.recall_state, RecallState::RecallPending);
+        assert_eq!(a2.asset_revision, 4);
+        assert_eq!(a2.device_policy_revision, 2);
+        assert_eq!(a2.package_deny, vec!["com.blocked.app"]);
+        assert_eq!(Exterior::parse("INTACT"), Some(Exterior::Good));
+
+        assert_eq!(KpiV21::from_stats(None), None);
+        assert_eq!(KpiV21::from_stats(Some(&json!({"kpi_v2": {"total": 2, "available": 2}}))), None);
+        let kpi = KpiV21::from_stats(Some(&json!({"kpi_v21": {"available": 3, "in_use": 2, "damaged_at_dc": 1, "sent_for_repair": 1, "launcher_locked": 1}}))).unwrap();
+        assert_eq!(kpi.total, 7);
+        assert_eq!((kpi.available, kpi.in_use, kpi.damaged_at_dc, kpi.sent_for_repair, kpi.launcher_locked), (3, 2, 1, 1, 1));
+    }
+    #[test] fn asset_update_supports_enrolled_manual_cas_conflict_and_recall_state() {
+        let f = Fake::new(vec![
+            Ok(json!({
+                "ok": true, "request_id": "req-au-1", "applied_rule": "ASSET_UPDATE",
+                "asset_state": "AVAILABLE", "exterior": "GOOD", "recall_state": "IDLE",
+                "review_required": false, "asset_revision": 3, "loan_session_revoked": false,
+                "tombstone_id": null, "server_now_ms": 1733300003000i64
+            })),
+            Ok(json!({
+                "ok": true, "request_id": "req-au-2", "applied_rule": "ASSET_UPDATE_RECALL",
+                "asset_state": "DAMAGED_AT_DC", "exterior": "SCREEN_BROKEN", "recall_state": "RECALLED",
+                "review_required": true, "asset_revision": 5, "loan_session_revoked": true,
+                "tombstone_id": null, "server_now_ms": 1733300004000i64
+            })),
+            Err(ApiError::RevisionConflict(REVISION_CONFLICT_PROMPT.into())),
+            Ok(json!({"ok": false, "error_code": "CAS_CONFLICT", "http_status": 409})),
+        ]);
+        let c = V2Client::new(&f);
+        let enrolled_req = AssetUpdateRequest {
+            device_key: Some(k('a')), serial: None, request_id: "req-au-1".into(),
+            expected_asset_revision: 2, asset_state: Some(AssetState::Available),
+            exterior: Some(Exterior::Good), physical_state: Some("INTACT".into()),
+            employee_code: None, expected_loan_session_id: None, expected_revision: None, review_required: None,
+        };
+        let res1 = c.asset_update(&enrolled_req).unwrap();
+        assert_eq!(res1.asset_revision, 3);
+        assert_eq!(res1.recall_state, RecallState::Idle);
+        assert!(!res1.loan_session_revoked);
+
+        let manual_req = AssetUpdateRequest {
+            device_key: None, serial: Some("SN-MANUAL-01".into()), request_id: "req-au-2".into(),
+            expected_asset_revision: 4, asset_state: Some(AssetState::DamagedAtDc),
+            exterior: Some(Exterior::ScreenBroken), physical_state: Some("DAMAGED".into()),
+            employee_code: None, expected_loan_session_id: Some("sess-1".into()), expected_revision: Some(2), review_required: Some(true),
+        };
+        let res2 = c.asset_update(&manual_req).unwrap();
+        assert_eq!(res2.asset_state, AssetState::DamagedAtDc);
+        assert_eq!(res2.recall_state, RecallState::Recalled);
+        assert!(res2.loan_session_revoked);
+
+        let err1 = c.asset_update(&enrolled_req).unwrap_err();
+        assert!(matches!(err1, ApiError::RevisionConflict(ref m) if m.contains("tải lại")));
+        let err2 = c.asset_update(&enrolled_req).unwrap_err();
+        assert!(matches!(err2, ApiError::RevisionConflict(ref m) if m.contains("tải lại")));
+
+        let calls = f.calls.borrow();
+        assert_eq!(calls[0].0, "asset/update");
+        assert_eq!(calls[1].0, "asset/update");
+        assert_eq!(calls[1].1["serial"], "SN-MANUAL-01");
+        assert!(calls[1].1.get("device_key").is_none());
+
+        // Invalid input never hits network
+        let empty_fake = Fake::new(vec![]);
+        let c_empty = V2Client::new(&empty_fake);
+        let mut bad = enrolled_req.clone();
+        bad.device_key = None;
+        bad.serial = None;
+        assert_eq!(c_empty.asset_update(&bad), Err(ApiError::Invalid("device_key_or_serial")));
+        assert!(empty_fake.calls.borrow().is_empty());
     }
 }
