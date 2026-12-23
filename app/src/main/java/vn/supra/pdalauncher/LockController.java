@@ -94,12 +94,9 @@ final class LockController {
     }
     private static String show(Context c,String layer,String reason){
         if(FULL_DO.equals(layer)){
-            if(!EnterprisePolicy.isOwner(c))return null;
+            if(DeviceControlAdapter.currentMode(c)!=DeviceControlAdapter.Mode.OWNER)return null;
             try{
-                DevicePolicyManager dpm=(DevicePolicyManager)c.getSystemService(Context.DEVICE_POLICY_SERVICE);
-                if(dpm==null)return null;
-                dpm.setLockTaskPackages(new ComponentName(c,LauncherAdminReceiver.class),new String[]{c.getPackageName()});
-                if(!dpm.isLockTaskPermitted(c.getPackageName()))return null;
+                if(!DeviceControlAdapter.setLockTaskPackages(c,new String[]{c.getPackageName()}))return null;
                 if(!LockActivity.isActive()){
                     Intent intent=new Intent(c,LockActivity.class)
                         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK|Intent.FLAG_ACTIVITY_CLEAR_TOP|Intent.FLAG_ACTIVITY_SINGLE_TOP)
@@ -123,12 +120,7 @@ final class LockController {
         Context app=c.getApplicationContext();
         LockActivity.dismiss();
         LockOverlayService.stop(app);
-        try{
-            if(EnterprisePolicy.isOwner(app)){
-                DevicePolicyManager dpm=(DevicePolicyManager)app.getSystemService(Context.DEVICE_POLICY_SERVICE);
-                if(dpm!=null)dpm.setLockTaskPackages(new ComponentName(app,LauncherAdminReceiver.class),new String[0]);
-            }
-        }catch(RuntimeException ignored){ }
+        DeviceControlAdapter.setLockTaskPackages(app,new String[0]);
         prefs(app).edit().putString("level",UNLOCKED).putBoolean("security",false)
             .remove("command_id").remove("locked_at").commit();
         NoticeOverlayService.refresh(app);

@@ -182,43 +182,19 @@ final class Prefs {
     }
 
     static void beginGuardPause(Context c) {
-        long wallNow = System.currentTimeMillis();
-        long elapsedNow = SystemClock.elapsedRealtime();
-        c.getSharedPreferences(NAME, Context.MODE_PRIVATE).edit()
-                .putLong(KEY_GUARD_PAUSE_UNTIL_WALL, wallNow + GUARD_PAUSE_MS)
-                .putLong(KEY_GUARD_PAUSE_UNTIL_ELAPSED, elapsedNow + GUARD_PAUSE_MS)
-                .apply();
+        MaintenanceLease.begin(c, GUARD_PAUSE_MS);
     }
 
     static boolean isGuardPaused(Context c) {
-        SharedPreferences p = c.getSharedPreferences(NAME, Context.MODE_PRIVATE);
-        long wallUntil = p.getLong(KEY_GUARD_PAUSE_UNTIL_WALL, 0L);
-        long elapsedUntil = p.getLong(KEY_GUARD_PAUSE_UNTIL_ELAPSED, 0L);
-        long wallRemaining = wallUntil - System.currentTimeMillis();
-        long elapsedRemaining = elapsedUntil - SystemClock.elapsedRealtime();
-
-        boolean valid = wallRemaining > 0L
-                && wallRemaining <= GUARD_PAUSE_MS
-                && elapsedRemaining > 0L
-                && elapsedRemaining <= GUARD_PAUSE_MS;
-
-        if (!valid && (wallUntil != 0L || elapsedUntil != 0L)) {
-            clearGuardPause(c);
-        }
-        return valid;
+        return MaintenanceLease.isActive(c);
     }
 
     static long guardPauseRemainingMs(Context c) {
-        if (!isGuardPaused(c)) return 0L;
-        SharedPreferences p = c.getSharedPreferences(NAME, Context.MODE_PRIVATE);
-        long wallRemaining = p.getLong(KEY_GUARD_PAUSE_UNTIL_WALL, 0L)
-                - System.currentTimeMillis();
-        long elapsedRemaining = p.getLong(KEY_GUARD_PAUSE_UNTIL_ELAPSED, 0L)
-                - SystemClock.elapsedRealtime();
-        return Math.max(0L, Math.min(wallRemaining, elapsedRemaining));
+        return MaintenanceLease.remainingMs(c);
     }
 
     static void clearGuardPause(Context c) {
+        MaintenanceLease.clear(c);
         c.getSharedPreferences(NAME, Context.MODE_PRIVATE).edit()
                 .remove(KEY_GUARD_PAUSE_UNTIL_WALL)
                 .remove(KEY_GUARD_PAUSE_UNTIL_ELAPSED)
