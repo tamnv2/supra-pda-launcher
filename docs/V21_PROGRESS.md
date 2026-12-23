@@ -35,6 +35,23 @@ Branch: `feat/v21-launcher` (branched from `feat/v21-contract` @ `89bd88fe655b6d
   - Xác minh thực tế `:app:testDebugUnitTest --rerun-tasks --no-daemon` PASS, `:app:assembleDebug --no-daemon` PASS (`app/build/outputs/apk/debug/app-debug.apk`), `:app:lintDebug --no-daemon` có 0 Error mới trong code V2.1 (28 Error / 100 Warning là tồn đọng sẵn từ baseline `0.4.13` trên `minSdk 23`, `DeviceIdentifier`, `AndroidManifest`).
   - `NOT VERIFIED`: `androidTest` trên thiết bị thật (MT90/DT50) và ký bản release (`assembleRelease` / keystore).
 
+## Step 3C/6 — Siết Launcher Android (`0.4.14`) & `setup/` khớp Backend `ed1581b8f`
+
+- [x] **Mục 1 — Vá triệt để HTTP 409 `error_code` khi mượn PDA**:
+  - Thêm `BorrowErrorMapper` ánh xạ chính xác đủ 7 `error_code` HTTP 409 (`PDA_ALREADY_BORROWED`, `LOAN_REVISION_CONFLICT`, `OFFLINE_CONFLICT_PENDING`, `PDA_DAMAGED`, `EMPLOYEE_LIMIT_REACHED`, `APK_REMOVE_IN_PROGRESS`, `MAINTENANCE_IN_PROGRESS`) sang thông báo tiếng Việt vận hành sạch sẽ, giữ fallback tương thích ngược cho Backend cũ.
+  - Bổ sung phân tích `error_code`, `current_loan_revision`, `expected_loan_revision` trong `ManagedRelay.Rejected`, tự động đồng bộ trạng thái & `loan_revision` khi gặp `LOAN_REVISION_CONFLICT` với giới hạn tối đa 1 lần thử lại, và ghi log chẩn đoán cục bộ đã redact (`http`, `code`, `rev`).
+- [x] **Mục 2 — Đồng bộ năng lực `L7` & siết `DeviceControlAdapter`**:
+  - Thêm `DeviceControlAdapter` gửi đầy đủ object `launcher_capabilities` (`launcher_mode`, `enforcement_health`, `lock_level`, `home_verified`, `guard_connected`) trong `ManagedRelay` (`sync` & `completeEnrollment`) khớp `pda-manager-relay.ts`.
+  - Tách rạch ròi fail-safe chế độ `OWNER` và `NORMAL`, chặn tuyệt đối gọi API đặc quyền `DevicePolicyManager` ở chế độ Thường trong `LockController` và `MainActivity`.
+- [x] **Mục 3 — Siết giao diện MT90/DT50, Đa nhiệm Tầng 1, Cài đặt gộp & Maintenance Lease**:
+  - Chuẩn hóa cụm **5 icon chuẩn** trên thanh trên cùng (`☰`, Cập nhật, Đồng bộ, Bảo trì/Tạm hoãn, Cài đặt gộp) và bố cục **3 ô thông tin nhân viên** trải đủ chiều rộng với trọng số cân đối trên màn hình MT90/DT50, không cắt/đè chữ khi tên dài.
+  - Thêm `MaintenanceLease` neo theo `elapsedRealtime` + `BOOT_COUNT` (kết hợp `BootReceiver.onReceive` thu hồi ngay khi khởi động lại máy), hiển thị đếm ngược thời hạn bảo trì và tự khóa lại an toàn trong `AdminActivity` & `Prefs`.
+  - Đồng bộ nhãn `"Bộ phận khác mượn"` cho `LENT_OUT` trong `LauncherOperationalState` và hộp thoại thông tin thiết bị.
+- [x] **Mục 4 — Siết thư mục `setup/`**:
+  - Cập nhật `setup/SETUP_PDA.cmd`, `setup/SETUP_PDA.ps1`, `setup/PDA_OWNER_MAINTENANCE.ps1`, `setup/README.txt` tương thích APK `0.4.14`, gửi đủ `serial` và `model` (`setup-ticket` + `ManagedRelay.enrollFromSetup` -> `setup/redeem`) để Backend ghép manual asset cũ và điền bù `model`, thông báo tiếng Việt rõ ràng và dừng fail-closed khi ADB gặp lỗi.
+- [x] **Unit Tests & Verification**:
+  - Thêm `Step3CHardeningTest` phủ 7 mã lỗi 409 + retry giới hạn 1 lần + fallback, `launcher_capabilities` (`L7`), `DeviceControlAdapter` (Owner/Normal), `MaintenanceLease` (hết hạn & reboot), và nhãn `LENT_OUT`.
+
 ## Step 4A/6 — Lõi Desktop Manager Rust V2.1 (`feat/v21-manager`)
 
 - [x] **Mục 1 (M2) — Wire Contract, Tài sản canonical `pdam_asset` & `kpi_v21`**:

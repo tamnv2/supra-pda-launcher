@@ -17,25 +17,55 @@ final class LauncherOperationalState {
     static final String RECALL_ACK = "RECALL_ACK";
     static final String RECALL_RECALLED = "RECALLED";
 
+    static final String ASSET_AVAILABLE = "AVAILABLE";
+    static final String ASSET_LENT_OUT = "LENT_OUT";
+    static final String ASSET_DAMAGED_AT_DC = "DAMAGED_AT_DC";
+    static final String ASSET_SENT_FOR_REPAIR = "SENT_FOR_REPAIR";
+
     private static final String PREF = "managed_operational_state_v1";
 
     static final class Snapshot {
         final boolean otaOutdated;
         final boolean launcherLocked;
         final String recallState;
+        final String assetState;
 
         Snapshot(boolean otaOutdated, boolean launcherLocked, String recallState) {
+            this(otaOutdated, launcherLocked, recallState, "");
+        }
+
+        Snapshot(boolean otaOutdated, boolean launcherLocked, String recallState, String assetState) {
             this.otaOutdated = otaOutdated;
             this.launcherLocked = launcherLocked;
             this.recallState = normalizeRecallState(recallState);
+            this.assetState = normalizeAssetState(assetState);
         }
 
         static Snapshot empty() {
-            return new Snapshot(false, false, RECALL_IDLE);
+            return new Snapshot(false, false, RECALL_IDLE, "");
         }
     }
 
     private LauncherOperationalState() {}
+
+    static String normalizeAssetState(String raw) {
+        if (raw == null) return "";
+        String s = raw.trim().toUpperCase(Locale.ROOT);
+        if (ASSET_AVAILABLE.equals(s) || ASSET_LENT_OUT.equals(s)
+                || ASSET_DAMAGED_AT_DC.equals(s) || ASSET_SENT_FOR_REPAIR.equals(s)) {
+            return s;
+        }
+        return "";
+    }
+
+    static String assetStateLabel(String assetState) {
+        String s = normalizeAssetState(assetState);
+        if (ASSET_LENT_OUT.equals(s)) return "Bộ phận khác mượn";
+        if (ASSET_DAMAGED_AT_DC.equals(s)) return "Hư hỏng tại kho";
+        if (ASSET_SENT_FOR_REPAIR.equals(s)) return "Đang gửi sửa chữa";
+        if (ASSET_AVAILABLE.equals(s)) return "Sẵn sàng";
+        return "";
+    }
 
     static String normalizeRecallState(String raw) {
         if (raw == null) return RECALL_IDLE;
@@ -67,7 +97,12 @@ final class LauncherOperationalState {
         else if (device != null && device.has("recall_state")) recallState = normalizeRecallState(device.optString("recall_state", RECALL_IDLE));
         else if (asset != null && asset.has("recall_state")) recallState = normalizeRecallState(asset.optString("recall_state", RECALL_IDLE));
 
-        return new Snapshot(otaOutdated, launcherLocked, recallState);
+        String assetState = base.assetState;
+        if (server.has("asset_state")) assetState = normalizeAssetState(server.optString("asset_state", ""));
+        else if (asset != null && asset.has("asset_state")) assetState = normalizeAssetState(asset.optString("asset_state", ""));
+        else if (device != null && device.has("asset_state")) assetState = normalizeAssetState(device.optString("asset_state", ""));
+
+        return new Snapshot(otaOutdated, launcherLocked, recallState, assetState);
     }
 
     static String recallLabel(String recallState) {
@@ -153,7 +188,8 @@ final class LauncherOperationalState {
         return new Snapshot(
                 p.getBoolean("ota_outdated", false),
                 p.getBoolean("launcher_locked", false),
-                p.getString("recall_state", RECALL_IDLE));
+                p.getString("recall_state", RECALL_IDLE),
+                p.getString("asset_state", ""));
     }
 
     static synchronized boolean accept(Context c, JSONObject server) {
@@ -162,13 +198,15 @@ final class LauncherOperationalState {
         Snapshot after = parse(server, before);
         if (before.otaOutdated == after.otaOutdated
                 && before.launcherLocked == after.launcherLocked
-                && before.recallState.equals(after.recallState)) {
+                && before.recallState.equals(after.recallState)
+                && before.assetState.equals(after.assetState)) {
             return false;
         }
         return prefs(c).edit()
                 .putBoolean("ota_outdated", after.otaOutdated)
                 .putBoolean("launcher_locked", after.launcherLocked)
                 .putString("recall_state", after.recallState)
+                .putString("asset_state", after.assetState)
                 .commit();
     }
 

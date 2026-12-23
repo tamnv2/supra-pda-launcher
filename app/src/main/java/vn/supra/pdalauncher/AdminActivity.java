@@ -43,6 +43,25 @@ public class AdminActivity extends Activity {
     private TextView statusLauncher;
     private TextView statusGuard;
     private TextView enterpriseStatus;
+    private TextView leaseSubtitle;
+    private final android.os.Handler leaseHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable leaseTick = new Runnable() {
+        @Override public void run() {
+            if (isFinishing() || isDestroyed()) return;
+            long remaining = Prefs.adminRemainingMs();
+            if (remaining <= 0L) {
+                Prefs.clearAdminSession(AdminActivity.this);
+                DeviceControlAdapter.applyPackagePolicy(AdminActivity.this);
+                Toast.makeText(AdminActivity.this, "Hết thời hạn bảo trì, đã khóa lại.", Toast.LENGTH_SHORT).show();
+                finish();
+                return;
+            }
+            if (leaseSubtitle != null) {
+                leaseSubtitle.setText("v" + BuildConfig.VERSION_NAME + " • Phiên bảo trì còn " + MaintenanceLease.formatRemaining(remaining));
+            }
+            leaseHandler.postDelayed(this, 1000L);
+        }
+    };
     private LinearLayout uninstallList;
     private AlertDialog approvalDialog;
     private boolean packageReceiverRegistered;
@@ -64,6 +83,8 @@ public class AdminActivity extends Activity {
         super.onResume();
         if(!Prefs.isAdminSession(this) || OfflineSessionJournal.revoked(this)){finish();return;}
         refreshStatus();
+        leaseHandler.removeCallbacks(leaseTick);
+        leaseHandler.post(leaseTick);
         if(!packageReceiverRegistered){
             if(android.os.Build.VERSION.SDK_INT>=33)registerReceiver(packageReceiver,AndroidAppState.changes(),Context.RECEIVER_NOT_EXPORTED);
             else registerReceiver(packageReceiver,AndroidAppState.changes());
@@ -71,6 +92,7 @@ public class AdminActivity extends Activity {
         }
     }
     @Override protected void onPause(){
+        leaseHandler.removeCallbacks(leaseTick);
         if(packageReceiverRegistered){unregisterReceiver(packageReceiver);packageReceiverRegistered=false;}
         if(approvalDialog!=null){approvalDialog.dismiss();approvalDialog=null;}
         super.onPause();
@@ -127,12 +149,12 @@ public class AdminActivity extends Activity {
         title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         title.setSingleLine(true);
         title.setEllipsize(TextUtils.TruncateAt.END);
-        TextView subtitle = new TextView(this);
-        subtitle.setText("v" + BuildConfig.VERSION_NAME);
-        subtitle.setTextSize(compact ? 11f : 12f);
-        subtitle.setTextColor(0xFF718096);
+        leaseSubtitle = new TextView(this);
+        leaseSubtitle.setText("v" + BuildConfig.VERSION_NAME);
+        leaseSubtitle.setTextSize(compact ? 11f : 12f);
+        leaseSubtitle.setTextColor(0xFF718096);
         titleBox.addView(title);
-        titleBox.addView(subtitle);
+        titleBox.addView(leaseSubtitle);
         header.addView(titleBox, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
         ImageView close = new ImageView(this);
@@ -169,7 +191,8 @@ public class AdminActivity extends Activity {
         root.addView(enterpriseStatus);
         root.addView(actionRow(android.R.drawable.ic_menu_view,"Quản lý ứng dụng",v->showAppApproval()));
         root.addView(actionRow(R.drawable.ic_supra_settings,"Cài đặt PDA",v->openSystemSettings(Settings.ACTION_SETTINGS)));
-        root.addView(actionRow(android.R.drawable.ic_menu_manage,"Debug Wi-Fi",v->
+        root.addView(actionRow(android.R.drawable.ic_menu_preferences,"Wi-Fi & Ngày giờ",v->openSystemSettings(Settings.ACTION_WIFI_SETTINGS)));
+        root.addView(actionRow(android.R.drawable.ic_menu_manage,"Gỡ lỗi Wi-Fi",v->
             openSystemSettings(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)));
         LinearLayout maintenance=new LinearLayout(this);maintenance.setOrientation(LinearLayout.VERTICAL);
         maintenance.setVisibility(View.GONE);
@@ -188,7 +211,7 @@ public class AdminActivity extends Activity {
                     .setMessage("Chỉ thu hồi quyền Launcher và chính sách của Launcher. Không reset PDA.")
                     .setNegativeButton("Hủy",null).setPositiveButton("Thu hồi",(d,w)->enterpriseAction("Thu hồi",()->EnterprisePolicy.relinquish(this))).show()));
         }
-        TextView foot=new TextView(this);foot.setText("v"+BuildConfig.VERSION_NAME+" • tamnv2 – Pick Pack 1291");
+        TextView foot=new TextView(this);foot.setText("v"+BuildConfig.VERSION_NAME+" • Phát triển hệ thống bởi tamnv2 - Pick Pack 1291");
         foot.setGravity(Gravity.CENTER);foot.setTextSize(11f);foot.setPadding(0,dp(18),0,0);root.addView(foot);
         setContentView(scroll);
     }

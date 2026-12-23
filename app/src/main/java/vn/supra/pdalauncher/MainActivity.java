@@ -332,7 +332,7 @@ public class MainActivity extends Activity {
 
         topRow.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
 
-        int settingsSize = dp(compact ? 32 : 38);
+        int settingsSize = dp(compact ? 36 : 40);
 
         launcherMenuButton = new TextView(this);
         launcherMenuButton.setText("☰");
@@ -349,7 +349,7 @@ public class MainActivity extends Activity {
 
         ImageView update = new ImageView(this);
         update.setImageResource(R.drawable.ic_supra_update);
-        update.setPadding(dp(10), dp(10), dp(10), dp(10));
+        update.setPadding(dp(9), dp(9), dp(9), dp(9));
         update.setBackground(roundRect(0xFFFFFFFF, 12f, true));
         update.setContentDescription("Kiểm tra cập nhật");
         update.setOnClickListener(new View.OnClickListener() {
@@ -359,27 +359,15 @@ public class MainActivity extends Activity {
         });
         LinearLayout.LayoutParams updateLp =
                 new LinearLayout.LayoutParams(settingsSize, settingsSize);
-        updateLp.setMargins(0, 0, dp(7), 0);
+        updateLp.setMargins(0, 0, dp(6), 0);
         topRow.addView(update, updateLp);
-        ImageView sync=new ImageView(this);sync.setImageResource(R.drawable.ic_supra_sync);sync.setPadding(dp(10),dp(10),dp(10),dp(10));sync.setBackground(roundRect(0xFFFFFFFF,12f,true));sync.setContentDescription("Đồng bộ dữ liệu Launcher");
+        ImageView sync=new ImageView(this);sync.setImageResource(R.drawable.ic_supra_sync);sync.setPadding(dp(9),dp(9),dp(9),dp(9));sync.setBackground(roundRect(0xFFFFFFFF,12f,true));sync.setContentDescription("Đồng bộ dữ liệu Launcher");
         sync.setOnClickListener(v->{if(OfflineSessionJournal.enrolled(this))syncManaged(true);else discoverIfNeeded(true);});
-        LinearLayout.LayoutParams syncLp=new LinearLayout.LayoutParams(settingsSize,settingsSize);syncLp.setMargins(0,0,dp(7),0);topRow.addView(sync,syncLp);
-
-        developerIcon = new TextView(this);
-        developerIcon.setText("</>");
-        developerIcon.setTextSize(15f);
-        developerIcon.setGravity(Gravity.CENTER);
-        developerIcon.setTypeface(Typeface.DEFAULT,Typeface.BOLD);
-        developerIcon.setBackground(roundRect(0xFFFFFFFF,12f,true));
-        developerIcon.setOnClickListener(v -> showDeveloperControl());
-        LinearLayout.LayoutParams devLp = new LinearLayout.LayoutParams(settingsSize,settingsSize);
-        devLp.setMargins(0,0,dp(5),0);
-        topRow.addView(developerIcon,devLp);
-        updateDeveloperIcon();
+        LinearLayout.LayoutParams syncLp=new LinearLayout.LayoutParams(settingsSize,settingsSize);syncLp.setMargins(0,0,dp(6),0);topRow.addView(sync,syncLp);
 
         guardPauseIcon = new ImageView(this);
         guardPauseIcon.setImageResource(R.drawable.ic_supra_shield);
-        guardPauseIcon.setPadding(dp(11), dp(11), dp(11), dp(11));
+        guardPauseIcon.setPadding(dp(10), dp(10), dp(10), dp(10));
         guardPauseIcon.setBackground(roundRect(0xFFFFFFFF, 12f, true));
         guardPauseIcon.setContentDescription("Tạm hoãn chống lách 5 phút");
         guardPauseIcon.setOnClickListener(new View.OnClickListener() {
@@ -387,12 +375,12 @@ public class MainActivity extends Activity {
         });
         LinearLayout.LayoutParams pauseLp =
                 new LinearLayout.LayoutParams(settingsSize, settingsSize);
-        pauseLp.setMargins(0, 0, dp(7), 0);
+        pauseLp.setMargins(0, 0, dp(6), 0);
         topRow.addView(guardPauseIcon, pauseLp);
 
         ImageView settings = new ImageView(this);
         settings.setImageResource(R.drawable.ic_supra_settings);
-        settings.setPadding(dp(10), dp(10), dp(10), dp(10));
+        settings.setPadding(dp(9), dp(9), dp(9), dp(9));
         settings.setBackground(roundRect(0xFFFFFFFF, 12f, true));
         settings.setContentDescription("Cài đặt quản trị");
         settings.setOnClickListener(new View.OnClickListener() {
@@ -450,26 +438,29 @@ public class MainActivity extends Activity {
         managedInputMode.setOnClickListener(v->toggleManagedInputMode());
         managedInputRow.addView(managedInputMode,new LinearLayout.LayoutParams(dp(64),dp(48)));
         root.addView(managedInputRow);
-        managedEmployeeRow=new LinearLayout(this);managedEmployeeRow.setOrientation(LinearLayout.HORIZONTAL);
+        managedEmployeeRow=new LinearLayout(this);managedEmployeeRow.setOrientation(LinearLayout.VERTICAL);
         managedEmployeeRow.setVisibility(View.GONE);
         managedSessionButton = new Button(this);
-        managedSessionButton.setAllCaps(false);managedSessionButton.setTextSize(compact?12f:14f);
+        managedSessionButton.setAllCaps(false);managedSessionButton.setTextSize(compact?12.5f:14f);
+        managedSessionButton.setSingleLine(true);managedSessionButton.setEllipsize(TextUtils.TruncateAt.END);
         managedSessionButton.setOnClickListener(v -> submitManagedEmployee());
-        managedEmployeeRow.addView(managedSessionButton,new LinearLayout.LayoutParams(0,dp(44),1f));
+        managedEmployeeRow.addView(managedSessionButton,new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,dp(44)));
         managedEmployeeInfo=new LinearLayout(this);
         managedEmployeeInfo.setOrientation(LinearLayout.HORIZONTAL);
         managedEmployeeInfo.setGravity(Gravity.CENTER_VERTICAL);
         managedEmployeeInfo.setVisibility(View.GONE);
-        managedEmployeeCode=addEmployeeCell("Mã nhân viên",compact);
-        managedEmployeeContractor=addEmployeeCell("NCC",compact);
-        managedEmployeeName=addEmployeeCell("Họ và tên",compact);
-        managedEmployeeRow.addView(managedEmployeeInfo,new LinearLayout.LayoutParams(0,LinearLayout.LayoutParams.WRAP_CONTENT,1f));
+        managedEmployeeCode=addEmployeeCell("Mã nhân viên",compact,0.95f);
+        managedEmployeeContractor=addEmployeeCell("NCC",compact,0.95f);
+        managedEmployeeName=addEmployeeCell("Họ và tên",compact,1.3f);
+        managedEmployeeRow.addView(managedEmployeeInfo,new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,LinearLayout.LayoutParams.WRAP_CONTENT));
         managedExitButton = new Button(this);
-        managedExitButton.setAllCaps(false);managedExitButton.setTextSize(compact?12f:14f);
+        managedExitButton.setAllCaps(false);managedExitButton.setTextSize(compact?12.5f:14f);
         managedExitButton.setText("Thoát MNV");
         managedExitButton.setVisibility(View.GONE);
         managedExitButton.setOnClickListener(v -> showManagedExitDialog());
-        managedEmployeeRow.addView(managedExitButton,new LinearLayout.LayoutParams(0,dp(44),0.55f));
+        LinearLayout.LayoutParams exitLp=new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,dp(40));
+        exitLp.topMargin=dp(6);
+        managedEmployeeRow.addView(managedExitButton,exitLp);
         root.addView(managedEmployeeRow);
         timedLockPanel=new LinearLayout(this);timedLockPanel.setOrientation(LinearLayout.VERTICAL);
         timedLockPanel.setPadding(dp(10),dp(8),dp(10),dp(8));
@@ -659,25 +650,28 @@ public class MainActivity extends Activity {
         setContentView(root);
     }
 
-    private TextView addEmployeeCell(String label,boolean compact){
+    private TextView addEmployeeCell(String label,boolean compact,float weight){
         LinearLayout cell=new LinearLayout(this);
         cell.setOrientation(LinearLayout.VERTICAL);
         cell.setGravity(Gravity.CENTER);
-        cell.setPadding(dp(4),dp(7),dp(4),dp(7));
-        cell.setMinimumHeight(dp(66));
+        cell.setPadding(dp(5),dp(6),dp(5),dp(6));
+        cell.setMinimumHeight(dp(62));
         cell.setBackground(roundRect(0xFFFFFFFF,10f,true));
-        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,LinearLayout.LayoutParams.WRAP_CONTENT,1f);
+        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,LinearLayout.LayoutParams.WRAP_CONTENT,weight);
         if(managedEmployeeInfo.getChildCount()>0)lp.leftMargin=dp(6);
         managedEmployeeInfo.addView(cell,lp);
         TextView caption=new TextView(this);
         caption.setText(label);caption.setGravity(Gravity.CENTER);
+        caption.setSingleLine(true);caption.setEllipsize(TextUtils.TruncateAt.END);
+        caption.setIncludeFontPadding(false);
         caption.setTextSize(compact?10f:11f);caption.setTextColor(0xFF64748B);
         cell.addView(caption,new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,LinearLayout.LayoutParams.WRAP_CONTENT));
         TextView value=new TextView(this);
         value.setGravity(Gravity.CENTER);value.setTextColor(0xFF263445);
-        value.setTextSize(compact?12f:14f);value.setTypeface(Typeface.DEFAULT,Typeface.BOLD);
+        value.setTextSize(compact?12f:13.5f);value.setTypeface(Typeface.DEFAULT,Typeface.BOLD);
         value.setMaxLines(2);value.setMinLines(2);value.setEllipsize(TextUtils.TruncateAt.END);
-        value.setPadding(0,dp(2),0,0);
+        value.setIncludeFontPadding(false);
+        value.setPadding(0,dp(3),0,0);
         cell.addView(value,new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,LinearLayout.LayoutParams.WRAP_CONTENT));
         return value;
     }
@@ -694,7 +688,7 @@ public class MainActivity extends Activity {
             try{
                 if(ManagedRelay.discover(getApplicationContext()))status="Đã kết nối";
                 else{String fp=ManagedRelay.discoveryFingerprint(this);status=fp.isEmpty()?"Đang đồng bộ danh tính":"Chờ duyệt trên EXE • "+fp;}
-            }catch(ManagedRelay.Rejected e){status="Chưa kết nối Relay (HTTP "+e.status+")";}
+            }catch(ManagedRelay.Rejected e){status="Chưa kết nối máy chủ";}
             catch(Exception e){status="Chờ mạng / đồng bộ";}
             final String message=status;
             runOnUiThread(()->{
@@ -1018,10 +1012,9 @@ public class MainActivity extends Activity {
                     if(offline)Toast.makeText(this,"Đã mượn offline • Chờ đồng bộ",Toast.LENGTH_SHORT).show();
                 });
             }catch(ManagedRelay.Rejected e){
+                final String message=BorrowErrorMapper.userMessage(e.status,e.code);
                 runOnUiThread(()->{managedBusy=false;if(isFinishing()||isDestroyed())return;refreshManagedSession();
-                    Toast.makeText(this,"PDA_DAMAGED".equals(e.code)?"PDA đang hư hỏng, không thể cho mượn":
-                        e.status==404?"Mã nhân viên không hợp lệ hoặc đã ngừng hoạt động":
-                        e.status==409?"PDA đang được mượn hoặc vượt giới hạn":"Service chưa chấp nhận yêu cầu",Toast.LENGTH_LONG).show();});
+                    Toast.makeText(this,message,Toast.LENGTH_LONG).show();});
             }catch(IllegalArgumentException e){
                 runOnUiThread(()->{managedBusy=false;if(isFinishing()||isDestroyed())return;
                     refreshManagedSession();Toast.makeText(this,"Mã nhân viên không hợp lệ hoặc không có trong dữ liệu local.",Toast.LENGTH_LONG).show();});
@@ -1277,11 +1270,8 @@ public class MainActivity extends Activity {
                 .setMessage(blocked?"Bỏ hạn chế do Launcher đặt. Có thể vẫn cần bật tùy chọn trong Android.":"Chặn gỡ lỗi có thể ngắt ADB USB/Wi-Fi đang kết nối.")
                 .setNegativeButton("Hủy",null).setPositiveButton("Xác nhận",(d,w)->{
                     try{
-                        if(!EnterprisePolicy.isOwner(this)||OfflineSessionJournal.maintenanceLocked(this)||OfflineSessionJournal.reapprovalPending(this))throw new IllegalStateException();
-                        android.app.admin.DevicePolicyManager policy=(android.app.admin.DevicePolicyManager)getSystemService(Context.DEVICE_POLICY_SERVICE);
-                        android.content.ComponentName admin=new android.content.ComponentName(this,LauncherAdminReceiver.class);
-                        String restriction=android.os.UserManager.DISALLOW_DEBUGGING_FEATURES;
-                        if(blocked)policy.clearUserRestriction(admin,restriction);else policy.addUserRestriction(admin,restriction);
+                        if(DeviceControlAdapter.currentMode(this)!=DeviceControlAdapter.Mode.OWNER||OfflineSessionJournal.maintenanceLocked(this)||OfflineSessionJournal.reapprovalPending(this))throw new IllegalStateException();
+                        if(!DeviceControlAdapter.setDebuggingRestricted(this,!blocked))throw new IllegalStateException();
                         Boolean actual=debuggingRestricted();
                         updateDeveloperIcon();
                         Toast.makeText(this,actual!=null&&actual!=blocked.booleanValue()?(actual?"Đã chặn gỡ lỗi":"Đã cho phép gỡ lỗi"):"Chưa xác nhận thay đổi; có thể còn chính sách khác.",Toast.LENGTH_LONG).show();
@@ -1326,6 +1316,10 @@ public class MainActivity extends Activity {
         info.append("Serial: ").append(id.isAvailable()?id.value:"Không đọc được").append('\n');
         info.append("Thiết bị: ").append(id.detail).append('\n');
         info.append("Tình trạng máy: ").append(DeviceCondition.label(this)).append('\n');
+        String assetLabel=LauncherOperationalState.assetStateLabel(op.assetState);
+        if(!assetLabel.isEmpty()){
+            info.append("Trạng thái thiết bị: ").append(assetLabel).append('\n');
+        }
         info.append("Kết nối: ").append(ManagedEvents.connected()?"Đang kết nối":"Ngoại tuyến").append('\n');
         info.append("Trạng thái khóa: ").append(LauncherOperationalState.lockLabel(LockController.level(this),TimedLock.active(this),op.launcherLocked)).append('\n');
         if(!LauncherOperationalState.RECALL_IDLE.equals(op.recallState)){
@@ -1388,8 +1382,10 @@ public class MainActivity extends Activity {
         LauncherOperationalState.Snapshot op=LauncherOperationalState.current(this);
         String lockState=LauncherOperationalState.lockLabel(LockController.level(this),false,op.launcherLocked);
         String timed=TimedLock.active(this)?("Còn "+Math.max(1L,TimedLock.remaining(this)/1000L)+" giây"):"Không khóa";
+        long leaseLeft=MaintenanceLease.remainingMs(this);
+        String lease=leaseLeft>0L?("Đang mở bảo trì (còn "+MaintenanceLease.formatRemaining(leaseLeft)+")"):"Đang khóa bảo vệ";
         new AlertDialog.Builder(this).setTitle("Bảo trì / Gỡ khóa")
-            .setMessage("Khóa quản trị: "+lockState+"\nKhóa tạm thời: "+timed+"\nQuyền quản lý thiết bị: "+(EnterprisePolicy.isOwner(this)?"Đã bật":"Chưa bật"))
+            .setMessage("Khóa quản trị: "+lockState+"\nKhóa tạm thời: "+timed+"\nPhiên bảo trì: "+lease+"\nQuyền quản lý thiết bị: "+(EnterprisePolicy.isOwner(this)?"Đã bật":"Chưa bật"))
             .setNegativeButton("Đóng",null)
             .setNeutralButton("Gỡ lỗi",(dialog,which)->showDeveloperControl())
             .setPositiveButton("Mở khóa bằng mã",(dialog,which)->{
@@ -1510,10 +1506,9 @@ public class MainActivity extends Activity {
 
     private final java.util.concurrent.atomic.AtomicBoolean policyQueued=new java.util.concurrent.atomic.AtomicBoolean();
     private void syncEnterprisePolicy() {
-        if(!EnterprisePolicy.enabled(this)||!policyQueued.compareAndSet(false,true))return;
+        if(DeviceControlAdapter.currentMode(this)!=DeviceControlAdapter.Mode.OWNER||!EnterprisePolicy.enabled(this)||!policyQueued.compareAndSet(false,true))return;
         MANAGED_IO.execute(()->{
-            try{EnterprisePolicy.sync(getApplicationContext());}
-            catch(RuntimeException e){android.util.Log.e("LauncherEnterprise","Native policy reconciliation failed",e);}
+            try{DeviceControlAdapter.applyPackagePolicy(getApplicationContext());}
             finally{policyQueued.set(false);}
         });
     }
