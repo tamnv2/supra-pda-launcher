@@ -200,9 +200,28 @@ public class AdminActivity extends Activity {
             maintenance.setVisibility(maintenance.getVisibility()==View.VISIBLE?View.GONE:View.VISIBLE)));
         root.addView(maintenance);
         maintenance.addView(actionRow(android.R.drawable.ic_menu_manage,"Ghép nối Offline OTP",v->showManagedPairing()));
-        maintenance.addView(actionRow(android.R.drawable.ic_menu_info_details,"Trạng thái nhật ký",v->
-            new AlertDialog.Builder(this).setTitle("Nhật ký Launcher")
-                .setMessage(LauncherDiagnostics.uploadStatusText(this)).setPositiveButton("Đóng",null).show()));
+        maintenance.addView(actionRow(android.R.drawable.ic_dialog_email,"Hộp thông báo",v->{
+            org.json.JSONObject next=NoticeInbox.next(this);
+            if(next==null){
+                Toast.makeText(this,"Không có thông báo chưa đọc",Toast.LENGTH_SHORT).show();
+            }else{
+                NoticeOverlayService.refresh(this);
+                new AlertDialog.Builder(this).setTitle("Thông báo từ Chuyên viên")
+                    .setMessage(next.optString("text","")).setPositiveButton("Đóng",null).show();
+            }
+        }));
+        maintenance.addView(actionRow(android.R.drawable.ic_menu_info_details,"Nhật ký chẩn đoán",v->
+            new AlertDialog.Builder(this).setTitle("Nhật ký chẩn đoán")
+                .setMessage(LauncherDiagnostics.uploadStatusText(this))
+                .setNeutralButton("Gửi log thủ công",(d,w)->{
+                    Toast.makeText(this,"Đang gửi log chẩn đoán…",Toast.LENGTH_SHORT).show();
+                    LauncherDiagnostics.uploadManualNow(this,()->runOnUiThread(()->{
+                        if(!isFinishing()&&!isDestroyed()){
+                            Toast.makeText(this,"Đã hoàn tất lượt gửi log thủ công",Toast.LENGTH_SHORT).show();
+                        }
+                    }));
+                })
+                .setPositiveButton("Đóng",null).show()));
         if(EnterprisePolicy.isOwner(this)){
             maintenance.addView(actionRow(android.R.drawable.ic_secure,"Kiểm tra chính sách quản trị",v->
                 enterpriseAction("Chính sách",()->EnterprisePolicy.ensureOwnerDefaults(this))));

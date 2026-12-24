@@ -779,7 +779,8 @@ final class OfflineSessionJournal {
         long seq=nextJournalSequence(j);
         JSONObject exitEntry=new JSONObject().put("entry_id",java.util.UUID.randomUUID().toString())
             .put("entry_type","EXIT").put("sequence",seq)
-            .put("session",s.session).put("employee_code",s.employee);
+            .put("session",s.session).put("employee_code",s.employee)
+            .put("otp_verified",true).put("auth_method","OTP");
         TrustedServerClock.stampEntry(c,exitEntry);
         pendingJournal.put(exitEntry);
         JSONArray used=usedOtps(j);used.put(usedKey);
@@ -865,6 +866,13 @@ final class OfflineSessionJournal {
     static synchronized boolean conditionalHeld(Context c){
         if(!enrolled(c))return false;
         try{return conditionalHolds(read(c)).length()>0;}catch(Exception e){return true;}
+    }
+    static synchronized boolean hasPendingCommandResults(Context c){
+        if(!enrolled(c))return false;
+        try{
+            JSONObject results=read(c).optJSONObject("v2_results");
+            return results!=null&&results.length()>0;
+        }catch(Exception e){return true;}
     }
     /** Drop holds whose command is gone once the snapshot agrees with local. */
     static synchronized void reconcileConditionalHolds(Context c,JSONObject remote)throws Exception{

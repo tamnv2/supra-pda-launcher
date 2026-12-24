@@ -47,6 +47,7 @@ public class AppAccessDecisionTest {
                 "android",
                 "vn.supra.inventory",
                 "com.supra.inventory",
+                "cd.cc.supra.inventory.beta",
                 "com.android.phone",
                 "com.android.providers.settings",
                 "com.example.blocked"

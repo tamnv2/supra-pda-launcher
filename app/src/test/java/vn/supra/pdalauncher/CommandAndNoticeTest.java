@@ -28,6 +28,15 @@ public class CommandAndNoticeTest {
         assertFalse(V2Commands.shouldExecuteAfterAck(false, dup, false));
         assertFalse(V2Commands.shouldExecuteAfterAck(true, dup, false));
 
+        // L11: Retry ACK when server already recorded ACKED and returned execute_allowed=true
+        JSONObject dupAckedAllowed = new JSONObject()
+                .put("state", "ACKED")
+                .put("condition_matched", true)
+                .put("execute_allowed", true)
+                .put("duplicate", true);
+        assertTrue(V2Commands.shouldExecuteAfterAck(false, dupAckedAllowed, false));
+        assertFalse(V2Commands.shouldExecuteAfterAck(false, dupAckedAllowed, true));
+
         JSONObject blocked = new JSONObject()
                 .put("condition_matched", true)
                 .put("execute_allowed", false)

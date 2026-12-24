@@ -892,11 +892,14 @@ impl Worker{
             }
             Cmd::V21PolicyBatchApply(mut session)=>{
                 let relay=self.relay()?;
+                let started=Instant::now();
+                let req_id=session.request_id().to_owned();
                 match session.run_apply(&V2Client::new(relay)){
                     Ok(resp)=>{
                         let s=resp.summary;
                         let saved=resp.saved_count();
                         let on_device=resp.applied_on_device_count();
+                        supra_pda_manager_core::diagnostics::record("policy_batch_apply","ok","",Some(200),started.elapsed().as_millis() as u64,&req_id);
                         let msg=if resp.is_partial_success(){
                             format!(
                                 "Đã lưu trên hệ thống {saved}/{} • Đã áp dụng trên PDA {on_device} • Bỏ qua đổi phạm vi: {} • Chưa hỗ trợ: {} • Xung đột: {}",
@@ -912,6 +915,7 @@ impl Worker{
                     }
                     Err(e)=>{
                         let msg=v2_err(e);
+                        supra_pda_manager_core::diagnostics::record("policy_batch_apply","error",&msg,None,started.elapsed().as_millis() as u64,&req_id);
                         out.policy_batch_update=Some(Err(msg.clone()));
                         Err(msg)
                     }
@@ -1315,8 +1319,14 @@ impl Worker{
             }
             Cmd::TimedLock(keys,minutes)=>{
                 if keys.is_empty()||keys.len()>1000||minutes>60{return Err("Lệnh khóa không hợp lệ".into());}
-                let reply=self.relay()?.timed_lock(&keys,minutes).map_err(err)?;
+                let started=Instant::now();
+                let reply=self.relay()?.timed_lock(&keys,minutes).map_err(|e|{
+                    let m=err(e);
+                    supra_pda_manager_core::diagnostics::record("timed_lock","error",&m,None,started.elapsed().as_millis() as u64,"");
+                    m
+                })?;
                 if reply.get("accepted").and_then(Value::as_u64)!=Some(keys.len() as u64){return Err("Service chưa xác nhận đủ thiết bị".into());}
+                supra_pda_manager_core::diagnostics::record("timed_lock","ok","",Some(200),started.elapsed().as_millis() as u64,"");
                 self.sync()?;out.rows=Some(self.devices()?);
                 Ok(format!("Đã gửi lệnh {} cho {} PDA; chờ thiết bị xác nhận",if minutes==0{"mở khóa"}else{"khóa"},keys.len()))
             }

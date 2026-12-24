@@ -16,9 +16,9 @@ pub const LOCK_MAX_MINUTES:u32=60;
 pub const LOCK_PRESETS:[u32;4]=[5,10,15,30];
 
 #[derive(Clone,Debug,PartialEq)]
-pub struct Layout{pub panel_fraction:f32,pub pda_cols:Vec<f32>,pub app_cols:Vec<f32>}
+pub struct Layout{pub panel_fraction:f32,pub pda_cols:Vec<f32>,pub app_cols:Vec<f32>,pub auto_size_pda:bool}
 impl Default for Layout{
-    fn default()->Self{Self{panel_fraction:DEFAULT_FRACTION,pda_cols:DEFAULT_PDA.to_vec(),app_cols:DEFAULT_APP.to_vec()}}
+    fn default()->Self{Self{panel_fraction:DEFAULT_FRACTION,pda_cols:DEFAULT_PDA.to_vec(),app_cols:DEFAULT_APP.to_vec(),auto_size_pda:false}}
 }
 /// Chuẩn hóa về tổng 1, mỗi cột tối thiểu `MIN_COL`; sai độ dài hoặc số lạ -> mặc định.
 pub fn normalize(cols:&[f32],default:&[f32])->Vec<f32>{
@@ -36,14 +36,15 @@ impl Layout{
         self
     }
     pub fn to_json(&self)->String{
-        json!({"schema_version":SCHEMA_VERSION,"panel_fraction":self.panel_fraction,"pda_cols":self.pda_cols,"app_cols":self.app_cols}).to_string()
+        json!({"schema_version":SCHEMA_VERSION,"panel_fraction":self.panel_fraction,"pda_cols":self.pda_cols,"app_cols":self.app_cols,"auto_size_pda":self.auto_size_pda}).to_string()
     }
     /// Sai JSON hoặc khác `schema_version` -> bố cục mặc định (không lỗi).
     pub fn from_json(text:&str)->Self{
         let Ok(v)=serde_json::from_str::<Value>(text) else{return Self::default();};
         if v.get("schema_version").and_then(Value::as_u64)!=Some(SCHEMA_VERSION as u64){return Self::default();}
         let list=|k:&str|v.get(k).and_then(Value::as_array).map(|a|a.iter().filter_map(|x|x.as_f64().map(|n|n as f32)).collect::<Vec<_>>()).unwrap_or_default();
-        Self{panel_fraction:v.get("panel_fraction").and_then(Value::as_f64).map_or(DEFAULT_FRACTION,|n|n as f32),pda_cols:list("pda_cols"),app_cols:list("app_cols")}.sanitized()
+        let auto_size_pda=v.get("auto_size_pda").and_then(Value::as_bool).unwrap_or(false);
+        Self{panel_fraction:v.get("panel_fraction").and_then(Value::as_f64).map_or(DEFAULT_FRACTION,|n|n as f32),pda_cols:list("pda_cols"),app_cols:list("app_cols"),auto_size_pda}.sanitized()
     }
 }
 pub fn layout_path()->Option<PathBuf>{

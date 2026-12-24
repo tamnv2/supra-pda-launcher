@@ -96,14 +96,21 @@ fn decode(r:reqwest::blocking::Response)->Result<Value,RelayError>{
                     "SKIPPED_SCOPE_CHANGED"=>Some("SKIPPED_SCOPE_CHANGED"),
                     "PROTECTED_PACKAGE_DENY_FORBIDDEN"=>Some("PROTECTED_PACKAGE_DENY_FORBIDDEN"),
                     "POLICY_REVISION_CONFLICT"=>Some("POLICY_REVISION_CONFLICT"),
+                    "POLICY_BATCH_APPLY_FAILED"=>Some("POLICY_BATCH_APPLY_FAILED"),
                     "UNSUPPORTED"=>Some("UNSUPPORTED"),
+                    "MANAGER_NOT_REGISTERED"=>Some("MANAGER_NOT_REGISTERED"),
                     _=>None,
                 };
                 if let Some(code)=known{
                     let correlation=v.get("correlation_id").and_then(Value::as_str)
                         .map(|value|value.chars().take(128).collect::<String>())
                         .filter(|value|!value.is_empty());
+                    crate::diagnostics::record("relay_http", "error", code, Some(status), 0, correlation.as_deref().unwrap_or(""));
                     return Err(RelayError::AuthDetail(code,retry,correlation));
+                }
+                let sanitized_code:String=code.chars().filter(|c|c.is_ascii_uppercase()||c.is_ascii_digit()||*c=='_').take(64).collect();
+                if !sanitized_code.is_empty(){
+                    crate::diagnostics::record("relay_http", "error", &sanitized_code, Some(status), 0, "");
                 }
             }
         }
@@ -134,6 +141,8 @@ struct WireEvent {seq:i64,event:WireLoan}
 struct WireLoan {
     id:String,device:String,revision:i64,session:String,employee:String,
     name:String,contractor:String,at:i64,returned:bool,
+    #[serde(default)]
+    returned_by:String,
 }
 #[derive(Deserialize)]
 struct SyncPage {#[serde(default)] archive:Option<Vec<Value>>,events:Vec<WireEvent>,devices:Vec<Value>,state_cursor:i64,policy_rev:i64,policy:Option<Vec<Value>>,history_floor:i64,history_gap:bool,more:bool,stats:Option<Value>,pending_repair:Option<Value>,
@@ -481,7 +490,7 @@ impl RelayClient{
             if wire.seq<=0||(last>0&&last.checked_add(1)!=Some(wire.seq))||
                 (last==0&&wire.seq>history.saturating_add(1)){return Err(RelayError::HistoryBootstrap);}
             let e=&wire.event;
-            let loan=LoanEvent{id:&e.id,device:&e.device,revision:e.revision,session:&e.session,employee:&e.employee,name:&e.name,contractor:&e.contractor,at:e.at,returned:e.returned};
+            let loan=LoanEvent{id:&e.id,device:&e.device,revision:e.revision,session:&e.session,employee:&e.employee,name:&e.name,contractor:&e.contractor,at:e.at,returned:e.returned,returned_by:&e.returned_by};
             match store.apply_loan(&loan).map_err(|_|RelayError::LocalStorage)?{
                 Apply::Applied if wire.seq>history=>{},
                 Apply::Duplicate=>{},
@@ -597,7 +606,7 @@ mod session_tests{
             assert!(!page.history_gap);
             for wire in &page.events{
                 let e=&wire.event;
-                let loan=LoanEvent{id:&e.id,device:&e.device,revision:e.revision,session:&e.session,employee:&e.employee,name:&e.name,contractor:&e.contractor,at:e.at,returned:e.returned};
+                let loan=LoanEvent{id:&e.id,device:&e.device,revision:e.revision,session:&e.session,employee:&e.employee,name:&e.name,contractor:&e.contractor,at:e.at,returned:e.returned,returned_by:&e.returned_by};
                 assert!(matches!(store.apply_loan(&loan).unwrap(),Apply::Applied|Apply::Duplicate));
             }
             let cursor=store.state_cursor().unwrap();

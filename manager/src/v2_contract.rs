@@ -212,6 +212,8 @@ pub struct CanonicalAsset {
     pub device_policy_revision: i64,
     #[serde(default)]
     pub package_deny: Vec<String>,
+    #[serde(default)]
+    pub app_results: Vec<PolicyBatchAppResult>,
 }
 impl CanonicalAsset {
     pub fn from_row(v: &Value) -> Self {
@@ -406,6 +408,7 @@ pub const PROTECTED_PACKAGES: &[&str] = &[
     "vn.supra.pdalauncher",
     "vn.supra.inventory",
     "com.supra.inventory",
+    "cd.cc.supra.inventory.beta",
     "com.android.systemui",
     "com.android.settings",
     "com.android.providers.settings",
@@ -511,6 +514,19 @@ pub struct PolicyDeliveryState {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyBatchAppResult {
+    pub package_name: String,
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub will_change: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyBatchItemResult {
     pub device_key: String,
     pub status: PolicyBatchItemStatus,
@@ -542,6 +558,8 @@ pub struct PolicyBatchItemResult {
     pub policy_delivery: Option<PolicyDeliveryState>,
     #[serde(default)]
     pub package_deny: Vec<String>,
+    #[serde(default)]
+    pub app_results: Vec<PolicyBatchAppResult>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -729,7 +747,8 @@ fn validate_policy_batch_targets(targets: &[PolicyBatchTarget]) -> Result<(), Ap
             if !r.allowed && is_protected_package(pkg) {
                 return Err(ApiError::ProtectedPackageForbidden(pkg.to_owned()));
             }
-            if !is_valid_package_name(pkg) || !is_key(&r.cert_hash) {
+            let cert_lower = r.cert_hash.trim().to_ascii_lowercase();
+            if !is_valid_package_name(pkg) || !is_key(&cert_lower) {
                 return Err(ApiError::Invalid("policy_rule"));
             }
         }

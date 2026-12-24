@@ -73,13 +73,13 @@ public class NoticeOverlayService extends Service {
     private void ensureForeground(){
         NotificationManager manager=(NotificationManager)getSystemService(Context.NOTIFICATION_SERVICE);
         if(Build.VERSION.SDK_INT>=26){
-            NotificationChannel channel=new NotificationChannel(CHANNEL_OVERLAY,"Thông báo quản trị",NotificationManager.IMPORTANCE_LOW);
+            NotificationChannel channel=new NotificationChannel(CHANNEL_OVERLAY,"Thông báo từ Chuyên viên",NotificationManager.IMPORTANCE_LOW);
             if(manager!=null)manager.createNotificationChannel(channel);
         }
         Intent open=new Intent(this,MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK|Intent.FLAG_ACTIVITY_SINGLE_TOP);
         PendingIntent content=PendingIntent.getActivity(this,0,open,PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
         Notification.Builder builder=Build.VERSION.SDK_INT>=26?new Notification.Builder(this,CHANNEL_OVERLAY):new Notification.Builder(this);
-        builder.setSmallIcon(android.R.drawable.ic_dialog_info).setContentTitle("Thông báo quản trị")
+        builder.setSmallIcon(android.R.drawable.ic_dialog_info).setContentTitle("Thông báo từ Chuyên viên")
             .setContentText("Đang theo dõi thông báo mới").setOngoing(true).setContentIntent(content);
         startForeground(FGS_ID,builder.build());
     }
@@ -98,10 +98,12 @@ public class NoticeOverlayService extends Service {
                 handler.postDelayed(this,POLL_MS);return;
             }
             if(showOverlay(id,text)){
+                LauncherDiagnostics.recordOperationalEvent(NoticeOverlayService.this,"notice_surface","overlay_shown");
                 if(NoticeInbox.mark(NoticeOverlayService.this,id,1))ManagedSync.invalidate(NoticeOverlayService.this);
             }else{
                 // addView failed (for example the overlay token was revoked):
                 // do not record the notice as shown; use the fallback surface.
+                LauncherDiagnostics.recordOperationalEvent(NoticeOverlayService.this,"notice_surface","overlay_blocked_fallback");
                 showFallbackIfNeeded(id,text);
             }
         }else{
@@ -112,8 +114,10 @@ public class NoticeOverlayService extends Service {
     }};
     private void showFallbackIfNeeded(String id,String text){
         if(id.equals(fallbackId))return;
-        if(showFallback(id,text)&&NoticeInbox.mark(NoticeOverlayService.this,id,1))
+        if(showFallback(id,text)&&NoticeInbox.mark(NoticeOverlayService.this,id,1)){
+            LauncherDiagnostics.recordOperationalEvent(NoticeOverlayService.this,"notice_surface","fallback_notification_sent");
             ManagedSync.invalidate(NoticeOverlayService.this);
+        }
     }
     private boolean showOverlay(String id,String text){
         removeOverlay();
@@ -129,7 +133,7 @@ public class NoticeOverlayService extends Service {
         root.setBackground(background);
         root.setElevation(dp(10));
         TextView title=new TextView(this);
-        title.setText("Thông báo quản trị");title.setTextColor(0xFF152238);
+        title.setText("Thông báo từ Chuyên viên");title.setTextColor(0xFF152238);
         title.setTextSize(16f);title.setTypeface(Typeface.DEFAULT,Typeface.BOLD);
         root.addView(title,new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,LinearLayout.LayoutParams.WRAP_CONTENT));
         TextView body=new TextView(this);
@@ -167,7 +171,7 @@ public class NoticeOverlayService extends Service {
         NotificationManager manager=(NotificationManager)getSystemService(Context.NOTIFICATION_SERVICE);
         if(manager==null)return false;
         if(Build.VERSION.SDK_INT>=26){
-            NotificationChannel channel=new NotificationChannel(CHANNEL_FALLBACK,"Thông báo khẩn",NotificationManager.IMPORTANCE_HIGH);
+            NotificationChannel channel=new NotificationChannel(CHANNEL_FALLBACK,"Thông báo từ Chuyên viên",NotificationManager.IMPORTANCE_HIGH);
             channel.setDescription("Dự phòng khi chưa có quyền hiển thị overlay");
             manager.createNotificationChannel(channel);
         }
@@ -178,7 +182,7 @@ public class NoticeOverlayService extends Service {
             ?PendingIntent.getForegroundService(this,id.hashCode()+1,ack,PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE)
             :PendingIntent.getService(this,id.hashCode()+1,ack,PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
         Notification.Builder builder=Build.VERSION.SDK_INT>=26?new Notification.Builder(this,CHANNEL_FALLBACK):new Notification.Builder(this);
-        builder.setSmallIcon(android.R.drawable.ic_dialog_info).setContentTitle("Thông báo quản trị")
+        builder.setSmallIcon(android.R.drawable.ic_dialog_info).setContentTitle("Thông báo từ Chuyên viên")
             .setContentText(text).setStyle(new Notification.BigTextStyle().bigText(text))
             .setAutoCancel(false).setOnlyAlertOnce(false).setContentIntent(content)
             .addAction(new Notification.Action.Builder(android.R.drawable.ic_menu_send,"Đã đọc",ackPending).build());
