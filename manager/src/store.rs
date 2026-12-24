@@ -23,6 +23,28 @@ pub struct DurableDeleteBatch {
 }
 
 const PENDING_DELETE_BATCH_KEY: &str = "pending_delete_batch_v1";
+const PENDING_FORCE_RETURN_BATCH_KEY: &str = "pending_force_return_batch_v1";
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DurableForceReturnItem {
+    pub device_key: String,
+    pub serial: String,
+    pub employee: String,
+    pub expected_loan_session_id: String,
+    pub expected_loan_rev: i64,
+    pub expected_revision: i64,
+    pub idempotency_key: String,
+    pub state: String, // "pending" | "returned" | "stale" | "failed"
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DurableForceReturnBatch {
+    pub batch_id: String,
+    pub actor: String,
+    pub reason: String,
+    pub items: Vec<DurableForceReturnItem>,
+}
 
 pub struct Store(Connection);
 
@@ -242,6 +264,91 @@ impl Store {
         let all_done = batch.items.iter().all(|i| matches!(i.state.as_str(), "deleted" | "pending_ack"));
         if all_done {
             let _ = self.clear_delete_batch();
+        }
+        Ok(batch)
+    }
+
+    /// Persist durable server-immediate force-return batch plan & per-item progress.
+    /// Captures exact device_key, loan session, loan_rev, state_rev, and idempotency_key.
+    /// Never stores tokens, OTPs, or secrets.
+    pub fn save_force_return_batch(&self, batch: &DurableForceReturnBatch) -> rusqlite::Result<()> {
+        let raw = serde_json::to_vec(batch).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        self.save_setting(PENDING_FORCE_RETURN_BATCH_KEY, &raw)
+    }
+
+    pub fn load_force_return_batch(&self) -> rusqlite::Result<Option<DurableForceReturnBatch>> {
+        match self.setting(PENDING_FORCE_RETURN_BATCH_KEY)? {
+            None => Ok(None),
+            Some(raw) if raw.is_empty() => Ok(None),
+            Some(raw) => serde_json::from_slice(&raw)
+                .map(Some)
+                .map_err(|_| rusqlite::Error::InvalidQuery),
+        }
+    }
+
+    pub fn clear_force_return_batch(&self) -> rusqlite::Result<()> {
+        self.erase_setting(PENDING_FORCE_RETURN_BATCH_KEY)
+    }
+
+    /// Execute or resume a durable server-immediate force-return batch.
+    /// Never substitutes a newer session on retry; clears only when every item is returned.
+    pub fn execute_durable_force_return_batch<F>(
+        &self,
+        batch_id: &str,
+        actor: &str,
+        reason: &str,
+        planned_items: Vec<DurableForceReturnItem>,
+        mut send: F,
+    ) -> Result<DurableForceReturnBatch, String>
+    where
+        F: FnMut(&DurableForceReturnItem) -> Result<serde_json::Value, String>,
+    {
+        let mut batch = match self.load_force_return_batch().map_err(|_| "Lỗi đọc batch thoát MNV local")? {
+            Some(existing) if existing.batch_id == batch_id => existing,
+            _ => DurableForceReturnBatch {
+                batch_id: batch_id.to_owned(),
+                actor: actor.to_owned(),
+                reason: reason.to_owned(),
+                items: planned_items,
+            },
+        };
+        self.save_force_return_batch(&batch).map_err(|_| "Không lưu được trạng thái batch thoát MNV local")?;
+
+        for idx in 0..batch.items.len() {
+            if batch.items[idx].state == "returned" {
+                continue;
+            }
+            let item = batch.items[idx].clone();
+            match send(&item) {
+                Ok(resp) => {
+                    let returned = resp.get("returned").and_then(serde_json::Value::as_bool) == Some(true)
+                        && resp.get("server_closed").and_then(serde_json::Value::as_bool) == Some(true)
+                        && resp.get("loan_rev").and_then(serde_json::Value::as_i64).unwrap_or(0) > 0;
+                    if returned {
+                        batch.items[idx].state = "returned".into();
+                        batch.items[idx].detail = "Đã thoát trên server (chờ PDA đồng bộ)".into();
+                    } else {
+                        batch.items[idx].state = "failed".into();
+                        batch.items[idx].detail = "Service chưa xác nhận thoát MNV trên server".into();
+                    }
+                }
+                Err(e) => {
+                    let lower = e.to_ascii_lowercase();
+                    if e.contains("PDA_STATE_CHANGED") || e.contains("NO_ACTIVE_LOAN") || lower.contains("thay đổi") || lower.contains("409") {
+                        batch.items[idx].state = "stale".into();
+                        batch.items[idx].detail = format!("Trạng thái thay đổi — cần xem lại ({e})");
+                    } else {
+                        batch.items[idx].state = "failed".into();
+                        batch.items[idx].detail = e;
+                    }
+                }
+            }
+            self.save_force_return_batch(&batch).map_err(|_| "Không lưu được tiến độ batch thoát MNV local")?;
+        }
+
+        let all_done = batch.items.iter().all(|i| i.state == "returned");
+        if all_done {
+            let _ = self.clear_force_return_batch();
         }
         Ok(batch)
     }
@@ -624,6 +731,91 @@ mod retention_tests{
             assert_eq!(resumed.items[0].state, "pending_ack");
             assert_eq!(resumed.items[1].state, "deleted");
             assert!(store.load_delete_batch().unwrap().is_none(), "cleared once all items terminal");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn durable_force_return_batch_recovers_after_lost_response_and_never_substitutes_session() {
+        let dir = std::env::temp_dir().join(format!("supra-fr-batch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("mgr.db");
+
+        let items = vec![
+            DurableForceReturnItem {
+                device_key: "a".repeat(64),
+                serial: "PDA-A".into(),
+                employee: "NV001".into(),
+                expected_loan_session_id: "sess-x".into(),
+                expected_loan_rev: 3,
+                expected_revision: 11,
+                idempotency_key: "fr:batch1:aaaaaaaaaaaaaaaa".into(),
+                state: "pending".into(),
+                detail: String::new(),
+            },
+            DurableForceReturnItem {
+                device_key: "b".repeat(64),
+                serial: "PDA-B".into(),
+                employee: "NV002".into(),
+                expected_loan_session_id: "sess-y".into(),
+                expected_loan_rev: 5,
+                expected_revision: 22,
+                idempotency_key: "fr:batch1:bbbbbbbbbbbbbbbb".into(),
+                state: "pending".into(),
+                detail: String::new(),
+            },
+            DurableForceReturnItem {
+                device_key: "c".repeat(64),
+                serial: "PDA-C".into(),
+                employee: "NV003".into(),
+                expected_loan_session_id: "sess-z".into(),
+                expected_loan_rev: 7,
+                expected_revision: 33,
+                idempotency_key: "fr:batch1:cccccccccccccccc".into(),
+                state: "pending".into(),
+                detail: String::new(),
+            },
+        ];
+
+        // Phase 1: item A loses response (network error), item B succeeds, item C hits 409 PDA_STATE_CHANGED
+        {
+            let store = Store::open(&db_path).unwrap();
+            let res = store.execute_durable_force_return_batch("batch1", "mgr1", "PDA mất mạng", items.clone(), |item| {
+                match item.serial.as_str() {
+                    "PDA-A" => Err("network timeout".into()),
+                    "PDA-B" => Ok(serde_json::json!({"returned": true, "server_closed": true, "loan_rev": 6})),
+                    _ => Err("PDA_STATE_CHANGED".into()),
+                }
+            }).unwrap();
+            assert_eq!(res.items[0].state, "failed");
+            assert_eq!(res.items[1].state, "returned");
+            assert_eq!(res.items[2].state, "stale");
+            let raw = String::from_utf8(store.setting(PENDING_FORCE_RETURN_BATCH_KEY).unwrap().unwrap()).unwrap();
+            assert!(!raw.contains("token"));
+            assert!(!raw.contains("secret"));
+        }
+
+        // Phase 2: Restart -> batch survives without auto-execution; resume skips B and replays A & C with EXACT original session/revs/idem
+        {
+            let store = Store::open(&db_path).unwrap();
+            let loaded = store.load_force_return_batch().unwrap().expect("batch must survive restart");
+            assert_eq!(loaded.batch_id, "batch1");
+            assert_eq!(loaded.items[0].expected_loan_session_id, "sess-x");
+            assert_eq!(loaded.items[0].expected_loan_rev, 3);
+            assert_eq!(loaded.items[0].expected_revision, 11);
+            assert_eq!(loaded.items[1].state, "returned");
+
+            let mut sent = Vec::new();
+            let resumed = store.execute_durable_force_return_batch("batch1", "mgr1", "PDA mất mạng", Vec::new(), |item| {
+                sent.push((item.serial.clone(), item.expected_loan_session_id.clone(), item.expected_loan_rev, item.expected_revision, item.idempotency_key.clone()));
+                Ok(serde_json::json!({"returned": true, "server_closed": true, "loan_rev": item.expected_loan_rev + 1}))
+            }).unwrap();
+            assert_eq!(sent.len(), 2);
+            assert_eq!(sent[0], ("PDA-A".into(), "sess-x".into(), 3, 11, "fr:batch1:aaaaaaaaaaaaaaaa".into()));
+            assert_eq!(sent[1], ("PDA-C".into(), "sess-z".into(), 7, 33, "fr:batch1:cccccccccccccccc".into()));
+            assert!(resumed.items.iter().all(|i| i.state == "returned"));
+            assert!(store.load_force_return_batch().unwrap().is_none(), "cleared once all returned");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

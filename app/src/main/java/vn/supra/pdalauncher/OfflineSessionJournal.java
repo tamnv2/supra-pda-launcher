@@ -877,7 +877,22 @@ final class OfflineSessionJournal {
             return results!=null&&results.length()>0;
         }catch(Exception e){return true;}
     }
-    /** Drop holds whose command is gone once the snapshot agrees with local. */
+    static boolean shouldReleaseConditionalHold(
+            String commandId,
+            java.util.Set<String> activeIds,
+            boolean aligned,
+            long localSessionRev,
+            long remoteSessionRev,
+            boolean hasPendingResult,
+            boolean journalPending,
+            boolean securityLocked
+    ){
+        if(activeIds.contains(commandId))return false;
+        if(aligned)return true;
+        return !journalPending&&!securityLocked&&!hasPendingResult&&remoteSessionRev>localSessionRev;
+    }
+    /** Drop holds whose command is gone once the snapshot agrees with local or
+     *  server session_revision advanced past a superseded recall. */
     static synchronized void reconcileConditionalHolds(Context c,JSONObject remote)throws Exception{
         if(remote==null)return;
         JSONObject j=read(c);JSONArray holds=conditionalHolds(j);if(holds.length()==0)return;
@@ -891,11 +906,20 @@ final class OfflineSessionJournal {
         String localSession=s.active()?s.session:"";
         boolean aligned=remote.has("session")&&localSession.equals(remote.optString("session",""))
             &&remote.has("loan_rev")&&j.optLong("loan_rev",0L)==remote.optLong("loan_rev",-1L);
+        long localSessionRev=j.optLong("session_revision",0L);
+        long remoteSessionRev=remote.optLong("session_revision",-1L);
+        JSONObject pendingResults=j.optJSONObject("v2_results");
+        JSONArray pendingBorrows=j.optJSONArray("pending");
+        boolean journalPending=journal(j).length()>0||(pendingBorrows!=null&&pendingBorrows.length()>0);
+        boolean securityLocked=LockController.securityLocked(c)||V2Commands.hasCommand(remote,"SECURITY_LOCK");
         JSONArray next=new JSONArray();boolean changed=false;
         for(int i=0;i<holds.length();i++){
             JSONObject hold=holds.getJSONObject(i);
             String id=hold.optString("command_id");
-            if(activeIds.contains(id)||!aligned){next.put(hold);continue;}
+            boolean hasPendingResult=pendingResults!=null&&pendingResults.has(id);
+            if(!shouldReleaseConditionalHold(id,activeIds,aligned,localSessionRev,remoteSessionRev,hasPendingResult,journalPending,securityLocked)){
+                next.put(hold);continue;
+            }
             changed=true;
         }
         if(changed){

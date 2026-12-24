@@ -219,7 +219,7 @@ enum Cmd{
     ApkRemove(String,String,String,u64,String,u32,Zeroizing<String>),
     ApkInspect(PathBuf,PathBuf,PathBuf,PathBuf,Arc<AtomicBool>),ApkSend(String,Vec<String>,u32,supra_pda_manager_core::remote_apk::Manifest,PathBuf,Zeroizing<String>),ApkStatus(String,bool,Zeroizing<String>),
     Approve(String,String,bool,i64,bool,bool),Condition(String,String,i64,bool,bool,Zeroizing<String>),ResetDeviceApproval(String,i64),ResetDeviceApprovalBatch(Vec<(String,i64)>),DeleteDevice{device:String,serial:String,revision:i64,mode:String,reason:String,idempotency_key:String,proof:Zeroizing<String>},DeleteDeviceBatch{batch_id:String,targets:Vec<DeleteBatchItem>,proof:Zeroizing<String>},ClearPendingDeleteBatch,ResolveConflict(String,String,i64),MaintenanceRequest(String,String,String,Zeroizing<String>),MaintenanceCancel(String,String,Zeroizing<String>),MaintenanceStatus(String),Exit,
-    ManualAssets,AddAsset(String,String,String,String,v2_contract::AssetState),PolicyPreview(String,String),ConditionReview(String,i64,String,bool,String),ForceReturn(String,i64,String),ForceRecall(String,i64,String),SoftDelete(String,i64,String),LauncherHandover(String,String,String,String,i64,String),LauncherRevoke(String,String,String,i64,String),AuditList,LauncherStatus(String),LauncherVerify(String,Zeroizing<String>),LauncherReset(String),
+    ManualAssets,AddAsset(String,String,String,String,v2_contract::AssetState),PolicyPreview(String,String),ConditionReview(String,i64,String,bool,String),ForceReturn(String,i64,String),ForceReturnImmediateBatch{batch_id:String,reason:String,items:Vec<supra_pda_manager_core::store::DurableForceReturnItem>},ClearPendingForceReturnBatch,ForceRecall(String,i64,String),SoftDelete(String,i64,String),LauncherHandover(String,String,String,String,i64,String),LauncherRevoke(String,String,String,i64,String),AuditList,LauncherStatus(String),LauncherVerify(String,Zeroizing<String>),LauncherReset(String),
 }
 impl Cmd{
     fn is_mutation(&self)->bool{
@@ -231,7 +231,7 @@ impl Cmd{
             |Cmd::ApkRemove(..)|Cmd::ApkSend(..)|Cmd::Approve(..)|Cmd::Condition(..)
             |Cmd::ResetDeviceApproval(..)|Cmd::ResetDeviceApprovalBatch(..)|Cmd::DeleteDevice{..}|Cmd::DeleteDeviceBatch{..}
             |Cmd::ResolveConflict(..)|Cmd::MaintenanceRequest(..)|Cmd::MaintenanceCancel(..)
-            |Cmd::AddAsset(..)|Cmd::ConditionReview(..)|Cmd::ForceReturn(..)|Cmd::ForceRecall(..)
+            |Cmd::AddAsset(..)|Cmd::ConditionReview(..)|Cmd::ForceReturn(..)|Cmd::ForceReturnImmediateBatch{..}|Cmd::ForceRecall(..)
             |Cmd::SoftDelete(..)|Cmd::LauncherHandover(..)|Cmd::LauncherRevoke(..)=>true,
             _=>false,
         }
@@ -249,10 +249,12 @@ struct Update{
     v21_otp_outcome:Option<V21OtpOutcome>,
     policy_batch_update:Option<Result<v2_contract::PolicyBatchSession,String>>,
     pending_delete_batch:Option<Option<supra_pda_manager_core::store::DurableDeleteBatch>>,
+    pending_force_return_batch:Option<Option<supra_pda_manager_core::store::DurableForceReturnBatch>>,
+    server_supports_immediate_force_return:Option<bool>,
 }
 impl Update{
     fn blank()->Self{
-        Self{authenticator:None,operator:None,verifier_session:None,status:String::new(),rows:None,stats:None,auth_delivery:None,policy_preview:None,manual_assets:None,audit:None,launcher_password:None,output:None,offline_exit_code:None,online:false,ws_live:false,authenticated:false,sync_changed:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None,notice:None,apk:None,apk_manifest:None,apk_last_id:None,live_batteries:None,live_presence:None,live_commands:None,asset_update_result:None,v21_otp_outcome:None,policy_batch_update:None,pending_delete_batch:None}
+        Self{authenticator:None,operator:None,verifier_session:None,status:String::new(),rows:None,stats:None,auth_delivery:None,policy_preview:None,manual_assets:None,audit:None,launcher_password:None,output:None,offline_exit_code:None,online:false,ws_live:false,authenticated:false,sync_changed:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None,notice:None,apk:None,apk_manifest:None,apk_last_id:None,live_batteries:None,live_presence:None,live_commands:None,asset_update_result:None,v21_otp_outcome:None,policy_batch_update:None,pending_delete_batch:None,pending_force_return_batch:None,server_supports_immediate_force_return:None}
     }
 }
 type RuleKey=(String,String,String);
@@ -316,6 +318,7 @@ struct Worker{
     apk_session:Option<RelayClient>,
     stats:Option<Value>,
     server_supports_emergency_delete:bool,
+    server_supports_immediate_force_return:bool,
     forced_pending:Option<(String,String)>,
 }
 impl Worker{
@@ -330,7 +333,7 @@ impl Worker{
             operator:String::new(),projection:Projection::default(),battery_tracker:BatteryTracker::default(),
             presence_tracker:PresenceTracker::default(),command_tracker:CommandTracker::default(),exit_issuer:ExitCodeIssuer::default(),pairing_display,
             tracked_keys:BTreeSet::new(),tracked_command_ids:Vec::new(),
-            pending:Vec::new(),discovery_available:false,maintenance_session:None,apk_session:None,stats:None,server_supports_emergency_delete:false,forced_pending:None,
+            pending:Vec::new(),discovery_available:false,maintenance_session:None,apk_session:None,stats:None,server_supports_emergency_delete:false,server_supports_immediate_force_return:false,forced_pending:None,
         })
     }
     fn snapshot_batteries(&self)->BTreeMap<String,Battery>{
@@ -465,6 +468,9 @@ impl Worker{
             if let Some(st)=stats{
                 if let Some(modes)=st.get("delete_modes").and_then(Value::as_array){
                     self.server_supports_emergency_delete=modes.iter().any(|m|m.as_str()==Some("emergency"));
+                }
+                if let Some(modes)=st.get("force_return_modes").and_then(Value::as_array){
+                    self.server_supports_immediate_force_return=modes.iter().any(|m|m.as_str()==Some("server_immediate"));
                 }
                 self.stats=Some(st);
             }
@@ -1120,7 +1126,7 @@ impl Worker{
                 forget_res?;
                 Ok("Đã đăng xuất".into())
             }
-            Cmd::Sync=>{let started=Instant::now();let res=(||{out.sync_changed=self.sync()?;out.rows=Some(self.devices()?);out.pending_delete_batch=Some(self.store.load_delete_batch().unwrap_or(None));let relay=self.relay()?;let fleet=relay.fleet_key().map_err(err)?;let next=FleetClock::from_reply(&fleet,relay.session_deadline())?;let operator=self.operator.clone();self.install_fleet_clock(&operator,next)?;Ok::<String,String>("Đã đồng bộ".into())})();match &res{Ok(_)=>supra_pda_manager_core::diagnostics::record("sync","ok","",Some(200),started.elapsed().as_millis() as u64,""),Err(m)=>supra_pda_manager_core::diagnostics::record("sync","error",m,None,started.elapsed().as_millis() as u64,""),}res}
+            Cmd::Sync=>{let started=Instant::now();let res=(||{out.sync_changed=self.sync()?;out.rows=Some(self.devices()?);out.pending_delete_batch=Some(self.store.load_delete_batch().unwrap_or(None));out.pending_force_return_batch=Some(self.store.load_force_return_batch().unwrap_or(None));out.server_supports_immediate_force_return=Some(self.server_supports_immediate_force_return);let relay=self.relay()?;let fleet=relay.fleet_key().map_err(err)?;let next=FleetClock::from_reply(&fleet,relay.session_deadline())?;let operator=self.operator.clone();self.install_fleet_clock(&operator,next)?;Ok::<String,String>("Đã đồng bộ".into())})();match &res{Ok(_)=>supra_pda_manager_core::diagnostics::record("sync","ok","",Some(200),started.elapsed().as_millis() as u64,""),Err(m)=>supra_pda_manager_core::diagnostics::record("sync","error",m,None,started.elapsed().as_millis() as u64,""),}res}
             Cmd::RefreshState|Cmd::RealtimeWake=>{out.sync_changed=self.sync()?;out.rows=Some(self.devices()?);Ok("Đã làm mới trạng thái PDA".into())}
             Cmd::ResetDeviceApproval(device,rev)=>{
                 let result=self.relay()?.reset_device_approval(&device,rev).map_err(err)?;
@@ -1287,6 +1293,58 @@ impl Worker{
                 let reply=self.relay()?.condition_review(&device,revision,&condition,review_required,reason).map_err(err)?;
                 if reply.get("updated").and_then(Value::as_bool)!=Some(true)||reply.get("state_rev").and_then(Value::as_i64).is_none(){return Err("Service chưa xác nhận cập nhật tình trạng".into());}
                 self.sync()?;out.rows=Some(self.devices()?);Ok("Đã cập nhật tình trạng máy không cần OTP".into())
+            }
+            Cmd::ClearPendingForceReturnBatch=>{
+                let _=self.store.clear_force_return_batch();
+                out.pending_force_return_batch=Some(None);
+                Ok("Đã hủy danh sách thoát MNV trên server còn tồn".into())
+            }
+            Cmd::ForceReturnImmediateBatch{batch_id,reason,items}=>{
+                if !self.server_supports_immediate_force_return{
+                    return Err("Backend hiện tại chưa hỗ trợ Thoát ngay trên server; không fallback âm thầm.".into());
+                }
+                let batch_id=batch_id.trim();
+                if batch_id.len()<8||batch_id.len()>64{return Err("Thiếu mã định danh batch hợp lệ".into());}
+                let reason=reason.trim();
+                if reason.is_empty()||reason.encode_utf16().count()>500||reason.chars().any(|c|matches!(c as u32,0..=8|11|12|14..=31|127)){
+                    return Err("Cần nhập lý do hợp lệ (1–500 ký tự)".into());
+                }
+                let resuming=self.store.load_force_return_batch().ok().flatten().is_some_and(|b|b.batch_id==batch_id);
+                if !resuming&&(items.is_empty()||items.len()>100||items.iter().map(|i|i.device_key.as_str()).collect::<BTreeSet<_>>().len()!=items.len()){
+                    return Err("Danh sách thoát MNV ngay trên server không hợp lệ (1–100 PDA duy nhất)".into());
+                }
+                let relay=self.relay()?;
+                let actor_name=self.operator.clone();
+                let batch_res=self.store.execute_durable_force_return_batch(batch_id,&actor_name,reason,items,|item|{
+                    relay.force_return_immediate(
+                        &item.device_key,
+                        item.expected_revision,
+                        &item.expected_loan_session_id,
+                        item.expected_loan_rev,
+                        reason,
+                        &item.idempotency_key,
+                    ).map_err(err)
+                })?;
+                let returned_keys:Vec<String>=batch_res.items.iter().filter(|i|i.state=="returned").map(|i|i.device_key.clone()).collect();
+                if !returned_keys.is_empty(){
+                    self.clear_device_commands(&returned_keys);
+                    out.live_commands=Some(self.snapshot_commands());
+                }
+                let _=self.sync();
+                if let Ok(rows)=self.devices(){out.rows=Some(rows);}
+                out.pending_force_return_batch=Some(self.store.load_force_return_batch().unwrap_or(None));
+                let ok_count=returned_keys.len();
+                let stale_count=batch_res.items.iter().filter(|i|i.state=="stale").count();
+                let fail_count=batch_res.items.iter().filter(|i|i.state=="failed").count();
+                let total=batch_res.items.len();
+                if stale_count>0||fail_count>0{
+                    return Err(format!("Thoát ngay trên server: đã đóng {ok_count}/{total} PDA, thay đổi trạng thái {stale_count}, lỗi mạng/khác {fail_count}. Kiểm tra danh sách tồn để đối soát hoặc thử lại."));
+                }
+                Ok(if total==1{
+                    format!("Đã thoát MNV ngay trên server cho {} (PDA sẽ tự đồng bộ khi trực tuyến).",batch_res.items[0].serial)
+                }else{
+                    format!("Đã thoát MNV ngay trên server cho {ok_count}/{total} PDA (PDA sẽ tự đồng bộ khi trực tuyến).")
+                })
             }
             Cmd::ForceReturn(device,revision,reason)=>{
                 let reply=self.forced_operation("force-return",&device,revision,&reason,"")?;
@@ -1797,7 +1855,7 @@ mod account_id_tests{
         let store=Store::open(":memory:").unwrap();
         let gate=Arc::new(SessionGate::new(supra_pda_manager_core::session_gate::IdlePolicy::Min5,0));
         let fleet_cache=Arc::new(FleetKeyCache::new(Dpapi));
-        Worker{auth_pending:None,store,legacy_client_id:uuid::Uuid::new_v4().to_string(),relay:None,state_ready:false,policy_rev:0,fleet:Arc::new(Mutex::new(None)),fleet_cache,gate,operator:String::new(),projection:Projection::default(),battery_tracker:BatteryTracker::default(),presence_tracker:PresenceTracker::default(),command_tracker:CommandTracker::default(),exit_issuer:ExitCodeIssuer::default(),pairing_display:Arc::new(PairingDisplay::default()),tracked_keys:BTreeSet::new(),tracked_command_ids:Vec::new(),pending:Vec::new(),discovery_available:false,maintenance_session:None,apk_session:None,stats:None,server_supports_emergency_delete:true,forced_pending:None}
+        Worker{auth_pending:None,store,legacy_client_id:uuid::Uuid::new_v4().to_string(),relay:None,state_ready:false,policy_rev:0,fleet:Arc::new(Mutex::new(None)),fleet_cache,gate,operator:String::new(),projection:Projection::default(),battery_tracker:BatteryTracker::default(),presence_tracker:PresenceTracker::default(),command_tracker:CommandTracker::default(),exit_issuer:ExitCodeIssuer::default(),pairing_display:Arc::new(PairingDisplay::default()),tracked_keys:BTreeSet::new(),tracked_command_ids:Vec::new(),pending:Vec::new(),discovery_available:false,maintenance_session:None,apk_session:None,stats:None,server_supports_emergency_delete:true,server_supports_immediate_force_return:true,forced_pending:None}
     }
     fn authenticate_offline_otp_test_worker(worker:&mut Worker){
         // No remember token, so the synthetic session is constructed locally.
@@ -1808,6 +1866,28 @@ mod account_id_tests{
         let worker=test_worker();
         let owner=worker.client_id_for("tamnv2").unwrap();let admin=worker.client_id_for("admin").unwrap();
         assert_eq!(owner,worker.legacy_client_id);assert_ne!(owner,admin);assert_eq!(admin,worker.client_id_for(" ADMIN ").unwrap());assert_ne!(admin,worker.client_id_for("vps").unwrap());assert_ne!(admin,worker.client_id_for("dienhx").unwrap());assert_eq!(worker.client_id_for("dienhx").unwrap(),worker.client_id_for("DIENHX").unwrap());assert!(worker.client_id_for("invalid user").is_err());
+    }
+    #[test]fn force_return_immediate_rejects_old_backend_without_fallback(){
+        let mut worker=test_worker();
+        worker.state_ready=true;
+        worker.server_supports_immediate_force_return=false;
+        let mut out=Update::blank();
+        let err=worker.action(Cmd::ForceReturnImmediateBatch{
+            batch_id:"frb-12345678".into(),
+            reason:"Máy mất mạng".into(),
+            items:vec![supra_pda_manager_core::store::DurableForceReturnItem{
+                device_key:"a".repeat(64),
+                serial:"PDA-1".into(),
+                employee:"NV001".into(),
+                expected_loan_session_id:"sess-1".into(),
+                expected_loan_rev:1,
+                expected_revision:2,
+                idempotency_key:"fr:frb-12345678:aaaa".into(),
+                state:"pending".into(),
+                detail:String::new(),
+            }],
+        },&mut out).unwrap_err();
+        assert!(err.contains("chưa hỗ trợ Thoát ngay trên server"));
     }
     #[test]fn guarded_command_cancelled_when_gate_locks_before_dispatch(){
         let mut w=test_worker();

@@ -215,4 +215,38 @@ public class CommandAndNoticeTest {
         assertEquals(0L, notice.getJSONObject("after_fallback").getLong("displayed_at"));
         assertTrue(notice.getJSONObject("after_dismiss").getLong("dismissed_at") > 0L);
     }
+
+    @Test
+    public void supersededRecallAndConditionalHoldReleaseAfterServerImmediateForceReturn() throws Exception {
+        // Stale RECALL_LOAN ACK/RESULT response after server_immediate force-return returns SUPERSEDED / LOAN_CLOSED
+        JSONObject superseded = new JSONObject()
+                .put("state", "SUPERSEDED")
+                .put("error_code", "LOAN_CLOSED")
+                .put("condition_matched", false)
+                .put("execute_allowed", false)
+                .put("duplicate", true);
+        assertTrue(V2Commands.isTerminalAckState(superseded));
+        assertFalse(V2Commands.shouldExecuteAfterAck(false, superseded, false));
+
+        // Conditional hold released when RECALL_LOAN disappeared from active commands and server session_revision advanced
+        Set<String> noActive = Collections.emptySet();
+        Set<String> stillActive = Collections.singleton("cmd-recall-1");
+        assertTrue(OfflineSessionJournal.shouldReleaseConditionalHold(
+                "cmd-recall-1", noActive, false, 1L, 2L, false, false, false));
+        // Must NOT release if command is still active on server
+        assertFalse(OfflineSessionJournal.shouldReleaseConditionalHold(
+                "cmd-recall-1", stillActive, false, 1L, 2L, false, false, false));
+        // Must NOT release while local RESULT is still pending flush
+        assertFalse(OfflineSessionJournal.shouldReleaseConditionalHold(
+                "cmd-recall-1", noActive, false, 1L, 2L, true, false, false));
+        // Must NOT release while offline journal is pending flush (server deferred non-security commands)
+        assertFalse(OfflineSessionJournal.shouldReleaseConditionalHold(
+                "cmd-recall-1", noActive, false, 1L, 2L, false, true, false));
+        // Must NOT release while security lock is active
+        assertFalse(OfflineSessionJournal.shouldReleaseConditionalHold(
+                "cmd-recall-1", noActive, false, 1L, 2L, false, false, true));
+        // Must NOT release if server session_revision has NOT advanced and not aligned
+        assertFalse(OfflineSessionJournal.shouldReleaseConditionalHold(
+                "cmd-recall-1", noActive, false, 2L, 2L, false, false, false));
+    }
 }

@@ -6,12 +6,12 @@
   "baseline": {
     "supra-inventory": {
       "branch": "feat/v21-contract",
-      "head": "7e72e6e369fbdf01c2b14a1bf277611e04f9217d",
+      "head": "bff2c42ba784bc45af7ee6739b763b9841de2e85",
       "note": "HEAD at manifest generation (this branch)."
     },
     "supra-pda-launcher": {
       "branch": "feat/v21-contract",
-      "head": "35d1a4da1de417c0867101d9f86b84d2e676a346",
+      "head": "7f331a0af1a42870c4de13b4415254f27184d369",
       "note": "HEAD at manifest generation; contracts are mirrored to this repo's contracts/pda-v21/."
     }
   },
@@ -93,6 +93,26 @@
     "fixtures/device_sync.success.json": {
       "sha256": "864e6ee697355fab8043af77ea73d257adebde8581f6b30b2ec77a46faf1c673",
       "size_bytes": 943
+    },
+    "fixtures/force_return.replay.json": {
+      "sha256": "388761b1d5cd4947ecf7b5535318e5451040fe6797d7b3a691adf3b7e0df78fa",
+      "size_bytes": 377
+    },
+    "fixtures/force_return.request.json": {
+      "sha256": "d55ecc19a4f5b69e078f8d9f898317d475df91171b7442827fb7f5cab4a248fd",
+      "size_bytes": 331
+    },
+    "fixtures/force_return.stale.json": {
+      "sha256": "867c6550567463f2144682cb32e553be2242150f67382692ee0843b8a0a04519",
+      "size_bytes": 109
+    },
+    "fixtures/force_return.success.json": {
+      "sha256": "388761b1d5cd4947ecf7b5535318e5451040fe6797d7b3a691adf3b7e0df78fa",
+      "size_bytes": 377
+    },
+    "fixtures/force_return.unsupported.json": {
+      "sha256": "42a7c09d93e558b25021fef4959dd72505eb0d854997c916b9d1c473b758e7cf",
+      "size_bytes": 125
     },
     "fixtures/launcher_log_status.content_mismatch.json": {
       "sha256": "8fe2d6dad4139b321b405bcc66fae27a7e38a313405b0b83dc2313f8983547d5",
@@ -202,6 +222,10 @@
       "sha256": "44d3a34907e01c80ead5a011d2868b94aef0379e7cc7d81ca41663ec5ba0612c",
       "size_bytes": 2908
     },
+    "schemas/force_return.json": {
+      "sha256": "e5490385554ba6d157e6edc4145635310f4def249fb1bb5e0ca3346759fa651c",
+      "size_bytes": 2265
+    },
     "schemas/launcher_log_status.json": {
       "sha256": "c47b623a297e72c162ab443f06f80bf046092d94f3af60830ddadff834963620",
       "size_bytes": 1064
@@ -223,5 +247,5 @@
       "size_bytes": 2627
     }
   },
-  "file_count": 50
+  "file_count": 56
 }

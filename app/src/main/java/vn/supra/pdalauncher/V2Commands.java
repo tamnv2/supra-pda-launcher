@@ -87,9 +87,11 @@ final class V2Commands {
                     flushed=true;
                 }
             }catch(ManagedRelay.Rejected rejected){
-                // Terminal/pruned command on server must not block pending queue forever.
+                // Terminal/pruned/superseded command on server must not block pending queue forever.
                 if(rejected.status==404||"COMMAND_NOT_FOUND".equals(rejected.code)
-                        ||"COMMAND_ALREADY_TERMINAL".equals(rejected.code)){
+                        ||"COMMAND_ALREADY_TERMINAL".equals(rejected.code)
+                        ||"COMMAND_NOT_ACKED".equals(rejected.code)
+                        ||"COMMAND_NOT_SENT".equals(rejected.code)){
                     OfflineSessionJournal.recordCommandTombstone(c,id);
                     flushed=true;
                 }else{

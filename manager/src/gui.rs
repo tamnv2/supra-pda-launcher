@@ -564,7 +564,8 @@ struct Dashboard{
     v21_otp_challenge_4:String,v21_otp_reason:String,v21_otp_outcome:Option<V21OtpOutcome>,
     policy_batch_open:bool,policy_batch_scope:BatchPolicyScope,policy_batch_skip_unavailable:bool,policy_batch_allow_action:bool,policy_batch_selected_pkgs:Vec<String>,policy_batch_session:Option<v2_contract::PolicyBatchSession>,policy_batch_deny_add:Vec<String>,policy_batch_deny_remove:Vec<String>,policy_batch_pkg_input:String,policy_batch_search:String,policy_batch_reason:String,policy_batch_error:String,
     sec_lock_targets:Vec<String>,sec_lock_reason:String,
-    recall_targets:Vec<(String,String,i64,i64)>,recall_reason:String,
+    recall_targets:Vec<(String,String,i64,i64)>,recall_preview_targets:Vec<model::ForceReturnTarget>,recall_reason:String,recall_mode_immediate:bool,recall_immediate_confirm:bool,recall_batch_id:String,
+    pending_force_return_batch:Option<supra_pda_manager_core::store::DurableForceReturnBatch>,server_supports_immediate_force_return:bool,
     reassign_from:Option<(String,String,i64)>,reassign_to:String,reassign_reason:String,
     v2_cond_target:Option<(String,String,i64)>,v2_cond_state:Condition,v2_cond_code:String,
     asset_update_dialog:Option<AssetUpdateDialogState>,
@@ -611,7 +612,8 @@ impl Dashboard{
             v21_otp_challenge_4:String::new(),v21_otp_reason:String::new(),v21_otp_outcome:None,
             policy_batch_open:false,policy_batch_scope:BatchPolicyScope::SelectedList,policy_batch_skip_unavailable:true,policy_batch_allow_action:false,policy_batch_selected_pkgs:Vec::new(),policy_batch_session:None,policy_batch_deny_add:Vec::new(),policy_batch_deny_remove:Vec::new(),policy_batch_pkg_input:String::new(),policy_batch_search:String::new(),policy_batch_reason:String::new(),policy_batch_error:String::new(),
             sec_lock_targets:Vec::new(),sec_lock_reason:String::new(),
-            recall_targets:Vec::new(),recall_reason:String::new(),
+            recall_targets:Vec::new(),recall_preview_targets:Vec::new(),recall_reason:String::new(),recall_mode_immediate:false,recall_immediate_confirm:false,recall_batch_id:String::new(),
+            pending_force_return_batch:None,server_supports_immediate_force_return:false,
             reassign_from:None,reassign_to:String::new(),reassign_reason:String::new(),
             v2_cond_target:None,v2_cond_state:Condition::Intact,v2_cond_code:String::new(),
             asset_update_dialog:None,
@@ -1494,6 +1496,8 @@ impl Dashboard{
                 }
             }
             if let Some(batch)=u.pending_delete_batch{self.pending_delete_batch=batch;}
+            if let Some(batch)=u.pending_force_return_batch{self.pending_force_return_batch=batch;}
+            if let Some(sup)=u.server_supports_immediate_force_return{self.server_supports_immediate_force_return=sup;}
             if let Some(res)=u.policy_batch_update{
                 match res{
                     Ok(session)=>{
@@ -2039,6 +2043,26 @@ impl Dashboard{
                     }
                 });
             }
+            if let Some(pending_fr)=self.pending_force_return_batch.clone(){
+                let remaining=pending_fr.items.iter().filter(|i|i.state!="returned").count();
+                let stale=pending_fr.items.iter().filter(|i|i.state=="stale").count();
+                ui.horizontal_wrapped(|ui|{
+                    ui.label(bold_text(format!(
+                        "Đợt thoát MNV trên server chưa hoàn tất ({remaining}/{} PDA còn lại, {stale} thay đổi trạng thái — không tự chạy lại sau khởi động):",
+                        pending_fr.items.len()
+                    )).color(amber()));
+                    if button(ui,"Tiếp tục đối soát / thử lại",self.online&&!self.busy&&self.server_supports_immediate_force_return,true){
+                        self.send(Cmd::ForceReturnImmediateBatch{
+                            batch_id:pending_fr.batch_id.clone(),
+                            reason:pending_fr.reason.clone(),
+                            items:Vec::new(),
+                        });
+                    }
+                    if button(ui,"Hủy danh sách tồn",!self.busy,false){
+                        self.send(Cmd::ClearPendingForceReturnBatch);
+                    }
+                });
+            }
             let at=now();
             let visible=self.visible();
             let visible_ids:BTreeSet<String>=visible.iter().map(|i|asset_selection_id(&self.rows[*i])).collect();
@@ -2050,6 +2074,7 @@ impl Dashboard{
             let lock_flags:Vec<bool>=active_rows.iter().filter(|r|!pending(r)&&!model::is_unenrolled_asset(r)).map(|r|{let dk=string(r,"device_key");model::classify_row(r,at,!dk.is_empty()&&lk0.contains(dk)).is_some_and(|c|c.launcher_locked)}).collect();
             let lock_label=ui_prefs::lock_button_label(lock_flags.len(),lock_flags.iter().filter(|b|**b).count());
             let recalls:Vec<_>=active_rows.iter().filter_map(|r|Self::return_item(r)).collect();
+            let fr_targets:Vec<_>=active_rows.iter().filter_map(|r|model::collect_force_return_target(r,at)).collect();
             let single_row=if active_rows.len()==1{Some(active_rows[0].clone())}else{None};
             let reapprove_batch:Vec<_>=active_rows.iter().filter(|r|!pending(r)&&!model::is_unenrolled_asset(r)&&string(r,"session").is_empty()&&number(r,"return_pending")==0&&string(r,"conflict_session").is_empty()&&number(r,"lock_until_ms")<=at&&r.get("reapproval_supported").and_then(Value::as_bool)==Some(true)).map(|r|(string(r,"device_key").to_owned(),number(r,"state_rev"))).collect();
             let delete_candidates:Vec<(String,String,i64)>=active_rows.iter().filter(|r|!pending(r)).map(|r|(string(r,"device_key").to_owned(),string(r,"serial").to_owned(),number(r,"state_rev"))).collect();
@@ -2085,6 +2110,10 @@ impl Dashboard{
                 }
                 if icon_text_button(ui,"return","Thoát MNV",caps.can_exit_mnv,false){
                     self.recall_targets=recalls.clone();
+                    self.recall_preview_targets=fr_targets.clone();
+                    self.recall_mode_immediate=false;
+                    self.recall_immediate_confirm=false;
+                    self.recall_batch_id=format!("frb-{}",uuid::Uuid::new_v4().simple());
                     self.recall_reason.clear();
                 }
                 if icon_text_button(ui,"otp","Cấp Offline OTP",caps.can_offline_otp,false){
@@ -2818,7 +2847,15 @@ impl Dashboard{
                 }
                 // L10: Permanent security lock removed from operational admin menu.
                 if !is_manual&&button(ui,"Mở khóa thiết bị",self.online&&!self.busy,false){self.send(Cmd::V2Unlock(vec![key.clone()]));close=true;}
-                if !is_manual&&button(ui,"Thu hồi phiên mượn",self.online&&!self.busy&&has_loan,false){if let Some(item)=Self::return_item(&r){self.recall_targets=vec![item];self.recall_reason.clear();}close=true;}
+                if !is_manual&&button(ui,"Thu hồi phiên mượn",self.online&&!self.busy&&has_loan,false){
+                    self.recall_targets=Self::return_item(&r).into_iter().collect();
+                    self.recall_preview_targets=model::collect_force_return_target(&r,now()).into_iter().collect();
+                    self.recall_mode_immediate=false;
+                    self.recall_immediate_confirm=false;
+                    self.recall_batch_id=format!("frb-{}",uuid::Uuid::new_v4().simple());
+                    self.recall_reason.clear();
+                    close=true;
+                }
                 if !is_manual&&button(ui,"Chuyển máy cưỡng chế",self.online&&!self.busy&&has_loan,false){self.reassign_from=Some((key.clone(),serial.clone(),revision));self.reassign_to.clear();self.reassign_reason.clear();close=true;}
                 if !is_manual&&button(ui,"Cập nhật tình trạng máy (xác nhận OTP)",self.online&&!self.busy,false){
                     self.v2_cond_target=Some((key.clone(),serial.clone(),revision));
@@ -3647,38 +3684,96 @@ impl Dashboard{
                 self.delete_idem_key.clear();
             }
         }
-        // ---- Dialog: Recall Loan (single & batch) ----
-        if !self.recall_targets.is_empty(){
+        // ---- Dialog: Recall Loan / Server-Immediate Force Return (single & batch) ----
+        if !self.recall_preview_targets.is_empty()||!self.recall_targets.is_empty(){
             let mut close=false;
-            let count=self.recall_targets.len();
-            centered_window(ctx,"Thoát MNV / Thu hồi phiên mượn",460.0).id(egui::Id::new("v2-recall")).resizable(false).show(ctx,|ui|{
-                ui.label(bold_text(format!("Thoát MNV trên {count} PDA bị tác động")).color(amber()));
-                muted(ui,"Gửi lệnh thu hồi gắn đúng phiên mượn hiện tại. Nếu PDA đang ngoại tuyến, lệnh sẽ tự thực thi ngay khi kết nối lại.");
-                egui::ScrollArea::vertical().id_salt("recall-targets-list").max_height(110.0).show(ui,|ui|{
-                    for (dk,_,_,_) in &self.recall_targets{
-                        let row=self.rows.iter().find(|r|string(r,"device_key")==dk);
-                        let serial=row.map(|r|string(r,"serial")).unwrap_or(dk.as_str());
-                        let emp=row.map(|r|string(r,"employee")).unwrap_or("");
-                        ui.label(if emp.is_empty(){format!("• {serial}")}else{format!("• {serial} (MNV: {emp})")});
+            let preview_targets=self.recall_preview_targets.clone();
+            let launcher_targets=self.recall_targets.clone();
+            let server_cap=self.server_supports_immediate_force_return;
+            if self.recall_mode_immediate&&!server_cap{
+                self.recall_mode_immediate=false;
+            }
+            let active_count=if self.recall_mode_immediate{preview_targets.len()}else{launcher_targets.len()};
+            centered_window(ctx,"Thoát MNV / Thu hồi phiên mượn",540.0).id(egui::Id::new("v2-recall")).resizable(false).show(ctx,|ui|{
+                ui.label(bold_text(format!("Phạm vi: {} PDA có phiên mượn trên server",preview_targets.len().max(launcher_targets.len()))).color(amber()));
+                ui.add_space(4.0);
+                ui.horizontal(|ui|{
+                    if ui.radio(!self.recall_mode_immediate,"Thu hồi qua Launcher (mặc định)").clicked(){
+                        self.recall_mode_immediate=false;
+                        self.recall_immediate_confirm=false;
+                    }
+                    ui.add_enabled_ui(server_cap,|ui|{
+                        if ui.radio(self.recall_mode_immediate,"Thoát ngay trên server").clicked(){
+                            self.recall_mode_immediate=true;
+                            self.recall_immediate_confirm=false;
+                        }
+                    });
+                });
+                if !server_cap{
+                    muted(ui,"Backend hiện tại chưa hỗ trợ Thoát ngay trên server (đã vô hiệu hóa để tránh fallback không an toàn).");
+                }
+                if self.recall_mode_immediate{
+                    ui.label(bold_text("Cảnh báo: PDA ngoại tuyến có thể vẫn hiển thị phiên cũ đến khi kết nối lại. Thao tác đóng phiên ngay trên server để MNV mượn máy khác; không xóa máy, không khóa máy, không đăng xuất Báo hàng 1291.").size(12.0).color(amber()));
+                }else{
+                    muted(ui,"Gửi lệnh RECALL_LOAN gắn đúng phiên mượn hiện tại. Nếu PDA ngoại tuyến, phiên chỉ đóng sau khi Launcher nhận và thực thi lệnh.");
+                }
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical().id_salt("recall-targets-list").max_height(130.0).show(ui,|ui|{
+                    for t in &preview_targets{
+                        let short_sess=if t.session.len()>12{&t.session[..12]}else{t.session.as_str()};
+                        let conn=if t.online{"Trực tuyến"}else{"Ngoại tuyến"};
+                        let has_recall=self.live_commands.values().any(|c|c.device_key==t.device_key&&c.command_type==v2_contract::CommandType::RecallLoan&&matches!(c.state,v2_contract::CommandState::Queued|v2_contract::CommandState::Sent|v2_contract::CommandState::Acked));
+                        let mut flags=vec![conn];
+                        if t.return_pending{flags.push("Chờ trả");}
+                        if has_recall{flags.push("Đã gửi thu hồi");}
+                        ui.label(format!("• {} | MNV: {} | Phiên: {}… | {}",t.serial,if t.employee.is_empty(){"—"}else{t.employee.as_str()},short_sess,flags.join(", ")));
                     }
                 });
-                let reason_required=count>1;
-                let reason_ok=!reason_required||!self.recall_reason.trim().is_empty();
-                ui.add(egui::TextEdit::singleline(&mut self.recall_reason).char_limit(500).hint_text(if reason_required{"Lý do thu hồi (bắt buộc)"}else{"Lý do thu hồi (tùy chọn)"}).desired_width(f32::INFINITY));
-                if count>100{muted(ui,"Thao tác hàng loạt hỗ trợ tối đa 100 PDA mỗi lượt.");}
-                else if !reason_ok{muted(ui,"Cần nhập lý do khi thu hồi hàng loạt.");}
+                let reason_required=self.recall_mode_immediate||active_count>1;
+                let reason_trimmed=self.recall_reason.trim();
+                let reason_ok=!reason_required||!reason_trimmed.is_empty();
+                ui.add(egui::TextEdit::singleline(&mut self.recall_reason).char_limit(500).hint_text(if self.recall_mode_immediate{"Lý do thoát ngay trên server (bắt buộc)"}else if reason_required{"Lý do thu hồi (bắt buộc)"}else{"Lý do thu hồi (tùy chọn)"}).desired_width(f32::INFINITY));
+                if self.recall_mode_immediate{
+                    ui.checkbox(&mut self.recall_immediate_confirm,"Tôi xác nhận đóng đúng các phiên mượn trên server ngay lập tức (MNV sẽ được giải phóng hạn mức).");
+                }
+                if active_count==0{
+                    muted(ui,if self.recall_mode_immediate{"Không có PDA nào đủ điều kiện thoát ngay trên server."}else{"Không có PDA nào đủ điều kiện Thu hồi qua Launcher (các máy đang Chờ trả cần chọn Thoát ngay trên server)."});
+                }else if active_count>100{
+                    muted(ui,"Thao tác hàng loạt hỗ trợ tối đa 100 PDA mỗi lượt.");
+                }else if !reason_ok{
+                    muted(ui,if self.recall_mode_immediate{"Cần nhập lý do khi Thoát ngay trên server."}else{"Cần nhập lý do khi thu hồi hàng loạt."});
+                }
+                let can_submit=self.online&&!self.busy&&active_count>0&&active_count<=100&&reason_ok&&(!self.recall_mode_immediate||(server_cap&&self.recall_immediate_confirm));
                 ui.horizontal(|ui|{
-                    if button(ui,"Xác nhận thu hồi",self.online&&!self.busy&&count<=100&&reason_ok,true){
-                        let targets=std::mem::take(&mut self.recall_targets);
+                    let submit_label=if self.recall_mode_immediate{"Xác nhận thoát ngay trên server"}else{"Xác nhận thu hồi"};
+                    if button(ui,submit_label,can_submit,true){
+                        let immediate=self.recall_mode_immediate;
                         let reason=std::mem::take(&mut self.recall_reason).trim().to_owned();
-                        if targets.len()==1{
-                            let (k,sess,rev,_)=targets[0].clone();
-                            self.send(Cmd::V2RecallLoan(k,reason,sess,rev));
+                        if immediate{
+                            let batch_id=if self.recall_batch_id.len()>=8{self.recall_batch_id.clone()}else{format!("frb-{}",uuid::Uuid::new_v4().simple())};
+                            let items:Vec<supra_pda_manager_core::store::DurableForceReturnItem>=preview_targets.iter().map(|t|supra_pda_manager_core::store::DurableForceReturnItem{
+                                device_key:t.device_key.clone(),
+                                serial:t.serial.clone(),
+                                employee:t.employee.clone(),
+                                expected_loan_session_id:t.session.clone(),
+                                expected_loan_rev:t.loan_rev,
+                                expected_revision:t.state_rev,
+                                idempotency_key:model::force_return_batch_item_idempotency_key(&batch_id,&t.device_key),
+                                state:"pending".into(),
+                                detail:String::new(),
+                            }).collect();
+                            self.send(Cmd::ForceReturnImmediateBatch{batch_id,reason,items});
                         }else{
-                            let keys:Vec<String>=targets.iter().map(|(k,_,_,_)|k.clone()).collect();
-                            match supra_pda_manager_core::v2_contract::recall_batch_extra(&targets,&reason){
-                                Ok(extra)=>self.send(Cmd::V2Batch{op:"recall".into(),keys,extra}),
-                                Err(_)=>self.status="Không tạo được lệnh thu hồi hàng loạt: thiếu thông tin phiên mượn của PDA; hãy chọn lại.".into(),
+                            let targets=std::mem::take(&mut self.recall_targets);
+                            if targets.len()==1{
+                                let (k,sess,rev,_)=targets[0].clone();
+                                self.send(Cmd::V2RecallLoan(k,reason,sess,rev));
+                            }else{
+                                let keys:Vec<String>=targets.iter().map(|(k,_,_,_)|k.clone()).collect();
+                                match supra_pda_manager_core::v2_contract::recall_batch_extra(&targets,&reason){
+                                    Ok(extra)=>self.send(Cmd::V2Batch{op:"recall".into(),keys,extra}),
+                                    Err(_)=>self.status="Không tạo được lệnh thu hồi hàng loạt: thiếu thông tin phiên mượn của PDA; hãy chọn lại.".into(),
+                                }
                             }
                         }
                         close=true;
@@ -3686,7 +3781,14 @@ impl Dashboard{
                     if button(ui,"Hủy",true,false){close=true;}
                 });
             });
-            if close{self.recall_targets.clear();self.recall_reason.clear();}
+            if close{
+                self.recall_targets.clear();
+                self.recall_preview_targets.clear();
+                self.recall_reason.clear();
+                self.recall_mode_immediate=false;
+                self.recall_immediate_confirm=false;
+                self.recall_batch_id.clear();
+            }
         }
         // ---- Dialog: Reassign Revoke Lock ----
         if let Some((from_key,from_serial,from_rev))=self.reassign_from.clone(){
