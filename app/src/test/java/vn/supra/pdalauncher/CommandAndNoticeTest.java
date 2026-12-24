@@ -249,4 +249,139 @@ public class CommandAndNoticeTest {
         assertFalse(OfflineSessionJournal.shouldReleaseConditionalHold(
                 "cmd-recall-1", noActive, false, 2L, 2L, false, false, false));
     }
+
+    private static final class InMemoryResultStore implements V2Commands.PendingResultStore {
+        final java.util.Map<String, JSONObject> pending = new java.util.LinkedHashMap<>();
+        final Set<String> tombstones = new HashSet<>();
+        final java.util.List<String> diagnostics = new java.util.ArrayList<>();
+
+        @Override
+        public java.util.Map<String, JSONObject> pendingResults() throws Exception {
+            java.util.Map<String, JSONObject> copy = new java.util.LinkedHashMap<>();
+            for (java.util.Map.Entry<String, JSONObject> e : pending.entrySet()) {
+                copy.put(e.getKey(), new JSONObject(e.getValue().toString()));
+            }
+            return copy;
+        }
+
+        @Override
+        public void recordTombstone(String commandId) {
+            tombstones.add(commandId);
+            pending.remove(commandId);
+        }
+
+        @Override
+        public void recordDiagnostic(String detail) {
+            diagnostics.add(detail);
+        }
+    }
+
+    @Test
+    public void flushPendingResultsReconcilesSentWithoutDroppingAndPreservesDurableAcrossRestart() throws Exception {
+        // 1. Server still in SENT when RESULT arrives -> 409 COMMAND_NOT_ACKED -> reconciles via ACK (exact id/session/rev) -> replays RESULT -> EXECUTED -> tombstoned
+        String cmdSent = "11111111-1111-4111-8111-111111111111";
+        JSONObject recallResult = V2Commands.resultPayload(
+                cmdSent, "RECALL_LOAN", true, "", LockController.NONE,
+                new JSONObject().put("session", "loan-x").put("revision", 5L), true, false);
+        InMemoryResultStore store = new InMemoryResultStore();
+        store.pending.put(cmdSent, recallResult);
+
+        final String[] serverState = {"SENT"};
+        java.util.List<String> stages = new java.util.ArrayList<>();
+        V2Commands.Transport transport = (action, body) -> {
+            assertEquals("command-ack", action);
+            assertEquals(cmdSent, body.getString("command_id"));
+            String stage = body.getString("stage");
+            stages.add(stage);
+            assertEquals("loan-x", body.getString("observed_loan_session_id"));
+            assertEquals(5L, body.getLong("observed_revision"));
+            if ("RESULT".equals(stage)) {
+                if (!"ACKED".equals(serverState[0])) {
+                    throw new ManagedRelay.Rejected(409, "COMMAND_NOT_ACKED");
+                }
+                serverState[0] = "EXECUTED";
+                return new JSONObject().put("command_id", cmdSent).put("state", "EXECUTED").put("duplicate", false);
+            }
+            if ("ACK".equals(stage)) {
+                if (!"SENT".equals(serverState[0])) {
+                    throw new ManagedRelay.Rejected(409, "COMMAND_NOT_SENT");
+                }
+                serverState[0] = "ACKED";
+                return new JSONObject().put("command_id", cmdSent).put("state", "ACKED")
+                        .put("condition_matched", true).put("execute_allowed", true).put("duplicate", false);
+            }
+            throw new AssertionError("Unexpected stage: " + stage);
+        };
+
+        assertTrue(V2Commands.flushPendingResults(store, transport));
+        assertEquals(java.util.Arrays.asList("RESULT", "ACK", "RESULT"), stages);
+        assertTrue(store.tombstones.contains(cmdSent));
+        assertTrue(store.pending.isEmpty());
+
+        // 2. Interrupted ACK / server still QUEUED -> 409 COMMAND_NOT_ACKED + 409 COMMAND_NOT_SENT:
+        //    MUST keep RESULT durable (no tombstone), bounded calls, and MUST NOT block a second pending command (e.g., UNLOCK or new session Y)
+        String cmdQueued = "22222222-2222-4222-8222-222222222222";
+        String cmdUnlock = "33333333-3333-4333-8333-333333333333";
+        InMemoryResultStore restartStore = new InMemoryResultStore();
+        restartStore.pending.put(cmdQueued, V2Commands.resultPayload(
+                cmdQueued, "RECALL_LOAN", true, "", LockController.NONE,
+                new JSONObject().put("session", "loan-x").put("revision", 5L), true, false));
+        restartStore.pending.put(cmdUnlock, V2Commands.resultPayload(
+                cmdUnlock, "UNLOCK", true, "", LockController.NONE,
+                new JSONObject().put("session", "loan-y").put("revision", 9L), null, null));
+
+        final int[] queuedCalls = {0};
+        V2Commands.Transport mixedTransport = (action, body) -> {
+            String id = body.getString("command_id");
+            String stage = body.getString("stage");
+            if (cmdQueued.equals(id)) {
+                queuedCalls[0]++;
+                if ("RESULT".equals(stage)) throw new ManagedRelay.Rejected(409, "COMMAND_NOT_ACKED");
+                throw new ManagedRelay.Rejected(409, "COMMAND_NOT_SENT");
+            }
+            if (cmdUnlock.equals(id)) {
+                return new JSONObject().put("command_id", cmdUnlock).put("state", "EXECUTED").put("duplicate", true);
+            }
+            throw new AssertionError("Unexpected id: " + id);
+        };
+
+        assertTrue(V2Commands.flushPendingResults(restartStore, mixedTransport));
+        assertEquals(2, queuedCalls[0]); // bounded: 1 RESULT + 1 ACK probe
+        assertFalse(restartStore.tombstones.contains(cmdQueued));
+        assertTrue(restartStore.pending.containsKey(cmdQueued)); // preserved durable for restart
+        assertTrue(restartStore.tombstones.contains(cmdUnlock)); // later command NOT blocked
+        assertFalse(restartStore.pending.containsKey(cmdUnlock));
+
+        // 3. After restart, server superseded old recall via force-return (SUPERSEDED / LOAN_CLOSED) -> cleaned up
+        V2Commands.Transport afterForceReturn = (action, body) -> new JSONObject()
+                .put("command_id", body.getString("command_id"))
+                .put("state", "SUPERSEDED")
+                .put("error_code", "LOAN_CLOSED")
+                .put("condition_matched", false)
+                .put("execute_allowed", false)
+                .put("duplicate", true);
+        assertTrue(V2Commands.flushPendingResults(restartStore, afterForceReturn));
+        assertTrue(restartStore.tombstones.contains(cmdQueued));
+        assertTrue(restartStore.pending.isEmpty());
+
+        // 4. Session Y moved on: RESULT gets 409 COMMAND_NOT_ACKED, ACK probe gets FAILED/CONDITION_MISMATCH -> terminal -> tombstoned
+        String cmdStale = "44444444-4444-4444-8444-444444444444";
+        InMemoryResultStore staleStore = new InMemoryResultStore();
+        staleStore.pending.put(cmdStale, V2Commands.resultPayload(
+                cmdStale, "REASSIGN_REVOKE_LOCK", true, "", LockController.FULL_DO,
+                new JSONObject().put("session", "loan-x").put("revision", 5L), true, true));
+        V2Commands.Transport mismatchTransport = (action, body) -> {
+            if ("RESULT".equals(body.getString("stage"))) {
+                throw new ManagedRelay.Rejected(409, "COMMAND_NOT_ACKED");
+            }
+            return new JSONObject().put("command_id", cmdStale)
+                    .put("state", "FAILED")
+                    .put("error_code", "CONDITION_MISMATCH")
+                    .put("condition_matched", false)
+                    .put("execute_allowed", false);
+        };
+        assertTrue(V2Commands.flushPendingResults(staleStore, mismatchTransport));
+        assertTrue(staleStore.tombstones.contains(cmdStale));
+        assertTrue(staleStore.pending.isEmpty());
+    }
 }

@@ -71,10 +71,46 @@ final class V2Commands {
             if("UNLOCK".equals(type(command)))execute(c,command,transport);
         }
     }
+    interface PendingResultStore {
+        java.util.Map<String,JSONObject> pendingResults()throws Exception;
+        void recordTombstone(String commandId)throws Exception;
+        default void recordDiagnostic(String detail){}
+    }
+    private static boolean isConfirmedMissingOrTerminal(ManagedRelay.Rejected rejected){
+        return rejected.status==404||"COMMAND_NOT_FOUND".equals(rejected.code)
+            ||"COMMAND_ALREADY_TERMINAL".equals(rejected.code);
+    }
+    private static boolean isUnclearSequenceConflict(ManagedRelay.Rejected rejected){
+        return rejected.status==409
+            &&("COMMAND_NOT_ACKED".equals(rejected.code)||"COMMAND_NOT_SENT".equals(rejected.code));
+    }
+    private static JSONObject buildReconcileAck(String id,JSONObject payload)throws Exception{
+        JSONObject ack=new JSONObject().put("command_id",id).put("stage","ACK");
+        if(payload.has("observed_loan_session_id")){
+            ack.put("observed_loan_session_id",payload.optString("observed_loan_session_id",""));
+        }
+        if(payload.has("observed_revision")){
+            ack.put("observed_revision",payload.optLong("observed_revision",0L));
+        }
+        return ack;
+    }
     /** Replay any durable RESULT whose server response was lost (even if the command
      * already transitioned to terminal state and disappeared from pending commands). */
     static boolean flushPendingResults(Context c,Transport transport)throws Exception{
-        java.util.Map<String,JSONObject> pending=OfflineSessionJournal.pendingCommandResults(c);
+        return flushPendingResults(new PendingResultStore(){
+            @Override public java.util.Map<String,JSONObject> pendingResults()throws Exception{
+                return OfflineSessionJournal.pendingCommandResults(c);
+            }
+            @Override public void recordTombstone(String commandId)throws Exception{
+                OfflineSessionJournal.recordCommandTombstone(c,commandId);
+            }
+            @Override public void recordDiagnostic(String detail){
+                LauncherDiagnostics.recordOperationalEvent(c,"v2_command_result",detail);
+            }
+        },transport);
+    }
+    static boolean flushPendingResults(PendingResultStore store,Transport transport)throws Exception{
+        java.util.Map<String,JSONObject> pending=store.pendingResults();
         if(pending.isEmpty())return false;
         boolean flushed=false;
         for(java.util.Map.Entry<String,JSONObject> entry:pending.entrySet()){
@@ -82,24 +118,76 @@ final class V2Commands {
             JSONObject payload=entry.getValue();
             try{
                 JSONObject answer=transport.call("command-ack",payload);
-                if(isTerminalAckState(answer)||answer.optBoolean("duplicate",false)||answer.has("state")){
-                    OfflineSessionJournal.recordCommandTombstone(c,id);
+                if(isTerminalAckState(answer)){
+                    store.recordTombstone(id);
                     flushed=true;
+                }else{
+                    store.recordDiagnostic("non_terminal_result");
                 }
             }catch(ManagedRelay.Rejected rejected){
-                // Terminal/pruned/superseded command on server must not block pending queue forever.
-                if(rejected.status==404||"COMMAND_NOT_FOUND".equals(rejected.code)
-                        ||"COMMAND_ALREADY_TERMINAL".equals(rejected.code)
-                        ||"COMMAND_NOT_ACKED".equals(rejected.code)
-                        ||"COMMAND_NOT_SENT".equals(rejected.code)){
-                    OfflineSessionJournal.recordCommandTombstone(c,id);
+                if(isConfirmedMissingOrTerminal(rejected)){
+                    store.recordTombstone(id);
                     flushed=true;
+                }else if(isUnclearSequenceConflict(rejected)){
+                    // 409 COMMAND_NOT_ACKED / COMMAND_NOT_SENT does not prove terminal state.
+                    // Reconcile once with ACK for the exact command_id & observed session/revision;
+                    // keep RESULT durable if still unclear so we neither drop it nor block later commands.
+                    if("COMMAND_NOT_ACKED".equals(rejected.code)){
+                        if(reconcileUnackedResult(store,transport,id,payload)){
+                            flushed=true;
+                        }
+                    }else{
+                        store.recordDiagnostic(rejected.code);
+                    }
                 }else{
                     throw rejected;
                 }
             }
         }
         return flushed;
+    }
+    private static boolean reconcileUnackedResult(PendingResultStore store,Transport transport,String id,JSONObject payload)throws Exception{
+        try{
+            JSONObject ackAnswer=transport.call("command-ack",buildReconcileAck(id,payload));
+            if(isTerminalAckState(ackAnswer)){
+                store.recordTombstone(id);
+                return true;
+            }
+            String ackState=ackAnswer.optString("state",ackAnswer.optString("status","")).trim().toUpperCase(Locale.ROOT);
+            if("ACKED".equals(ackState)&&ackAnswer.optBoolean("condition_matched",true)){
+                try{
+                    JSONObject replayAnswer=transport.call("command-ack",payload);
+                    if(isTerminalAckState(replayAnswer)){
+                        store.recordTombstone(id);
+                        return true;
+                    }
+                    store.recordDiagnostic("reconcile_non_terminal");
+                    return false;
+                }catch(ManagedRelay.Rejected replayRejected){
+                    if(isConfirmedMissingOrTerminal(replayRejected)){
+                        store.recordTombstone(id);
+                        return true;
+                    }
+                    if(isUnclearSequenceConflict(replayRejected)){
+                        store.recordDiagnostic(replayRejected.code);
+                        return false;
+                    }
+                    throw replayRejected;
+                }
+            }
+            store.recordDiagnostic("reconcile_pending");
+            return false;
+        }catch(ManagedRelay.Rejected ackRejected){
+            if(isConfirmedMissingOrTerminal(ackRejected)){
+                store.recordTombstone(id);
+                return true;
+            }
+            if(isUnclearSequenceConflict(ackRejected)){
+                store.recordDiagnostic(ackRejected.code);
+                return false;
+            }
+            throw ackRejected;
+        }
     }
     /** Priority 3: non-security commands only after the offline journal is clean. */
     static void processPending(Context c,JSONObject server,Transport transport)throws Exception{
