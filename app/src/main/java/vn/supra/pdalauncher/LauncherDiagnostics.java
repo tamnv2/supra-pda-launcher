@@ -80,6 +80,13 @@ final class LauncherDiagnostics {
     private static final int UPLOAD_DRIVE_SYNCED = 2;
     private static final int RECEIPT_MISSING = 3;
     private static final long JOB_INTERVAL_MS = 3L * 60L * 60L * 1000L;
+    private static final int WINDOW_1_START_MIN = 12 * 60 + 30; // 12:30 VN
+    private static final int WINDOW_1_END_MIN = 13 * 60;        // 13:00 VN
+    private static final int WINDOW_2_START_MIN = 20 * 60 + 30; // 20:30 VN
+    private static final int WINDOW_2_END_MIN = 21 * 60;        // 21:00 VN
+    private static final int WINDOW_SPAN_MIN = 30;
+    private static final java.util.regex.Pattern SENSITIVE_LOG_KEY = java.util.regex.Pattern.compile(
+            "(?i)(authorization|bearer|token|password|passwd|otp|pin|passcode|totp|secret|private|credential|api.?key|refresh|cookie|signing|keystore|employee|full_name|display_name|contractor|mnv|imei|meid|serial|ssid|bssid|ip_address)");
     private static final TimeZone VN_TZ = TimeZone.getTimeZone("Asia/Ho_Chi_Minh");
     private static final long[] RETRY_DELAYS_MS = new long[] {
             15L * 60L * 1000L,
@@ -121,67 +128,14 @@ final class LauncherDiagnostics {
                     maintenanceSync(app, false, false);
                 } catch (Throwable ignored) { }
             });
-        } else {
-            maybeUploadPending(app);
         }
     }
 
     // The clock UI is already updated once per minute. No minute-based log polling.
     static void tick(Context context) { }
 
-    // A warehouse PDA often returns to HOME long after the scheduled OS alarm.
-    // Opportunistically drain missed windows on HOME resume, never by polling.
-    // Network requests are bounded to one manual recovery attempt per Vietnam
-    // day/slot; the existing server-side device throttle remains authoritative.
-    static void onLauncherForeground(Context context) {
-        long elapsed = SystemClock.elapsedRealtime();
-        if (lastForegroundLogCheckElapsedAt > 0L
-                && elapsed >= lastForegroundLogCheckElapsedAt
-                && elapsed - lastForegroundLogCheckElapsedAt < 60_000L) return;
-        lastForegroundLogCheckElapsedAt = elapsed;
-        final Context app = context.getApplicationContext();
-        IO.execute(() -> {
-            try {
-                String deviceKey = Prefs.getRegistryDeviceKey(app);
-                if (deviceKey == null || !deviceKey.matches("[a-fA-F0-9]{64}")) return;
-                Calendar clock = Calendar.getInstance(VN_TZ);
-                String day = dateKey(clock.getTime());
-                int minutes = clock.get(Calendar.HOUR_OF_DAY) * 60
-                        + clock.get(Calendar.MINUTE);
-                int first = slotMinute(deviceKey, day, 13 * 60 + 30);
-                int second = slotMinute(deviceKey, day, 21 * 60 + 30);
-                // "prior" recovers older-day logs if the PDA was off during
-                // last night's window; no same-day unfinished segment is sent.
-                String window = minutes >= second ? "evening"
-                        : minutes >= first ? "midday" : "prior";
-                String token = day + "|" + window;
-                SharedPreferences preferences = diagPrefs(app);
-                if (token.equals(preferences.getString("foreground_catchup_window", ""))) return;
-                if (!networkUsable(app)) return;
-                File[] files = logDir(app).listFiles((dir, name) ->
-                        name.startsWith(FILE_PREFIX) && name.endsWith(FILE_SUFFIX));
-                if (files == null) return;
-                boolean hasDueLog = false;
-                for (File file : files) {
-                    if (!sentMarker(file).exists()
-                            && !dateFromFile(file).isEmpty()
-                            && isUploadDue(deviceKey, file)
-                            && retryDue(file)) {
-                        hasDueLog = true;
-                        break;
-                    }
-                }
-                if (!hasDueLog) return;
-                // Persist before the attempt so repeated HOME visits do not
-                // multiply POST/receipt calls when service or Drive is down.
-                preferences.edit().putString("foreground_catchup_window", token).apply();
-                uploadPendingSync(app);
-            } catch (Throwable error) {
-                noteUploadStatus(app, 0,
-                        "FOREGROUND_CATCHUP_" + error.getClass().getSimpleName());
-            }
-        });
-    }
+    // L2: No opportunistic foreground drain/retry outside the two scheduled VN windows.
+    static void onLauncherForeground(Context context) { }
 
     static void onScheduledLogAlarm(Context context) {
         scheduleLogAlarms(context.getApplicationContext());
@@ -192,16 +146,22 @@ final class LauncherDiagnostics {
         scheduleLogAlarms(context.getApplicationContext());
     }
 
-    private static int slotMinute(String deviceKey, String date, int baseMinutes) {
-        // Deterministic pseudo-random +/- 15 minutes per device, day, and slot.
-        // Each device remains stable after reboot, but fleet distribution varies by day.
+    static int slotMinute(String deviceKey, String date, int windowStartMinutes) {
+        // Deterministic stagger inside the 30-minute window [windowStart, windowStart + 29]
+        // per device and day so fleet uploads spread cleanly inside 12:30-13:00 / 20:30-21:00 VN.
         try {
-            String digest = sha256Hex(deviceKey + "|" + date + "|" + baseMinutes);
+            String digest = sha256Hex(deviceKey + "|" + date + "|" + windowStartMinutes);
             int value = (int) Long.parseLong(digest.substring(0, 7), 16);
-            return baseMinutes + (value % 31) - 15;
+            return windowStartMinutes + (value % WINDOW_SPAN_MIN);
         } catch (Throwable ignored) {
-            return baseMinutes;
+            return windowStartMinutes;
         }
+    }
+
+    static String activeScheduledWindowId(int minuteOfDayVn) {
+        if (minuteOfDayVn >= WINDOW_1_START_MIN && minuteOfDayVn < WINDOW_1_END_MIN) return "w1230";
+        if (minuteOfDayVn >= WINDOW_2_START_MIN && minuteOfDayVn < WINDOW_2_END_MIN) return "w2030";
+        return "";
     }
 
     private static void scheduleLogAlarms(Context context) {
@@ -212,7 +172,7 @@ final class LauncherDiagnostics {
             if (key == null || !key.matches("[a-fA-F0-9]{64}")) {
                 key = "unregistered-" + android.os.Build.MODEL;
             }
-            for (int slot : new int[] { 13 * 60 + 30, 21 * 60 + 30 }) {
+            for (int slot : new int[] { WINDOW_1_START_MIN, WINDOW_2_START_MIN }) {
                 Calendar when = Calendar.getInstance(VN_TZ);
                 String date = dateKey(when.getTime());
                 int offsetMinutes = slotMinute(key, date, slot);
@@ -275,7 +235,7 @@ final class LauncherDiagnostics {
         final Context app = context.getApplicationContext();
         try {
             JSONObject event = new JSONObject();
-            event.put("scheduled_window", "13:30/21:30 +/-15min Asia/Ho_Chi_Minh");
+            event.put("scheduled_window", "12:30-13:00/20:30-21:00 Asia/Ho_Chi_Minh");
             event.put("activated_at", isoNow());
             appendEventSync(app, "scheduled_upload_wakeup", event, true);
         } catch (Throwable ignored) { }
@@ -881,7 +841,10 @@ final class LauncherDiagnostics {
             Context context, String event, JSONObject data, boolean critical) {
         synchronized (FILE_LOCK) {
             try {
-                File file = activeLogFile(context);
+                Long trustedNow = TrustedServerClock.trustedTimeMs(context);
+                boolean clockVerified = trustedNow != null;
+                long nowMs = clockVerified ? trustedNow : System.currentTimeMillis();
+                File file = activeLogFile(context, nowMs);
                 long limit = critical ? MAX_CRITICAL_LOG_BYTES : MAX_REGULAR_LOG_BYTES;
                 if (file.length() >= limit) {
                     incrementDropped(context, critical ? "critical" : "sample");
@@ -889,10 +852,11 @@ final class LauncherDiagnostics {
                 }
 
                 JSONObject line = new JSONObject();
-                line.put("ts", isoNow());
+                line.put("ts", isoAt(nowMs));
                 line.put("uptime_ms", SystemClock.elapsedRealtime());
                 line.put("event", safeText(event, 80));
-                line.put("data", data == null ? new JSONObject() : data);
+                line.put("clock_verified", clockVerified);
+                line.put("data", sanitizeDiagnosticJson(data));
 
                 File parent = file.getParentFile();
                 if (parent != null && !parent.exists()) parent.mkdirs();
@@ -911,25 +875,26 @@ final class LauncherDiagnostics {
         }
     }
 
-    private static File activeLogFile(Context context) {
+    private static File activeLogFile(Context context, long nowMs) {
         // The same clock-time segmentation as the upload alarm, but split
         // busy periods into <=140-line parts. Never archive only the first
         // 180 lines and then delete a log containing untransmitted events.
         Calendar clock = Calendar.getInstance(VN_TZ);
+        clock.setTimeInMillis(nowMs);
         String today = dateKey(clock.getTime());
         String key = Prefs.getRegistryDeviceKey(context);
         if (key == null || key.isEmpty()) key = "unregistered-" + Build.MODEL;
         int minute = clock.get(Calendar.HOUR_OF_DAY) * 60 + clock.get(Calendar.MINUTE);
         String slot;
         String date = today;
-        if (minute < slotMinute(key, today, 13 * 60 + 30)) {
-            slot = "s1330";
-        } else if (minute < slotMinute(key, today, 21 * 60 + 30)) {
-            slot = "s2130";
+        if (minute < slotMinute(key, today, WINDOW_1_START_MIN)) {
+            slot = "s1230";
+        } else if (minute < slotMinute(key, today, WINDOW_2_START_MIN)) {
+            slot = "s2030";
         } else {
             clock.add(Calendar.DAY_OF_YEAR, 1);
             date = dateKey(clock.getTime());
-            slot = "s1330";
+            slot = "s1230";
         }
         File dir = logDir(context);
         for (int part = 0; part < 1000; part++) {
@@ -999,21 +964,124 @@ final class LauncherDiagnostics {
         SimpleDateFormat timeFormat = new SimpleDateFormat("dd/MM/yyyy HH:mm:ss", Locale.US);
         timeFormat.setTimeZone(VN_TZ);
         String stamp = last <= 0 ? "Chưa có lần thử" : timeFormat.format(new Date(last));
+        Long trustedNow = TrustedServerClock.trustedTimeMs(context);
+        boolean clockTrusted = trustedNow != null;
         return "Định danh: " + (validKey ? "Đã có DeviceKey" : "Thiếu DeviceKey") +
+                "\nGiờ tin cậy: " + (clockTrusted ? "Đã xác minh" : "Chưa xác minh (giữ cục bộ)") +
                 "\nLog còn trên máy: " + files +
                 "\nĐang chờ Drive: " + buffered +
                 "\nLần thử gần nhất: " + stamp +
                 "\nHTTP: " + prefs.getInt("upload_last_http_status", 0) +
                 "\nKết quả: " + prefs.getString("upload_last_result", "Chưa có dữ liệu") +
-                "\nLịch gửi: 13:15–13:45 và 21:15–21:45 (giờ VN)." +
+                "\nLịch gửi: 12:30–13:00 và 20:30–21:00 (giờ VN)." +
+                "\nTối đa 1 lượt tự động/cửa sổ; lỗi sẽ chờ cửa sổ kế tiếp." +
                 "\nChỉ xoá log khi Drive xác nhận thành công.";
     }
 
+    static void uploadManualNow(Context context, Runnable onDone) {
+        final Context app = context.getApplicationContext();
+        IO.execute(() -> {
+            try {
+                uploadPendingSync(app, true);
+            } finally {
+                if (onDone != null) onDone.run();
+            }
+        });
+    }
+
     private static void uploadPendingSync(Context context) {
+        uploadPendingSync(context, false);
+    }
+
+    static JSONObject sanitizeDiagnosticJson(JSONObject src) {
+        if (src == null) return new JSONObject();
+        JSONObject out = new JSONObject();
+        java.util.Iterator<String> keys = src.keys();
+        while (keys.hasNext()) {
+            String key = keys.next();
+            Object val = src.opt(key);
+            try {
+                if (SENSITIVE_LOG_KEY.matcher(key).find()) {
+                    out.put(key, "[REDACTED]");
+                } else if (val instanceof JSONObject) {
+                    out.put(key, sanitizeDiagnosticJson((JSONObject) val));
+                } else if (val instanceof JSONArray) {
+                    JSONArray arr = (JSONArray) val;
+                    JSONArray clean = new JSONArray();
+                    for (int i = 0; i < arr.length(); i++) {
+                        Object item = arr.opt(i);
+                        if (item instanceof JSONObject) clean.put(sanitizeDiagnosticJson((JSONObject) item));
+                        else if (item instanceof String) clean.put(scrubLogString((String) item));
+                        else clean.put(item);
+                    }
+                    out.put(key, clean);
+                } else if (val instanceof String) {
+                    out.put(key, scrubLogString((String) val));
+                } else {
+                    out.put(key, val);
+                }
+            } catch (Throwable ignored) { }
+        }
+        return out;
+    }
+
+    static String scrubLogString(String value) {
+        if (value == null) return "";
+        String s = value.replaceAll("-----BEGIN [A-Z0-9 ]+-----[\\s\\S]*?-----END [A-Z0-9 ]+-----", "[REDACTED_KEY]");
+        s = s.replaceAll("(?i)Bearer\\s+[A-Za-z0-9._~+/=-]{8,}", "Bearer [REDACTED]");
+        s = s.replaceAll("\\beyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\b", "[REDACTED_JWT]");
+        s = s.replaceAll("\\b[a-fA-F0-9]{64}\\b", "[REDACTED_HEX]");
+        s = s.replaceAll("(?i)\\b(otp|totp|pin|passcode|password|passwd|secret|token|credential|api[_-]?key|mnv|employee[_-]?code|full[_-]?name|display[_-]?name|contractor)\\s*[:=]\\s*[^\\s,;\"'}]+", "$1=[REDACTED]");
+        s = s.replaceAll("(?i)(?:mật khẩu|mat khau|họ tên|ho ten|mã otp|ma otp)\\s*[:=]?\\s*[^\\s,;\"'}]+", "[REDACTED]");
+        s = s.replaceAll("\\b(?:MNV|NV|EMP)[A-Za-z0-9_-]{2,16}\\b", "[REDACTED_MNV]");
+        s = s.replaceAll("(?i)\\b(otp|code|pin)\\s+\\d{4,8}\\b", "$1 [REDACTED]");
+        return s.length() > 2000 ? s.substring(0, 2000) : s;
+    }
+
+    static JSONObject sanitizeEventLine(JSONObject event) {
+        if (event == null) return new JSONObject();
+        JSONObject out = new JSONObject();
+        try {
+            if (event.has("ts")) out.put("ts", safeText(event.optString("ts", ""), 40));
+            if (event.has("uptime_ms")) out.put("uptime_ms", event.optLong("uptime_ms", 0L));
+            if (event.has("event")) out.put("event", safeText(scrubLogString(event.optString("event", "")), 80));
+            if (event.has("clock_verified")) out.put("clock_verified", event.optBoolean("clock_verified", false));
+            if (event.has("data")) {
+                Object d = event.opt("data");
+                if (d instanceof JSONObject) out.put("data", sanitizeDiagnosticJson((JSONObject) d));
+                else if (d instanceof String) out.put("data", scrubLogString((String) d));
+            }
+        } catch (Throwable ignored) { }
+        return out;
+    }
+
+    private static void uploadPendingSync(Context context, boolean manual) {
         // Keep local diagnostics and retry metadata; skip optional uploads at rest.
-        if (OwnerMaintenance.handedOver(context) || NightSyncPolicy.pause(context)) return;
+        if (OwnerMaintenance.handedOver(context) || (!manual && NightSyncPolicy.pause(context))) return;
         if (!UPLOAD_IN_FLIGHT.compareAndSet(false, true)) return;
         try {
+            Long trustedNow = TrustedServerClock.trustedTimeMs(context);
+            if (trustedNow == null) {
+                noteUploadStatus(context, 0, "CLOCK_UNVERIFIED_KEPT_LOCAL");
+                return;
+            }
+            if (!manual) {
+                Calendar vnNow = Calendar.getInstance(VN_TZ);
+                vnNow.setTimeInMillis(trustedNow);
+                int minuteOfDay = vnNow.get(Calendar.HOUR_OF_DAY) * 60 + vnNow.get(Calendar.MINUTE);
+                String windowId = activeScheduledWindowId(minuteOfDay);
+                if (windowId.isEmpty()) {
+                    noteUploadStatus(context, 0, "OUTSIDE_SCHEDULE_WINDOW");
+                    return;
+                }
+                String windowToken = dateKey(vnNow.getTime()) + "|" + windowId;
+                SharedPreferences prefs = diagPrefs(context);
+                if (windowToken.equals(prefs.getString("last_auto_window_token", ""))) {
+                    return;
+                }
+                // Consume the single automatic attempt for this window before network I/O.
+                prefs.edit().putString("last_auto_window_token", windowToken).apply();
+            }
             String deviceKey = Prefs.getRegistryDeviceKey(context);
             if (deviceKey == null || !deviceKey.matches("[a-fA-F0-9]{64}")) {
                 noteUploadStatus(context, 0, "DEVICE_KEY_NOT_READY");
@@ -1032,14 +1100,11 @@ final class LauncherDiagnostics {
             }
             Arrays.sort(files, Comparator.comparing(File::getName));
 
-            int uploaded = 0;
             for (File file : files) {
-                if (uploaded >= 3) break;
                 if (sentMarker(file).exists()) continue;
                 String date = dateFromFile(file);
                 if (date.isEmpty()) continue;
-                if (!isUploadDue(deviceKey, file)) continue;
-                if (!retryDue(file)) continue;
+                if (!manual && !isUploadDue(deviceKey, file, trustedNow)) continue;
 
                 closeForUpload(file);
                 int result = UPLOAD_FAILED;
@@ -1047,51 +1112,31 @@ final class LauncherDiagnostics {
                 if (buffered.isFile()) {
                     result = checkDriveArchiveReceipt(file, deviceKey);
                     if (result == RECEIPT_MISSING) {
-                        // The server no longer has the buffer (e.g. retention).
-                        // Resend once with the same immutable, closed file.
                         buffered.delete();
                     } else if (result == UPLOAD_DRIVE_SYNCED) {
                         deleteAfterDriveReceipt(file);
-                        uploaded++;
+                        noteUploadStatus(context, 200, "DRIVE_SYNCED_RECEIPT");
+                        // Receipt check did not consume the POST slot; continue to next due bundle.
+                        continue;
                     } else if (result == UPLOAD_BUFFERED) {
-                        // No repetitive POST and no frequent status polling:
-                        // check again at the next pre-existing upload window.
-                        clearRetry(file);
+                        noteUploadStatus(context, 202, "SERVER_BUFFERED_NOT_DRIVE");
+                        break;
                     } else {
-                        scheduleRetry(file);
-                    }
-                    if (result != RECEIPT_MISSING) {
-                        if (result == UPLOAD_DRIVE_SYNCED) {
-                            noteUploadStatus(context, 200, "DRIVE_SYNCED_RECEIPT");
-                            scheduleNextQueuedFile(context, files, file, deviceKey);
-                        } else if (result == UPLOAD_BUFFERED) {
-                            noteUploadStatus(context, 202, "SERVER_BUFFERED_NOT_DRIVE");
-                        } else {
-                            noteUploadStatus(context, 0, "DRIVE_RECEIPT_CHECK_FAILED");
-                        }
+                        noteUploadStatus(context, 0, "DRIVE_RECEIPT_CHECK_FAILED");
                         break;
                     }
                 }
 
-                result = uploadFile(context, file, deviceKey, date);
+                result = uploadFile(context, file, deviceKey, date, manual);
                 if (result == UPLOAD_DRIVE_SYNCED) {
                     deleteAfterDriveReceipt(file);
-                    uploaded++;
-                    scheduleNextQueuedFile(context, files, file, deviceKey);
                 } else if (result == UPLOAD_BUFFERED) {
-                    // Durable server buffer received but the Google Drive copy
-                    // may not exist. Persist receipt identity; keep the data.
                     try {
                         String bundleId = bundleIdFor(file, deviceKey, date);
                         markBuffered(file, bundleId);
-                        clearRetry(file);
-                    } catch (Throwable ignored) {
-                        scheduleRetry(file);
-                    }
-                } else {
-                    scheduleRetry(file);
-                    scheduleDeferredDrain(context, nextRetryDelay(file));
+                    } catch (Throwable ignored) { }
                 }
+                // L2: At most one attempt per window; never schedule deferred drain/retry outside schedule.
                 break;
             }
         } finally {
@@ -1100,12 +1145,13 @@ final class LauncherDiagnostics {
     }
 
     private static int uploadFile(
-            Context context, File file, String deviceKey, String date) {
+            Context context, File file, String deviceKey, String date, boolean manual) {
         HttpURLConnection connection = null;
         try {
             JSONArray events = new JSONArray();
             int totalLines = 0;
             int invalidLines = 0;
+            boolean allEventsClockVerified = true;
             String firstTs = "";
             String lastTs = "";
 
@@ -1116,6 +1162,9 @@ final class LauncherDiagnostics {
                         totalLines++;
                         try {
                             JSONObject event = new JSONObject(line);
+                            if (!event.has("clock_verified") || !event.optBoolean("clock_verified", false)) {
+                                allEventsClockVerified = false;
+                            }
                             String ts = event.optString("ts", "");
                             if (firstTs.isEmpty()) firstTs = ts;
                             lastTs = ts;
@@ -1125,7 +1174,7 @@ final class LauncherDiagnostics {
                                 noteUploadStatus(context, 0, "LOG_SEGMENT_OVER_180_EVENTS");
                                 return UPLOAD_FAILED;
                             }
-                            events.put(event);
+                            events.put(sanitizeEventLine(event));
                         } catch (Throwable ignored) {
                             invalidLines++;
                         }
@@ -1145,7 +1194,9 @@ final class LauncherDiagnostics {
                 return UPLOAD_FAILED;
             }
 
-            String suffix = file.getName().contains("-s1330") ? "s1330"
+            String suffix = file.getName().contains("-s1230") ? "s1230"
+                    : file.getName().contains("-s2030") ? "s2030"
+                    : file.getName().contains("-s1330") ? "s1330"
                     : file.getName().contains("-s2130") ? "s2130"
                     : file.getName().contains("-late") ? "late" : "main";
             JSONObject summary = new JSONObject();
@@ -1161,10 +1212,13 @@ final class LauncherDiagnostics {
             summary.put("dropped_critical_count",
                     diagPrefs(context).getInt("dropped_" + date + "_critical", 0));
 
+            boolean clockTrusted = allEventsClockVerified && events.length() > 0;
             JSONObject payload = new JSONObject();
             payload.put("date", date);
-            payload.put("upload_window", uploadWindow(deviceKey, date, suffix));
-            payload.put("summary", summary);
+            payload.put("clock_verified", clockTrusted);
+            payload.put("event_time_unverified", !clockTrusted);
+            payload.put("upload_window", manual ? "manual" : uploadWindow(deviceKey, date, suffix));
+            payload.put("summary", sanitizeDiagnosticJson(summary));
             payload.put("events", events);
 
             JSONObject device = new JSONObject();
@@ -1185,7 +1239,9 @@ final class LauncherDiagnostics {
             body.put("schema", "supra-launcher-log-v1");
             body.put("generated_at", lastTs.isEmpty() ? isoNow() : lastTs);
             body.put("severity", "INFO");
-            body.put("reason", suffix.equals("late")
+            body.put("reason", manual
+                    ? "manual_diagnostic_upload"
+                    : suffix.equals("late")
                     ? "launcher_daily_diagnostic_late"
                     : "launcher_daily_diagnostic");
             body.put("bundle_id", bundleIdFor(file, deviceKey, date));
@@ -1265,7 +1321,9 @@ final class LauncherDiagnostics {
 
     private static String bundleIdFor(File file, String deviceKey, String date) throws Exception {
         String name = file.getName();
-        String suffix = name.contains("-s1330") ? "s1330"
+        String suffix = name.contains("-s1230") ? "s1230"
+                : name.contains("-s2030") ? "s2030"
+                : name.contains("-s1330") ? "s1330"
                 : name.contains("-s2130") ? "s2130"
                 : name.contains("-late") ? "late" : "main";
         String unique = file.getName().matches(".*-p[0-9]{3}\\.jsonl$")
@@ -1276,10 +1334,12 @@ final class LauncherDiagnostics {
 
     private static void scheduleNextQueuedFile(
             Context context, File[] files, File completed, String deviceKey) {
+        Long trustedNow = TrustedServerClock.trustedTimeMs(context);
+        if (trustedNow == null) return;
         for (File candidate : files) {
             if (!candidate.equals(completed)
                     && !sentMarker(candidate).exists()
-                    && isUploadDue(deviceKey, candidate)) {
+                    && isUploadDue(deviceKey, candidate, trustedNow)) {
                 // Keep server's existing 30-second device throttle intact.
                 scheduleDeferredDrain(context, 45_000L);
                 return;
@@ -1358,23 +1418,25 @@ final class LauncherDiagnostics {
         }
     }
 
-    private static boolean isUploadDue(String deviceKey, File file) {
+    static boolean isUploadDue(String deviceKey, File file, long trustedNowMs) {
         String date = dateFromFile(file);
-        String today = vietnamDateKey();
+        if (date.isEmpty()) return false;
+        Calendar calendar = Calendar.getInstance(VN_TZ);
+        calendar.setTimeInMillis(trustedNowMs);
+        String today = dateKey(calendar.getTime());
         int comparison = date.compareTo(today);
-        if (comparison < 0) return true;
-        if (comparison > 0) return false;
+        // Past backlog OR future-dated files written under a skewed wall clock are immediately due.
+        if (comparison != 0) return true;
         // Never send an unfinished segment early, even on Launcher relaunch.
         String filename = file.getName();
         if (filename.contains("-late")) return false; // Legacy late logs: tomorrow.
-        int base = filename.contains("-s1330") ? 13 * 60 + 30 : 21 * 60 + 30;
-        Calendar calendar = Calendar.getInstance(VN_TZ);
+        int base = (filename.contains("-s1230") || filename.contains("-s1330")) ? WINDOW_1_START_MIN : WINDOW_2_START_MIN;
         int nowMinute = calendar.get(Calendar.HOUR_OF_DAY) * 60 + calendar.get(Calendar.MINUTE);
         return nowMinute >= slotMinute(deviceKey, today, base);
     }
 
     private static String uploadWindow(String deviceKey, String date, String suffix) {
-        int base = "s1330".equals(suffix) ? 13 * 60 + 30 : 21 * 60 + 30;
+        int base = ("s1230".equals(suffix) || "s1330".equals(suffix)) ? WINDOW_1_START_MIN : WINDOW_2_START_MIN;
         int minute = slotMinute(deviceKey, date, base);
         return String.format(Locale.US, "%02d:%02d Asia/Ho_Chi_Minh",
                 minute / 60, minute % 60);
@@ -1593,11 +1655,15 @@ final class LauncherDiagnostics {
         return format.format(new Date());
     }
 
-    private static String isoNow() {
+    private static String isoAt(long epochMs) {
         SimpleDateFormat format =
                 new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US);
         format.setTimeZone(TimeZone.getTimeZone("UTC"));
-        return format.format(new Date());
+        return format.format(new Date(epochMs));
+    }
+
+    private static String isoNow() {
+        return isoAt(System.currentTimeMillis());
     }
 
     private static String sha256Hex(String input) throws Exception {

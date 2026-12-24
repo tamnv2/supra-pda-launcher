@@ -18,6 +18,7 @@ pub struct LoanEvent<'a> {
     pub contractor: &'a str,
     pub at: i64,
     pub returned: bool,
+    pub returned_by: &'a str,
 }
 
 impl Store {
@@ -64,7 +65,22 @@ impl Store {
             detail TEXT NOT NULL);
           CREATE INDEX IF NOT EXISTS manager_lock_audit_at ON manager_lock_audit(at DESC);
         ")?;
+        Self::ensure_column(&conn, "loan_history", "returned_by", "TEXT NOT NULL DEFAULT ''")?;
+        Self::ensure_column(&conn, "inbox", "returned_by", "TEXT NOT NULL DEFAULT ''")?;
+        Self::ensure_column(&conn, "history_archive", "returned_by", "TEXT NOT NULL DEFAULT ''")?;
         Ok(Self(conn))
+    }
+
+    fn ensure_column(conn: &Connection, table: &str, column: &str, definition: &str) -> rusqlite::Result<()> {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let exists = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .any(|name| name == column);
+        if !exists {
+            conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"), [])?;
+        }
+        Ok(())
     }
 
     /// Call only after verifying authenticated service envelope. No local
@@ -87,15 +103,15 @@ impl Store {
         if e.revision <= current { return Ok(Apply::Conflict); }
         if Some(e.revision) != current.checked_add(1) { return Ok(Apply::Gap); }
         let changed = if e.returned {
-            t.execute("UPDATE loan_history SET returned_at=?1 WHERE session=?2 AND device=?3 AND employee=?4 AND returned_at IS NULL AND borrowed_at<=?1",
-                params![e.at,e.session,e.device,e.employee])?
+            t.execute("UPDATE loan_history SET returned_at=?1, returned_by=?5 WHERE session=?2 AND device=?3 AND employee=?4 AND returned_at IS NULL AND borrowed_at<=?1",
+                params![e.at,e.session,e.device,e.employee,e.returned_by])?
         } else {
-            t.execute("INSERT INTO loan_history(session,device,employee,name,contractor,borrowed_at) SELECT ?1,?2,?3,?4,?5,?6 WHERE NOT EXISTS(SELECT 1 FROM loan_history WHERE session=?1 OR (device=?2 AND returned_at IS NULL))",
+            t.execute("INSERT INTO loan_history(session,device,employee,name,contractor,borrowed_at,returned_by) SELECT ?1,?2,?3,?4,?5,?6,'' WHERE NOT EXISTS(SELECT 1 FROM loan_history WHERE session=?1 OR (device=?2 AND returned_at IS NULL))",
                 params![e.session,e.device,e.employee,e.name,e.contractor,e.at])?
         };
         if changed != 1 { return Ok(Apply::Conflict); }
-        t.execute("INSERT INTO inbox VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-            params![e.id,e.device,e.revision,e.session,e.employee,e.name,e.contractor,e.at,e.returned])?;
+        t.execute("INSERT INTO inbox(id,device,revision,session,employee,name,contractor,at,returned,returned_by) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![e.id,e.device,e.revision,e.session,e.employee,e.name,e.contractor,e.at,e.returned,if e.returned { e.returned_by } else { "" }])?;
         t.execute("INSERT INTO device_revision VALUES (?1,?2) ON CONFLICT(device) DO UPDATE SET revision=excluded.revision",params![e.device,e.revision])?;
         t.commit()?;
         Ok(Apply::Applied)
@@ -163,11 +179,11 @@ impl Store {
         self.0.execute("DELETE FROM employee_cache WHERE code=?1",[code.to_ascii_lowercase()])?;Ok(())
     }
     pub fn history_page(&self,limit:u32,offset:u32)->rusqlite::Result<Vec<serde_json::Value>>{
-        let mut stmt=self.0.prepare("SELECT h.session,h.device,COALESCE(json_extract(d.payload,'$.serial'),h.device),h.employee,h.name,h.contractor,h.borrowed_at,h.returned_at FROM loan_history h LEFT JOIN device_snapshot d ON d.device_key=h.device ORDER BY h.borrowed_at DESC LIMIT ?1 OFFSET ?2")?;
+        let mut stmt=self.0.prepare("SELECT h.session,h.device,COALESCE(json_extract(d.payload,'$.serial'),h.device),h.employee,h.name,h.contractor,h.borrowed_at,h.returned_at,h.returned_by FROM loan_history h LEFT JOIN device_snapshot d ON d.device_key=h.device ORDER BY h.borrowed_at DESC LIMIT ?1 OFFSET ?2")?;
         let rows=stmt.query_map(params![limit.min(200),offset],|r|Ok(serde_json::json!({
             "session":r.get::<_,String>(0)?,"device_key":r.get::<_,String>(1)?,"serial":r.get::<_,String>(2)?,
             "employee":r.get::<_,String>(3)?,"name":r.get::<_,String>(4)?,"contractor":r.get::<_,String>(5)?,
-            "borrowed_at":r.get::<_,i64>(6)?,"returned_at":r.get::<_,Option<i64>>(7)?
+            "borrowed_at":r.get::<_,i64>(6)?,"returned_at":r.get::<_,Option<i64>>(7)?,"returned_by":r.get::<_,String>(8)?
         })))?;
         rows.collect()
     }
@@ -181,15 +197,16 @@ impl Store {
             let st=|key:&str|row[key].as_str().ok_or(rusqlite::Error::InvalidQuery);
             let num=|key:&str|row[key].as_i64().ok_or(rusqlite::Error::InvalidQuery);
             let broken=num("broken")?;
+            let returned_by=row.get("returned_by").and_then(serde_json::Value::as_str).unwrap_or("");
             if !(0..=1).contains(&broken)||num("borrowed_at")?<=0||num("revision")?<0{return Err(rusqlite::Error::InvalidQuery);}
-            t.execute("INSERT INTO history_archive VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(session) DO UPDATE SET returned_at=excluded.returned_at,broken=excluded.broken,revision=excluded.revision WHERE excluded.revision>=history_archive.revision",
-                params![st("session")?,st("device_key")?,st("serial")?,st("employee")?,st("name")?,st("contractor")?,num("borrowed_at")?,row["returned_at"].as_i64(),broken,num("revision")?])?;
+            t.execute("INSERT INTO history_archive(session,device_key,serial,employee,name,contractor,borrowed_at,returned_at,broken,revision,returned_by) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(session) DO UPDATE SET returned_at=excluded.returned_at,broken=excluded.broken,revision=excluded.revision,returned_by=CASE WHEN excluded.returned_by<>'' THEN excluded.returned_by ELSE history_archive.returned_by END WHERE excluded.revision>=history_archive.revision",
+                params![st("session")?,st("device_key")?,st("serial")?,st("employee")?,st("name")?,st("contractor")?,num("borrowed_at")?,row["returned_at"].as_i64(),broken,num("revision")?,returned_by])?;
         }
         t.commit()
     }
     pub fn journal_rows(&self)->rusqlite::Result<Vec<serde_json::Value>>{
-        let mut stmt=self.0.prepare("SELECT session,device_key,serial,employee,name,contractor,borrowed_at,returned_at,broken FROM history_archive UNION ALL SELECT h.session,h.device,COALESCE(json_extract(d.payload,'$.serial'),h.device),h.employee,h.name,h.contractor,h.borrowed_at,h.returned_at,0 FROM loan_history h LEFT JOIN device_snapshot d ON d.device_key=h.device WHERE NOT EXISTS(SELECT 1 FROM history_archive a WHERE a.session=h.session) ORDER BY borrowed_at DESC")?;
-        let rows=stmt.query_map([],|r|Ok(serde_json::json!({"session":r.get::<_,String>(0)?,"device_key":r.get::<_,String>(1)?,"serial":r.get::<_,String>(2)?,"employee":r.get::<_,String>(3)?,"name":r.get::<_,String>(4)?,"contractor":r.get::<_,String>(5)?,"borrowed_at":r.get::<_,i64>(6)?,"returned_at":r.get::<_,Option<i64>>(7)?,"broken":r.get::<_,i64>(8)?!=0})))?;
+        let mut stmt=self.0.prepare("SELECT session,device_key,serial,employee,name,contractor,borrowed_at,returned_at,broken,returned_by FROM history_archive UNION ALL SELECT h.session,h.device,COALESCE(json_extract(d.payload,'$.serial'),h.device),h.employee,h.name,h.contractor,h.borrowed_at,h.returned_at,0,h.returned_by FROM loan_history h LEFT JOIN device_snapshot d ON d.device_key=h.device WHERE NOT EXISTS(SELECT 1 FROM history_archive a WHERE a.session=h.session) ORDER BY borrowed_at DESC")?;
+        let rows=stmt.query_map([],|r|Ok(serde_json::json!({"session":r.get::<_,String>(0)?,"device_key":r.get::<_,String>(1)?,"serial":r.get::<_,String>(2)?,"employee":r.get::<_,String>(3)?,"name":r.get::<_,String>(4)?,"contractor":r.get::<_,String>(5)?,"borrowed_at":r.get::<_,i64>(6)?,"returned_at":r.get::<_,Option<i64>>(7)?,"broken":r.get::<_,i64>(8)?!=0,"returned_by":r.get::<_,String>(9)?})))?;
         rows.collect()
     }
     pub fn history_cursor(&self)->rusqlite::Result<i64>{
@@ -234,11 +251,12 @@ impl Store {
     pub fn export_history(&self)->rusqlite::Result<serde_json::Value>{
         if self.history_incomplete()?{return Err(rusqlite::Error::InvalidQuery);}
         let cursor=self.history_cursor()?;
-        let mut stmt=self.0.prepare("SELECT id,device,revision,session,employee,name,contractor,at,returned FROM inbox ORDER BY device,revision")?;
+        let mut stmt=self.0.prepare("SELECT id,device,revision,session,employee,name,contractor,at,returned,returned_by FROM inbox ORDER BY device,revision")?;
         let rows=stmt.query_map([],|r|Ok(serde_json::json!({
             "id":r.get::<_,String>(0)?,"device":r.get::<_,String>(1)?,"revision":r.get::<_,i64>(2)?,
             "session":r.get::<_,String>(3)?,"employee":r.get::<_,String>(4)?,"name":r.get::<_,String>(5)?,
-            "contractor":r.get::<_,String>(6)?,"at":r.get::<_,i64>(7)?,"returned":r.get::<_,bool>(8)?
+            "contractor":r.get::<_,String>(6)?,"at":r.get::<_,i64>(7)?,"returned":r.get::<_,bool>(8)?,
+            "returned_by":r.get::<_,String>(9)?
         })))?;
         let events:Vec<serde_json::Value>=rows.collect::<rusqlite::Result<_>>()?;
         // A completed page advances by exactly one per event. Refuse to
@@ -261,13 +279,14 @@ impl Store {
             let (id,device,rev,session,employee,name,contractor,at,returned)=(str_field("id")?,str_field("device")?,int_field("revision")?,str_field("session")?,str_field("employee")?,str_field("name")?,str_field("contractor")?,int_field("at")?,e.get("returned").and_then(serde_json::Value::as_bool).ok_or(rusqlite::Error::InvalidQuery)?);
             let prev:i64=t.query_row("SELECT revision FROM device_revision WHERE device=?1",[device],|r|r.get(0)).optional()?.unwrap_or(0);
             if id.is_empty()||device.is_empty()||session.is_empty()||employee.is_empty()||at<=0||prev.checked_add(1)!=Some(rev){return Err(rusqlite::Error::InvalidQuery);}
+            let returned_by=e.get("returned_by").and_then(serde_json::Value::as_str).unwrap_or("");
             let changed=if returned{
-                t.execute("UPDATE loan_history SET returned_at=?1 WHERE session=?2 AND device=?3 AND employee=?4 AND name=?5 AND contractor=?6 AND returned_at IS NULL AND borrowed_at<=?1",params![at,session,device,employee,name,contractor])?
+                t.execute("UPDATE loan_history SET returned_at=?1, returned_by=?7 WHERE session=?2 AND device=?3 AND employee=?4 AND name=?5 AND contractor=?6 AND returned_at IS NULL AND borrowed_at<=?1",params![at,session,device,employee,name,contractor,returned_by])?
             }else{
-                t.execute("INSERT INTO loan_history(session,device,employee,name,contractor,borrowed_at) VALUES(?1,?2,?3,?4,?5,?6)",params![session,device,employee,name,contractor,at])?
+                t.execute("INSERT INTO loan_history(session,device,employee,name,contractor,borrowed_at,returned_by) VALUES(?1,?2,?3,?4,?5,?6,'')",params![session,device,employee,name,contractor,at])?
             };
             if changed!=1{return Err(rusqlite::Error::InvalidQuery);}
-            t.execute("INSERT INTO inbox VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![id,device,rev,session,employee,name,contractor,at,returned])?;
+            t.execute("INSERT INTO inbox(id,device,revision,session,employee,name,contractor,at,returned,returned_by) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",params![id,device,rev,session,employee,name,contractor,at,returned,if returned { returned_by } else { "" }])?;
             t.execute("INSERT INTO device_revision VALUES(?1,?2) ON CONFLICT(device) DO UPDATE SET revision=excluded.revision",params![device,rev])?;
         }
         t.execute("INSERT INTO local_settings VALUES('history_cursor',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[cursor.to_le_bytes().as_slice()])?;
@@ -335,7 +354,7 @@ mod tests {
     #[test]
     fn loan_and_replay() {
         let mut db=Store::open(":memory:").unwrap();
-        let mut e=LoanEvent{id:"event1",device:"test-device",revision:1,session:"s1",employee:"NV001",name:"Synthetic",contractor:"Test",at:100,returned:false};
+        let mut e=LoanEvent{id:"event1",device:"test-device",revision:1,session:"s1",employee:"NV001",name:"Synthetic",contractor:"Test",at:100,returned:false,returned_by:""};
         assert_eq!(db.apply_loan(&e).unwrap(),Apply::Applied);
         assert_eq!(db.apply_loan(&e).unwrap(),Apply::Duplicate);
         e.employee="NV002";
@@ -354,7 +373,7 @@ mod tests {
     #[test]
     fn history_bootstrap_roundtrip_and_rollback(){
         let mut db=Store::open(":memory:").unwrap();
-        let e=LoanEvent{id:"e1",device:"d1",revision:1,session:"s1",employee:"NV001",name:"Synthetic",contractor:"Test",at:100,returned:false};
+        let e=LoanEvent{id:"e1",device:"d1",revision:1,session:"s1",employee:"NV001",name:"Synthetic",contractor:"Test",at:100,returned:false,returned_by:""};
         assert_eq!(db.apply_loan(&e).unwrap(),Apply::Applied);
         assert!(db.export_history().is_err());
         db.advance_history_cursor(0,1).unwrap();
@@ -387,7 +406,7 @@ mod tests {
         let key="a".repeat(64);
         let before=serde_json::json!({"device_key":key,"state_rev":1,"serial":"MT90-TEST","session":"s1"});
         db.save_device_page(0,1,&[before]).unwrap();
-        let event=LoanEvent{id:"borrow1",device:&key,revision:1,session:"s1",employee:"NV001",name:"Synthetic",contractor:"Test",at:100,returned:false};
+        let event=LoanEvent{id:"borrow1",device:&key,revision:1,session:"s1",employee:"NV001",name:"Synthetic",contractor:"Test",at:100,returned:false,returned_by:""};
         db.apply_loan(&event).unwrap();
         let after=serde_json::json!({"device_key":key,"state_rev":2,"serial":"MT90-TEST","session":"s1","lock_until_ms":500});
         db.save_device_page(1,2,&[after]).unwrap();

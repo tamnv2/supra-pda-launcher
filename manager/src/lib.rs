@@ -15,6 +15,7 @@ pub mod v2_contract;
 pub mod realtime;
 pub mod manual_assets;
 pub mod ui_prefs;
+pub mod diagnostics;
 #[cfg(windows)]
 pub mod hello;
 

@@ -28,6 +28,15 @@ public class CommandAndNoticeTest {
         assertFalse(V2Commands.shouldExecuteAfterAck(false, dup, false));
         assertFalse(V2Commands.shouldExecuteAfterAck(true, dup, false));
 
+        // L11: Retry ACK when server already recorded ACKED and returned execute_allowed=true
+        JSONObject dupAckedAllowed = new JSONObject()
+                .put("state", "ACKED")
+                .put("condition_matched", true)
+                .put("execute_allowed", true)
+                .put("duplicate", true);
+        assertTrue(V2Commands.shouldExecuteAfterAck(false, dupAckedAllowed, false));
+        assertFalse(V2Commands.shouldExecuteAfterAck(false, dupAckedAllowed, true));
+
         JSONObject blocked = new JSONObject()
                 .put("condition_matched", true)
                 .put("execute_allowed", false)
@@ -121,5 +130,89 @@ public class CommandAndNoticeTest {
                 new JSONArray(), Collections.emptySet(), incomingDismissed, 20_000L, 1, true);
         assertEquals(0, afterServerDismissed.items.length());
         assertTrue(afterServerDismissed.dismissedIds.contains(serverDismissedId));
+    }
+
+    @Test
+    public void noticeMergePreservesFallbackDistinctFromDisplayed() throws Exception {
+        String id = "55555555-aaaa-4bbb-8ccc-666666666666";
+        JSONArray incomingFallback = new JSONArray()
+                .put(new JSONObject().put("message_id", id).put("text", "Dự phòng").put("remaining_ms", 60_000L).put("fallback_notified", true).put("displayed", false));
+        NoticeInbox.MergeResult fb = NoticeInbox.mergeSnapshot(
+                new JSONArray(), Collections.emptySet(), incomingFallback, 10_000L, 1, true);
+        assertEquals(1, fb.items.length());
+        JSONObject row = fb.items.getJSONObject(0);
+        assertTrue(row.getBoolean("fallback_sent"));
+        assertTrue(row.getBoolean("fallback_ack"));
+        assertFalse(row.getBoolean("displayed_seen"));
+        assertEquals(0, row.getInt("stage"));
+    }
+
+    @Test
+    public void diagnosticsScrubsFreeTextSecretsAndDrainsFutureDatedFiles() throws Exception {
+        String scrubbed = LauncherDiagnostics.scrubLogString(
+                "err otp=654321 mật khẩu=Pass999 NV12345 Bearer tok1234567890 " +
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        assertFalse(scrubbed.contains("654321"));
+        assertFalse(scrubbed.contains("Pass999"));
+        assertFalse(scrubbed.contains("NV12345"));
+        assertFalse(scrubbed.contains("tok1234567890"));
+        assertFalse(scrubbed.contains("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+
+        // Future-dated skewed file must be considered due when checked against trustedNowMs
+        java.io.File futureFile = new java.io.File("launcher-log-2099-05-05-s1230-p000.jsonl");
+        long trustedNow = 1766554800000L; // 2025-12-24
+        assertTrue(LauncherDiagnostics.isUploadDue("a".repeat(64), futureFile, trustedNow));
+    }
+
+    @Test
+    public void pack1CandidateBackendWireContract() throws Exception {
+        String path = System.getProperty("pdam.candidate.fixture");
+        if (path == null || path.trim().isEmpty()) {
+            path = System.getenv("PDAM_CANDIDATE_FIXTURE");
+        }
+        if (path == null || path.trim().isEmpty()) {
+            return;
+        }
+        byte[] bytes = java.nio.file.Files.readAllBytes(java.nio.file.Paths.get(path));
+        JSONObject fx = new JSONObject(new String(bytes, java.nio.charset.StandardCharsets.UTF_8));
+        assertEquals("pack1-candidate", fx.getString("contract_kind"));
+        String sha = fx.getString("backend_sha");
+        assertEquals(40, sha.length());
+        String expectedSha = System.getProperty("pdam.candidate.sha");
+        if (expectedSha == null || expectedSha.trim().isEmpty()) {
+            expectedSha = System.getenv("PDAM_CANDIDATE_SHA");
+        }
+        if (expectedSha != null && !expectedSha.trim().isEmpty()) {
+            assertEquals(expectedSha.trim(), sha);
+        }
+        // Lock/unlock wire assertions
+        JSONObject lock = fx.getJSONObject("lock");
+        assertEquals("PERMANENT_LOCK_DISABLED", lock.getJSONObject("sec_blocked").getString("error"));
+        assertEquals("PERMANENT_LOCK_DISABLED", lock.getJSONObject("lock_device_blocked").getString("error"));
+        assertEquals(1, lock.getJSONObject("batch_lock_blocked").getInt("failure_count"));
+        assertEquals(1L, lock.getJSONObject("dev_locked").getLong("revision"));
+        assertEquals(2L, lock.getJSONObject("dev_unlocked").getLong("revision"));
+        assertEquals(0L, lock.getJSONObject("dev_unlocked").getLong("until_ms"));
+        // Recall ACK/RESULT consumer assertions
+        JSONObject recall = fx.getJSONObject("recall");
+        assertTrue(V2Commands.shouldExecuteAfterAck(false, recall.getJSONObject("ack"), false));
+        assertTrue(V2Commands.shouldExecuteAfterAck(false, recall.getJSONObject("ack_replay"), false));
+        assertEquals("EXECUTED", recall.getJSONObject("result").getString("state"));
+        assertTrue(recall.getJSONObject("result_replay").getBoolean("duplicate"));
+        // Policy batch wire assertions
+        JSONObject pb = fx.getJSONObject("policy_batch");
+        assertEquals("UPDATED", pb.getJSONObject("apply").getJSONArray("results").getJSONObject(0).getString("status"));
+        assertTrue(pb.getJSONObject("retry").getBoolean("idempotent_replay"));
+        assertEquals(1L, pb.getLong("device_policy_rev"));
+        // Fallback notice consumer assertions
+        JSONObject notice = fx.getJSONObject("notice");
+        JSONArray syncNotices = notice.getJSONArray("device_sync_notices");
+        NoticeInbox.MergeResult merged = NoticeInbox.mergeSnapshot(
+                new JSONArray(), Collections.emptySet(), syncNotices, 10_000L, 1, true);
+        assertEquals(1, merged.items.length());
+        assertEquals(notice.getString("message_id"), merged.items.getJSONObject(0).getString("message_id"));
+        assertTrue(notice.getJSONObject("after_fallback").getLong("fallback_notified_at") > 0L);
+        assertEquals(0L, notice.getJSONObject("after_fallback").getLong("displayed_at"));
+        assertTrue(notice.getJSONObject("after_dismiss").getLong("dismissed_at") > 0L);
     }
 }

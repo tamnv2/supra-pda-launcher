@@ -20,6 +20,7 @@ final class AppAccessDecision {
             "vn.supra.pdalauncher",
             "vn.supra.inventory",
             "com.supra.inventory",
+            "cd.cc.supra.inventory.beta",
             "com.android.systemui",
             "com.android.settings",
             "com.android.providers.settings",

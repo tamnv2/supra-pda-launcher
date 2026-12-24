@@ -892,11 +892,14 @@ impl Worker{
             }
             Cmd::V21PolicyBatchApply(mut session)=>{
                 let relay=self.relay()?;
+                let started=Instant::now();
+                let req_id=session.request_id().to_owned();
                 match session.run_apply(&V2Client::new(relay)){
                     Ok(resp)=>{
                         let s=resp.summary;
                         let saved=resp.saved_count();
                         let on_device=resp.applied_on_device_count();
+                        supra_pda_manager_core::diagnostics::record("policy_batch_apply","ok","",Some(200),started.elapsed().as_millis() as u64,&req_id);
                         let msg=if resp.is_partial_success(){
                             format!(
                                 "Đã lưu trên hệ thống {saved}/{} • Đã áp dụng trên PDA {on_device} • Bỏ qua đổi phạm vi: {} • Chưa hỗ trợ: {} • Xung đột: {}",
@@ -912,6 +915,7 @@ impl Worker{
                     }
                     Err(e)=>{
                         let msg=v2_err(e);
+                        supra_pda_manager_core::diagnostics::record("policy_batch_apply","error",&msg,None,started.elapsed().as_millis() as u64,&req_id);
                         out.policy_batch_update=Some(Err(msg.clone()));
                         Err(msg)
                     }
@@ -1101,7 +1105,7 @@ impl Worker{
                 forget_res?;
                 Ok("Đã đăng xuất".into())
             }
-            Cmd::Sync=>{out.sync_changed=self.sync()?;out.rows=Some(self.devices()?);let relay=self.relay()?;let fleet=relay.fleet_key().map_err(err)?;let next=FleetClock::from_reply(&fleet,relay.session_deadline())?;let operator=self.operator.clone();self.install_fleet_clock(&operator,next)?;Ok("Đã đồng bộ".into())}
+            Cmd::Sync=>{let started=Instant::now();let res=(||{out.sync_changed=self.sync()?;out.rows=Some(self.devices()?);let relay=self.relay()?;let fleet=relay.fleet_key().map_err(err)?;let next=FleetClock::from_reply(&fleet,relay.session_deadline())?;let operator=self.operator.clone();self.install_fleet_clock(&operator,next)?;Ok::<String,String>("Đã đồng bộ".into())})();match &res{Ok(_)=>supra_pda_manager_core::diagnostics::record("sync","ok","",Some(200),started.elapsed().as_millis() as u64,""),Err(m)=>supra_pda_manager_core::diagnostics::record("sync","error",m,None,started.elapsed().as_millis() as u64,""),}res}
             Cmd::RefreshState|Cmd::RealtimeWake=>{out.sync_changed=self.sync()?;out.rows=Some(self.devices()?);Ok("Đã làm mới trạng thái PDA".into())}
             Cmd::ResetDeviceApproval(device,rev)=>{
                 let result=self.relay()?.reset_device_approval(&device,rev).map_err(err)?;
@@ -1303,8 +1307,10 @@ impl Worker{
             }
             Cmd::NoticeSend(id,keys,message,ttl)=>{
                 if keys.is_empty()||keys.len()>1000||keys.iter().collect::<BTreeSet<_>>().len()!=keys.len()||message.trim().is_empty()||message.encode_utf16().count()>500||!(1..=1440).contains(&ttl){return Err("Thông báo không hợp lệ".into());}
-                let reply=self.relay()?.notice_send(&id,&keys,&message,ttl).map_err(err)?;
-                if reply.get("message_id").and_then(Value::as_str)!=Some(id.as_str())||reply.get("accepted").and_then(Value::as_u64)!=Some(keys.len() as u64){return Err("Chưa xác nhận đủ PDA; giữ nguyên mã để thử lại".into());}
+                let started=Instant::now();
+                let reply=self.relay()?.notice_send(&id,&keys,&message,ttl).map_err(|e|{let m=err(e);supra_pda_manager_core::diagnostics::record("notice_send","error",&m,None,started.elapsed().as_millis() as u64,&id);m})?;
+                if reply.get("message_id").and_then(Value::as_str)!=Some(id.as_str())||reply.get("accepted").and_then(Value::as_u64)!=Some(keys.len() as u64){supra_pda_manager_core::diagnostics::record("notice_send","error","NOTICE_ACCEPT_MISMATCH",Some(200),started.elapsed().as_millis() as u64,&id);return Err("Chưa xác nhận đủ PDA; giữ nguyên mã để thử lại".into());}
+                supra_pda_manager_core::diagnostics::record("notice_send","ok","",Some(200),started.elapsed().as_millis() as u64,&id);
                 out.notice=Some(serde_json::json!({"message_id":id,"accepted":keys.len()}));
                 Ok(format!("Service đã nhận thông báo cho {} PDA; chưa xác nhận hiển thị",keys.len()))
             }
@@ -1315,8 +1321,14 @@ impl Worker{
             }
             Cmd::TimedLock(keys,minutes)=>{
                 if keys.is_empty()||keys.len()>1000||minutes>60{return Err("Lệnh khóa không hợp lệ".into());}
-                let reply=self.relay()?.timed_lock(&keys,minutes).map_err(err)?;
+                let started=Instant::now();
+                let reply=self.relay()?.timed_lock(&keys,minutes).map_err(|e|{
+                    let m=err(e);
+                    supra_pda_manager_core::diagnostics::record("timed_lock","error",&m,None,started.elapsed().as_millis() as u64,"");
+                    m
+                })?;
                 if reply.get("accepted").and_then(Value::as_u64)!=Some(keys.len() as u64){return Err("Service chưa xác nhận đủ thiết bị".into());}
+                supra_pda_manager_core::diagnostics::record("timed_lock","ok","",Some(200),started.elapsed().as_millis() as u64,"");
                 self.sync()?;out.rows=Some(self.devices()?);
                 Ok(format!("Đã gửi lệnh {} cho {} PDA; chờ thiết bị xác nhận",if minutes==0{"mở khóa"}else{"khóa"},keys.len()))
             }
@@ -1326,6 +1338,7 @@ impl Worker{
                 }
                 let distinct:BTreeSet<_>=targets.iter().map(|(key,_,_)|key).collect();
                 if distinct.len()!=targets.len(){return Err("Trùng PDA trong yêu cầu trả".into());}
+                let started=Instant::now();
                 let total=targets.len();let mut accepted=0;let mut failed=Vec::new();
                 for (key,session,rev) in targets{
                     match self.relay()?.return_pda(&key,&session,rev){
@@ -1335,6 +1348,7 @@ impl Worker{
                         Err(e)=>failed.push(err(e)),
                     }
                 }
+                supra_pda_manager_core::diagnostics::record("return_pda",if failed.is_empty(){"ok"}else{"partial_or_error"},if failed.is_empty(){""}else{"RETURN_FAILED"},None,started.elapsed().as_millis() as u64,"");
                 match self.sync(){Ok(_)=>out.rows=Some(self.devices()?),Err(e)=>return Err(format!("Service nhận {accepted}/{total}; chưa xác minh trạng thái: {e}"))}
                 if failed.is_empty(){Ok(format!("Đã yêu cầu trả {accepted}/{total} PDA; chờ PDA xác nhận"))}
                 else{Err(format!("Đã yêu cầu trả {accepted}/{total}; {} lỗi: {}",failed.len(),failed[0]))}

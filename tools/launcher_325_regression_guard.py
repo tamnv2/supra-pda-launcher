@@ -4,11 +4,11 @@ from hashlib import sha256
 from pathlib import Path
 
 app = Path("app/src/main/java/vn/supra/pdalauncher")
-diagnostics = (app / "LauncherDiagnostics.java").read_text()
-update = (app / "UpdateManager.java").read_text()
-main = (app / "MainActivity.java").read_text()
-service = (app / "LauncherDiagnosticJobService.java").read_text()
-manifest = Path("app/src/main/AndroidManifest.xml").read_text()
+diagnostics = (app / "LauncherDiagnostics.java").read_text(encoding="utf-8")
+update = (app / "UpdateManager.java").read_text(encoding="utf-8")
+main = (app / "MainActivity.java").read_text(encoding="utf-8")
+service = (app / "LauncherDiagnosticJobService.java").read_text(encoding="utf-8")
+manifest = Path("app/src/main/AndroidManifest.xml").read_text(encoding="utf-8")
 
 
 def require(value, source, label):
@@ -30,7 +30,8 @@ require('MAX_SEGMENT_EVENTS = 140;', diagnostics, "segment event cap")
 require('MAX_UPLOAD_EVENTS = 180;', diagnostics, "server compatible event cap")
 require('if (invalidLines > 0 || events.length() != totalLines)', diagnostics,
         "never delete partially archived log")
-require('13 * 60 + 30, 21 * 60 + 30', diagnostics, "two Vietnam windows")
+require('WINDOW_1_START_MIN = 12 * 60 + 30', diagnostics, "first Vietnam window 12:30-13:00")
+require('WINDOW_2_START_MIN = 20 * 60 + 30', diagnostics, "second Vietnam window 20:30-21:00")
 require('alarms.setExactAndAllowWhileIdle', diagnostics, "OS alarm rather than timer")
 require('setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)', diagnostics,
         "network-constrained JobScheduler")
@@ -41,18 +42,16 @@ require('getActiveNetwork()', diagnostics,
 require('if (required)', update, "mandatory updates preserved")
 require('checkOnLaunch(MainActivity.this)', main, "active Launcher update discovery")
 require('params.getJobId() == 12910330', service, "scheduled upload job wiring")
-# Missed-alarm recovery is HOME-resume-only, bounded to one attempt per
-# Vietnam day/slot, with local pending-file and connectivity preflight.
-require('LauncherDiagnostics.onLauncherForeground(this);', main,
-        "HOME resume invokes missed log alarm catch-up")
-require('preferences.getString("foreground_catchup_window", "")', diagnostics,
-        "catch-up dedupes per Vietnam slot")
-require('isUploadDue(deviceKey, file)', diagnostics,
-        "catch-up skips unfinished log segments")
-require('preferences.edit().putString("foreground_catchup_window", token).apply();', diagnostics,
-        "dedupe is persisted before network upload")
-require('elapsed - lastForegroundLogCheckElapsedAt < 60_000L', diagnostics,
-        "repeated HOME resumes do not repeatedly scan files")
+# L2: Strictly 1 auto attempt per 12:30-13:00 / 20:30-21:00 VN window;
+# no opportunistic foreground catch-up outside scheduled windows.
+require('static void onLauncherForeground(Context context) { }', diagnostics,
+        "no opportunistic foreground log drain outside scheduled windows")
+require('prefs.getString("last_auto_window_token", "")', diagnostics,
+        "auto upload dedupes per Vietnam window")
+require('prefs.edit().putString("last_auto_window_token", windowToken).apply();', diagnostics,
+        "window token is persisted before network upload")
+require('activeScheduledWindowId(minuteOfDay)', diagnostics,
+        "auto upload enforces 12:30-13:00 / 20:30-21:00 VN window")
 assert diagnostics.count('static void onLauncherForeground(') == 1
 assert diagnostics.count('static void tick(Context context) { }') == 1
 
@@ -61,13 +60,13 @@ assert '15L * 60L * 1000L;\n    private static final int JOB_ID' not in diagnost
 
 # Model the same stable hash/offset math as Java's slotMinute for 100 unique
 # fictitious devices. Verify distribution and same input => same schedule.
-for base in (13 * 60 + 30, 21 * 60 + 30):
+for base in (12 * 60 + 30, 20 * 60 + 30):
     offsets = []
     for n in range(100):
         device = sha256(f"fake-device-{n}".encode()).hexdigest()
         digest = sha256(f"{device}|2026-10-08|{base}".encode()).hexdigest()
-        offset = int(digest[:7], 16) % 31 - 15
-        assert -15 <= offset <= 15
+        offset = int(digest[:7], 16) % 30
+        assert 0 <= offset < 30
         offsets.append(offset)
     assert len(set(offsets)) >= 20, "Poor fleet distribution of alarm offsets"
 

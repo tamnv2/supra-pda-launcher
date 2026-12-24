@@ -174,6 +174,7 @@ final class ManagedRelay {
         OfflineSessionJournal.noteConditionalCommands(c,value);
         OfflineSessionJournal.reconcileConditionalHolds(c,value);
         boolean conditionalHold=V2Commands.hasConditionalRevocation(value)||OfflineSessionJournal.conditionalHeld(c);
+        conditionalHold=conditionalHold||OfflineSessionJournal.hasPendingCommandResults(c);
         if(value.optBoolean("deleted")){
             // The deletion receipt may arrive with stale local work; drop the old
             // generation first so the durable local gate can accept it, unless a
@@ -440,10 +441,15 @@ final class ManagedRelay {
             }
         }
         if(OfflineSessionJournal.offlineJournalPending(c)||OfflineSessionJournal.pending(c).length()>0)return server;
+        boolean flushedResults=V2Commands.flushPendingResults(c,transport);
+        if(flushedResults){
+            server=remote(c);
+        }
         V2Commands.processPending(c,server,transport);
-        if(V2Commands.hasConditionalRevocation(server)){
-            // Commands are drained now; apply the revision/session snapshot
-            // without the conditional-command marker that guarded it.
+        if((flushedResults||V2Commands.hasConditionalRevocation(server))&&!OfflineSessionJournal.hasPendingCommandResults(c)){
+            // Fetch a fresh post-RESULT snapshot so the stale pre-RESULT server
+            // snapshot can never restore the revoked session, then apply it.
+            server=remote(c);
             JSONObject snapshot=new JSONObject(server.toString());
             snapshot.remove("commands");
             OfflineSessionJournal.applyServerRevision(c,snapshot);

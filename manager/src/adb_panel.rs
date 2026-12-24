@@ -662,7 +662,9 @@ impl Panel{
                             })();
                             let status=match work{Ok(v)=>v,Err(error)=>{lines.push(format!("CHƯA HOÀN TẤT: {error}"));"EXECUTION_FAILED"}};
                             lines.push(format!("SETUP_STATUS: {status}"));
-                            lines.push("KẾT QUẢ HẬU KỲ: CHƯA HOÀN TẤT HẬU KỲ • Wi-Fi/Developer Options/Wireless Debugging chưa khóa trên MT90 (chưa field-test); giữ kết nối ADB; chuyển USB hoặc thao tác thủ công.".into());
+                            if status!="PASS"{
+                                lines.push(format!("HẬU KỲ SETUP: Bước chưa hoàn tất ({status}). Kiểm tra chi tiết lỗi phía trên và chạy lại bước tương ứng sau khi giữ kết nối ADB ổn định."));
+                            }
                             // Preserve the preflight and capture readback even after an installation
                             // failure. Never query a different or no-longer-verified PDA.
                             match require_preview_target(e,&serial,&p).and_then(|_|e.device_profile(&serial,true)){
@@ -986,15 +988,18 @@ impl Panel{
                 });
             });
             super::card(super::panel()).show(&mut left_ui,|ui|{
-                egui::Frame::new().fill(super::status_background(super::amber()))
-                    .stroke(egui::Stroke::new(1.0_f32,super::amber())).corner_radius(5)
-                    .inner_margin(egui::Margin::symmetric(10,7)).show(ui,|ui|{
-                        ui.horizontal_wrapped(|ui|{
-                            ui.label(egui::RichText::new("⚠").size(16.0).color(super::amber()));
-                            ui.label(egui::RichText::new("CHƯA HOÀN TẤT HẬU KỲ").strong().color(super::amber()));
-                            ui.label("MT90 chưa khóa lệnh hậu kỳ; giữ kết nối ADB, chuyển USB hoặc thao tác thủ công.");
+                if let Some((err_serial, err_detail)) = self.rows.iter().find(|(_,v)| v.contains("SETUP_STATUS:") && !v.contains("SETUP_STATUS: PASS")) {
+                    let summary = err_detail.lines().find(|l| l.starts_with("HẬU KỲ SETUP:") || l.starts_with("CHƯA HOÀN TẤT:") || l.starts_with("SETUP_STATUS:")).unwrap_or("Setup chưa hoàn tất");
+                    egui::Frame::new().fill(super::status_background(super::amber()))
+                        .stroke(egui::Stroke::new(1.0_f32,super::amber())).corner_radius(5)
+                        .inner_margin(egui::Margin::symmetric(10,7)).show(ui,|ui|{
+                            ui.horizontal_wrapped(|ui|{
+                                ui.label(egui::RichText::new("⚠").size(16.0).color(super::amber()));
+                                ui.label(egui::RichText::new(format!("Setup {err_serial} chưa hoàn tất")).strong().color(super::amber()));
+                                ui.label(summary);
+                            });
                         });
-                    });
+                }
                 ui.horizontal_wrapped(|ui|{
                     super::title(ui,"05   TIẾN TRÌNH & KẾT QUẢ");
                     if self.busy(){ui.spinner();if ui.button("Dừng sau thao tác hiện tại").clicked(){self.stop();}}

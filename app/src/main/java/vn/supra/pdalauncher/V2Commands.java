@@ -71,6 +71,34 @@ final class V2Commands {
             if("UNLOCK".equals(type(command)))execute(c,command,transport);
         }
     }
+    /** Replay any durable RESULT whose server response was lost (even if the command
+     * already transitioned to terminal state and disappeared from pending commands). */
+    static boolean flushPendingResults(Context c,Transport transport)throws Exception{
+        java.util.Map<String,JSONObject> pending=OfflineSessionJournal.pendingCommandResults(c);
+        if(pending.isEmpty())return false;
+        boolean flushed=false;
+        for(java.util.Map.Entry<String,JSONObject> entry:pending.entrySet()){
+            String id=entry.getKey();
+            JSONObject payload=entry.getValue();
+            try{
+                JSONObject answer=transport.call("command-ack",payload);
+                if(isTerminalAckState(answer)||answer.optBoolean("duplicate",false)||answer.has("state")){
+                    OfflineSessionJournal.recordCommandTombstone(c,id);
+                    flushed=true;
+                }
+            }catch(ManagedRelay.Rejected rejected){
+                // Terminal/pruned command on server must not block pending queue forever.
+                if(rejected.status==404||"COMMAND_NOT_FOUND".equals(rejected.code)
+                        ||"COMMAND_ALREADY_TERMINAL".equals(rejected.code)){
+                    OfflineSessionJournal.recordCommandTombstone(c,id);
+                    flushed=true;
+                }else{
+                    throw rejected;
+                }
+            }
+        }
+        return flushed;
+    }
     /** Priority 3: non-security commands only after the offline journal is clean. */
     static void processPending(Context c,JSONObject server,Transport transport)throws Exception{
         JSONArray commands=server.optJSONArray("commands");if(commands==null)return;
@@ -88,9 +116,14 @@ final class V2Commands {
     }
     static boolean shouldExecuteAfterAck(boolean security,JSONObject ackAnswer,boolean tombstoned){
         if(tombstoned||ackAnswer==null)return false;
-        if(ackAnswer.optBoolean("duplicate",false))return false;
+        if(isTerminalAckState(ackAnswer))return false;
         if(ackAnswer.has("execute_allowed")&&!ackAnswer.optBoolean("execute_allowed",false))return false;
         if(!security&&!ackAnswer.optBoolean("condition_matched",true))return false;
+        // Allow retry when backend already recorded ACKED and returned execute_allowed=true.
+        if(ackAnswer.optBoolean("duplicate",false)){
+            String state=ackAnswer.optString("state",ackAnswer.optString("status","")).trim().toUpperCase(Locale.ROOT);
+            return "ACKED".equals(state)&&ackAnswer.optBoolean("execute_allowed",false);
+        }
         return true;
     }
     private static void execute(Context c,JSONObject command,Transport transport)throws Exception{
@@ -137,14 +170,10 @@ final class V2Commands {
         String layer=LockController.NONE;boolean executed=true;String error="";
         Boolean sessionRevoked=null,lockApplied=null;
         try{
-            if("LOCK".equals(type)){
-                layer=LockController.lock(c,false,id,reason(command));
-                executed=LockController.FULL_DO.equals(layer)||LockController.LIMITED_OVERLAY.equals(layer);
-                if(!executed)error="LOCK_FAILED";
-            }else if("SECURITY_LOCK".equals(type)){
-                layer=LockController.lock(c,true,id,reason(command));
-                executed=LockController.FULL_DO.equals(layer)||LockController.LIMITED_OVERLAY.equals(layer);
-                if(!executed)error="LOCK_FAILED";
+            if("LOCK".equals(type)||"SECURITY_LOCK".equals(type)){
+                // L10: Permanent/indefinite lock is disabled operationally. Reject
+                // cleanly so an older EXE cannot trap a 0.4.15 device permanently.
+                executed=false;error="PERMANENT_LOCK_DISABLED";layer=LockController.FAILED;
             }else if("UNLOCK".equals(type)){
                 layer=LockController.unlock(c);
             }else if("REASSIGN_REVOKE_LOCK".equals(type)){
@@ -161,14 +190,12 @@ final class V2Commands {
                 }
             }else if("RECALL_LOAN".equals(type)){
                 // Backend recall only revokes the stale loan session. It must
-                // not lock the device or push it into waiting approval. Persist
-                // the RESULT in the same commit as deleting the local session.
+                // not lock the device, push it into waiting approval, or log out
+                // Báo hàng 1291. Persist RESULT in the same commit as clearing.
                 JSONObject committed=resultPayload(id,type,true,"",LockController.NONE,current,true,false);
                 boolean revoked=OfflineSessionJournal.revokeSessionIfMatches(c,id,conditionSession,conditionRevision,committed);
                 sessionRevoked=revoked;lockApplied=false;
-                if(revoked){
-                    SessionRevokeHandoff.notifyRevoked(c,type,current.optString("session",""),current.optString("employee",""),id);
-                }else{executed=false;error="CONDITION_MISMATCH";layer=LockController.FAILED;}
+                if(!revoked){executed=false;error="CONDITION_MISMATCH";layer=LockController.FAILED;}
             }else if("NOTIFY".equals(type)){
                 deliverNotice(c,id,command.optJSONObject("payload"));
             }

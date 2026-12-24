@@ -101,16 +101,26 @@ final class NoticeInbox {
             if(existing!=null&&existing.optInt("boot",-2)==boot&&boot>=0)deadline=Math.min(deadline,existing.optLong("deadline",deadline));
             int stage=old==null?0:old.optInt("stage",0);
             int ack=old==null?0:old.optInt("ack",0);
+            boolean fallbackSent=old!=null&&old.optBoolean("fallback_sent",false);
+            boolean fallbackAck=old!=null&&old.optBoolean("fallback_ack",false);
+            boolean displayedSeen=old!=null&&old.optBoolean("displayed_seen",old.optInt("stage",0)==1);
             if(existing!=null){
                 stage=Math.max(stage,existing.optInt("stage",0));
                 ack=Math.max(ack,existing.optInt("ack",0));
+                fallbackSent=fallbackSent||existing.optBoolean("fallback_sent",false);
+                fallbackAck=fallbackAck||existing.optBoolean("fallback_ack",false);
+                displayedSeen=displayedSeen||existing.optBoolean("displayed_seen",existing.optInt("stage",0)==1);
             }
-            if(row.optBoolean("displayed",false)){stage=Math.max(stage,1);ack=Math.max(ack,1);}
+            if(row.optBoolean("fallback_notified",false)){fallbackSent=true;fallbackAck=true;}
+            if(row.optBoolean("displayed",false)){stage=Math.max(stage,1);ack=Math.max(ack,1);displayedSeen=true;}
             if(dismissed.contains(id)||stage>=2){
                 stage=2;
                 dismissed.add(id);
             }
-            merged.put(id,new JSONObject().put("message_id",id).put("text",text).put("deadline",deadline).put("boot",boot).put("stage",stage).put("ack",ack));
+            merged.put(id,new JSONObject().put("message_id",id).put("text",text).put("deadline",deadline).put("boot",boot)
+                .put("stage",stage).put("ack",ack)
+                .put("fallback_sent",fallbackSent).put("fallback_ack",fallbackAck)
+                .put("displayed_seen",displayedSeen));
         }
         while(dismissed.size()>MAX_DISMISSED_IDS){
             String first=dismissed.iterator().next();
@@ -151,6 +161,16 @@ final class NoticeInbox {
         }
         return count;
     }
+    static synchronized boolean markFallbackNotified(Context c,String id){return markFallbackNotifiedForDevice(c,device(c),id);}
+    static synchronized boolean markFallbackNotifiedForDevice(Context c,String key,String id){
+        String canonical=canonicalMessageId(id);
+        if(key.isEmpty()||!validId(canonical))return false;
+        JSONArray rows=read(c,key);Set<String> dismissed=readDismissed(c,key);
+        JSONObject r=find(rows,canonical);
+        if(r==null||!live(c,r)||r.optInt("stage")>=2)return false;
+        if(r.optBoolean("fallback_sent",false)||r.optBoolean("displayed_seen",r.optInt("stage")==1))return false;
+        try{r.put("fallback_sent",true);save(c,key,rows,dismissed);return true;}catch(Exception e){return false;}
+    }
     static synchronized boolean mark(Context c,String id,int stage){return markForDevice(c,device(c),id,stage);}
     static synchronized boolean markForDevice(Context c,String key,String id,int stage){
         String canonical=canonicalMessageId(id);
@@ -158,37 +178,70 @@ final class NoticeInbox {
         JSONArray rows=read(c,key);Set<String> dismissed=readDismissed(c,key);
         JSONObject r=find(rows,canonical);
         if(r==null||!live(c,r))return false;
+        if(stage==1){try{r.put("displayed_seen",true);}catch(Exception ignored){}}
         if(stage==2)dismissed.add(canonical);
         if(r.optInt("stage")>=stage){
-            if(stage==2){try{save(c,key,rows,dismissed);}catch(Exception ignored){}}
+            if(stage==1||stage==2){try{save(c,key,rows,dismissed);}catch(Exception ignored){}}
             return true;
         }
         try{r.put("stage",stage);save(c,key,rows,dismissed);return true;}catch(Exception e){return false;}
     }
     private static synchronized List<JSONObject> pending(Context c,String key){
         List<JSONObject> out=new ArrayList<>();JSONArray rows=read(c,key);
-        for(int i=0;i<rows.length();i++){JSONObject r=rows.optJSONObject(i);if(r!=null&&live(c,r)&&r.optInt("stage")>r.optInt("ack"))out.add(r);}
+        for(int i=0;i<rows.length();i++){
+            JSONObject r=rows.optJSONObject(i);
+            if(r==null||!live(c,r))continue;
+            boolean needFallback=r.optBoolean("fallback_sent",false)&&!r.optBoolean("fallback_ack",false)&&r.optInt("ack")<1;
+            boolean needDisplayed=r.optBoolean("displayed_seen",r.optInt("stage")==1)&&r.optInt("ack")<1;
+            boolean needDismissed=r.optInt("stage")>=2&&r.optInt("ack")<2;
+            if(needFallback||needDisplayed||needDismissed)out.add(r);
+        }
         return out;
     }
-    private static synchronized void confirm(Context c,String key,String id,int stage)throws Exception{
+    private static synchronized void confirm(Context c,String key,String id,int stage,boolean fallbackAcked)throws Exception{
         if(!key.equals(device(c)))return;
         JSONArray rows=read(c,key);Set<String> dismissed=readDismissed(c,key);
         String canonical=canonicalMessageId(id);
         JSONObject r=find(rows,canonical);if(r==null)return;
+        if(fallbackAcked)r.put("fallback_ack",true);
         if(stage>=2)dismissed.add(canonical);
-        r.put("ack",Math.max(stage,r.optInt("ack")));save(c,key,rows,dismissed);
+        if(stage>0)r.put("ack",Math.max(stage,r.optInt("ack")));
+        save(c,key,rows,dismissed);
     }
     static boolean hasPendingReceipts(Context c){String key=device(c);return !key.isEmpty()&&!pending(c,key).isEmpty();}
     static void flush(Context c,Transport transport)throws Exception{
         String key=device(c);if(key.isEmpty())return;
         for(JSONObject r:pending(c,key)){
             String id=canonicalMessageId(r.getString("message_id"));
-            for(int stage=r.optInt("ack")+1;stage<=r.optInt("stage");stage++){
-                JSONObject answer=transport.call("notice-ack",new JSONObject().put("message_id",id).put("stage",stage==1?"displayed":"dismissed"));
+            int ack=r.optInt("ack",0);
+            if(r.optBoolean("fallback_sent",false)&&!r.optBoolean("fallback_ack",false)&&ack<1){
+                JSONObject answer=transport.call("notice-ack",new JSONObject().put("message_id",id).put("stage","fallback_notified"));
                 String status=answer.optString("status");
-                if(!id.equals(canonicalMessageId(answer.optString("message_id","")))||!("dismissed".equals(status)||(stage==1&&"displayed".equals(status))))throw new IllegalStateException("Notice receipt mismatch");
-                confirm(c,key,id,"dismissed".equals(status)?2:1);
-                if("dismissed".equals(status))break;
+                if(!id.equals(canonicalMessageId(answer.optString("message_id","")))
+                        ||!("fallback_notified".equals(status)||"displayed".equals(status)||"dismissed".equals(status)))
+                    throw new IllegalStateException("Notice receipt mismatch");
+                int confirmed="dismissed".equals(status)?2:"displayed".equals(status)?1:0;
+                confirm(c,key,id,confirmed,true);
+                ack=Math.max(ack,confirmed);
+                if("dismissed".equals(status))continue;
+            }
+            if(r.optBoolean("displayed_seen",r.optInt("stage")==1)&&ack<1){
+                JSONObject answer=transport.call("notice-ack",new JSONObject().put("message_id",id).put("stage","displayed"));
+                String status=answer.optString("status");
+                if(!id.equals(canonicalMessageId(answer.optString("message_id","")))
+                        ||!("displayed".equals(status)||"dismissed".equals(status)))
+                    throw new IllegalStateException("Notice receipt mismatch");
+                int confirmed="dismissed".equals(status)?2:1;
+                confirm(c,key,id,confirmed,false);
+                ack=Math.max(ack,confirmed);
+                if("dismissed".equals(status))continue;
+            }
+            if(r.optInt("stage")>=2&&ack<2){
+                JSONObject answer=transport.call("notice-ack",new JSONObject().put("message_id",id).put("stage","dismissed"));
+                String status=answer.optString("status");
+                if(!id.equals(canonicalMessageId(answer.optString("message_id","")))||!"dismissed".equals(status))
+                    throw new IllegalStateException("Notice receipt mismatch");
+                confirm(c,key,id,2,false);
             }
         }
     }

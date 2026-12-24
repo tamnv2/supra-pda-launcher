@@ -105,7 +105,7 @@ fn m2_dashboard_snapshot_fixture_legacy_fallback_and_kpi_v21() {
 
 #[test]
 fn m5_client_guard_blocks_all_protected_packages_before_network() {
-    assert_eq!(PROTECTED_PACKAGES.len(), 10);
+    assert_eq!(PROTECTED_PACKAGES.len(), 11);
     for pkg in PROTECTED_PACKAGES {
         assert!(is_protected_package(pkg), "must be protected: {pkg}");
         assert_eq!(
@@ -393,4 +393,75 @@ fn g2_add_asset_payload_atomic_for_all_four_states_and_valid_exteriors() {
     assert_eq!(p_broken_alias["asset_state"], "SENT_FOR_REPAIR");
     assert_eq!(p_broken_alias["exterior"], "SCREEN_BROKEN");
     assert_eq!(p_broken_alias["condition_state"], "SCREEN_BROKEN");
+}
+
+#[test]
+fn pack1_m6_inventory_beta_is_protected_and_app_results_deserialize() {
+    assert!(is_protected_package("cd.cc.supra.inventory.beta"));
+    let err = validate_package_deny(&["cd.cc.supra.inventory.beta".to_owned()]);
+    assert!(matches!(err, Err(ApiError::ProtectedPackageForbidden(ref p)) if p == "cd.cc.supra.inventory.beta"));
+
+    let resp: supra_pda_manager_core::v2_contract::PolicyBatchResponse = serde_json::from_value(json!({
+        "phase": "PREVIEW",
+        "preview_id": "11111111-2222-3333-4444-555555555555",
+        "policy_rev": 5,
+        "summary": {"selected": 1, "total": 1, "ready": 1},
+        "results": [{
+            "device_key": key_hex('a'),
+            "status": "READY",
+            "applied": false,
+            "will_change": true,
+            "app_results": [{
+                "package_name": "com.supra.sft",
+                "action": "ALLOW",
+                "status": "WILL_CHANGE",
+                "reason": "STATE_CHANGE",
+                "will_change": true
+            }]
+        }]
+    })).expect("deserialize preview with app_results");
+    assert_eq!(resp.results[0].app_results.len(), 1);
+    assert_eq!(resp.results[0].app_results[0].package_name, "com.supra.sft");
+    assert_eq!(resp.results[0].app_results[0].status, "WILL_CHANGE");
+}
+
+#[test]
+fn pack1_m2_store_returned_by_migrates_and_persists_through_journal_and_archive() {
+    use supra_pda_manager_core::store::{Apply, LoanEvent, Store};
+    let mut store = Store::open(":memory:").unwrap();
+    let d1 = key_hex('d');
+    assert_eq!(
+        store.apply_loan(&LoanEvent {
+            id: "ev-b1", device: &d1, revision: 1, session: "sess-1",
+            employee: "NV001", name: "Test User", contractor: "NCC", at: 1000, returned: false, returned_by: "",
+        }).unwrap(),
+        Apply::Applied
+    );
+    assert_eq!(
+        store.apply_loan(&LoanEvent {
+            id: "ev-r1", device: &d1, revision: 2, session: "sess-1",
+            employee: "NV001", name: "Test User", contractor: "NCC", at: 2000, returned: true, returned_by: "tamnv2 kích Launcher",
+        }).unwrap(),
+        Apply::Applied
+    );
+    store.apply_archive(&[json!({
+        "session": "sess-2", "device_key": d1, "serial": "SN-01",
+        "employee": "NV002", "name": "Picker Two", "contractor": "NCC",
+        "borrowed_at": 3000, "returned_at": 4000, "broken": 0, "revision": 5,
+        "returned_by": "Picker nhập OTP"
+    })]).unwrap();
+    let rows = store.journal_rows().unwrap();
+    let r1 = rows.iter().find(|r| r["session"] == "sess-1").unwrap();
+    let r2 = rows.iter().find(|r| r["session"] == "sess-2").unwrap();
+    assert_eq!(r1["returned_by"], "tamnv2 kích Launcher");
+    assert_eq!(r2["returned_by"], "Picker nhập OTP");
+}
+
+#[test]
+fn pack1_m9_auto_size_pda_layout_roundtrips() {
+    use supra_pda_manager_core::ui_prefs::Layout;
+    let mut layout = Layout::default();
+    layout.auto_size_pda = true;
+    let parsed = Layout::from_json(&layout.to_json());
+    assert!(parsed.auto_size_pda);
 }

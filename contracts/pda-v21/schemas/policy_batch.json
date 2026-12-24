@@ -52,6 +52,47 @@
           "object",
           "null"
         ]
+      },
+      "phase": {
+        "type": "string",
+        "enum": ["PREVIEW", "APPLY"]
+      },
+      "preview_id": {
+        "type": "string"
+      },
+      "preview_digest": {
+        "type": "string"
+      },
+      "summary": {
+        "type": "object"
+      },
+      "results": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "device_key": { "$ref": "common.json#/$defs/device_key" },
+            "status": { "type": "string" },
+            "applied": { "type": "boolean" },
+            "app_results": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "package_name": { "type": "string" },
+                  "action": { "type": "string", "enum": ["ALLOW", "DENY"] },
+                  "status": { "type": "string", "enum": ["WILL_CHANGE", "ALREADY_MATCHED", "MISSING_APP", "CONFLICT"] },
+                  "reason": { "type": "string" },
+                  "will_change": { "type": "boolean" },
+                  "effective_before": { "type": "boolean" },
+                  "effective_after": { "type": "boolean" },
+                  "effective_changed": { "type": "boolean" },
+                  "rule_write": { "type": "boolean" }
+                }
+              }
+            }
+          }
+        }
       }
     },
     "required": []

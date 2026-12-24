@@ -21,6 +21,7 @@ import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.text.InputType;
 import android.text.InputFilter;
@@ -334,19 +335,8 @@ public class MainActivity extends Activity {
 
         int settingsSize = dp(compact ? 36 : 40);
 
-        launcherMenuButton = new TextView(this);
-        launcherMenuButton.setText("☰");
-        launcherMenuButton.setTextSize(compact ? 18f : 20f);
-        launcherMenuButton.setGravity(Gravity.CENTER);
-        launcherMenuButton.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        launcherMenuButton.setTextColor(0xFF334155);
-        launcherMenuButton.setBackground(roundRect(0xFFFFFFFF, 12f, true));
-        launcherMenuButton.setContentDescription("Menu Launcher");
-        launcherMenuButton.setOnClickListener(v -> showLauncherMenu());
-        LinearLayout.LayoutParams menuLp = new LinearLayout.LayoutParams(settingsSize, settingsSize);
-        menuLp.setMargins(0, 0, dp(6), 0);
-        topRow.addView(launcherMenuButton, menuLp);
-
+        // L4: Hamburger menu icon removed from topRow; OTP admin, diagnostics and
+        // notices are accessed from Cài đặt (Settings) and the Home notice surface.
         ImageView update = new ImageView(this);
         update.setImageResource(R.drawable.ic_supra_update);
         update.setPadding(dp(9), dp(9), dp(9), dp(9));
@@ -354,7 +344,7 @@ public class MainActivity extends Activity {
         update.setContentDescription("Kiểm tra cập nhật");
         update.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                UpdateManager.check(MainActivity.this, true);
+                confirmManualUpdate();
             }
         });
         LinearLayout.LayoutParams updateLp =
@@ -362,7 +352,7 @@ public class MainActivity extends Activity {
         updateLp.setMargins(0, 0, dp(6), 0);
         topRow.addView(update, updateLp);
         ImageView sync=new ImageView(this);sync.setImageResource(R.drawable.ic_supra_sync);sync.setPadding(dp(9),dp(9),dp(9),dp(9));sync.setBackground(roundRect(0xFFFFFFFF,12f,true));sync.setContentDescription("Đồng bộ dữ liệu Launcher");
-        sync.setOnClickListener(v->{if(OfflineSessionJournal.enrolled(this))syncManaged(true);else discoverIfNeeded(true);});
+        sync.setOnClickListener(v->confirmManualSync());
         LinearLayout.LayoutParams syncLp=new LinearLayout.LayoutParams(settingsSize,settingsSize);syncLp.setMargins(0,0,dp(6),0);topRow.addView(sync,syncLp);
 
         guardPauseIcon = new ImageView(this);
@@ -455,7 +445,7 @@ public class MainActivity extends Activity {
         managedEmployeeRow.addView(managedEmployeeInfo,new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,LinearLayout.LayoutParams.WRAP_CONTENT));
         managedExitButton = new Button(this);
         managedExitButton.setAllCaps(false);managedExitButton.setTextSize(compact?12.5f:14f);
-        managedExitButton.setText("Thoát MNV");
+        managedExitButton.setText("Đăng xuất (gặp Chuyên viên để xử lí)");
         managedExitButton.setVisibility(View.GONE);
         managedExitButton.setOnClickListener(v -> showManagedExitDialog());
         LinearLayout.LayoutParams exitLp=new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,dp(40));
@@ -939,7 +929,7 @@ public class MainActivity extends Activity {
         JSONObject next=NoticeInbox.next(this);if(next==null)return;
         if(Settings.canDrawOverlays(this)){NoticeOverlayService.refresh(this);return;}
         String id=next.optString("message_id");
-        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Thông báo quản trị")
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Thông báo từ Chuyên viên")
             .setMessage(next.optString("text")).setPositiveButton("Đóng",null).setCancelable(false).create();
         noticeDialog=dialog;
         dialog.setOnDismissListener(d->{if(noticeDialog==dialog)noticeDialog=null;});
@@ -952,9 +942,45 @@ public class MainActivity extends Activity {
         });
         dialog.show();
     }
+    private volatile boolean manualSyncInFlight;
+    private long lastUpdateConfirmAtMs;
+    private void confirmManualUpdate(){
+        long now=SystemClock.elapsedRealtime();
+        if(now-lastUpdateConfirmAtMs<1500L)return;
+        lastUpdateConfirmAtMs=now;
+        new AlertDialog.Builder(this)
+            .setTitle("Kiểm tra cập nhật")
+            .setMessage("Bạn có muốn kiểm tra cập nhật Launcher ngay bây giờ?")
+            .setNegativeButton("Hủy",null)
+            .setPositiveButton("Xác nhận",(d,w)->UpdateManager.check(MainActivity.this,true))
+            .show();
+    }
+    private void confirmManualSync(){
+        if(manualSyncInFlight||discoveryRunning){
+            Toast.makeText(this,"Đang đồng bộ dữ liệu…",Toast.LENGTH_SHORT).show();
+            return;
+        }
+        new AlertDialog.Builder(this)
+            .setTitle("Đồng bộ dữ liệu")
+            .setMessage("Bạn có muốn đồng bộ dữ liệu Launcher với máy chủ ngay bây giờ?")
+            .setNegativeButton("Hủy",null)
+            .setPositiveButton("Xác nhận",(d,w)->{
+                if(manualSyncInFlight||discoveryRunning){
+                    Toast.makeText(this,"Đang đồng bộ dữ liệu…",Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                if(OfflineSessionJournal.enrolled(this)){
+                    manualSyncInFlight=true;
+                    syncManaged(true);
+                }else{
+                    discoverIfNeeded(true);
+                }
+            }).show();
+    }
     private void syncManaged(boolean manual) {
-        if(OfflineSessionJournal.revoked(this)){showRevokedScreen();return;}
+        if(OfflineSessionJournal.revoked(this)){manualSyncInFlight=false;showRevokedScreen();return;}
         ManagedSync.run(this,manual,ok -> runOnUiThread(() -> {
+            if(manual)manualSyncInFlight=false;
             if(isFinishing()||isDestroyed())return;
             refreshManagedSession();loadAllowedApps();
             updateDeviceConditionUi();
@@ -978,27 +1004,10 @@ public class MainActivity extends Activity {
         if(!ManagedAccess.enforcementReady(this)){
             Toast.makeText(this,"Cần bật Launcher mặc định và chế độ bảo vệ trước khi mở khóa.",Toast.LENGTH_LONG).show();return;
         }
+        // L1: Skip confirmation dialog; proceed directly to borrow flow while
+        // keeping validation, online/offline handling and duplicate-submit guard.
         managedBusy=true;refreshManagedSession();
-        MANAGED_IO.execute(()->{
-            try{
-                org.json.JSONObject employee=ManagedRelay.employeePreview(getApplicationContext(),code);
-                String name=employee.optString("display_name","Chưa đồng bộ");
-                String ncc=employee.optString("contractor_name","Chưa đồng bộ");
-                runOnUiThread(()->{
-                    if(isFinishing()||isDestroyed())return;
-                    AlertDialog dialog=new AlertDialog.Builder(this)
-                        .setTitle("Xác nhận thông tin đăng nhập?")
-                        .setMessage("Mã nhân viên: "+code+"\nHọ và tên: "+name+"\nNCC: "+ncc)
-                        .setPositiveButton("Đúng",(d,w)->confirmManagedBorrow(code))
-                        .setNegativeButton("Thoát",(d,w)->{managedBusy=false;refreshManagedSession();})
-                        .setOnCancelListener(d->{managedBusy=false;refreshManagedSession();})
-                        .create();
-                    dialog.show();
-                });
-            }catch(ManagedRelay.Rejected e){
-                runOnUiThread(()->{managedBusy=false;refreshManagedSession();Toast.makeText(this,e.status==404?"Mã nhân viên không hợp lệ hoặc đã ngừng hoạt động":"Không thể tra cứu nhân sự",Toast.LENGTH_LONG).show();});
-            }catch(Exception e){managedError();}
-        });
+        confirmManagedBorrow(code);
     }
     private void confirmManagedBorrow(final String code){
         if(LockController.gate(this)){managedBusy=false;refreshManagedSession();return;}

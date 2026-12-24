@@ -8,7 +8,19 @@
     "properties": {
       "entries": {
         "type": "array",
-        "maxItems": 100
+        "maxItems": 100,
+        "items": {
+          "type": "object",
+          "properties": {
+            "entry_id": { "type": "string" },
+            "sequence": { "type": "integer", "minimum": 0 },
+            "entry_type": { "type": "string", "enum": ["EXIT", "HANDOVER"] },
+            "session": { "type": "string" },
+            "employee_code": { "type": "string" },
+            "otp_verified": { "type": "boolean" },
+            "auth_method": { "type": "string" }
+          }
+        }
       },
       "pending_only": {
         "type": "boolean"
