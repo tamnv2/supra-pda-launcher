@@ -114,7 +114,7 @@ public class NoticeOverlayService extends Service {
     }};
     private void showFallbackIfNeeded(String id,String text){
         if(id.equals(fallbackId))return;
-        if(showFallback(id,text)&&NoticeInbox.mark(NoticeOverlayService.this,id,1)){
+        if(showFallback(id,text)&&NoticeInbox.markFallbackNotified(NoticeOverlayService.this,id)){
             LauncherDiagnostics.recordOperationalEvent(NoticeOverlayService.this,"notice_surface","fallback_notification_sent");
             ManagedSync.invalidate(NoticeOverlayService.this);
         }

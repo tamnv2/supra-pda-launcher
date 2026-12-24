@@ -71,6 +71,34 @@ final class V2Commands {
             if("UNLOCK".equals(type(command)))execute(c,command,transport);
         }
     }
+    /** Replay any durable RESULT whose server response was lost (even if the command
+     * already transitioned to terminal state and disappeared from pending commands). */
+    static boolean flushPendingResults(Context c,Transport transport)throws Exception{
+        java.util.Map<String,JSONObject> pending=OfflineSessionJournal.pendingCommandResults(c);
+        if(pending.isEmpty())return false;
+        boolean flushed=false;
+        for(java.util.Map.Entry<String,JSONObject> entry:pending.entrySet()){
+            String id=entry.getKey();
+            JSONObject payload=entry.getValue();
+            try{
+                JSONObject answer=transport.call("command-ack",payload);
+                if(isTerminalAckState(answer)||answer.optBoolean("duplicate",false)||answer.has("state")){
+                    OfflineSessionJournal.recordCommandTombstone(c,id);
+                    flushed=true;
+                }
+            }catch(ManagedRelay.Rejected rejected){
+                // Terminal/pruned command on server must not block pending queue forever.
+                if(rejected.status==404||"COMMAND_NOT_FOUND".equals(rejected.code)
+                        ||"COMMAND_ALREADY_TERMINAL".equals(rejected.code)){
+                    OfflineSessionJournal.recordCommandTombstone(c,id);
+                    flushed=true;
+                }else{
+                    throw rejected;
+                }
+            }
+        }
+        return flushed;
+    }
     /** Priority 3: non-security commands only after the offline journal is clean. */
     static void processPending(Context c,JSONObject server,Transport transport)throws Exception{
         JSONArray commands=server.optJSONArray("commands");if(commands==null)return;

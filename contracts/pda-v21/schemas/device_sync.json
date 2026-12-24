@@ -85,6 +85,35 @@
       },
       "manual_assets": {
         "type": "object"
+      },
+      "notices": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "message_id": { "type": "string" },
+            "text": { "type": "string" },
+            "remaining_ms": { "type": "integer", "minimum": 0 },
+            "fallback_notified": { "type": "boolean" },
+            "displayed": { "type": "boolean" },
+            "dismissed": { "type": "boolean" }
+          }
+        }
+      },
+      "notice_status_values": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "enum": ["pending", "sent", "fallback_notified", "displayed", "dismissed", "expired"]
+        }
+      },
+      "timed_lock_revisions": {
+        "type": "object",
+        "additionalProperties": { "type": "integer", "minimum": 0 }
+      },
+      "returned_by": {
+        "type": "string",
+        "maxLength": 120
       }
     },
     "required": [

@@ -235,7 +235,7 @@ final class LauncherDiagnostics {
         final Context app = context.getApplicationContext();
         try {
             JSONObject event = new JSONObject();
-            event.put("scheduled_window", "13:30/21:30 +/-15min Asia/Ho_Chi_Minh");
+            event.put("scheduled_window", "12:30-13:00/20:30-21:00 Asia/Ho_Chi_Minh");
             event.put("activated_at", isoNow());
             appendEventSync(app, "scheduled_upload_wakeup", event, true);
         } catch (Throwable ignored) { }
@@ -841,7 +841,10 @@ final class LauncherDiagnostics {
             Context context, String event, JSONObject data, boolean critical) {
         synchronized (FILE_LOCK) {
             try {
-                File file = activeLogFile(context);
+                Long trustedNow = TrustedServerClock.trustedTimeMs(context);
+                boolean clockVerified = trustedNow != null;
+                long nowMs = clockVerified ? trustedNow : System.currentTimeMillis();
+                File file = activeLogFile(context, nowMs);
                 long limit = critical ? MAX_CRITICAL_LOG_BYTES : MAX_REGULAR_LOG_BYTES;
                 if (file.length() >= limit) {
                     incrementDropped(context, critical ? "critical" : "sample");
@@ -849,9 +852,10 @@ final class LauncherDiagnostics {
                 }
 
                 JSONObject line = new JSONObject();
-                line.put("ts", isoNow());
+                line.put("ts", isoAt(nowMs));
                 line.put("uptime_ms", SystemClock.elapsedRealtime());
                 line.put("event", safeText(event, 80));
+                line.put("clock_verified", clockVerified);
                 line.put("data", sanitizeDiagnosticJson(data));
 
                 File parent = file.getParentFile();
@@ -871,11 +875,12 @@ final class LauncherDiagnostics {
         }
     }
 
-    private static File activeLogFile(Context context) {
+    private static File activeLogFile(Context context, long nowMs) {
         // The same clock-time segmentation as the upload alarm, but split
         // busy periods into <=140-line parts. Never archive only the first
         // 180 lines and then delete a log containing untransmitted events.
         Calendar clock = Calendar.getInstance(VN_TZ);
+        clock.setTimeInMillis(nowMs);
         String today = dateKey(clock.getTime());
         String key = Prefs.getRegistryDeviceKey(context);
         if (key == null || key.isEmpty()) key = "unregistered-" + Build.MODEL;
@@ -959,9 +964,10 @@ final class LauncherDiagnostics {
         SimpleDateFormat timeFormat = new SimpleDateFormat("dd/MM/yyyy HH:mm:ss", Locale.US);
         timeFormat.setTimeZone(VN_TZ);
         String stamp = last <= 0 ? "Chưa có lần thử" : timeFormat.format(new Date(last));
-        TrustedServerClock.Reading clockReading = TrustedServerClock.snapshot(context);
+        Long trustedNow = TrustedServerClock.trustedTimeMs(context);
+        boolean clockTrusted = trustedNow != null;
         return "Định danh: " + (validKey ? "Đã có DeviceKey" : "Thiếu DeviceKey") +
-                "\nGiờ tin cậy: " + (clockReading.trusted ? "Đã xác minh" : "Chưa xác minh (giữ cục bộ)") +
+                "\nGiờ tin cậy: " + (clockTrusted ? "Đã xác minh" : "Chưa xác minh (giữ cục bộ)") +
                 "\nLog còn trên máy: " + files +
                 "\nĐang chờ Drive: " + buffered +
                 "\nLần thử gần nhất: " + stamp +
@@ -1019,11 +1025,34 @@ final class LauncherDiagnostics {
         return out;
     }
 
-    private static String scrubLogString(String value) {
+    static String scrubLogString(String value) {
         if (value == null) return "";
-        String s = value.replaceAll("(?i)Bearer\\s+[A-Za-z0-9._~+/=-]{8,}", "Bearer [REDACTED]");
+        String s = value.replaceAll("-----BEGIN [A-Z0-9 ]+-----[\\s\\S]*?-----END [A-Z0-9 ]+-----", "[REDACTED_KEY]");
+        s = s.replaceAll("(?i)Bearer\\s+[A-Za-z0-9._~+/=-]{8,}", "Bearer [REDACTED]");
         s = s.replaceAll("\\beyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\b", "[REDACTED_JWT]");
+        s = s.replaceAll("\\b[a-fA-F0-9]{64}\\b", "[REDACTED_HEX]");
+        s = s.replaceAll("(?i)\\b(otp|totp|pin|passcode|password|passwd|secret|token|credential|api[_-]?key|mnv|employee[_-]?code|full[_-]?name|display[_-]?name|contractor)\\s*[:=]\\s*[^\\s,;\"'}]+", "$1=[REDACTED]");
+        s = s.replaceAll("(?i)(?:mật khẩu|mat khau|họ tên|ho ten|mã otp|ma otp)\\s*[:=]?\\s*[^\\s,;\"'}]+", "[REDACTED]");
+        s = s.replaceAll("\\b(?:MNV|NV|EMP)[A-Za-z0-9_-]{2,16}\\b", "[REDACTED_MNV]");
+        s = s.replaceAll("(?i)\\b(otp|code|pin)\\s+\\d{4,8}\\b", "$1 [REDACTED]");
         return s.length() > 2000 ? s.substring(0, 2000) : s;
+    }
+
+    static JSONObject sanitizeEventLine(JSONObject event) {
+        if (event == null) return new JSONObject();
+        JSONObject out = new JSONObject();
+        try {
+            if (event.has("ts")) out.put("ts", safeText(event.optString("ts", ""), 40));
+            if (event.has("uptime_ms")) out.put("uptime_ms", event.optLong("uptime_ms", 0L));
+            if (event.has("event")) out.put("event", safeText(scrubLogString(event.optString("event", "")), 80));
+            if (event.has("clock_verified")) out.put("clock_verified", event.optBoolean("clock_verified", false));
+            if (event.has("data")) {
+                Object d = event.opt("data");
+                if (d instanceof JSONObject) out.put("data", sanitizeDiagnosticJson((JSONObject) d));
+                else if (d instanceof String) out.put("data", scrubLogString((String) d));
+            }
+        } catch (Throwable ignored) { }
+        return out;
     }
 
     private static void uploadPendingSync(Context context, boolean manual) {
@@ -1031,14 +1060,14 @@ final class LauncherDiagnostics {
         if (OwnerMaintenance.handedOver(context) || (!manual && NightSyncPolicy.pause(context))) return;
         if (!UPLOAD_IN_FLIGHT.compareAndSet(false, true)) return;
         try {
-            TrustedServerClock.Reading clockReading = TrustedServerClock.snapshot(context);
-            if (!clockReading.trusted) {
+            Long trustedNow = TrustedServerClock.trustedTimeMs(context);
+            if (trustedNow == null) {
                 noteUploadStatus(context, 0, "CLOCK_UNVERIFIED_KEPT_LOCAL");
                 return;
             }
             if (!manual) {
                 Calendar vnNow = Calendar.getInstance(VN_TZ);
-                vnNow.setTimeInMillis(clockReading.atMs);
+                vnNow.setTimeInMillis(trustedNow);
                 int minuteOfDay = vnNow.get(Calendar.HOUR_OF_DAY) * 60 + vnNow.get(Calendar.MINUTE);
                 String windowId = activeScheduledWindowId(minuteOfDay);
                 if (windowId.isEmpty()) {
@@ -1075,7 +1104,7 @@ final class LauncherDiagnostics {
                 if (sentMarker(file).exists()) continue;
                 String date = dateFromFile(file);
                 if (date.isEmpty()) continue;
-                if (!manual && !isUploadDue(deviceKey, file)) continue;
+                if (!manual && !isUploadDue(deviceKey, file, trustedNow)) continue;
 
                 closeForUpload(file);
                 int result = UPLOAD_FAILED;
@@ -1087,7 +1116,8 @@ final class LauncherDiagnostics {
                     } else if (result == UPLOAD_DRIVE_SYNCED) {
                         deleteAfterDriveReceipt(file);
                         noteUploadStatus(context, 200, "DRIVE_SYNCED_RECEIPT");
-                        break;
+                        // Receipt check did not consume the POST slot; continue to next due bundle.
+                        continue;
                     } else if (result == UPLOAD_BUFFERED) {
                         noteUploadStatus(context, 202, "SERVER_BUFFERED_NOT_DRIVE");
                         break;
@@ -1121,6 +1151,7 @@ final class LauncherDiagnostics {
             JSONArray events = new JSONArray();
             int totalLines = 0;
             int invalidLines = 0;
+            boolean allEventsClockVerified = true;
             String firstTs = "";
             String lastTs = "";
 
@@ -1131,6 +1162,9 @@ final class LauncherDiagnostics {
                         totalLines++;
                         try {
                             JSONObject event = new JSONObject(line);
+                            if (!event.has("clock_verified") || !event.optBoolean("clock_verified", false)) {
+                                allEventsClockVerified = false;
+                            }
                             String ts = event.optString("ts", "");
                             if (firstTs.isEmpty()) firstTs = ts;
                             lastTs = ts;
@@ -1140,7 +1174,7 @@ final class LauncherDiagnostics {
                                 noteUploadStatus(context, 0, "LOG_SEGMENT_OVER_180_EVENTS");
                                 return UPLOAD_FAILED;
                             }
-                            events.put(sanitizeDiagnosticJson(event));
+                            events.put(sanitizeEventLine(event));
                         } catch (Throwable ignored) {
                             invalidLines++;
                         }
@@ -1178,11 +1212,11 @@ final class LauncherDiagnostics {
             summary.put("dropped_critical_count",
                     diagPrefs(context).getInt("dropped_" + date + "_critical", 0));
 
-            TrustedServerClock.Reading clockReading = TrustedServerClock.snapshot(context);
+            boolean clockTrusted = allEventsClockVerified && events.length() > 0;
             JSONObject payload = new JSONObject();
             payload.put("date", date);
-            payload.put("clock_verified", clockReading.trusted);
-            payload.put("event_time_unverified", !clockReading.trusted);
+            payload.put("clock_verified", clockTrusted);
+            payload.put("event_time_unverified", !clockTrusted);
             payload.put("upload_window", manual ? "manual" : uploadWindow(deviceKey, date, suffix));
             payload.put("summary", sanitizeDiagnosticJson(summary));
             payload.put("events", events);
@@ -1300,10 +1334,12 @@ final class LauncherDiagnostics {
 
     private static void scheduleNextQueuedFile(
             Context context, File[] files, File completed, String deviceKey) {
+        Long trustedNow = TrustedServerClock.trustedTimeMs(context);
+        if (trustedNow == null) return;
         for (File candidate : files) {
             if (!candidate.equals(completed)
                     && !sentMarker(candidate).exists()
-                    && isUploadDue(deviceKey, candidate)) {
+                    && isUploadDue(deviceKey, candidate, trustedNow)) {
                 // Keep server's existing 30-second device throttle intact.
                 scheduleDeferredDrain(context, 45_000L);
                 return;
@@ -1382,17 +1418,19 @@ final class LauncherDiagnostics {
         }
     }
 
-    private static boolean isUploadDue(String deviceKey, File file) {
+    static boolean isUploadDue(String deviceKey, File file, long trustedNowMs) {
         String date = dateFromFile(file);
-        String today = vietnamDateKey();
+        if (date.isEmpty()) return false;
+        Calendar calendar = Calendar.getInstance(VN_TZ);
+        calendar.setTimeInMillis(trustedNowMs);
+        String today = dateKey(calendar.getTime());
         int comparison = date.compareTo(today);
-        if (comparison < 0) return true;
-        if (comparison > 0) return false;
+        // Past backlog OR future-dated files written under a skewed wall clock are immediately due.
+        if (comparison != 0) return true;
         // Never send an unfinished segment early, even on Launcher relaunch.
         String filename = file.getName();
         if (filename.contains("-late")) return false; // Legacy late logs: tomorrow.
         int base = (filename.contains("-s1230") || filename.contains("-s1330")) ? WINDOW_1_START_MIN : WINDOW_2_START_MIN;
-        Calendar calendar = Calendar.getInstance(VN_TZ);
         int nowMinute = calendar.get(Calendar.HOUR_OF_DAY) * 60 + calendar.get(Calendar.MINUTE);
         return nowMinute >= slotMinute(deviceKey, today, base);
     }
@@ -1617,11 +1655,15 @@ final class LauncherDiagnostics {
         return format.format(new Date());
     }
 
-    private static String isoNow() {
+    private static String isoAt(long epochMs) {
         SimpleDateFormat format =
                 new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US);
         format.setTimeZone(TimeZone.getTimeZone("UTC"));
-        return format.format(new Date());
+        return format.format(new Date(epochMs));
+    }
+
+    private static String isoNow() {
+        return isoAt(System.currentTimeMillis());
     }
 
     private static String sha256Hex(String input) throws Exception {

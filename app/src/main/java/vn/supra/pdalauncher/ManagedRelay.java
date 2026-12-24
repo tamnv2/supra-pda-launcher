@@ -441,8 +441,12 @@ final class ManagedRelay {
             }
         }
         if(OfflineSessionJournal.offlineJournalPending(c)||OfflineSessionJournal.pending(c).length()>0)return server;
+        boolean flushedResults=V2Commands.flushPendingResults(c,transport);
+        if(flushedResults){
+            server=remote(c);
+        }
         V2Commands.processPending(c,server,transport);
-        if(V2Commands.hasConditionalRevocation(server)&&!OfflineSessionJournal.hasPendingCommandResults(c)){
+        if((flushedResults||V2Commands.hasConditionalRevocation(server))&&!OfflineSessionJournal.hasPendingCommandResults(c)){
             // Fetch a fresh post-RESULT snapshot so the stale pre-RESULT server
             // snapshot can never restore the revoked session, then apply it.
             server=remote(c);

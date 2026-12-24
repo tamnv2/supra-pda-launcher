@@ -131,4 +131,36 @@ public class CommandAndNoticeTest {
         assertEquals(0, afterServerDismissed.items.length());
         assertTrue(afterServerDismissed.dismissedIds.contains(serverDismissedId));
     }
+
+    @Test
+    public void noticeMergePreservesFallbackDistinctFromDisplayed() throws Exception {
+        String id = "55555555-aaaa-4bbb-8ccc-666666666666";
+        JSONArray incomingFallback = new JSONArray()
+                .put(new JSONObject().put("message_id", id).put("text", "Dự phòng").put("remaining_ms", 60_000L).put("fallback_notified", true).put("displayed", false));
+        NoticeInbox.MergeResult fb = NoticeInbox.mergeSnapshot(
+                new JSONArray(), Collections.emptySet(), incomingFallback, 10_000L, 1, true);
+        assertEquals(1, fb.items.length());
+        JSONObject row = fb.items.getJSONObject(0);
+        assertTrue(row.getBoolean("fallback_sent"));
+        assertTrue(row.getBoolean("fallback_ack"));
+        assertFalse(row.getBoolean("displayed_seen"));
+        assertEquals(0, row.getInt("stage"));
+    }
+
+    @Test
+    public void diagnosticsScrubsFreeTextSecretsAndDrainsFutureDatedFiles() throws Exception {
+        String scrubbed = LauncherDiagnostics.scrubLogString(
+                "err otp=654321 mật khẩu=Pass999 NV12345 Bearer tok1234567890 " +
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        assertFalse(scrubbed.contains("654321"));
+        assertFalse(scrubbed.contains("Pass999"));
+        assertFalse(scrubbed.contains("NV12345"));
+        assertFalse(scrubbed.contains("tok1234567890"));
+        assertFalse(scrubbed.contains("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+
+        // Future-dated skewed file must be considered due when checked against trustedNowMs
+        java.io.File futureFile = new java.io.File("launcher-log-2099-05-05-s1230-p000.jsonl");
+        long trustedNow = 1766554800000L; // 2025-12-24
+        assertTrue(LauncherDiagnostics.isUploadDue("a".repeat(64), futureFile, trustedNow));
+    }
 }

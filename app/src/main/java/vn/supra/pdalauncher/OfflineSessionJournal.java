@@ -498,6 +498,8 @@ final class OfflineSessionJournal {
         // protect the original session/revision while the relay defers the
         // command or a newer snapshot arrives first.
         if(V2Commands.hasConditionalRevocation(remote)||conditionalHolds(j).length()>0)return false;
+        JSONObject pendingResults=j.optJSONObject("v2_results");
+        if(pendingResults!=null&&pendingResults.length()>0)return false;
         long server=remote.optLong("session_revision",-1L);
         if(server<0)return false;
         if(server<=j.optLong("session_revision",0L))return false;
@@ -899,6 +901,20 @@ final class OfflineSessionJournal {
             if(next.length()==0)j.remove("conditional_holds");else j.put("conditional_holds",next);
             save(c,j,state(j));
         }
+    }
+    /** All durable pending RESULT payloads keyed by command_id (for lost-response recovery). */
+    static synchronized java.util.Map<String,JSONObject> pendingCommandResults(Context c)throws Exception{
+        java.util.Map<String,JSONObject> out=new java.util.LinkedHashMap<>();
+        if(!enrolled(c))return out;
+        JSONObject results=read(c).optJSONObject("v2_results");
+        if(results==null)return out;
+        java.util.Iterator<String> keys=results.keys();
+        while(keys.hasNext()){
+            String id=keys.next();
+            JSONObject stored=results.optJSONObject(id);
+            if(stored!=null)out.put(id,new JSONObject(stored.toString()));
+        }
+        return out;
     }
     /** Durable RESULT for idempotent recovery when the RESULT packet is lost. */
     static synchronized JSONObject commandResult(Context c,String commandId)throws Exception{

@@ -68,6 +68,8 @@ pub fn sanitize_field(value: &str, max_len: usize) -> String {
         "authorization:",
         "password",
         "passwd",
+        "mật khẩu",
+        "mat khau",
         "otp",
         "totp",
         "secret",
@@ -77,11 +79,26 @@ pub fn sanitize_field(value: &str, max_len: usize) -> String {
         "-----begin",
         "employee_code",
         "full_name",
+        "display_name",
+        "họ tên",
+        "ho ten",
         "contractor",
+        "mnv",
     ] {
         if lower.contains(marker) {
             return "[REDACTED]".to_owned();
         }
+    }
+    // Redact inline employee code patterns (e.g. NV001, EMP123)
+    if s.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+        .any(|tok| {
+            let u = tok.to_ascii_uppercase();
+            (u.starts_with("NV") || u.starts_with("EMP"))
+                && u.len() >= 4
+                && u.chars().skip(2).any(|c| c.is_ascii_digit())
+        })
+    {
+        return "[REDACTED]".to_owned();
     }
     if s.contains("eyJ") && s.matches('.').count() >= 2 {
         return "[REDACTED_JWT]".to_owned();
@@ -239,10 +256,9 @@ fn sanitize_line(line: &str) -> String {
     .to_string()
 }
 
-pub fn export_sanitized_log() -> Result<PathBuf, String> {
-    let dir = log_dir();
-    let _ = fs::create_dir_all(&dir);
-    let mut files: Vec<PathBuf> = fs::read_dir(&dir)
+pub fn export_sanitized_log_in(dir: &Path, dest: &Path) -> Result<PathBuf, String> {
+    let _ = fs::create_dir_all(dir);
+    let mut files: Vec<PathBuf> = fs::read_dir(dir)
         .map_err(|e| format!("Không đọc được thư mục log: {e}"))?
         .flatten()
         .map(|e| e.path())
@@ -260,14 +276,20 @@ pub fn export_sanitized_log() -> Result<PathBuf, String> {
             }
         }
     }
+    if let Some(parent) = dest.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    fs::write(dest, out_lines.join("\n")).map_err(|e| format!("Không xuất được tệp log: {e}"))?;
+    Ok(dest.to_path_buf())
+}
+
+pub fn export_sanitized_log() -> Result<PathBuf, String> {
     let docs = std::env::var_os("USERPROFILE")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
         .join("Documents");
-    let _ = fs::create_dir_all(&docs);
     let dest = docs.join(format!("SUPRA-PDA-Manager-Log-{}.jsonl", now_ms()));
-    fs::write(&dest, out_lines.join("\n")).map_err(|e| format!("Không xuất được tệp log: {e}"))?;
-    Ok(dest)
+    export_sanitized_log_in(&log_dir(), &dest)
 }
 
 #[cfg(test)]
@@ -280,8 +302,32 @@ mod tests {
         assert_eq!(sanitize_field("otp=123456", 64), "[REDACTED]");
         assert_eq!(sanitize_field("password123", 64), "[REDACTED]");
         assert_eq!(sanitize_field("employee_code:NV001", 64), "[REDACTED]");
+        assert_eq!(sanitize_field("user NV12345 failed", 64), "[REDACTED]");
+        assert_eq!(sanitize_field("mật khẩu sai", 64), "[REDACTED]");
         assert_eq!(sanitize_field(&"a".repeat(64), 64), "[REDACTED_HEX]");
         assert_eq!(sanitize_field("policy_batch_apply", 64), "policy_batch_apply");
+    }
+
+    #[test]
+    fn export_re_sanitizes_dirty_legacy_lines() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("supra-diag-export-{}-{}", std::process::id(), now_ms()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let active = active_log_path_in(&dir);
+        fs::write(
+            &active,
+            "{\"ts_ms\":1,\"action\":\"sync\",\"result\":\"error\",\"error_code\":\"Bearer secret12345678\",\"http_status\":401,\"duration_ms\":9,\"correlation_id\":\"NV001\"}\n",
+        )
+        .unwrap();
+        let dest = dir.join("exported.jsonl");
+        export_sanitized_log_in(&dir, &dest).unwrap();
+        let exported = fs::read_to_string(&dest).unwrap();
+        assert!(!exported.contains("secret12345678"));
+        assert!(!exported.contains("NV001"));
+        assert!(exported.contains("[REDACTED]"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

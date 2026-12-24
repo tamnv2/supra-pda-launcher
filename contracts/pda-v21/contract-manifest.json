@@ -6,12 +6,12 @@
   "baseline": {
     "supra-inventory": {
       "branch": "feat/v21-contract",
-      "head": "3aee1e3a88c7f62f08251d31ed725b617f03590f",
+      "head": "5aad972ddb8105a445412de79eb290fa7eea339f",
       "note": "HEAD at manifest generation (this branch)."
     },
     "supra-pda-launcher": {
       "branch": "feat/v21-contract",
-      "head": "1a4c6f8201bd6a88d8e3f56b5d0fa1ad33031e53",
+      "head": "138b8f2ae8b641f2713897568d591ae89f671745",
       "note": "HEAD at manifest generation; contracts are mirrored to this repo's contracts/pda-v21/."
     }
   },
@@ -167,12 +167,12 @@
       "size_bytes": 1262
     },
     "schemas/device_sync.json": {
-      "sha256": "3c65594b3a4574d784f75310b55790154e91292de1692e76ea1c5e8d7ecbd28f",
-      "size_bytes": 1988
+      "sha256": "44d3a34907e01c80ead5a011d2868b94aef0379e7cc7d81ca41663ec5ba0612c",
+      "size_bytes": 2908
     },
     "schemas/offline_journal.json": {
-      "sha256": "ade05ddcbb40aa091c8aa15626762c92165a83499f108a46eecca7cc8da9f7ce",
-      "size_bytes": 714
+      "sha256": "eed196efe0cb96f888d5b30be9f6a2fa0870960c691640285a96538a8c9590f5",
+      "size_bytes": 1202
     },
     "schemas/otp_provision.json": {
       "sha256": "57164d1b2789a58b026cb53df25d4fea4bcf6fbc9225dc97ef8d08b2b09382e4",
@@ -183,8 +183,8 @@
       "size_bytes": 908
     },
     "schemas/policy_batch.json": {
-      "sha256": "b81a2f7747a072df1241e1c0e00f7f025dfda22850874554d9b9492485037012",
-      "size_bytes": 1223
+      "sha256": "e9eb11bb3587db96ff6fdb7bbd952b00aa4b9522f6c3cdc9359c822b1cb19ae6",
+      "size_bytes": 2627
     }
   },
   "file_count": 41

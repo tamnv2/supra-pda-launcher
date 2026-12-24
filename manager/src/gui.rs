@@ -3139,7 +3139,7 @@ impl Dashboard{
                         egui::ScrollArea::vertical().max_height(240.0).show(ui,|ui|{for r in rows{
                             let key=string(r,"device_key");
                             let serial=self.rows.iter().find(|row|string(row,"device_key")==key).map(|row|string(row,"serial")).unwrap_or(key);
-                            let label=match string(r,"status"){"pending"=>"Chờ gửi","sent"=>"Đã gửi","displayed"=>"Đã hiển thị","acked"|"read"|"dismissed"=>"Đã đọc (ACK)","expired"=>"Hết hạn",_=>"Chưa xác nhận"};
+                            let label=match string(r,"status"){"pending"=>"Chờ gửi","sent"=>"Đã gửi","fallback_notified"=>"Đã gửi thông báo dự phòng (chưa hiện hộp)","displayed"=>"Đã hiển thị hộp","acked"|"read"|"dismissed"=>"Đã đọc (ACK)","expired"=>"Hết hạn",_=>"Chưa xác nhận"};
                             ui.label(format!("{serial}: {label}"));
                         }});
                     }else{muted(ui,"Service đã nhận. Bấm kiểm tra trạng thái để xem xác nhận từng PDA.");}
