@@ -215,7 +215,7 @@ enum Cmd{
     OfflineExitOtp{device_key:String,challenge:String,employee:String},
     Login(String,Zeroizing<String>),Resume,ResumeOtp(String,Zeroizing<String>),BeginAuthenticator(bool,Zeroizing<String>),ConfirmAuthenticator(Zeroizing<String>),CancelAuthenticator,RequestCode(String),ResendCode(String),Logout,Sync,RefreshState,RealtimeWake,
     Otp(String,String),TimedLock(Vec<String>,u32),Return(Vec<(String,String,i64)>),Save(Vec<Edit>,i64),History(u32),
-    NoticeSend(String,Vec<String>,String,u32),NoticeStatus(String),
+    NoticeSend(String,Vec<String>,String,u32),NoticeStatus(String),NoticeList,NoticeRevoke(String,Option<Vec<String>>,String,String),
     ApkRemove(String,String,String,u64,String,u32,Zeroizing<String>),
     ApkInspect(PathBuf,PathBuf,PathBuf,PathBuf,Arc<AtomicBool>),ApkSend(String,Vec<String>,u32,supra_pda_manager_core::remote_apk::Manifest,PathBuf,Zeroizing<String>),ApkStatus(String,bool,Zeroizing<String>),
     Approve(String,String,bool,i64,bool,bool),Condition(String,String,i64,bool,bool,Zeroizing<String>),ResetDeviceApproval(String,i64),ResetDeviceApprovalBatch(Vec<(String,i64)>),DeleteDevice{device:String,serial:String,revision:i64,mode:String,reason:String,idempotency_key:String,proof:Zeroizing<String>},DeleteDeviceBatch{batch_id:String,targets:Vec<DeleteBatchItem>,proof:Zeroizing<String>},ClearPendingDeleteBatch,ResolveConflict(String,String,i64),MaintenanceRequest(String,String,String,Zeroizing<String>),MaintenanceCancel(String,String,Zeroizing<String>),MaintenanceStatus(String),Exit,
@@ -227,7 +227,7 @@ impl Cmd{
             Cmd::Guarded(_,inner)=>inner.is_mutation(),
             Cmd::V2SecurityLock(..)|Cmd::V2LockDevice(..)|Cmd::V2RecallLoan(..)|Cmd::V2Unlock(..)|Cmd::V2ReassignRevokeLock{..}|Cmd::V2Batch{..}|Cmd::V2UpdateCondition{..}|Cmd::V2AssetUpdate(..)|Cmd::V21OtpProvision{..}|Cmd::V21PolicyBatchApply(..)
             |Cmd::BeginOtpPairing(..)|Cmd::ConfirmOtpPairing(..)|Cmd::RevokeOtpKey(..)
-            |Cmd::TimedLock(..)|Cmd::Return(..)|Cmd::Save(..)|Cmd::NoticeSend(..)
+            |Cmd::TimedLock(..)|Cmd::Return(..)|Cmd::Save(..)|Cmd::NoticeSend(..)|Cmd::NoticeRevoke(..)
             |Cmd::ApkRemove(..)|Cmd::ApkSend(..)|Cmd::Approve(..)|Cmd::Condition(..)
             |Cmd::ResetDeviceApproval(..)|Cmd::ResetDeviceApprovalBatch(..)|Cmd::DeleteDevice{..}|Cmd::DeleteDeviceBatch{..}
             |Cmd::ResolveConflict(..)|Cmd::MaintenanceRequest(..)|Cmd::MaintenanceCancel(..)
@@ -251,10 +251,11 @@ struct Update{
     pending_delete_batch:Option<Option<supra_pda_manager_core::store::DurableDeleteBatch>>,
     pending_force_return_batch:Option<Option<supra_pda_manager_core::store::DurableForceReturnBatch>>,
     server_supports_immediate_force_return:Option<bool>,
+    notice_list:Option<Value>,
 }
 impl Update{
     fn blank()->Self{
-        Self{authenticator:None,operator:None,verifier_session:None,status:String::new(),rows:None,stats:None,auth_delivery:None,policy_preview:None,manual_assets:None,audit:None,launcher_password:None,output:None,offline_exit_code:None,online:false,ws_live:false,authenticated:false,sync_changed:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None,notice:None,apk:None,apk_manifest:None,apk_last_id:None,live_batteries:None,live_presence:None,live_commands:None,asset_update_result:None,v21_otp_outcome:None,policy_batch_update:None,pending_delete_batch:None,pending_force_return_batch:None,server_supports_immediate_force_return:None}
+        Self{authenticator:None,operator:None,verifier_session:None,status:String::new(),rows:None,stats:None,auth_delivery:None,policy_preview:None,manual_assets:None,audit:None,launcher_password:None,output:None,offline_exit_code:None,online:false,ws_live:false,authenticated:false,sync_changed:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None,notice:None,apk:None,apk_manifest:None,apk_last_id:None,live_batteries:None,live_presence:None,live_commands:None,asset_update_result:None,v21_otp_outcome:None,policy_batch_update:None,pending_delete_batch:None,pending_force_return_batch:None,server_supports_immediate_force_return:None,notice_list:None}
     }
 }
 type RuleKey=(String,String,String);
@@ -1473,6 +1474,25 @@ impl Worker{
                 let reply=self.relay()?.notice_status(&id).map_err(err)?;
                 if reply.get("message_id").and_then(Value::as_str)!=Some(id.as_str())||reply.get("targets").and_then(Value::as_array).is_none(){return Err("Phản hồi thông báo không hợp lệ".into());}
                 out.notice=Some(reply);Ok("Đã kiểm tra trạng thái thông báo".into())
+            }
+            Cmd::NoticeList=>{
+                let reply=self.relay()?.notice_list().map_err(err)?;
+                out.notice_list=Some(reply);
+                Ok("Đã tải danh sách thông báo".into())
+            }
+            Cmd::NoticeRevoke(id,keys,reason,idem)=>{
+                let started=Instant::now();
+                let reply=self.relay()?.notice_revoke(&id,keys.as_deref(),&reason,&idem).map_err(|e|{
+                    let m=err(e);
+                    supra_pda_manager_core::diagnostics::record("notice_revoke","error",&m,None,started.elapsed().as_millis() as u64,&id);
+                    m
+                })?;
+                supra_pda_manager_core::diagnostics::record("notice_revoke","ok","",Some(200),started.elapsed().as_millis() as u64,&id);
+                let rev_n=reply.get("revoked_count").and_then(Value::as_u64).unwrap_or(0);
+                let pending_n=reply.get("pending_ack_count").and_then(Value::as_u64).unwrap_or(0);
+                out.notice=Some(reply);
+                if let Ok(list)=self.relay()?.notice_list(){out.notice_list=Some(list);}
+                Ok(format!("Đã thu hồi trên server ({rev_n} mới, {pending_n} chờ PDA xác nhận đóng)"))
             }
             Cmd::TimedLock(keys,minutes)=>{
                 if keys.is_empty()||keys.len()>1000||minutes>60{return Err("Lệnh khóa không hợp lệ".into());}

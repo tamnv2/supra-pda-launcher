@@ -384,4 +384,71 @@ public class CommandAndNoticeTest {
         assertTrue(staleStore.tombstones.contains(cmdStale));
         assertTrue(staleStore.pending.isEmpty());
     }
+
+    @Test
+    public void noticeSurfaceArbitrationEnforcesSingleSurfaceLockPriorityAndPermissionTruth() throws Exception {
+        // Launcher foreground always selects IN_APP_DIALOG (even if overlay permission is granted)
+        assertEquals(NoticeInbox.SurfaceDecision.IN_APP_DIALOG,
+                NoticeInbox.decideSurface(true, false, false, false, true, true, true));
+        // Background with overlay permission selects OVERLAY
+        assertEquals(NoticeInbox.SurfaceDecision.OVERLAY,
+                NoticeInbox.decideSurface(true, false, false, false, false, true, true));
+        // Background with overlay denied + notifications enabled selects NOTIFICATION_FALLBACK
+        assertEquals(NoticeInbox.SurfaceDecision.NOTIFICATION_FALLBACK,
+                NoticeInbox.decideSurface(true, false, false, false, false, false, true));
+        // Background with BOTH overlay and notification restricted -> DEFERRED_NO_PERMISSION (never fakes displayed/fallback!)
+        assertEquals(NoticeInbox.SurfaceDecision.DEFERRED_NO_PERMISSION,
+                NoticeInbox.decideSurface(true, false, false, false, false, false, false));
+        // Security lock, maintenance, or revoked ALWAYS suppress notice surface without faking read
+        assertEquals(NoticeInbox.SurfaceDecision.SUPPRESSED_LOCK_OR_MAINTENANCE,
+                NoticeInbox.decideSurface(true, false, true, false, true, true, true));
+        assertEquals(NoticeInbox.SurfaceDecision.SUPPRESSED_LOCK_OR_MAINTENANCE,
+                NoticeInbox.decideSurface(true, false, false, true, false, true, true));
+        assertEquals(NoticeInbox.SurfaceDecision.SUPPRESSED_LOCK_OR_MAINTENANCE,
+                NoticeInbox.decideSurface(true, true, false, false, true, true, true));
+
+        // Per-message fallback notification IDs are deterministic and distinct per message_id
+        String m1 = "11111111-1111-4111-8111-111111111111";
+        String m2 = "22222222-2222-4222-8222-222222222222";
+        assertEquals(NoticeOverlayService.fallbackNotificationId(m1),
+                NoticeOverlayService.fallbackNotificationId("  11111111-1111-4111-8111-111111111111 "));
+        assertNotEquals(NoticeOverlayService.fallbackNotificationId(m1),
+                NoticeOverlayService.fallbackNotificationId(m2));
+    }
+
+    @Test
+    public void noticeRevocationRemovesOnlyTargetIdBlocksStaleSnapshotAndPreservesReadReceipt() throws Exception {
+        String id1 = "11111111-1111-4111-8111-111111111111";
+        String id2 = "22222222-2222-4222-8222-222222222222";
+        String idRead = "33333333-3333-4333-8333-333333333333";
+
+        // Two notices with identical text (different IDs) + one already locally read (stage=2, ack=1)
+        JSONArray prior = new JSONArray()
+                .put(new JSONObject().put("message_id", id1).put("text", "Thông báo trùng text").put("deadline", 90_000L).put("boot", 1).put("stage", 1).put("ack", 1))
+                .put(new JSONObject().put("message_id", id2).put("text", "Thông báo trùng text").put("deadline", 90_000L).put("boot", 1).put("stage", 0).put("ack", 0))
+                .put(new JSONObject().put("message_id", idRead).put("text", "Đã đọc cục bộ").put("deadline", 90_000L).put("boot", 1).put("stage", 2).put("ack", 1));
+
+        JSONArray revokes = new JSONArray()
+                .put(new JSONObject().put("message_id", id1).put("revoked_at", 50_000L).put("revoke_revision", 1))
+                .put(new JSONObject().put("message_id", idRead).put("revoked_at", 50_000L).put("revoke_revision", 1));
+
+        NoticeInbox.RevokeResult res = NoticeInbox.applyRevocationsToState(
+                prior, Collections.emptySet(), Collections.emptySet(), revokes);
+        // id1 removed, id2 kept (duplicate text different ID!), idRead kept so its un-acked dismissed receipt still flushes!
+        assertEquals(2, res.items.length());
+        assertEquals(id2, res.items.getJSONObject(0).getString("message_id"));
+        assertEquals(idRead, res.items.getJSONObject(1).getString("message_id"));
+        assertTrue(res.revokedIds.contains(id1));
+        assertTrue(res.pendingRevokeAcks.contains(id1));
+        assertTrue(res.affectedIds.contains(id1));
+
+        // Stale snapshot trying to re-deliver id1 must NOT resurrect it, while id2 remains active
+        JSONArray staleSnapshot = new JSONArray()
+                .put(new JSONObject().put("message_id", id1).put("text", "Thông báo trùng text").put("remaining_ms", 60_000L))
+                .put(new JSONObject().put("message_id", id2).put("text", "Thông báo trùng text").put("remaining_ms", 60_000L));
+        NoticeInbox.MergeResult afterStale = NoticeInbox.mergeSnapshot(
+                res.items, Collections.emptySet(), res.revokedIds, staleSnapshot, 20_000L, 1, true);
+        assertEquals(1, afterStale.items.length());
+        assertEquals(id2, afterStale.items.getJSONObject(0).getString("message_id"));
+    }
 }

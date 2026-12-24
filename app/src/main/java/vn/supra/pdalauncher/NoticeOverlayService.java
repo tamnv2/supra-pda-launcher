@@ -30,18 +30,48 @@ public class NoticeOverlayService extends Service {
     private static final String CHANNEL_OVERLAY="pda_notice_overlay";
     private static final String CHANNEL_FALLBACK="pda_notice_alert";
     private static final String ACTION_ACK="vn.supra.pdalauncher.action.NOTICE_ACK";
-    private static final int FGS_ID=9912,FALLBACK_ID=9913;
+    private static final int FGS_ID=9912;
     private static final long POLL_MS=1000L;
+    private static volatile boolean launcherForeground;
+    private static volatile NoticeOverlayService activeInstance;
     private final Handler handler=new Handler(Looper.getMainLooper());
     private WindowManager windowManager;
     private View overlay;
     private String shownId="",fallbackId="";
+    private boolean foregroundStarted;
 
-    /** Start/re-check the service when the inbox has a pending notice. */
+    static int fallbackNotificationId(String messageId){
+        String canonical=NoticeInbox.canonicalMessageId(messageId);
+        return 10000+(canonical.hashCode()&0x7FFF);
+    }
+    static void setLauncherForeground(Context context,boolean foreground){
+        launcherForeground=foreground;
+        if(foreground){
+            stop(context);
+        }else{
+            refresh(context);
+        }
+    }
+    static void cancelFallbackForId(Context context,String messageId){
+        if(context==null||messageId==null||messageId.isEmpty())return;
+        NotificationManager manager=(NotificationManager)context.getApplicationContext().getSystemService(Context.NOTIFICATION_SERVICE);
+        if(manager!=null)try{manager.cancel(fallbackNotificationId(messageId));}catch(RuntimeException ignored){ }
+    }
+    static boolean notificationsAllowed(Context context){
+        if(context==null)return false;
+        NotificationManager manager=(NotificationManager)context.getSystemService(Context.NOTIFICATION_SERVICE);
+        if(manager==null)return false;
+        if(Build.VERSION.SDK_INT>=24&&!manager.areNotificationsEnabled())return false;
+        if(Build.VERSION.SDK_INT>=33&&context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)!=android.content.pm.PackageManager.PERMISSION_GRANTED)return false;
+        return true;
+    }
+    /** Start/re-check the service when the inbox has a pending notice and Launcher is not foreground. */
     static void refresh(Context context){
         if(context==null)return;
         Context c=context.getApplicationContext();
-        if(OfflineSessionJournal.revoked(c)||LockController.gate(c)||OfflineSessionJournal.maintenanceLocked(c))return;
+        if(launcherForeground||OfflineSessionJournal.revoked(c)||LockController.gate(c)||LockController.locked(c)
+                ||LockController.securityLocked(c)||LockActivity.isActive()||LockOverlayService.isActive()
+                ||OfflineSessionJournal.maintenanceLocked(c))return;
         if(NoticeInbox.next(c)==null)return;
         try{
             Intent intent=new Intent(c,NoticeOverlayService.class);
@@ -52,8 +82,24 @@ public class NoticeOverlayService extends Service {
         if(context==null)return;
         try{context.getApplicationContext().stopService(new Intent(context.getApplicationContext(),NoticeOverlayService.class));}catch(RuntimeException ignored){ }
     }
+    static void handleRevoked(Context context,java.util.List<String> revokedIds){
+        if(context==null||revokedIds==null||revokedIds.isEmpty())return;
+        for(String id:revokedIds)cancelFallbackForId(context,id);
+        NoticeOverlayService svc=activeInstance;
+        if(svc!=null){
+            svc.handler.post(()->{
+                for(String id:revokedIds){
+                    if(id.equals(svc.shownId))svc.removeOverlay();
+                    if(id.equals(svc.fallbackId))svc.cancelFallback(id);
+                }
+                svc.handler.removeCallbacks(svc.tick);
+                svc.handler.post(svc.tick);
+            });
+        }
+    }
     @Override public void onCreate(){
         super.onCreate();
+        activeInstance=this;
         windowManager=(WindowManager)getSystemService(Context.WINDOW_SERVICE);
     }
     @Override public int onStartCommand(Intent intent,int flags,int startId){
@@ -63,7 +109,7 @@ public class NoticeOverlayService extends Service {
             String id=intent.getStringExtra("message_id");
             if(id!=null){
                 if(NoticeInbox.mark(this,id,2))ManagedSync.invalidate(this);
-                removeOverlay();cancelFallback();
+                removeOverlay();cancelFallback(id);
             }
         }
         handler.removeCallbacks(tick);
@@ -71,29 +117,43 @@ public class NoticeOverlayService extends Service {
         return START_NOT_STICKY;
     }
     private void ensureForeground(){
+        if(foregroundStarted)return;
         NotificationManager manager=(NotificationManager)getSystemService(Context.NOTIFICATION_SERVICE);
         if(Build.VERSION.SDK_INT>=26){
             NotificationChannel channel=new NotificationChannel(CHANNEL_OVERLAY,"Thông báo từ Chuyên viên",NotificationManager.IMPORTANCE_LOW);
+            channel.setSound(null,null);
+            channel.enableVibration(false);
             if(manager!=null)manager.createNotificationChannel(channel);
         }
         Intent open=new Intent(this,MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK|Intent.FLAG_ACTIVITY_SINGLE_TOP);
         PendingIntent content=PendingIntent.getActivity(this,0,open,PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
         Notification.Builder builder=Build.VERSION.SDK_INT>=26?new Notification.Builder(this,CHANNEL_OVERLAY):new Notification.Builder(this);
         builder.setSmallIcon(android.R.drawable.ic_dialog_info).setContentTitle("Thông báo từ Chuyên viên")
-            .setContentText("Đang theo dõi thông báo mới").setOngoing(true).setContentIntent(content);
+            .setContentText("Đang theo dõi thông báo mới").setOngoing(true).setOnlyAlertOnce(true).setContentIntent(content);
         startForeground(FGS_ID,builder.build());
+        foregroundStarted=true;
     }
     private final Runnable tick=new Runnable(){public void run(){
         if(OfflineSessionJournal.revoked(NoticeOverlayService.this)){shutdown();return;}
-        if(LockController.locked(NoticeOverlayService.this)||LockController.securityLocked(NoticeOverlayService.this)
-                ||OfflineSessionJournal.maintenanceLocked(NoticeOverlayService.this)){
-            removeOverlay();cancelFallback();stopSelf();return;
-        }
+        boolean locked=LockController.locked(NoticeOverlayService.this)||LockController.securityLocked(NoticeOverlayService.this)
+            ||LockController.gate(NoticeOverlayService.this)||LockActivity.isActive()||LockOverlayService.isActive();
         JSONObject next=NoticeInbox.next(NoticeOverlayService.this);
-        if(next==null){removeOverlay();cancelFallback();stopSelf();return;}
+        NoticeInbox.SurfaceDecision decision=NoticeInbox.decideSurface(
+            next!=null,
+            false,
+            locked,
+            OfflineSessionJournal.maintenanceLocked(NoticeOverlayService.this),
+            launcherForeground,
+            Settings.canDrawOverlays(NoticeOverlayService.this),
+            notificationsAllowed(NoticeOverlayService.this)
+        );
+        if(decision==NoticeInbox.SurfaceDecision.SUPPRESSED_LOCK_OR_MAINTENANCE||decision==NoticeInbox.SurfaceDecision.IN_APP_DIALOG){
+            removeOverlay();cancelFallback(fallbackId);stopSelf();return;
+        }
         String id=next.optString("message_id"),text=next.optString("text","");
-        if(Settings.canDrawOverlays(NoticeOverlayService.this)){
-            cancelFallback();
+        if(!fallbackId.isEmpty()&&!id.equals(fallbackId))cancelFallback(fallbackId);
+        if(decision==NoticeInbox.SurfaceDecision.OVERLAY){
+            cancelFallback(id);
             if(overlay!=null&&id.equals(shownId)){
                 handler.postDelayed(this,POLL_MS);return;
             }
@@ -102,13 +162,17 @@ public class NoticeOverlayService extends Service {
                 if(NoticeInbox.mark(NoticeOverlayService.this,id,1))ManagedSync.invalidate(NoticeOverlayService.this);
             }else{
                 // addView failed (for example the overlay token was revoked):
-                // do not record the notice as shown; use the fallback surface.
+                // do not record the notice as shown; use the fallback surface only if permitted.
                 LauncherDiagnostics.recordOperationalEvent(NoticeOverlayService.this,"notice_surface","overlay_blocked_fallback");
-                showFallbackIfNeeded(id,text);
+                if(notificationsAllowed(NoticeOverlayService.this))showFallbackIfNeeded(id,text);
             }
-        }else{
+        }else if(decision==NoticeInbox.SurfaceDecision.NOTIFICATION_FALLBACK){
             removeOverlay();
             showFallbackIfNeeded(id,text);
+        }else{
+            // Neither overlay nor notification permission is granted; never claim displayed or fallback_notified.
+            removeOverlay();
+            LauncherDiagnostics.recordOperationalEvent(NoticeOverlayService.this,"notice_surface","permission_restricted");
         }
         handler.postDelayed(this,POLL_MS);
     }};
@@ -142,14 +206,9 @@ public class NoticeOverlayService extends Service {
         root.addView(body,new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,LinearLayout.LayoutParams.WRAP_CONTENT));
         LinearLayout actions=new LinearLayout(this);
         actions.setOrientation(LinearLayout.HORIZONTAL);actions.setGravity(Gravity.END);
-        Button close=new Button(this);close.setAllCaps(false);close.setText("Đóng");
-        close.setOnClickListener(v->acknowledge(id));
-        actions.addView(close,new LinearLayout.LayoutParams(0,dp(44),1f));
         Button read=new Button(this);read.setAllCaps(false);read.setText("Đã đọc");
         read.setOnClickListener(v->acknowledge(id));
-        LinearLayout.LayoutParams readLp=new LinearLayout.LayoutParams(0,dp(44),1f);
-        readLp.leftMargin=dp(6);
-        actions.addView(read,readLp);
+        actions.addView(read,new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,dp(44)));
         root.addView(actions,new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,LinearLayout.LayoutParams.WRAP_CONTENT));
         DisplayMetrics metrics=getResources().getDisplayMetrics();
         int width=Math.max(dp(240),Math.min(dp(420),metrics.widthPixels-dp(24)));
@@ -168,6 +227,7 @@ public class NoticeOverlayService extends Service {
         }catch(RuntimeException ignored){overlay=null;shownId="";return false;}
     }
     private boolean showFallback(String id,String text){
+        if(!notificationsAllowed(this))return false;
         NotificationManager manager=(NotificationManager)getSystemService(Context.NOTIFICATION_SERVICE);
         if(manager==null)return false;
         if(Build.VERSION.SDK_INT>=26){
@@ -184,17 +244,17 @@ public class NoticeOverlayService extends Service {
         Notification.Builder builder=Build.VERSION.SDK_INT>=26?new Notification.Builder(this,CHANNEL_FALLBACK):new Notification.Builder(this);
         builder.setSmallIcon(android.R.drawable.ic_dialog_info).setContentTitle("Thông báo từ Chuyên viên")
             .setContentText(text).setStyle(new Notification.BigTextStyle().bigText(text))
-            .setAutoCancel(false).setOnlyAlertOnce(false).setContentIntent(content)
+            .setAutoCancel(false).setOnlyAlertOnce(true).setContentIntent(content)
             .addAction(new Notification.Action.Builder(android.R.drawable.ic_menu_send,"Đã đọc",ackPending).build());
         try{
-            manager.notify(FALLBACK_ID,builder.build());
+            manager.notify(fallbackNotificationId(id),builder.build());
             fallbackId=id;
             return true;
         }catch(RuntimeException ignored){return false;}
     }
     private void acknowledge(String id){
         if(NoticeInbox.mark(this,id,2))ManagedSync.invalidate(this);
-        removeOverlay();cancelFallback();
+        removeOverlay();cancelFallback(id);
         handler.removeCallbacks(tick);
         handler.post(tick);
     }
@@ -202,17 +262,19 @@ public class NoticeOverlayService extends Service {
         if(overlay!=null&&windowManager!=null)try{windowManager.removeView(overlay);}catch(RuntimeException ignored){ }
         overlay=null;shownId="";
     }
-    private void cancelFallback(){
+    private void cancelFallback(String id){
         NotificationManager manager=(NotificationManager)getSystemService(Context.NOTIFICATION_SERVICE);
-        if(manager!=null)try{manager.cancel(FALLBACK_ID);}catch(RuntimeException ignored){ }
-        fallbackId="";
+        if(manager!=null&&id!=null&&!id.isEmpty())try{manager.cancel(fallbackNotificationId(id));}catch(RuntimeException ignored){ }
+        if(id==null||id.equals(fallbackId))fallbackId="";
     }
     private void shutdown(){
-        handler.removeCallbacks(tick);removeOverlay();cancelFallback();stopSelf();
+        handler.removeCallbacks(tick);removeOverlay();cancelFallback(fallbackId);stopSelf();
     }
     @Override public void onDestroy(){
+        if(activeInstance==this)activeInstance=null;
         handler.removeCallbacks(tick);
-        removeOverlay();cancelFallback();
+        removeOverlay();cancelFallback(fallbackId);
+        foregroundStarted=false;
         if(Build.VERSION.SDK_INT>=24)stopForeground(STOP_FOREGROUND_REMOVE);else stopForeground(true);
         super.onDestroy();
     }

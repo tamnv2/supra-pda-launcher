@@ -228,6 +228,10 @@ final class ManagedRelay {
             throw new ReapprovalPending();
         }
         TimedLock.accept(c,value.optJSONObject("timed_lock"));
+        try{
+            java.util.List<String> revokedNotices=NoticeInbox.applyRevocations(c,value.optJSONArray("revoked_notices"));
+            if(!revokedNotices.isEmpty())NoticeOverlayService.handleRevoked(c,revokedNotices);
+        }catch(Exception ignored){LauncherDiagnostics.recordOperationalEvent(c,"managed_notice","revoke_invalid");}
         try{NoticeInbox.accept(c,value.optJSONArray("notices"));}catch(Exception ignored){LauncherDiagnostics.recordOperationalEvent(c,"managed_notice","snapshot_invalid");}
         DeviceCondition.accept(c,value);
         LauncherOperationalState.accept(c,value);

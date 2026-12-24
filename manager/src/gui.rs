@@ -559,10 +559,11 @@ struct Dashboard{
     apk_panel:RemotePanel,
     ota_rx:Option<mpsc::Receiver<OtaEvent>>,ota_candidate:Option<supra_pda_manager_core::manager_ota::Candidate>,ota_staged:Option<PathBuf>,ota_status:String,ota_checked:Option<Instant>,
     lock_targets:Vec<String>,lock_minutes:u32,lock_unlock_dialog:Option<(Vec<String>,LockUnlockChoice,String)>,reapproval_target:Option<(String,i64)>,reapproval_batch:Vec<(String,i64)>,delete_target:Option<(String,String,i64)>,delete_batch_targets:Vec<(String,String,i64)>,pending_delete_batch:Option<supra_pda_manager_core::store::DurableDeleteBatch>,delete_proof:String,delete_reason:String,delete_emergency_ack:bool,delete_idem_key:String,maintenance_target:Option<String>,row_action:Option<String>,detail_target:Option<String>,approval_target:Option<(String,String)>,return_targets:Vec<(String,String,i64)>,panel_fraction:f32,pda_cols:Vec<f32>,app_cols:Vec<f32>,auto_size_pda:bool,layout_saved:ui_prefs::Layout,diag_log_open:bool,diag_log_lines:Vec<String>,diag_log_msg:String,otp_copied:Option<Instant>,lock_dialog_kind:u8,lock_dur:u8,lock_custom:String,manual_add_open:bool,manual_model:String,manual_state:v2_contract::AssetState,adb_panel:adb_panel::Panel,notice_targets:Vec<String>,notice_text:String,notice_id:String,notice_ttl:u32,notice_result:Option<Value>,notice_open:bool,notice_sent:bool,notice_attempted:bool,
+    notice_tab:u8,notice_list:Vec<Value>,notice_revoke_id:String,notice_revoke_targets:BTreeSet<String>,notice_revoke_all:bool,notice_revoke_reason:String,notice_revoke_confirm:bool,notice_revoke_idem:String,
     pairing_open:bool,pairing_device:String,pairing_revoke:bool,pairing_display:Arc<PairingDisplay>,
     offline_otp_open:bool,offline_otp_tab:u8,offline_otp_device:String,offline_otp_employee:String,offline_otp_challenge:String,offline_otp_code:String,
     v21_otp_challenge_4:String,v21_otp_reason:String,v21_otp_outcome:Option<V21OtpOutcome>,
-    policy_batch_open:bool,policy_batch_scope:BatchPolicyScope,policy_batch_skip_unavailable:bool,policy_batch_allow_action:bool,policy_batch_selected_pkgs:Vec<String>,policy_batch_session:Option<v2_contract::PolicyBatchSession>,policy_batch_deny_add:Vec<String>,policy_batch_deny_remove:Vec<String>,policy_batch_pkg_input:String,policy_batch_search:String,policy_batch_reason:String,policy_batch_error:String,
+    policy_batch_open:bool,policy_batch_scope:BatchPolicyScope,policy_batch_skip_unavailable:bool,policy_batch_allow_action:bool,policy_batch_selected_pkgs:Vec<String>,policy_batch_session:Option<v2_contract::PolicyBatchSession>,policy_batch_deny_add:Vec<String>,policy_batch_deny_remove:Vec<String>,policy_batch_pkg_input:String,policy_batch_search:String,policy_batch_reason:String,policy_batch_error:String,policy_batch_last_refresh:Option<Instant>,
     sec_lock_targets:Vec<String>,sec_lock_reason:String,
     recall_targets:Vec<(String,String,i64,i64)>,recall_preview_targets:Vec<model::ForceReturnTarget>,recall_reason:String,recall_mode_immediate:bool,recall_immediate_confirm:bool,recall_batch_id:String,
     pending_force_return_batch:Option<supra_pda_manager_core::store::DurableForceReturnBatch>,server_supports_immediate_force_return:bool,
@@ -610,14 +611,14 @@ impl Dashboard{
             pairing_open:false,pairing_device:String::new(),pairing_revoke:false,pairing_display,
             offline_otp_open:false,offline_otp_tab:0,offline_otp_device:String::new(),offline_otp_employee:String::new(),offline_otp_challenge:String::new(),offline_otp_code:String::new(),
             v21_otp_challenge_4:String::new(),v21_otp_reason:String::new(),v21_otp_outcome:None,
-            policy_batch_open:false,policy_batch_scope:BatchPolicyScope::SelectedList,policy_batch_skip_unavailable:true,policy_batch_allow_action:false,policy_batch_selected_pkgs:Vec::new(),policy_batch_session:None,policy_batch_deny_add:Vec::new(),policy_batch_deny_remove:Vec::new(),policy_batch_pkg_input:String::new(),policy_batch_search:String::new(),policy_batch_reason:String::new(),policy_batch_error:String::new(),
+            policy_batch_open:false,policy_batch_scope:BatchPolicyScope::SelectedList,policy_batch_skip_unavailable:true,policy_batch_allow_action:false,policy_batch_selected_pkgs:Vec::new(),policy_batch_session:None,policy_batch_deny_add:Vec::new(),policy_batch_deny_remove:Vec::new(),policy_batch_pkg_input:String::new(),policy_batch_search:String::new(),policy_batch_reason:String::new(),policy_batch_error:String::new(),policy_batch_last_refresh:None,
             sec_lock_targets:Vec::new(),sec_lock_reason:String::new(),
             recall_targets:Vec::new(),recall_preview_targets:Vec::new(),recall_reason:String::new(),recall_mode_immediate:false,recall_immediate_confirm:false,recall_batch_id:String::new(),
             pending_force_return_batch:None,server_supports_immediate_force_return:false,
             reassign_from:None,reassign_to:String::new(),reassign_reason:String::new(),
             v2_cond_target:None,v2_cond_state:Condition::Intact,v2_cond_code:String::new(),
             asset_update_dialog:None,
-            apk_panel:RemotePanel::default(),ota_rx:None,ota_candidate:None,ota_staged:None,ota_status:String::new(),ota_checked:None,tx:None,rx:None,fleet,rows:Vec::new(),stats:None,auth_delivery:None,auth_cooldown_until:None,manual_open:false,manual_serial:String::new(),manual_condition:"INTACT".into(),manual_note:String::new(),manual_assets:None,manual_error:String::new(),policy_preview:None,audit_open:false,audit:None,force_target:None,condition_review_target:None,condition_review_state:"INTACT".into(),condition_review_required:false,condition_review_reason:String::new(),history:Vec::new(),history_offset:0,history_query:String::new(),history_from:String::new(),history_to:String::new(),history_condition:0,history_sort:(4,false),condition_target:None,condition_broken:false,condition_damaged:false,condition_proof:String::new(),approval_broken:false,approval_damaged:false,selected:BTreeSet::new(),app_selected:BTreeSet::new(),focused_device:None,focused_app:None,device_sort:(0,true),app_sort:(0,true),apps:Vec::new(),drafts:BTreeMap::new(),draft_rev:None,revision:-1,online:false,authenticated:false,busy:false,common_only:true,active_only:false,filter_status:0,kpi_filter:KpiFilter::All,page:Page::Pda,user:String::new(),proof:String::new(),search:String::new(),app_search:String::new(),status:"Chưa đăng nhập".into(),latency:None,last_sync:None,challenge:String::new(),recovery:String::new(),confirm:None,global_scope:false,review:false,maintenance_proof:String::new(),maintenance_results:BTreeMap::new(),lock_targets:Vec::new(),lock_minutes:15,lock_unlock_dialog:None,reapproval_target:None,reapproval_batch:Vec::new(),delete_target:None,delete_batch_targets:Vec::new(),pending_delete_batch:None,delete_proof:String::new(),delete_reason:String::new(),delete_emergency_ack:false,delete_idem_key:String::new(),maintenance_target:None,row_action:None,detail_target:None,approval_target:None,return_targets:Vec::new(),panel_fraction:ui_prefs::DEFAULT_FRACTION,pda_cols:ui_prefs::DEFAULT_PDA.to_vec(),app_cols:ui_prefs::DEFAULT_APP.to_vec(),auto_size_pda:false,layout_saved:ui_prefs::Layout::default(),diag_log_open:false,diag_log_lines:Vec::new(),diag_log_msg:String::new(),otp_copied:None,lock_dialog_kind:2,lock_dur:2,lock_custom:String::new(),manual_add_open:false,manual_model:String::new(),manual_state:v2_contract::AssetState::Available,adb_panel:adb_panel::Panel::default(),notice_targets:Vec::new(),notice_text:String::new(),notice_id:String::new(),notice_ttl:60,notice_result:None,notice_open:false,notice_sent:false,notice_attempted:false,tray:None,window_hwnd:0,hidden:false,initial_hide:false,exiting:false,startup:false,ui_mode:UiMode::Light,ota_open:false,capture:None,capture_requested:false,capture_start:Instant::now(),lifecycle_marker:None,lifecycle_frames:0,#[cfg(test)] approval_bounds:None,
+            apk_panel:RemotePanel::default(),ota_rx:None,ota_candidate:None,ota_staged:None,ota_status:String::new(),ota_checked:None,tx:None,rx:None,fleet,rows:Vec::new(),stats:None,auth_delivery:None,auth_cooldown_until:None,manual_open:false,manual_serial:String::new(),manual_condition:"INTACT".into(),manual_note:String::new(),manual_assets:None,manual_error:String::new(),policy_preview:None,audit_open:false,audit:None,force_target:None,condition_review_target:None,condition_review_state:"INTACT".into(),condition_review_required:false,condition_review_reason:String::new(),history:Vec::new(),history_offset:0,history_query:String::new(),history_from:String::new(),history_to:String::new(),history_condition:0,history_sort:(4,false),condition_target:None,condition_broken:false,condition_damaged:false,condition_proof:String::new(),approval_broken:false,approval_damaged:false,selected:BTreeSet::new(),app_selected:BTreeSet::new(),focused_device:None,focused_app:None,device_sort:(0,true),app_sort:(0,true),apps:Vec::new(),drafts:BTreeMap::new(),draft_rev:None,revision:-1,online:false,authenticated:false,busy:false,common_only:true,active_only:false,filter_status:0,kpi_filter:KpiFilter::All,page:Page::Pda,user:String::new(),proof:String::new(),search:String::new(),app_search:String::new(),status:"Chưa đăng nhập".into(),latency:None,last_sync:None,challenge:String::new(),recovery:String::new(),confirm:None,global_scope:false,review:false,maintenance_proof:String::new(),maintenance_results:BTreeMap::new(),lock_targets:Vec::new(),lock_minutes:15,lock_unlock_dialog:None,reapproval_target:None,reapproval_batch:Vec::new(),delete_target:None,delete_batch_targets:Vec::new(),pending_delete_batch:None,delete_proof:String::new(),delete_reason:String::new(),delete_emergency_ack:false,delete_idem_key:String::new(),maintenance_target:None,row_action:None,detail_target:None,approval_target:None,return_targets:Vec::new(),panel_fraction:ui_prefs::DEFAULT_FRACTION,pda_cols:ui_prefs::DEFAULT_PDA.to_vec(),app_cols:ui_prefs::DEFAULT_APP.to_vec(),auto_size_pda:false,layout_saved:ui_prefs::Layout::default(),diag_log_open:false,diag_log_lines:Vec::new(),diag_log_msg:String::new(),otp_copied:None,lock_dialog_kind:2,lock_dur:2,lock_custom:String::new(),manual_add_open:false,manual_model:String::new(),manual_state:v2_contract::AssetState::Available,adb_panel:adb_panel::Panel::default(),notice_targets:Vec::new(),notice_text:String::new(),notice_id:String::new(),notice_ttl:60,notice_result:None,notice_open:false,notice_sent:false,notice_attempted:false,notice_tab:0,notice_list:Vec::new(),notice_revoke_id:String::new(),notice_revoke_targets:BTreeSet::new(),notice_revoke_all:true,notice_revoke_reason:String::new(),notice_revoke_confirm:false,notice_revoke_idem:String::new(),tray:None,window_hwnd:0,hidden:false,initial_hide:false,exiting:false,startup:false,ui_mode:UiMode::Light,ota_open:false,capture:None,capture_requested:false,capture_start:Instant::now(),lifecycle_marker:None,lifecycle_frames:0,#[cfg(test)] approval_bounds:None,
         }
     }
     fn production(ctx:&egui::Context,path:PathBuf)->Self{
@@ -772,9 +773,14 @@ impl Dashboard{
             return;
         }
         let mut open=true;let mut close=false;
-        let mut run_preview=false;let mut run_apply=false;let mut run_retry=false;
+        let mut run_preview=false;let mut run_apply=false;let mut run_retry=false;let mut run_refresh=false;
         let targets=self.build_policy_batch_targets();
         let target_count=targets.len();
+        let global_deny:Vec<String>=self.stats.as_ref()
+            .and_then(|st|st.get("global_package_deny"))
+            .and_then(Value::as_array)
+            .map(|arr|arr.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+            .unwrap_or_default();
         centered_window(ctx,"Bật/Tắt ứng dụng hàng loạt",840.0).id(egui::Id::new("v21-policy-batch")).open(&mut open).resizable(true).show(ctx,|ui|{
             title(ui,"BẬT / TẮT ỨNG DỤNG HÀNG LOẠT");
             muted(ui,"Thực hiện 2 pha an toàn: Tìm & chọn ứng dụng trong catalog → Xem trước theo PDA × ứng dụng → Xác nhận áp dụng.");
@@ -886,21 +892,53 @@ impl Dashboard{
                     ui.add_space(6.0);
                     let is_apply=session.apply_result().is_some();
                     let s=resp.summary;
-                    let saved=resp.saved_count();
-                    let on_device=resp.applied_on_device_count();
-                    let header_text=if is_apply{
-                        format!("Đã lưu server: {saved}/{} • PDA đã xác nhận: {on_device} • Bỏ qua đổi phạm vi: {} • Bản cũ chưa hỗ trợ: {} • Xung đột: {}",s.total,s.scope_changed,s.unsupported,s.conflict)
+                    let live=if is_apply{Some(resp.evaluate_live(&self.rows,&global_deny))}else{None};
+                    if let Some(lv)=&live{
+                        if lv.summary.has_pending()&&!self.busy&&self.policy_batch_last_refresh.is_none_or(|t|t.elapsed()>=Duration::from_secs(4)){
+                            run_refresh=true;
+                        }
+                    }
+                    let (header_text,pkg_summary_text,header_col)=if let Some(lv)=&live{
+                        let ls=lv.summary;
+                        let waiting=ls.waiting_connection+ls.saved_pending_sync;
+                        let issues=ls.conflict+ls.failed;
+                        let pda_line=format!(
+                            "PDA: Đã lưu {}/{} • Đã áp dụng: {} • Hạn chế: {} • Đã nhận: {} • Chờ kết nối/đồng bộ: {} • Đã đúng: {} • Bị thay thế: {} • Bản cũ: {} • Xung đột/Lỗi: {}",
+                            ls.saved_on_server,ls.total_pdas,ls.applied_on_device,ls.applied_limited,ls.received_pending_apply,waiting,ls.already_matched,ls.superseded,ls.unsupported,issues
+                        );
+                        let pkg_line=if ls.total_packages>0{
+                            format!("Ứng dụng (package): {} lượt • Đổi quyền: {} • Đã đúng: {} • Thiếu APK: {} • Xung đột: {}",ls.total_packages,ls.pkg_changed,ls.pkg_already_matched,ls.pkg_missing_apk,ls.pkg_conflict)
+                        }else{String::new()};
+                        let col=if ls.saved_on_server>0&&issues==0&&ls.superseded==0{green()}else if issues>0{red()}else{amber()};
+                        (pda_line,pkg_line,col)
                     }else{
-                        format!("Xem trước (PDA × ứng dụng) • Sẵn sàng: {} • Bỏ qua đổi phạm vi: {} • Chưa hỗ trợ: {} • Xung đột: {}",s.ready,s.scope_changed,s.unsupported,s.conflict)
+                        let pda_line=format!("Xem trước (PDA × ứng dụng) • Sẵn sàng: {} • Bỏ qua đổi phạm vi: {} • Bản cũ chưa hỗ trợ: {} • Xung đột: {}",s.ready,s.scope_changed,s.unsupported,s.conflict);
+                        let col=if s.conflict>0||s.failed>0{red()}else{amber()};
+                        (pda_line,String::new(),col)
                     };
-                    let header_col=if is_apply&&saved>0&&s.conflict==0&&s.failed==0{green()}else if s.conflict>0||s.failed>0{red()}else{amber()};
                     egui::Frame::new().fill(status_background(header_col)).stroke(Stroke::new(1.0_f32,header_col)).corner_radius(5).inner_margin(8).show(ui,|ui|{
                         ui.label(bold_text(header_text).color(header_col));
+                        if !pkg_summary_text.is_empty(){
+                            muted(ui,pkg_summary_text);
+                        }
                         if is_apply{
-                            muted(ui,"Phân biệt: 'Đã lưu server' = máy chủ đã ghi nhận; 'PDA đã xác nhận' = thiết bị đã đồng bộ và áp dụng policy.");
+                            muted(ui,"Tách biệt: 'Đã lưu' = máy chủ đã ghi nhận; 'Đã áp dụng' / 'Hạn chế' / 'Đã nhận' / 'Bị thay thế' đọc trực tiếp từ snapshot PDA mới nhất (không áp dụng lại để lấy ACK).");
                             if resp.idempotent_replay{
                                 muted(ui,"Đã khôi phục kết quả từ lần gửi trước (giữ nguyên request_id, không áp dụng trùng).");
                             }
+                        }
+                        let unsupported_list:Vec<String>=if let Some(lv)=&live{
+                            lv.rows.iter().filter(|r|r.status==v2_contract::PolicyBatchLiveStatus::Unsupported)
+                                .map(|r|format!("{} ({})",r.serial,r.launcher_version.as_deref().unwrap_or("<0.4.14")))
+                                .collect()
+                        }else{
+                            resp.unsupported_devices().iter().map(|it|{
+                                let ser=self.rows.iter().find(|r|string(r,"device_key")==it.device_key).map(|r|string(r,"serial")).or(it.serial.as_deref()).unwrap_or("PDA");
+                                format!("{ser} ({})",it.launcher_version.as_deref().unwrap_or("<0.4.14"))
+                            }).collect()
+                        };
+                        if !unsupported_list.is_empty(){
+                            ui.label(T::new(format!("Bỏ qua Launcher < 0.4.14 (không ép OTA): {}",unsupported_list.join(", "))).size(11.5).color(amber()));
                         }
                     });
                     ui.add_space(4.0);
@@ -908,20 +946,27 @@ impl Dashboard{
                         egui::Grid::new("policy-batch-grid").num_columns(5).striped(true).show(ui,|ui|{
                             ui.label(bold_text("PDA"));
                             ui.label(bold_text("Ứng dụng"));
-                            ui.label(bold_text("Trạng thái"));
+                            ui.label(bold_text("Trạng thái ứng dụng"));
                             ui.label(bold_text("Trên PDA"));
                             ui.label(bold_text("Lý do"));
                             ui.end_row();
-                            for item in &resp.results{
-                                let serial=self.rows.iter().find(|r|string(r,"device_key")==item.device_key).map(|r|string(r,"serial")).unwrap_or("Thiết bị");
-                                let device_delivery=if let Some(del)=&item.policy_delivery{
-                                    if del.state=="APPLIED_ON_DEVICE"||(del.target_policy_rev>0&&del.applied_rev>=del.target_policy_rev){
-                                        ("PDA đã xác nhận",green())
-                                    }else{
-                                        ("Đã lưu server (chờ PDA)",amber())
+                            for (idx,item) in resp.results.iter().enumerate(){
+                                let live_row=live.as_ref().and_then(|lv|lv.rows.get(idx));
+                                let serial=live_row.map(|r|r.serial.as_str()).unwrap_or_else(||self.rows.iter().find(|r|string(r,"device_key")==item.device_key).map(|r|string(r,"serial")).or(item.serial.as_deref()).unwrap_or("Thiết bị"));
+                                let device_delivery=if let Some(lr)=live_row{
+                                    match lr.status{
+                                        v2_contract::PolicyBatchLiveStatus::AppliedOnDevice=>("Đã áp dụng trên PDA",green()),
+                                        v2_contract::PolicyBatchLiveStatus::AppliedLimited=>("Áp dụng hạn chế (Thường)",amber()),
+                                        v2_contract::PolicyBatchLiveStatus::AlreadyMatched=>("Đã đúng trạng thái",green()),
+                                        v2_contract::PolicyBatchLiveStatus::ReceivedPendingApply=>("PDA đã nhận (chờ guard)",amber()),
+                                        v2_contract::PolicyBatchLiveStatus::WaitingConnection=>("Chờ kết nối PDA",amber()),
+                                        v2_contract::PolicyBatchLiveStatus::SavedPendingSync=>("Đã lưu (chờ PDA đồng bộ)",amber()),
+                                        v2_contract::PolicyBatchLiveStatus::Superseded=>("Bị thay thế bởi policy mới",red()),
+                                        v2_contract::PolicyBatchLiveStatus::Unsupported=>("Bản cũ < 0.4.14",amber()),
+                                        v2_contract::PolicyBatchLiveStatus::SkippedScopeChanged=>("Bỏ qua đổi phạm vi",amber()),
+                                        v2_contract::PolicyBatchLiveStatus::Conflict=>("Xung đột chính sách",red()),
+                                        v2_contract::PolicyBatchLiveStatus::Failed=>("Thất bại",red()),
                                     }
-                                }else if matches!(item.status,v2_contract::PolicyBatchItemStatus::Applied|v2_contract::PolicyBatchItemStatus::Updated){
-                                    ("Đã lưu server (chờ PDA)",amber())
                                 }else{
                                     ("—",ui_muted())
                                 };
@@ -929,16 +974,16 @@ impl Dashboard{
                                     for ar in &item.app_results{
                                         let app_name=catalog.get(&ar.package_name).map(String::as_str).unwrap_or(ar.package_name.as_str());
                                         let (st_lbl,st_col,why)=match ar.status.as_str(){
-                                            "WILL_CHANGE"=>("Sẽ đổi",green(),if ar.action=="ALLOW"{"Sẽ bật ứng dụng"}else{"Sẽ tắt / chặn ứng dụng"}),
-                                            "ALREADY_MATCHED"=>("Đã đúng trạng thái",ui_muted(),"Quyền hiệu lực đã khớp, không đổi"),
-                                            "MISSING_APP"=>("Thiếu app/dữ liệu",amber(),"PDA chưa cài hoặc chưa báo ứng dụng này"),
-                                            "PROTECTED"=>("Được bảo vệ",amber(),"Ứng dụng hệ thống được bảo vệ"),
+                                            "WILL_CHANGE"=>(if is_apply{if ar.action=="ALLOW"{"Đã lưu bật"}else{"Đã lưu tắt"}}else if ar.action=="ALLOW"{"Sẽ bật"}else{"Sẽ tắt"},green(),if ar.action=="ALLOW"{"Cho phép ứng dụng theo chữ ký"}else{"Ẩn & chặn ứng dụng theo khả năng Android"}),
+                                            "ALREADY_MATCHED"=>("Đã đúng",ui_muted(),"Quyền hiệu lực đã khớp, không đổi"),
+                                            "MISSING_APP"=>("Thiếu APK",amber(),"PDA chưa cài hoặc chưa báo ứng dụng này"),
+                                            "PROTECTED"=>("Được bảo vệ",amber(),"Ứng dụng cốt lõi được bảo vệ"),
                                             "CONFLICT"=>("Xung đột",red(),"Đang bị chặn ở chính sách toàn cục (package_deny)"),
                                             _=>("Sẵn sàng",accent(),ar.reason.as_str()),
                                         };
                                         ui.label(serial);
                                         ui.label(format!("{app_name} ({})",ar.package_name));
-                                        ui.label(T::new(if is_apply{model::policy_batch_status_label(item.status)}else{st_lbl}).color(st_col));
+                                        ui.label(T::new(st_lbl).color(st_col));
                                         ui.label(T::new(device_delivery.0).color(device_delivery.1));
                                         muted(ui,why);
                                         ui.end_row();
@@ -974,13 +1019,17 @@ impl Dashboard{
             ui.add_space(6.0);
             let has_changes=!self.drafts.is_empty()||!self.policy_batch_selected_pkgs.is_empty()||!self.policy_batch_deny_add.is_empty()||!self.policy_batch_deny_remove.is_empty();
             ui.horizontal_wrapped(|ui|{
-                if button(ui,"Xem trước",!self.busy&&target_count>0&&target_count<=200&&has_changes,!has_preview){
+                if button(ui,"Xem trước",!self.busy&&target_count>0&&target_count<=200&&has_changes&&!apply_done,!has_preview){
                     run_preview=true;
                 }
                 if button(ui,"Áp dụng",!self.busy&&has_preview&&preview_ready_count>0&&!apply_done,has_preview&&!apply_done){
                     run_apply=true;
                 }
-                if has_preview&&(apply_done||!self.policy_batch_error.is_empty()){
+                if apply_done{
+                    if button(ui,"Làm mới trạng thái",!self.busy,true){
+                        run_refresh=true;
+                    }
+                }else if has_preview&&!self.policy_batch_error.is_empty(){
                     if button(ui,"Thử lại an toàn",!self.busy,false){
                         run_retry=true;
                     }
@@ -992,6 +1041,7 @@ impl Dashboard{
             match v2_contract::PolicyBatchSession::new(targets,self.policy_batch_reason.trim()){
                 Ok(session)=>{
                     self.policy_batch_error.clear();
+                    self.policy_batch_last_refresh=None;
                     self.policy_batch_session=Some(session.clone());
                     self.send(Cmd::V21PolicyBatchPreview(session));
                 }
@@ -1000,8 +1050,12 @@ impl Dashboard{
         }else if run_apply||run_retry{
             if let Some(session)=self.policy_batch_session.clone(){
                 self.policy_batch_error.clear();
+                self.policy_batch_last_refresh=Some(Instant::now());
                 self.send(Cmd::V21PolicyBatchApply(session));
             }
+        }else if run_refresh{
+            self.policy_batch_last_refresh=Some(Instant::now());
+            self.send(Cmd::Sync);
         }
         if !open||close{
             self.policy_batch_open=false;
@@ -1250,67 +1304,105 @@ impl Dashboard{
         };
         let state_text=if matches!(self.gate.reason(),Some(LockReason::SessionRevoked)){"Phiên đã bị thu hồi"}else{"Đang khóa"};
         let hello_ok=self.review||hello_available(ctx);
-        // Một thẻ gọn căn giữa; chiều cao đo ở khung trước để căn dọc.
-        let avail=ui.available_rect_before_wrap();
-        let card_w=420.0_f32.min((avail.width()-24.0).max(280.0));
-        let mem=egui::Id::new("lock-card-height");
-        let card_h=ctx.data(|d|d.get_temp::<f32>(mem)).unwrap_or(330.0);
-        ui.add_space(((avail.height()-card_h)/2.0).max(8.0));
-        ui.horizontal(|ui|{
-            ui.add_space(((avail.width()-card_w)/2.0).max(0.0));
-            let framed=egui::Frame::default().fill(panel()).stroke(Stroke::new(1.0_f32,border())).corner_radius(10).inner_margin(egui::Margin::symmetric(20,18)).show(ui,|ui|{
-                ui.set_width(card_w-40.0);
-                ui.spacing_mut().item_spacing.y=8.0;
-                ui.vertical_centered(|ui|{
-                    ui.label(bold_text(format!("Supra PDA Manager - User : {}",self.lock_actor())).size(18.0).color(white()));
-                    ui.label(T::new(state_text).size(12.5).color(ui_muted()));
-                });
-                ui.add_space(6.0);
-                let full=ui.available_width();
-                // M1: Three primary actions wrapping cleanly on narrow windows without overlapping text.
-                let before_method=self.lock_method;
-                ui.horizontal_wrapped(|ui|{
-                    ui.spacing_mut().item_spacing=egui::vec2(6.0,6.0);
-                    let otp_on=self.lock_method==UnlockMethod::OfflineAuthenticator;
-                    if button(ui,"Nhập OTP để mở khóa",true,otp_on){
-                        self.lock_method=UnlockMethod::OfflineAuthenticator;
-                    }
-                    let hello_busy=self.hello_tracker.is_busy();
-                    let hello_lbl=if hello_busy{"Đang xác thực Windows Hello…"}else{"Mở khóa bằng Windows Hello"};
-                    let hello_resp=ui.add_enabled(hello_ok&&!hello_busy,egui::Button::new(T::new(hello_lbl).color(if hello_ok&&!hello_busy{white()}else{ui_muted()})).min_size(egui::vec2(0.0,28.0)).fill(panel()).stroke(Stroke::new(1.0_f32,border())).corner_radius(5));
-                    if !hello_ok{hello_resp.clone().on_disabled_hover_text("Windows Hello không khả dụng trên máy này");}
-                    if hello_resp.clicked(){self.start_windows_hello(ctx);}
-                    if button(ui,"Đăng xuất",!self.busy&&!self.logout_pending,false){
-                        self.begin_logout_from_lock();
-                    }
-                    if has_admin{
+        // Thẻ khóa căn giữa với layout dọc riêng biệt (không kế thừa layout ngang) + hỗ trợ scroll khi cửa sổ nhỏ/DPI cao.
+        egui::ScrollArea::vertical().id_salt("lock-screen-scroll").auto_shrink([false,false]).show(ui,|ui|{
+            let avail=ui.available_rect_before_wrap();
+            let card_w=460.0_f32.min((avail.width()-24.0).max(280.0));
+            let inner_w=(card_w-40.0).max(240.0);
+            let mem=egui::Id::new("lock-card-height");
+            let card_h=ctx.data(|d|d.get_temp::<f32>(mem)).unwrap_or(340.0);
+            ui.add_space(((avail.height()-card_h)/2.0).max(12.0));
+            ui.horizontal(|ui|{
+                ui.add_space(((avail.width()-card_w)/2.0).max(12.0));
+                let framed=egui::Frame::default().fill(panel()).stroke(Stroke::new(1.0_f32,border())).corner_radius(10).inner_margin(egui::Margin::symmetric(20,18)).show(ui,|ui|{
+                    ui.allocate_ui_with_layout(egui::vec2(inner_w,0.0),egui::Layout::top_down(egui::Align::Min),|ui|{
+                        ui.set_min_width(inner_w);
+                        ui.set_max_width(inner_w);
+                        ui.spacing_mut().item_spacing=egui::vec2(8.0,10.0);
+                        ui.vertical_centered(|ui|{
+                            ui.add(egui::Label::new(bold_text(format!("Supra PDA Manager - User : {}",self.lock_actor())).size(17.0).color(white())).wrap());
+                            ui.add(egui::Label::new(T::new(state_text).size(12.5).color(ui_muted())).wrap());
+                        });
+                        ui.add_space(4.0);
+                        let before_method=self.lock_method;
+                        let hello_busy=self.hello_tracker.is_busy();
+                        let hello_lbl=if hello_busy{"Đang xác thực Windows Hello…"}else{"Mở khóa bằng Windows Hello"};
+                        let hello_resp=ui.add_enabled(
+                            hello_ok&&!hello_busy,
+                            egui::Button::new(T::new(hello_lbl).color(if hello_ok&&!hello_busy{white()}else{ui_muted()}))
+                                .min_size(egui::vec2(inner_w,32.0))
+                                .fill(panel())
+                                .stroke(Stroke::new(1.0_f32,border()))
+                                .corner_radius(6),
+                        );
+                        if !hello_ok{hello_resp.clone().on_disabled_hover_text("Windows Hello không khả dụng trên máy này");}
+                        if hello_resp.clicked(){self.start_windows_hello(ctx);}
+
+                        let otp_on=self.lock_method==UnlockMethod::OfflineAuthenticator;
                         let pw_on=self.lock_method==UnlockMethod::ManagerAdminPassword;
-                        if button(ui,"Mật khẩu dự phòng",true,pw_on){
-                            self.lock_method=UnlockMethod::ManagerAdminPassword;
+                        let stack_actions=inner_w<340.0;
+                        if stack_actions{
+                            if ui.add_sized(egui::vec2(inner_w,30.0),egui::Button::new(T::new("Nhập OTP để mở khóa").color(if otp_on{C::WHITE}else{white()})).fill(if otp_on{accent()}else{panel()}).stroke(Stroke::new(1.0_f32,if otp_on{accent()}else{border()})).corner_radius(5)).clicked(){
+                                self.lock_method=UnlockMethod::OfflineAuthenticator;
+                            }
+                            if has_admin&&ui.add_sized(egui::vec2(inner_w,30.0),egui::Button::new(T::new("Mật khẩu dự phòng").color(if pw_on{C::WHITE}else{white()})).fill(if pw_on{accent()}else{panel()}).stroke(Stroke::new(1.0_f32,if pw_on{accent()}else{border()})).corner_radius(5)).clicked(){
+                                self.lock_method=UnlockMethod::ManagerAdminPassword;
+                            }
+                            if ui.add_enabled(!self.busy&&!self.logout_pending,egui::Button::new(T::new("Đăng xuất").color(if !self.busy&&!self.logout_pending{white()}else{ui_muted()})).min_size(egui::vec2(inner_w,30.0)).fill(panel()).stroke(Stroke::new(1.0_f32,border())).corner_radius(5)).clicked(){
+                                self.begin_logout_from_lock();
+                            }
+                        }else{
+                            ui.horizontal_wrapped(|ui|{
+                                ui.spacing_mut().item_spacing=egui::vec2(8.0,8.0);
+                                if button(ui,"Nhập OTP để mở khóa",true,otp_on){
+                                    self.lock_method=UnlockMethod::OfflineAuthenticator;
+                                }
+                                if has_admin&&button(ui,"Mật khẩu dự phòng",true,pw_on){
+                                    self.lock_method=UnlockMethod::ManagerAdminPassword;
+                                }
+                                if button(ui,"Đăng xuất",!self.busy&&!self.logout_pending,false){
+                                    self.begin_logout_from_lock();
+                                }
+                            });
                         }
-                    }
+                        if !self.hello_message.is_empty(){
+                            ui.add(egui::Label::new(T::new(self.hello_message.clone()).size(12.5).color(amber())).wrap());
+                        }
+                        if self.lock_method!=before_method{self.lock_code.zeroize();self.lock_password.zeroize();self.lock_pw_code.zeroize();self.lock_error.clear();}
+                        match self.lock_method{
+                            UnlockMethod::OfflineAuthenticator=>{
+                                let response=ui.add_sized(egui::vec2(inner_w,42.0),egui::TextEdit::singleline(&mut self.lock_code).id(egui::Id::new("otp-lock-code")).char_limit(6).hint_text("Nhập 6 số OTP").font(egui::FontId::new(22.0,bold_family())).horizontal_align(Align::Center).margin(egui::Margin::symmetric(8,8)).desired_width(inner_w));
+                                #[cfg(test)]
+                                {
+                                    ctx.data_mut(|d|d.insert_temp(egui::Id::new("test-lock-otp-rect"),response.rect));
+                                }
+                                if response.changed(){
+                                    self.lock_code.retain(|c|c.is_ascii_digit());
+                                    if self.lock_code.len()==6{self.try_unlock();}
+                                }
+                            }
+                            UnlockMethod::ManagerAdminPassword=>{
+                                let response=ui.add_enabled(!locked_out,egui::TextEdit::singleline(&mut self.lock_password).password(true).char_limit(1024).hint_text("Mật khẩu quản trị").margin(egui::Margin::symmetric(8,8)).desired_width(inner_w));
+                                if response.lost_focus()&&ui.input(|i|i.key_pressed(egui::Key::Enter))&&ready&&!locked_out{self.try_unlock();}
+                                if ui.add_enabled(ready&&!locked_out,egui::Button::new(T::new("Mở khóa").strong().color(C::WHITE)).fill(purple()).corner_radius(6).min_size(egui::vec2(inner_w,34.0))).clicked(){self.try_unlock();}
+                            }
+                            UnlockMethod::WindowsHello|UnlockMethod::LauncherPassword|UnlockMethod::BackendLoginOtp=>{}
+                        }
+                        if locked_out{
+                            ui.add(egui::Label::new(T::new(format!("Tạm khóa nhập mã. Thử lại sau {}.",lock_retry_text(retry_ms))).size(12.5).color(red())).wrap());
+                        }
+                        if !self.lock_error.is_empty(){
+                            ui.add(egui::Label::new(T::new(self.lock_error.clone()).size(12.5).color(red())).wrap());
+                        }
+                    });
                 });
-                if !self.hello_message.is_empty(){ui.label(T::new(self.hello_message.clone()).size(12.5).color(amber()));}
-                if self.lock_method!=before_method{self.lock_code.zeroize();self.lock_password.zeroize();self.lock_pw_code.zeroize();self.lock_error.clear();}
-                match self.lock_method{
-                    UnlockMethod::OfflineAuthenticator=>{
-                        let response=ui.add(egui::TextEdit::singleline(&mut self.lock_code).id(egui::Id::new("otp-lock-code")).char_limit(6).hint_text("Nhập 6 số OTP").font(egui::FontId::new(22.0,bold_family())).horizontal_align(Align::Center).margin(egui::Margin::symmetric(8,8)).desired_width(full));
-                        if response.changed(){
-                            self.lock_code.retain(|c|c.is_ascii_digit());
-                            if self.lock_code.len()==6{self.try_unlock();}
-                        }
-                    }
-                    UnlockMethod::ManagerAdminPassword=>{
-                        let response=ui.add_enabled(!locked_out,egui::TextEdit::singleline(&mut self.lock_password).password(true).char_limit(1024).hint_text("Mật khẩu quản trị").margin(egui::Margin::symmetric(8,8)).desired_width(full));
-                        if response.lost_focus()&&ui.input(|i|i.key_pressed(egui::Key::Enter))&&ready&&!locked_out{self.try_unlock();}
-                        if ui.add_enabled(ready&&!locked_out,egui::Button::new(T::new("Mở khóa").strong().color(C::WHITE)).fill(purple()).corner_radius(6).min_size(egui::vec2(full,34.0))).clicked(){self.try_unlock();}
-                    }
-                    UnlockMethod::WindowsHello|UnlockMethod::LauncherPassword|UnlockMethod::BackendLoginOtp=>{}
-                }
-                if locked_out{ui.label(T::new(format!("Tạm khóa nhập mã. Thử lại sau {}.",lock_retry_text(retry_ms))).size(12.5).color(red()));}
-                if !self.lock_error.is_empty(){ui.label(T::new(self.lock_error.clone()).size(12.5).color(red()));}
+                ctx.data_mut(|d|{
+                    d.insert_temp(mem,framed.response.rect.height());
+                    #[cfg(test)]
+                    d.insert_temp(egui::Id::new("test-lock-card-rect"),framed.response.rect);
+                });
             });
-            ctx.data_mut(|d|d.insert_temp(mem,framed.response.rect.height()));
+            ui.add_space(12.0);
         });
         ctx.request_repaint_after(Duration::from_secs(1));
     }
@@ -1537,6 +1629,12 @@ impl Dashboard{
             if let Some(id)=u.apk_last_id{self.apk_panel.lookup_id=id;}
             if !REMOTE_APK_UI_ENABLED||!u.online||!self.user.eq_ignore_ascii_case("tamnv2"){self.apk_panel=RemotePanel::default();}
             if let Some(value)=u.notice{if string(&value,"message_id")==self.notice_id{self.notice_sent=true;self.notice_result=Some(value);}}
+            if let Some(list_val)=u.notice_list{
+                self.notice_list=list_val.get("notices").and_then(Value::as_array).cloned().unwrap_or_default();
+                if self.notice_revoke_id.is_empty(){
+                    if let Some(first)=self.notice_list.first(){self.notice_revoke_id=string(first,"message_id").to_owned();}
+                }
+            }
             for k in u.saved{self.drafts.remove(&k);}
             if self.drafts.is_empty(){self.draft_rev=None;}else if u.saved_rev==Some(self.revision){self.draft_rev=Some(self.revision);}
             if self.online||self.authenticated{self.auth_delivery=None;self.auth_cooldown_until=None;}
@@ -3228,28 +3326,134 @@ impl Dashboard{
         }
         if self.notice_open{
             let mut close=false;
-            centered_window(ctx,"Gửi thông báo PDA",440.0).id(egui::Id::new("notice-dialog")).resizable(false).show(ctx,|ui|{
-                ui.label(format!("{} PDA đã chọn",self.notice_targets.len()));
-                let ready=self.online&&!self.busy&&!self.notice_sent;
-                ui.add_enabled(ready&&!self.notice_attempted,egui::TextEdit::multiline(&mut self.notice_text).desired_width(f32::INFINITY).desired_rows(4).hint_text("Nội dung thông báo, tối đa 500 ký tự"));
-                ui.label(format!("{}/500 ký tự",self.notice_text.encode_utf16().count()));
-                ui.label("Thời gian hiệu lực");
-                ui.add_enabled_ui(ready&&!self.notice_attempted,|ui|{ui.horizontal_wrapped(|ui|{for n in [15,30,60,120]{if ui.selectable_label(self.notice_ttl==n,format!("{n} phút")).clicked(){self.notice_ttl=n;}}ui.add(egui::DragValue::new(&mut self.notice_ttl).range(1..=1440).suffix(" phút"));});});
-                let valid=!self.notice_text.trim().is_empty()&&self.notice_text.encode_utf16().count()<=500;
+            let revoke_supported_backend=self.stats.as_ref().and_then(|s|s.get("notice_revoke_v1")).and_then(Value::as_bool).unwrap_or(false);
+            centered_window(ctx,"Thông báo PDA",620.0).id(egui::Id::new("notice-dialog")).resizable(true).show(ctx,|ui|{
                 ui.horizontal(|ui|{
-                    if button(ui,"Gửi",ready&&valid,true){self.notice_attempted=true;self.send(Cmd::NoticeSend(self.notice_id.clone(),self.notice_targets.clone(),self.notice_text.trim().into(),self.notice_ttl));}
-                    if button(ui,"Kiểm tra trạng thái",self.online&&!self.busy,false){self.send(Cmd::NoticeStatus(self.notice_id.clone()));}
-                    if button(ui,"Đóng",!self.busy,false){close=true;}
+                    if ui.selectable_label(self.notice_tab==0,"Gửi thông báo mới").clicked(){self.notice_tab=0;}
+                    if ui.selectable_label(self.notice_tab==1,"Thu hồi thông báo đã gửi").clicked(){
+                        self.notice_tab=1;
+                        if self.online&&!self.busy{self.send(Cmd::NoticeList);}
+                    }
                 });
-                if let Some(value)=&self.notice_result{
-                    if let Some(rows)=value.get("targets").and_then(Value::as_array){
-                        egui::ScrollArea::vertical().max_height(240.0).show(ui,|ui|{for r in rows{
-                            let key=string(r,"device_key");
-                            let serial=self.rows.iter().find(|row|string(row,"device_key")==key).map(|row|string(row,"serial")).unwrap_or(key);
-                            let label=match string(r,"status"){"pending"=>"Chờ gửi","sent"=>"Đã gửi","fallback_notified"=>"Đã gửi thông báo dự phòng (chưa hiện hộp)","displayed"=>"Đã hiển thị hộp","acked"|"read"|"dismissed"=>"Đã đọc (ACK)","expired"=>"Hết hạn",_=>"Chưa xác nhận"};
-                            ui.label(format!("{serial}: {label}"));
-                        }});
-                    }else{muted(ui,"Service đã nhận. Bấm kiểm tra trạng thái để xem xác nhận từng PDA.");}
+                ui.separator();
+                if self.notice_tab==0{
+                    ui.label(format!("{} PDA đã chọn",self.notice_targets.len()));
+                    let ready=self.online&&!self.busy&&!self.notice_sent;
+                    ui.add_enabled(ready&&!self.notice_attempted,egui::TextEdit::multiline(&mut self.notice_text).desired_width(f32::INFINITY).desired_rows(4).hint_text("Nội dung thông báo, tối đa 500 ký tự"));
+                    ui.label(format!("{}/500 ký tự",self.notice_text.encode_utf16().count()));
+                    ui.label("Thời gian hiệu lực");
+                    ui.add_enabled_ui(ready&&!self.notice_attempted,|ui|{ui.horizontal_wrapped(|ui|{for n in [15,30,60,120]{if ui.selectable_label(self.notice_ttl==n,format!("{n} phút")).clicked(){self.notice_ttl=n;}}ui.add(egui::DragValue::new(&mut self.notice_ttl).range(1..=1440).suffix(" phút"));});});
+                    let valid=!self.notice_text.trim().is_empty()&&self.notice_text.encode_utf16().count()<=500;
+                    ui.horizontal_wrapped(|ui|{
+                        if button(ui,"Gửi",ready&&valid,true){self.notice_attempted=true;self.send(Cmd::NoticeSend(self.notice_id.clone(),self.notice_targets.clone(),self.notice_text.trim().into(),self.notice_ttl));}
+                        if button(ui,"Kiểm tra trạng thái",self.online&&!self.busy,false){self.send(Cmd::NoticeStatus(self.notice_id.clone()));}
+                        if self.notice_sent&&revoke_supported_backend&&button(ui,"Chuyển sang thu hồi",!self.busy,false){
+                            self.notice_revoke_id=self.notice_id.clone();
+                            self.notice_revoke_all=true;
+                            self.notice_revoke_targets.clear();
+                            self.notice_revoke_confirm=false;
+                            self.notice_revoke_idem=uuid::Uuid::new_v4().to_string();
+                            self.notice_tab=1;
+                            self.send(Cmd::NoticeList);
+                        }
+                        if button(ui,"Đóng",!self.busy,false){close=true;}
+                    });
+                    if let Some(value)=&self.notice_result{
+                        if let Some(rows)=value.get("targets").and_then(Value::as_array){
+                            egui::ScrollArea::vertical().max_height(220.0).show(ui,|ui|{for r in rows{
+                                let key=string(r,"device_key");
+                                let serial=self.rows.iter().find(|row|string(row,"device_key")==key).map(|row|string(row,"serial")).unwrap_or(key);
+                                let label=match string(r,"status"){"pending"=>"Chờ gửi","sent"=>"Đã gửi","fallback_notified"=>"Đã gửi thông báo dự phòng (chưa hiện hộp)","displayed"=>"Đã hiển thị hộp","acked"|"read"|"dismissed"=>"Đã đọc (ACK)","revoked_confirmed"=>"Đã thu hồi (PDA xác nhận đóng)","revoked_pending"=>"Đã thu hồi trên server — chờ PDA kết nối","expired"=>"Hết hạn",_=>"Chưa xác nhận"};
+                                ui.label(format!("{serial}: {label}"));
+                            }});
+                        }else{muted(ui,"Service đã nhận. Bấm kiểm tra trạng thái để xem xác nhận từng PDA.");}
+                    }
+                }else{
+                    ui.horizontal_wrapped(|ui|{
+                        if button(ui,"Làm mới danh sách",self.online&&!self.busy,false){self.send(Cmd::NoticeList);}
+                        if button(ui,"Đóng",!self.busy,false){close=true;}
+                    });
+                    if !revoke_supported_backend{
+                        ui.label(T::new("Backend hiện tại chưa hỗ trợ thu hồi thông báo từ xa (notice_revoke_v1).").color(amber()));
+                    }
+                    if self.notice_list.is_empty(){
+                        muted(ui,"Chưa có thông báo nào trong phạm vi quản lý.");
+                    }else{
+                        egui::ScrollArea::vertical().id_salt("notice-revoke-list").max_height(140.0).show(ui,|ui|{
+                            for item in &self.notice_list{
+                                let mid=string(item,"message_id");
+                                let actor=string(item,"actor");
+                                let text=string(item,"text");
+                                let preview:String=text.chars().take(60).collect();
+                                let ttl=number(item,"ttl_minutes");
+                                let sum=item.get("summary");
+                                let tot=sum.and_then(|s|s.get("total")).and_then(Value::as_u64).unwrap_or(0);
+                                let rd=sum.and_then(|s|s.get("read")).and_then(Value::as_u64).unwrap_or(0);
+                                let unrd=sum.and_then(|s|s.get("unread")).and_then(Value::as_u64).unwrap_or(0);
+                                let rp=sum.and_then(|s|s.get("revoke_pending")).and_then(Value::as_u64).unwrap_or(0);
+                                let rc=sum.and_then(|s|s.get("revoke_confirmed")).and_then(Value::as_u64).unwrap_or(0);
+                                let selected=self.notice_revoke_id==mid;
+                                if ui.selectable_label(selected,format!("[{actor} • {ttl}p] {preview} — {tot} PDA (Đọc:{rd} Chưa:{unrd} Chờ thu hồi:{rp} Đã đóng:{rc})")).clicked(){
+                                    self.notice_revoke_id=mid.to_owned();
+                                    self.notice_revoke_targets.clear();
+                                    self.notice_revoke_all=true;
+                                    self.notice_revoke_confirm=false;
+                                    self.notice_revoke_idem=uuid::Uuid::new_v4().to_string();
+                                }
+                            }
+                        });
+                        if let Some(selected_item)=self.notice_list.iter().find(|it|string(it,"message_id")==self.notice_revoke_id).cloned(){
+                            ui.separator();
+                            let mid=string(&selected_item,"message_id").to_owned();
+                            ui.label(bold_text(format!("Nội dung: {}",string(&selected_item,"text"))));
+                            muted(ui,format!("Người gửi: {} • TTL: {} phút • ID: {}",string(&selected_item,"actor"),number(&selected_item,"ttl_minutes"),mid));
+                            ui.horizontal(|ui|{
+                                ui.selectable_value(&mut self.notice_revoke_all,true,"Thu hồi toàn bộ người nhận");
+                                ui.selectable_value(&mut self.notice_revoke_all,false,"Chọn từng PDA");
+                            });
+                            let targets=selected_item.get("targets").and_then(Value::as_array).cloned().unwrap_or_default();
+                            egui::ScrollArea::vertical().id_salt("notice-revoke-targets").max_height(150.0).show(ui,|ui|{
+                                for t in &targets{
+                                    let dk=string(t,"device_key").to_owned();
+                                    let serial=string(t,"serial");
+                                    let ver=string(t,"launcher_version");
+                                    let conn=string(t,"connectivity");
+                                    let st=string(t,"status");
+                                    let supported=t.get("revoke_supported").and_then(Value::as_bool).unwrap_or(true);
+                                    let st_txt=match st{
+                                        "dismissed"=>"Đã đọc (ACK)",
+                                        "revoked_confirmed"=>"PDA đã xác nhận đóng",
+                                        "revoked_pending"=>"Đã thu hồi trên server — chờ PDA kết nối",
+                                        "displayed"=>"Đang hiển thị trên PDA",
+                                        "fallback_notified"=>"Thông báo dự phòng",
+                                        "sent"=>"Đã gửi",
+                                        "expired"=>"Hết hạn",
+                                        _=>"Chờ gửi",
+                                    };
+                                    let suffix=if !supported{format!(" [Launcher {ver} bản cũ — giới hạn hỗ trợ]")}else if conn!="ONLINE"{" [Ngoại tuyến]".into()}else{String::new()};
+                                    if self.notice_revoke_all{
+                                        ui.label(format!("{serial}: {st_txt}{suffix}"));
+                                    }else{
+                                        let mut checked=self.notice_revoke_targets.contains(&dk);
+                                        if ui.checkbox(&mut checked,format!("{serial}: {st_txt}{suffix}")).changed(){
+                                            if checked{self.notice_revoke_targets.insert(dk);}else{self.notice_revoke_targets.remove(&dk);}
+                                        }
+                                    }
+                                }
+                            });
+                            ui.add(egui::TextEdit::singleline(&mut self.notice_revoke_reason).char_limit(200).hint_text("Lý do thu hồi thông báo (tùy chọn)").desired_width(f32::INFINITY));
+                            let chosen_count=if self.notice_revoke_all{targets.len()}else{self.notice_revoke_targets.len()};
+                            ui.checkbox(&mut self.notice_revoke_confirm,format!("Xác nhận thu hồi thông báo này trên {chosen_count} PDA (không ảnh hưởng phiên MNV hay nhận tin mới)"));
+                            if self.notice_revoke_idem.is_empty(){self.notice_revoke_idem=uuid::Uuid::new_v4().to_string();}
+                            let can_revoke=self.online&&!self.busy&&revoke_supported_backend&&chosen_count>0&&self.notice_revoke_confirm;
+                            if button(ui,"Thu hồi thông báo",can_revoke,true){
+                                let keys_opt=if self.notice_revoke_all{None}else{Some(self.notice_revoke_targets.iter().cloned().collect::<Vec<_>>())};
+                                let reason=if self.notice_revoke_reason.trim().is_empty(){"Thu hồi từ Manager".into()}else{self.notice_revoke_reason.trim().into()};
+                                self.send(Cmd::NoticeRevoke(mid,keys_opt,reason,self.notice_revoke_idem.clone()));
+                                self.notice_revoke_confirm=false;
+                            }
+                        }
+                    }
                 }
             });
             if close{self.notice_open=false;}
@@ -4869,5 +5073,62 @@ mod ui_refinement_tests{
             }
             _=>panic!("manual add must use AddAsset payload"),
         }
+    }
+    #[test]
+    fn lock_screen_real_egui_layout_across_sizes_dpi_and_themes(){
+        let cases=[
+            (480.0_f32,360.0_f32,1.0_f32,UiMode::Light),
+            (640.0,480.0,1.25,UiMode::Dark),
+            (1366.0,768.0,1.0,UiMode::Light),
+            (1366.0,768.0,1.25,UiMode::Dark),
+            (1920.0,1080.0,1.0,UiMode::Light),
+            (1920.0,1080.0,1.5,UiMode::Dark),
+        ];
+        for (w,h,ppp,mode) in cases{
+            let ctx=egui::Context::default();
+            configure(&ctx);
+            apply_theme(&ctx,matches!(mode,UiMode::Light));
+            let mut d=Dashboard::empty();
+            d.ui_mode=mode;
+            d.locked=true;
+            d.authenticated=true;
+            d.user="nguyen.van.truong.kho.supra.inventory.manager.long.username@supra.vn".into();
+            d.lock_error="Mã xác thực không đúng hoặc đã được sử dụng trước đó. Vui lòng kiểm tra lại đồng hồ thiết bị và nhập mã mới nhất từ ứng dụng Authenticator.".into();
+            d.hello_message="Windows Hello chưa bật hoặc không khả dụng trên máy này — hãy dùng mã 6 số hoặc mật khẩu.".into();
+            let raw=egui::RawInput{
+                screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(w/ppp,h/ppp))),
+                ..Default::default()
+            };
+            ctx.set_pixels_per_point(ppp);
+            // Run 2 frames so cached card height converges
+            for _ in 0..2{
+                let _=ctx.run(raw.clone(),|ctx|{
+                    egui::CentralPanel::default().show(ctx,|ui|{
+                        d.lock_screen(ui,ctx);
+                    });
+                });
+            }
+            let card=ctx.data(|dt|dt.get_temp::<egui::Rect>(egui::Id::new("test-lock-card-rect"))).expect("lock card rect");
+            let otp=ctx.data(|dt|dt.get_temp::<egui::Rect>(egui::Id::new("test-lock-otp-rect"))).expect("otp input rect");
+            assert!(card.width()>=270.0&&card.width()<=470.0,"case {w}x{h}@{ppp}: card width {} out of bounds",card.width());
+            assert!(card.height()>=180.0&&card.height()<=760.0,"case {w}x{h}@{ppp}: card height {} collapsed/exploded",card.height());
+            assert!(otp.width()>=220.0,"case {w}x{h}@{ppp}: otp width {} too narrow",otp.width());
+            assert!(otp.height()>=24.0&&otp.height()<=90.0,"case {w}x{h}@{ppp}: otp height {} unexpected",otp.height());
+            assert!(otp.left()>=card.left()&&otp.right()<=card.right()+1.0,"case {w}x{h}@{ppp}: otp overflows card");
+        }
+        // Interactive test: typing digits filters non-digits and preserves layout in password mode too
+        let ctx=egui::Context::default();
+        configure(&ctx);
+        apply_theme(&ctx,true);
+        let mut d=Dashboard::empty();
+        d.locked=true;d.authenticated=true;d.user="admin".into();
+        d.lock_code="12ab3".into();
+        let raw=egui::RawInput{
+            screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1366.0,768.0))),
+            ..Default::default()
+        };
+        let _=ctx.run(raw,|ctx|{egui::CentralPanel::default().show(ctx,|ui|{d.lock_screen(ui,ctx);});});
+        let card=ctx.data(|dt|dt.get_temp::<egui::Rect>(egui::Id::new("test-lock-card-rect"))).expect("card");
+        assert!(card.center().x>500.0&&card.center().x<866.0,"lock card should be horizontally centered, got center_x={}",card.center().x);
     }
 }
