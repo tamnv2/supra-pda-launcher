@@ -15,7 +15,9 @@
       "physical_state": { "type": "string", "enum": ["INTACT", "SCREEN_BROKEN", "DAMAGED"] },
       "employee_code": { "type": ["string", "null"] },
       "expected_loan_session_id": { "type": ["string", "null"] },
-      "expected_revision": { "type": ["integer", "null"], "minimum": 0 }
+      "expected_revision": { "type": ["integer", "null"], "minimum": 0 },
+      "review_required": { "type": "boolean" },
+      "expected_manual_only": { "type": "boolean" }
     },
     "required": ["request_id", "expected_asset_revision"]
   },
@@ -32,12 +34,14 @@
       "asset_revision": { "type": "integer", "minimum": 1 },
       "loan_session_revoked": { "type": "boolean" },
       "tombstone_id": { "type": ["string", "null"] },
+      "idempotent_replay": { "type": "boolean" },
       "server_now_ms": { "type": "integer", "minimum": 0 }
     },
     "required": ["ok", "request_id", "asset_state", "exterior", "recall_state", "asset_revision"]
   },
   "errors": [
     { "error_code": "CAS_CONFLICT", "http": 409 },
+    { "error_code": "IDEMPOTENCY_CONFLICT", "http": 409 },
     { "error_code": "INVALID_ASSET_STATE", "http": 400 },
     { "error_code": "NOT_FOUND", "http": 404 }
   ]

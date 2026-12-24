@@ -1,0 +1,6 @@
+{
+  "ok": false,
+  "error_code": "IDEMPOTENCY_CONFLICT",
+  "http_status": 409,
+  "message": "Mã chống trùng đã dùng cho nội dung khác; đồng bộ lại rồi thử lại."
+}

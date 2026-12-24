@@ -286,6 +286,14 @@ impl Cmd{
             _=>false,
         }
     }
+    fn is_session_transition(&self)->bool{
+        match self{
+            Cmd::Tracked{cmd,..}=>cmd.is_session_transition(),
+            Cmd::Guarded(_,inner)=>inner.is_session_transition(),
+            Cmd::Login(..)|Cmd::Resume|Cmd::ResumeOtp(..)|Cmd::Logout=>true,
+            _=>false,
+        }
+    }
     fn op_kind_and_label(&self)->(supra_pda_manager_core::command_queue::OpKind,String){
         use supra_pda_manager_core::command_queue::OpKind;
         let single=|k:&str|{let mut s=BTreeSet::new();if !k.is_empty(){s.insert(k.to_owned());}s};
@@ -293,8 +301,8 @@ impl Cmd{
         match self{
             Cmd::Tracked{cmd,..}=>cmd.op_kind_and_label(),
             Cmd::Guarded(_,inner)=>inner.op_kind_and_label(),
-            Cmd::Login(..)|Cmd::Resume|Cmd::ResumeOtp(..)=>(OpKind::GlobalBarrier,"Đăng nhập".into()),
-            Cmd::Logout=>(OpKind::GlobalBarrier,"Đăng xuất".into()),
+            Cmd::Login(..)|Cmd::Resume|Cmd::ResumeOtp(..)=>(OpKind::AuthBarrier,"Đăng nhập".into()),
+            Cmd::Logout=>(OpKind::AuthBarrier,"Đăng xuất".into()),
             Cmd::CancelAuthenticator=>(OpKind::GlobalBarrier,"Hủy liên kết".into()),
             Cmd::Save(..)=>(OpKind::GlobalBarrier,"Lưu chính sách ứng dụng".into()),
             Cmd::V21PolicyBatchApply(..)=>(OpKind::GlobalBarrier,"Áp dụng chính sách hàng loạt".into()),
@@ -372,11 +380,12 @@ struct Update{
     op_session_gen:Option<u64>,
     op_ok:bool,
     op_refresh_failed:bool,
+    op_outcome:Option<supra_pda_manager_core::command_queue::OpOutcome>,
     snapshot_seq:u64,
 }
 impl Update{
     fn blank()->Self{
-        Self{authenticator:None,operator:None,verifier_session:None,status:String::new(),rows:None,stats:None,auth_delivery:None,policy_preview:None,manual_assets:None,audit:None,launcher_password:None,output:None,offline_exit_code:None,online:false,ws_live:false,authenticated:false,sync_changed:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None,notice:None,apk:None,apk_manifest:None,apk_last_id:None,live_batteries:None,live_presence:None,live_commands:None,asset_update_result:None,asset_batch_report:None,v21_otp_outcome:None,policy_batch_update:None,pending_delete_batch:None,pending_force_return_batch:None,server_supports_immediate_force_return:None,notice_list:None,completed_op_id:None,op_session_gen:None,op_ok:true,op_refresh_failed:false,snapshot_seq:0}
+        Self{authenticator:None,operator:None,verifier_session:None,status:String::new(),rows:None,stats:None,auth_delivery:None,policy_preview:None,manual_assets:None,audit:None,launcher_password:None,output:None,offline_exit_code:None,online:false,ws_live:false,authenticated:false,sync_changed:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None,notice:None,apk:None,apk_manifest:None,apk_last_id:None,live_batteries:None,live_presence:None,live_commands:None,asset_update_result:None,asset_batch_report:None,v21_otp_outcome:None,policy_batch_update:None,pending_delete_batch:None,pending_force_return_batch:None,server_supports_immediate_force_return:None,notice_list:None,completed_op_id:None,op_session_gen:None,op_ok:true,op_refresh_failed:false,op_outcome:None,snapshot_seq:0}
     }
 }
 type RuleKey=(String,String,String);
@@ -860,6 +869,11 @@ impl Worker{
                             }
                         }
                         out.op_refresh_failed=refresh_failed;
+                        out.op_outcome=Some(if refresh_failed{
+                            supra_pda_manager_core::command_queue::OpOutcome::SavedRefreshFailed
+                        }else{
+                            supra_pda_manager_core::command_queue::OpOutcome::Succeeded
+                        });
                         let msg=if refresh_failed{
                             format!("Máy chủ đã lưu ({} • {}), nhưng làm mới dữ liệu lỗi — bấm Làm mới.",resp.asset_state.label(),resp.exterior.label())
                         }else{
@@ -925,6 +939,16 @@ impl Worker{
                 }
                 let (ok,conflict,failed,unknown)=report.counts();
                 out.op_refresh_failed=report.refresh_failed;
+                let outcome=if ok==0{
+                    supra_pda_manager_core::command_queue::OpOutcome::Failed
+                }else if conflict>0||failed>0||unknown>0{
+                    supra_pda_manager_core::command_queue::OpOutcome::Partial
+                }else if report.refresh_failed{
+                    supra_pda_manager_core::command_queue::OpOutcome::SavedRefreshFailed
+                }else{
+                    supra_pda_manager_core::command_queue::OpOutcome::Succeeded
+                };
+                out.op_outcome=Some(outcome);
                 let summary=if conflict==0&&failed==0&&unknown==0{
                     if report.refresh_failed{
                         format!("Đã lưu {ok}/{} tài sản, nhưng làm mới dữ liệu lỗi",report.results.len())
@@ -935,7 +959,7 @@ impl Worker{
                     format!("Cập nhật tài sản: {ok} xong, {conflict} xung đột, {failed} lỗi, {unknown} chưa rõ")
                 };
                 out.asset_batch_report=Some(report);
-                if ok>0||conflict>0{Ok(summary)}else{Err(summary)}
+                if ok>0{Ok(summary)}else{Err(summary)}
             }
             Cmd::V21OtpIssue{device_key,serial,challenge_4}=>{
                 let ch=challenge_4.trim().to_owned();

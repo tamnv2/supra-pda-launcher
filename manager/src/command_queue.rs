@@ -10,9 +10,24 @@ pub const MAX_VISIBLE_TOASTS: usize = 3;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OpKind {
+    AuthBarrier,
     GlobalBarrier,
     TargetMutation(BTreeSet<String>),
     ReadOnly,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompleteResult {
+    pub entry: OpEntry,
+    pub is_current_session: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpOutcome {
+    Succeeded,
+    Partial,
+    SavedRefreshFailed,
+    Failed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,14 +118,24 @@ impl CommandQueue {
         self.pending.is_empty() && self.in_flight.is_none()
     }
 
-    pub fn has_barrier(&self) -> bool {
+    pub fn has_auth_barrier(&self) -> bool {
         self.in_flight
             .as_ref()
-            .is_some_and(|e| matches!(e.kind, OpKind::GlobalBarrier))
+            .is_some_and(|e| matches!(e.kind, OpKind::AuthBarrier))
             || self
                 .pending
                 .iter()
-                .any(|e| matches!(e.kind, OpKind::GlobalBarrier))
+                .any(|e| matches!(e.kind, OpKind::AuthBarrier))
+    }
+
+    pub fn has_barrier(&self) -> bool {
+        self.in_flight
+            .as_ref()
+            .is_some_and(|e| matches!(e.kind, OpKind::AuthBarrier | OpKind::GlobalBarrier))
+            || self
+                .pending
+                .iter()
+                .any(|e| matches!(e.kind, OpKind::AuthBarrier | OpKind::GlobalBarrier))
     }
 
     pub fn has_target_conflict(&self, targets: &BTreeSet<String>) -> bool {
@@ -119,7 +144,7 @@ impl CommandQueue {
         }
         let overlaps = |e: &OpEntry| match &e.kind {
             OpKind::TargetMutation(existing) => !existing.is_disjoint(targets),
-            OpKind::GlobalBarrier => true,
+            OpKind::AuthBarrier | OpKind::GlobalBarrier => true,
             OpKind::ReadOnly => false,
         };
         self.in_flight.as_ref().is_some_and(overlaps) || self.pending.iter().any(overlaps)
@@ -131,10 +156,18 @@ impl CommandQueue {
     }
 
     pub fn can_enqueue(&self, kind: &OpKind) -> Result<(), QueueError> {
+        if matches!(kind, OpKind::AuthBarrier) {
+            return if self.has_auth_barrier() {
+                Err(QueueError::BarrierActive)
+            } else {
+                Ok(())
+            };
+        }
         if self.pending.len() >= MAX_QUEUED {
             return Err(QueueError::Full);
         }
         match kind {
+            OpKind::AuthBarrier => unreachable!(),
             OpKind::GlobalBarrier => {
                 if self.has_barrier() {
                     return Err(QueueError::BarrierActive);
@@ -176,7 +209,7 @@ impl CommandQueue {
             return None;
         }
         while let Some(mut entry) = self.pending.pop_front() {
-            if entry.session_gen != self.session_gen && !matches!(entry.kind, OpKind::GlobalBarrier) {
+            if entry.session_gen != self.session_gen && !matches!(entry.kind, OpKind::AuthBarrier) {
                 continue;
             }
             entry.state = OpState::InFlight;
@@ -190,6 +223,8 @@ impl CommandQueue {
         self.in_flight.as_ref()
     }
 
+    /// Always reclaims the matching in-flight slot so stale completions never deadlock the queue.
+    /// `is_current_session` tells the UI whether it may display the result/toast.
     pub fn complete(
         &mut self,
         op_id: u64,
@@ -197,25 +232,31 @@ impl CommandQueue {
         state: OpState,
         message: impl Into<String>,
         refresh_failed: bool,
-    ) -> Option<OpEntry> {
+    ) -> Option<CompleteResult> {
         let mut entry = self.in_flight.take_if(|e| e.id == op_id)?;
-        if session_gen != self.session_gen && entry.session_gen != self.session_gen {
-            return None;
-        }
+        let is_current_session = (entry.session_gen == self.session_gen
+            && session_gen == self.session_gen)
+            || matches!(entry.kind, OpKind::AuthBarrier);
         entry.state = state;
         entry.message = sanitize_message(&message.into());
         entry.refresh_failed = refresh_failed;
-        self.push_recent(entry.clone());
-        Some(entry)
+        if is_current_session {
+            self.push_recent(entry.clone());
+        }
+        Some(CompleteResult {
+            entry,
+            is_current_session,
+        })
     }
 
-    /// Bumps session generation and cancels all queued non-barrier operations from the prior session.
+    /// Bumps session generation and cancels all queued non-auth operations from the prior session,
+    /// including stale non-auth GlobalBarriers (e.g. Save / PolicyBatchApply).
     pub fn on_session_change(&mut self) -> Vec<OpEntry> {
         self.session_gen = self.session_gen.wrapping_add(1);
         let mut dropped = Vec::new();
         let mut keep = VecDeque::new();
         while let Some(mut e) = self.pending.pop_front() {
-            if matches!(e.kind, OpKind::GlobalBarrier) {
+            if matches!(e.kind, OpKind::AuthBarrier) {
                 keep.push_back(e);
             } else {
                 e.state = OpState::Failed;
@@ -397,7 +438,8 @@ mod tests {
         let done = q
             .complete(a.id, a.session_gen, OpState::Succeeded, "Đã khóa A", false)
             .unwrap();
-        assert_eq!(done.state, OpState::Succeeded);
+        assert!(done.is_current_session);
+        assert_eq!(done.entry.state, OpState::Succeeded);
         let next = q.start_next().unwrap();
         assert_eq!(next.id, b.id);
     }
@@ -421,6 +463,18 @@ mod tests {
         assert_eq!(dropped.len(), 1);
         assert_eq!(dropped[0].id, old.id);
         assert!(q.start_next().is_none());
+    }
+
+    #[test]
+    fn r2a_step_a_session_change_drops_stale_non_auth_barrier() {
+        let mut q = CommandQueue::new();
+        let save = q.enqueue(OpKind::GlobalBarrier, "Lưu chính sách ứng dụng").unwrap();
+        let dropped = q.on_session_change();
+        assert!(
+            dropped.iter().any(|e| e.id == save.id),
+            "stale non-auth GlobalBarrier must be dropped on session change"
+        );
+        assert!(!q.has_barrier());
     }
 
     #[test]

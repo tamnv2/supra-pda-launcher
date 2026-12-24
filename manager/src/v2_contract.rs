@@ -331,6 +331,8 @@ pub struct AssetUpdateResponse {
     #[serde(default)]
     pub tombstone_id: Option<String>,
     #[serde(default)]
+    pub idempotent_replay: bool,
+    #[serde(default)]
     pub server_now_ms: Option<i64>,
 }
 
