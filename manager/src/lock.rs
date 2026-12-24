@@ -11,8 +11,10 @@ use supra_pda_manager_core::{session_gate::IdlePolicy,store::Store};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-/// Spec §01: Idle Lock options in minutes (0 = Off, 5, 10, 15, 30).
+/// Decision 2A: Idle Lock options in minutes (0 = Off, presets 5/10/15/30, custom 1..=1440).
 pub const IDLE_MINUTE_OPTIONS:[u32;5]=[0,5,10,15,30];
+pub const IDLE_CUSTOM_MIN:u32=supra_pda_manager_core::session_gate::IDLE_MIN_MINUTES;
+pub const IDLE_CUSTOM_MAX:u32=supra_pda_manager_core::session_gate::IDLE_MAX_MINUTES;
 pub const DEFAULT_IDLE_MINUTES:u32=5;
 pub const MAX_FAILURES:u32=5;
 pub const LOCKOUT_MILLIS:i64=5*60*1000;
@@ -31,13 +33,26 @@ impl UnlockMethod{
     pub fn label(self)->&'static str{match self{Self::WindowsHello=>"Windows Hello",Self::OfflineAuthenticator=>"Authenticator TOTP (6 số)",Self::ManagerAdminPassword=>"Mật khẩu quản trị Manager",Self::LauncherPassword=>"Mã quản trị Launcher (4 số)",Self::BackendLoginOtp=>"OTP đăng nhập backend"}}
 }
 pub fn normalize_idle_minutes(minutes:u32)->u32{
-    if IDLE_MINUTE_OPTIONS.contains(&minutes){minutes}else{DEFAULT_IDLE_MINUTES}
+    if minutes==0||(IDLE_CUSTOM_MIN..=IDLE_CUSTOM_MAX).contains(&minutes){minutes}else{DEFAULT_IDLE_MINUTES}
+}
+pub fn parse_custom_idle_minutes(text:&str)->Result<u32,&'static str>{
+    let trimmed=text.trim();
+    if trimmed.is_empty()||!trimmed.bytes().all(|b|b.is_ascii_digit()){
+        return Err("Nhập số nguyên từ 1 đến 1440 phút");
+    }
+    match trimmed.parse::<u32>(){
+        Ok(n) if (IDLE_CUSTOM_MIN..=IDLE_CUSTOM_MAX).contains(&n)=>Ok(n),
+        _=>Err("Nhập số nguyên từ 1 đến 1440 phút"),
+    }
 }
 pub fn idle_policy_from_minutes(minutes:u32)->IdlePolicy{
-    IdlePolicy::from_minutes(normalize_idle_minutes(minutes)).unwrap_or(IdlePolicy::Min5)
+    IdlePolicy::from_minutes(normalize_idle_minutes(minutes)).unwrap_or(IdlePolicy::MIN5)
 }
-pub fn idle_minutes_label(minutes:u32)->&'static str{
-    match normalize_idle_minutes(minutes){0=>"Tắt",5=>"5 phút",10=>"10 phút",15=>"15 phút",30=>"30 phút",_=>"5 phút"}
+pub fn idle_minutes_label(minutes:u32)->String{
+    match normalize_idle_minutes(minutes){
+        0=>"Tắt".into(),
+        n=>format!("{n} phút"),
+    }
 }
 pub fn idle_expired(elapsed_millis:u128,minutes:u32)->bool{
     match idle_policy_from_minutes(minutes).threshold_ms(){
@@ -222,20 +237,32 @@ pub fn looks_like_login_otp(proof:&str)->bool{
 mod tests{
     use super::*;
     #[test]fn idle_minutes_follow_spec_options(){
-        for m in IDLE_MINUTE_OPTIONS{
+        for m in [0,1,5,7,10,15,30,1440]{
             assert_eq!(normalize_idle_minutes(m),m);
         }
-        assert_eq!(normalize_idle_minutes(7),DEFAULT_IDLE_MINUTES);
+        assert_eq!(normalize_idle_minutes(1441),DEFAULT_IDLE_MINUTES);
+        assert_eq!(normalize_idle_minutes(u32::MAX),DEFAULT_IDLE_MINUTES);
         assert_eq!(idle_policy_from_minutes(0),IdlePolicy::Off);
-        assert_eq!(idle_policy_from_minutes(5),IdlePolicy::Min5);
-        assert_eq!(idle_policy_from_minutes(10),IdlePolicy::Min10);
-        assert_eq!(idle_policy_from_minutes(15),IdlePolicy::Min15);
-        assert_eq!(idle_policy_from_minutes(30),IdlePolicy::Min30);
+        assert_eq!(idle_policy_from_minutes(1),IdlePolicy::Minutes(1));
+        assert_eq!(idle_policy_from_minutes(7),IdlePolicy::Minutes(7));
+        assert_eq!(idle_policy_from_minutes(5),IdlePolicy::MIN5);
+        assert_eq!(idle_policy_from_minutes(10),IdlePolicy::MIN10);
+        assert_eq!(idle_policy_from_minutes(15),IdlePolicy::MIN15);
+        assert_eq!(idle_policy_from_minutes(30),IdlePolicy::MIN30);
+        assert_eq!(idle_policy_from_minutes(1440),IdlePolicy::Minutes(1440));
         assert_eq!(idle_minutes_label(0),"Tắt");
+        assert_eq!(idle_minutes_label(7),"7 phút");
         assert_eq!(idle_minutes_label(15),"15 phút");
-        assert!(!idle_expired(5*60_000-1,5));
-        assert!(idle_expired(5*60_000,5));
+        assert_eq!(idle_minutes_label(1440),"1440 phút");
+        assert!(!idle_expired(7*60_000-1,7));
+        assert!(idle_expired(7*60_000,7));
         assert!(!idle_expired(99*60_000,0));
+        assert_eq!(parse_custom_idle_minutes(" 7 "),Ok(7));
+        assert_eq!(parse_custom_idle_minutes("1"),Ok(1));
+        assert_eq!(parse_custom_idle_minutes("1440"),Ok(1440));
+        for bad in ["","-5","0","1.5","abc","99999999999","1441"]{
+            assert!(parse_custom_idle_minutes(bad).is_err(),"should reject {bad:?}");
+        }
     }
     #[test]fn admin_verifier_stores_no_plaintext_and_checks_password(){
         let store=Store::open(":memory:").unwrap();

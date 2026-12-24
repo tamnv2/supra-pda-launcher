@@ -16,6 +16,7 @@ pub mod realtime;
 pub mod manual_assets;
 pub mod ui_prefs;
 pub mod diagnostics;
+pub mod command_queue;
 #[cfg(windows)]
 pub mod hello;
 

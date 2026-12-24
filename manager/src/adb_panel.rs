@@ -797,7 +797,10 @@ impl Panel{
             if let Some(texture)=self.qr_texture.clone(){
                 let mut open=true;let mut cancel=false;
                 egui::Window::new("Ghép nối PDA bằng QR").collapsible(false).resizable(false).open(&mut open)
-                    .anchor(egui::Align2::CENTER_CENTER,egui::Vec2::ZERO).show(ctx,|ui|{
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
+                    .movable(true)
+                    .constrain_to(ctx.screen_rect()).show(ctx,|ui|{
                         ui.label("PDA: Wireless debugging → Pair device with QR code");
                         ui.label("Quét mã một lần. Không cần nhập IP, cổng hoặc PIN.");
                         ui.vertical_centered(|ui|{ui.image((texture.id(),texture.size_vec2()));});
