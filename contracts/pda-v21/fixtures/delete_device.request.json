@@ -1,0 +1,8 @@
+{
+  "device_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "serial": "SYNTHETIC-B",
+  "expected_revision": 42,
+  "mode": "emergency",
+  "reason": "PDA thất lạc ngoài kho",
+  "idempotency_key": "delbatch:pack2-001:aaaaaaaaaaaaaaaa"
+}

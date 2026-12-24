@@ -558,7 +558,7 @@ struct Dashboard{
     challenge:String,recovery:String,confirm:Option<(String,String)>,global_scope:bool,review:bool,maintenance_proof:String,maintenance_results:BTreeMap<String,Value>,
     apk_panel:RemotePanel,
     ota_rx:Option<mpsc::Receiver<OtaEvent>>,ota_candidate:Option<supra_pda_manager_core::manager_ota::Candidate>,ota_staged:Option<PathBuf>,ota_status:String,ota_checked:Option<Instant>,
-    lock_targets:Vec<String>,lock_minutes:u32,lock_unlock_dialog:Option<(Vec<String>,LockUnlockChoice,String)>,reapproval_target:Option<(String,i64)>,reapproval_batch:Vec<(String,i64)>,delete_target:Option<(String,String,i64)>,delete_batch_targets:Vec<(String,String,i64)>,delete_proof:String,delete_reason:String,delete_emergency_ack:bool,delete_idem_key:String,maintenance_target:Option<String>,row_action:Option<String>,detail_target:Option<String>,approval_target:Option<(String,String)>,return_targets:Vec<(String,String,i64)>,panel_fraction:f32,pda_cols:Vec<f32>,app_cols:Vec<f32>,auto_size_pda:bool,layout_saved:ui_prefs::Layout,diag_log_open:bool,diag_log_lines:Vec<String>,diag_log_msg:String,otp_copied:Option<Instant>,lock_dialog_kind:u8,lock_dur:u8,lock_custom:String,manual_add_open:bool,manual_model:String,manual_state:v2_contract::AssetState,adb_panel:adb_panel::Panel,notice_targets:Vec<String>,notice_text:String,notice_id:String,notice_ttl:u32,notice_result:Option<Value>,notice_open:bool,notice_sent:bool,notice_attempted:bool,
+    lock_targets:Vec<String>,lock_minutes:u32,lock_unlock_dialog:Option<(Vec<String>,LockUnlockChoice,String)>,reapproval_target:Option<(String,i64)>,reapproval_batch:Vec<(String,i64)>,delete_target:Option<(String,String,i64)>,delete_batch_targets:Vec<(String,String,i64)>,pending_delete_batch:Option<supra_pda_manager_core::store::DurableDeleteBatch>,delete_proof:String,delete_reason:String,delete_emergency_ack:bool,delete_idem_key:String,maintenance_target:Option<String>,row_action:Option<String>,detail_target:Option<String>,approval_target:Option<(String,String)>,return_targets:Vec<(String,String,i64)>,panel_fraction:f32,pda_cols:Vec<f32>,app_cols:Vec<f32>,auto_size_pda:bool,layout_saved:ui_prefs::Layout,diag_log_open:bool,diag_log_lines:Vec<String>,diag_log_msg:String,otp_copied:Option<Instant>,lock_dialog_kind:u8,lock_dur:u8,lock_custom:String,manual_add_open:bool,manual_model:String,manual_state:v2_contract::AssetState,adb_panel:adb_panel::Panel,notice_targets:Vec<String>,notice_text:String,notice_id:String,notice_ttl:u32,notice_result:Option<Value>,notice_open:bool,notice_sent:bool,notice_attempted:bool,
     pairing_open:bool,pairing_device:String,pairing_revoke:bool,pairing_display:Arc<PairingDisplay>,
     offline_otp_open:bool,offline_otp_tab:u8,offline_otp_device:String,offline_otp_employee:String,offline_otp_challenge:String,offline_otp_code:String,
     v21_otp_challenge_4:String,v21_otp_reason:String,v21_otp_outcome:Option<V21OtpOutcome>,
@@ -615,7 +615,7 @@ impl Dashboard{
             reassign_from:None,reassign_to:String::new(),reassign_reason:String::new(),
             v2_cond_target:None,v2_cond_state:Condition::Intact,v2_cond_code:String::new(),
             asset_update_dialog:None,
-            apk_panel:RemotePanel::default(),ota_rx:None,ota_candidate:None,ota_staged:None,ota_status:String::new(),ota_checked:None,tx:None,rx:None,fleet,rows:Vec::new(),stats:None,auth_delivery:None,auth_cooldown_until:None,manual_open:false,manual_serial:String::new(),manual_condition:"INTACT".into(),manual_note:String::new(),manual_assets:None,manual_error:String::new(),policy_preview:None,audit_open:false,audit:None,force_target:None,condition_review_target:None,condition_review_state:"INTACT".into(),condition_review_required:false,condition_review_reason:String::new(),history:Vec::new(),history_offset:0,history_query:String::new(),history_from:String::new(),history_to:String::new(),history_condition:0,history_sort:(4,false),condition_target:None,condition_broken:false,condition_damaged:false,condition_proof:String::new(),approval_broken:false,approval_damaged:false,selected:BTreeSet::new(),app_selected:BTreeSet::new(),focused_device:None,focused_app:None,device_sort:(0,true),app_sort:(0,true),apps:Vec::new(),drafts:BTreeMap::new(),draft_rev:None,revision:-1,online:false,authenticated:false,busy:false,common_only:true,active_only:false,filter_status:0,kpi_filter:KpiFilter::All,page:Page::Pda,user:String::new(),proof:String::new(),search:String::new(),app_search:String::new(),status:"Chưa đăng nhập".into(),latency:None,last_sync:None,challenge:String::new(),recovery:String::new(),confirm:None,global_scope:false,review:false,maintenance_proof:String::new(),maintenance_results:BTreeMap::new(),lock_targets:Vec::new(),lock_minutes:15,lock_unlock_dialog:None,reapproval_target:None,reapproval_batch:Vec::new(),delete_target:None,delete_batch_targets:Vec::new(),delete_proof:String::new(),delete_reason:String::new(),delete_emergency_ack:false,delete_idem_key:String::new(),maintenance_target:None,row_action:None,detail_target:None,approval_target:None,return_targets:Vec::new(),panel_fraction:ui_prefs::DEFAULT_FRACTION,pda_cols:ui_prefs::DEFAULT_PDA.to_vec(),app_cols:ui_prefs::DEFAULT_APP.to_vec(),auto_size_pda:false,layout_saved:ui_prefs::Layout::default(),diag_log_open:false,diag_log_lines:Vec::new(),diag_log_msg:String::new(),otp_copied:None,lock_dialog_kind:2,lock_dur:2,lock_custom:String::new(),manual_add_open:false,manual_model:String::new(),manual_state:v2_contract::AssetState::Available,adb_panel:adb_panel::Panel::default(),notice_targets:Vec::new(),notice_text:String::new(),notice_id:String::new(),notice_ttl:60,notice_result:None,notice_open:false,notice_sent:false,notice_attempted:false,tray:None,window_hwnd:0,hidden:false,initial_hide:false,exiting:false,startup:false,ui_mode:UiMode::Light,ota_open:false,capture:None,capture_requested:false,capture_start:Instant::now(),lifecycle_marker:None,lifecycle_frames:0,#[cfg(test)] approval_bounds:None,
+            apk_panel:RemotePanel::default(),ota_rx:None,ota_candidate:None,ota_staged:None,ota_status:String::new(),ota_checked:None,tx:None,rx:None,fleet,rows:Vec::new(),stats:None,auth_delivery:None,auth_cooldown_until:None,manual_open:false,manual_serial:String::new(),manual_condition:"INTACT".into(),manual_note:String::new(),manual_assets:None,manual_error:String::new(),policy_preview:None,audit_open:false,audit:None,force_target:None,condition_review_target:None,condition_review_state:"INTACT".into(),condition_review_required:false,condition_review_reason:String::new(),history:Vec::new(),history_offset:0,history_query:String::new(),history_from:String::new(),history_to:String::new(),history_condition:0,history_sort:(4,false),condition_target:None,condition_broken:false,condition_damaged:false,condition_proof:String::new(),approval_broken:false,approval_damaged:false,selected:BTreeSet::new(),app_selected:BTreeSet::new(),focused_device:None,focused_app:None,device_sort:(0,true),app_sort:(0,true),apps:Vec::new(),drafts:BTreeMap::new(),draft_rev:None,revision:-1,online:false,authenticated:false,busy:false,common_only:true,active_only:false,filter_status:0,kpi_filter:KpiFilter::All,page:Page::Pda,user:String::new(),proof:String::new(),search:String::new(),app_search:String::new(),status:"Chưa đăng nhập".into(),latency:None,last_sync:None,challenge:String::new(),recovery:String::new(),confirm:None,global_scope:false,review:false,maintenance_proof:String::new(),maintenance_results:BTreeMap::new(),lock_targets:Vec::new(),lock_minutes:15,lock_unlock_dialog:None,reapproval_target:None,reapproval_batch:Vec::new(),delete_target:None,delete_batch_targets:Vec::new(),pending_delete_batch:None,delete_proof:String::new(),delete_reason:String::new(),delete_emergency_ack:false,delete_idem_key:String::new(),maintenance_target:None,row_action:None,detail_target:None,approval_target:None,return_targets:Vec::new(),panel_fraction:ui_prefs::DEFAULT_FRACTION,pda_cols:ui_prefs::DEFAULT_PDA.to_vec(),app_cols:ui_prefs::DEFAULT_APP.to_vec(),auto_size_pda:false,layout_saved:ui_prefs::Layout::default(),diag_log_open:false,diag_log_lines:Vec::new(),diag_log_msg:String::new(),otp_copied:None,lock_dialog_kind:2,lock_dur:2,lock_custom:String::new(),manual_add_open:false,manual_model:String::new(),manual_state:v2_contract::AssetState::Available,adb_panel:adb_panel::Panel::default(),notice_targets:Vec::new(),notice_text:String::new(),notice_id:String::new(),notice_ttl:60,notice_result:None,notice_open:false,notice_sent:false,notice_attempted:false,tray:None,window_hwnd:0,hidden:false,initial_hide:false,exiting:false,startup:false,ui_mode:UiMode::Light,ota_open:false,capture:None,capture_requested:false,capture_start:Instant::now(),lifecycle_marker:None,lifecycle_frames:0,#[cfg(test)] approval_bounds:None,
         }
     }
     fn production(ctx:&egui::Context,path:PathBuf)->Self{
@@ -1493,6 +1493,7 @@ impl Dashboard{
                     self.v21_otp_outcome=Some(outcome);
                 }
             }
+            if let Some(batch)=u.pending_delete_batch{self.pending_delete_batch=batch;}
             if let Some(res)=u.policy_batch_update{
                 match res{
                     Ok(session)=>{
@@ -2018,12 +2019,31 @@ impl Dashboard{
             ui.spacing_mut().item_spacing.x=6.0;
             ui.set_min_height(h+76.0);
             ui.allocate_ui_with_layout(Vec2::new(ui.available_width(),ROW_H1),Layout::left_to_right(Align::Center),|ui|self.filter(ui));
+            let is_owner=self.user.trim().eq_ignore_ascii_case("tamnv2");
+            if let Some(pending_batch)=self.pending_delete_batch.clone(){
+                let remaining=pending_batch.items.iter().filter(|i|!matches!(i.state.as_str(),"deleted"|"pending_ack")).count();
+                ui.horizontal_wrapped(|ui|{
+                    ui.label(bold_text(format!(
+                        "Đợt xóa hàng loạt chưa hoàn tất ({remaining}/{} mục còn lại — cần xác thực OWNER mới để tiếp tục):",
+                        pending_batch.items.len()
+                    )).color(amber()));
+                    if button(ui,"Tiếp tục batch",self.online&&!self.busy&&is_owner,true){
+                        self.delete_proof.zeroize();
+                        self.delete_idem_key=pending_batch.batch_id.clone();
+                        self.delete_reason=pending_batch.items.iter().find(|i|i.mode=="emergency"&&!i.reason.is_empty()).map(|i|i.reason.clone()).unwrap_or_default();
+                        self.delete_emergency_ack=false;
+                        self.delete_batch_targets=pending_batch.items.iter().filter(|i|!matches!(i.state.as_str(),"deleted"|"pending_ack")).map(|i|(i.device.clone(),i.serial.clone(),i.revision)).collect();
+                    }
+                    if button(ui,"Hủy batch tồn",!self.busy&&is_owner,false){
+                        self.send(Cmd::ClearPendingDeleteBatch);
+                    }
+                });
+            }
             let at=now();
             let visible=self.visible();
             let visible_ids:BTreeSet<String>=visible.iter().map(|i|asset_selection_id(&self.rows[*i])).collect();
             let hidden_selected=self.selected.iter().filter(|id|!visible_ids.contains(*id)).count();
             let active_rows=self.selected_rows();
-            let is_owner=self.user.trim().eq_ignore_ascii_case("tamnv2");
             let caps=model::compute_selection_capabilities(&active_rows,self.online,self.authenticated,self.busy,is_owner,at);
             let enrolled_keys:Vec<String>=active_rows.iter().filter(|r|!pending(r)&&!model::is_unenrolled_asset(r)).map(|r|string(r,"device_key").to_owned()).collect();
             let lk0=self.live_locked_keys();
@@ -2826,7 +2846,12 @@ impl Dashboard{
                 if button(ui,"Gọi PDA về chờ duyệt",manager,false){self.force_target=Some(ForceTarget{operation:"force-recall",device_key:key.clone(),serial:serial.clone(),model:model.clone(),revision,reason:String::new(),to_actor:String::new()});close=true;}
                 if button(ui,"Bàn giao Launcher (hợp đồng)",owner,false){self.force_target=Some(ForceTarget{operation:"launcher-handover",device_key:key.clone(),serial:serial.clone(),model:model.clone(),revision,reason:String::new(),to_actor:String::new()});close=true;}
                 if button(ui,"Thu hồi Launcher (hợp đồng)",owner,false){self.force_target=Some(ForceTarget{operation:"launcher-revoke",device_key:key.clone(),serial:serial.clone(),model:model.clone(),revision,reason:String::new(),to_actor:String::new()});close=true;}
-                if button(ui,"Xóa thành tombstone (OWNER)",owner,false){self.force_target=Some(ForceTarget{operation:"soft-delete",device_key:key.clone(),serial:serial.clone(),model:model.clone(),revision,reason:String::new(),to_actor:String::new()});close=true;}
+                if button(ui,"Xóa thành tombstone (OWNER)",owner,false){
+                    self.delete_proof.zeroize();self.delete_reason.clear();self.delete_emergency_ack=false;
+                    self.delete_idem_key=format!("del-{}",uuid::Uuid::new_v4());
+                    self.delete_target=Some((key.clone(),serial.clone(),revision));
+                    close=true;
+                }
             });
             if !open||close{self.admin_menu=None;}
         }

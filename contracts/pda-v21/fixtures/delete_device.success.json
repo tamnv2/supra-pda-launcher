@@ -1,0 +1,12 @@
+{
+  "device_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "deleted": true,
+  "delete_revision": 43,
+  "state_rev": 43,
+  "loan_rev": 8,
+  "session_revision": 3,
+  "mode": "emergency",
+  "reason": "PDA thất lạc ngoài kho",
+  "server_revoked": true,
+  "device_acknowledged": false
+}

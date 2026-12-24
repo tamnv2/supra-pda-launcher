@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://supra.cc/contracts/pda-v21/schemas/launcher_log_status.json",
+  "title": "launcher_log_status",
+  "type": "object",
+  "request": {
+    "type": "object",
+    "properties": {
+      "device_key": { "$ref": "common.json#/$defs/device_key" },
+      "bundle_id": { "type": "string", "pattern": "^[a-f0-9]{32,64}$" },
+      "content_sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
+    },
+    "required": ["device_key", "bundle_id"]
+  },
+  "response": {
+    "type": "object",
+    "properties": {
+      "status": { "type": "string", "enum": ["DRIVE_SYNCED", "BUFFERED", "NOT_FOUND", "CONFLICT"] },
+      "archived": { "type": "boolean" },
+      "content_verified": { "type": "boolean" }
+    },
+    "required": ["status", "archived", "content_verified"]
+  },
+  "errors": [
+    { "error_code": "LAUNCHER_LOG_CONTENT_MISMATCH", "http": 409 },
+    { "error_code": "LAUNCHER_LOG_BUNDLE_CONFLICT", "http": 409 },
+    { "error_code": "INVALID_LAUNCHER_RECEIPT_QUERY", "http": 400 }
+  ]
+}

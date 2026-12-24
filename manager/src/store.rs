@@ -3,6 +3,27 @@
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::{path::Path, time::Duration};
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DurableDeleteItem {
+    pub device: String,
+    pub serial: String,
+    pub revision: i64,
+    pub mode: String,
+    pub reason: String,
+    pub idempotency_key: String,
+    pub state: String, // "pending" | "deleted" | "pending_ack" | "failed"
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DurableDeleteBatch {
+    pub batch_id: String,
+    pub actor: String,
+    pub items: Vec<DurableDeleteItem>,
+}
+
+const PENDING_DELETE_BATCH_KEY: &str = "pending_delete_batch_v1";
+
 pub struct Store(Connection);
 
 #[derive(Debug, PartialEq, Eq)]
@@ -142,6 +163,89 @@ impl Store {
     }
     /// Invalidate the stored values before deletion so a failed DELETE
     /// leaves only empty values.
+    /// Persist durable delete batch plan & per-item progress before/during mutation.
+    /// Never stores OTP, proof, or session token.
+    pub fn save_delete_batch(&self, batch: &DurableDeleteBatch) -> rusqlite::Result<()> {
+        let raw = serde_json::to_vec(batch).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        self.save_setting(PENDING_DELETE_BATCH_KEY, &raw)
+    }
+
+    pub fn load_delete_batch(&self) -> rusqlite::Result<Option<DurableDeleteBatch>> {
+        match self.setting(PENDING_DELETE_BATCH_KEY)? {
+            None => Ok(None),
+            Some(raw) if raw.is_empty() => Ok(None),
+            Some(raw) => serde_json::from_slice(&raw)
+                .map(Some)
+                .map_err(|_| rusqlite::Error::InvalidQuery),
+        }
+    }
+
+    pub fn clear_delete_batch(&self) -> rusqlite::Result<()> {
+        self.erase_setting(PENDING_DELETE_BATCH_KEY)
+    }
+
+    /// Execute or resume a durable delete batch. Persists the approved scope &
+    /// per-item keys BEFORE calling `send`, persists progress after each item,
+    /// reuses exact original revision/idempotency_key on resume, and clears only
+    /// when every item has reached a terminal accepted state.
+    pub fn execute_durable_delete_batch<F>(
+        &self,
+        batch_id: &str,
+        actor: &str,
+        planned_items: Vec<DurableDeleteItem>,
+        mut send: F,
+    ) -> Result<DurableDeleteBatch, String>
+    where
+        F: FnMut(&DurableDeleteItem) -> Result<serde_json::Value, String>,
+    {
+        let mut batch = match self.load_delete_batch().map_err(|_| "Lỗi đọc batch xóa local")? {
+            Some(existing) if existing.batch_id == batch_id => existing,
+            _ => DurableDeleteBatch {
+                batch_id: batch_id.to_owned(),
+                actor: actor.to_owned(),
+                items: planned_items,
+            },
+        };
+        // Persist approved batch plan & per-item keys BEFORE any server mutation.
+        self.save_delete_batch(&batch).map_err(|_| "Không lưu được trạng thái batch xóa local")?;
+
+        for idx in 0..batch.items.len() {
+            if matches!(batch.items[idx].state.as_str(), "deleted" | "pending_ack") {
+                continue;
+            }
+            let item = batch.items[idx].clone();
+            match send(&item) {
+                Ok(resp) => {
+                    let deleted = resp.get("deleted").and_then(serde_json::Value::as_bool) == Some(true)
+                        && resp.get("delete_revision").and_then(serde_json::Value::as_i64).unwrap_or(0) > 0;
+                    let pending_ack = resp.get("pending").and_then(serde_json::Value::as_bool) == Some(true)
+                        && resp.get("revision").and_then(serde_json::Value::as_i64).unwrap_or(0) > 0;
+                    if deleted {
+                        batch.items[idx].state = "deleted".into();
+                        batch.items[idx].detail.clear();
+                    } else if pending_ack {
+                        batch.items[idx].state = "pending_ack".into();
+                        batch.items[idx].detail = "chờ PDA xác nhận an toàn".into();
+                    } else {
+                        batch.items[idx].state = "failed".into();
+                        batch.items[idx].detail = "chưa xác nhận xóa".into();
+                    }
+                }
+                Err(e) => {
+                    batch.items[idx].state = "failed".into();
+                    batch.items[idx].detail = e;
+                }
+            }
+            self.save_delete_batch(&batch).map_err(|_| "Không lưu được tiến độ batch xóa local")?;
+        }
+
+        let all_done = batch.items.iter().all(|i| matches!(i.state.as_str(), "deleted" | "pending_ack"));
+        if all_done {
+            let _ = self.clear_delete_batch();
+        }
+        Ok(batch)
+    }
+
     pub fn erase_setting(&self, key: &str) -> rusqlite::Result<()> {
         self.0.execute("UPDATE local_settings SET value = X'' WHERE key = ?1", [key])?;
         self.0.execute("DELETE FROM local_settings WHERE key = ?1", [key])?;
@@ -447,5 +551,80 @@ mod retention_tests{
         assert!(s.retain_gap_page(22,20,&[(24,"gap".into())]).is_err());
         assert_eq!(s.retain_gap_page(22,20,&[(22,"two".into()),(23,"three".into())]).unwrap(),23);
         assert_eq!(s.0.query_row("SELECT count(*) FROM inbox",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+    }
+
+    #[test]
+    fn durable_delete_batch_recovers_after_crash_without_secrets_or_revision_drift() {
+        let dir = std::env::temp_dir().join(format!("spm_batch_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("manager.db");
+        let _ = std::fs::remove_file(&db_path);
+
+        let items = vec![
+            DurableDeleteItem {
+                device: "a".repeat(64),
+                serial: "SER-1".into(),
+                revision: 11,
+                mode: "normal".into(),
+                reason: String::new(),
+                idempotency_key: "delbatch:b1:aaaa".into(),
+                state: "pending".into(),
+                detail: String::new(),
+            },
+            DurableDeleteItem {
+                device: "b".repeat(64),
+                serial: "SER-2".into(),
+                revision: 22,
+                mode: "emergency".into(),
+                reason: "Lost PDA".into(),
+                idempotency_key: "delbatch:b1:bbbb".into(),
+                state: "pending".into(),
+                detail: String::new(),
+            },
+        ];
+
+        // Phase 1: Manager persists batch BEFORE mutation, sends item 1, server processes item 1
+        // but connection drops / Manager crashes before receiving response!
+        {
+            let store = Store::open(&db_path).unwrap();
+            let res = store.execute_durable_delete_batch("b1", "tamnv2", items.clone(), |item| {
+                if item.serial == "SER-1" {
+                    // Simulated crash/lost response after server processed item 1
+                    Err("lost response".into())
+                } else {
+                    Ok(serde_json::json!({"deleted": true, "delete_revision": 23}))
+                }
+            }).unwrap();
+            assert_eq!(res.items[0].state, "failed");
+            assert_eq!(res.items[1].state, "deleted");
+            // Verify raw persisted JSON contains NO otp/proof/token fields
+            let raw = String::from_utf8(store.setting(PENDING_DELETE_BATCH_KEY).unwrap().unwrap()).unwrap();
+            assert!(!raw.contains("proof"));
+            assert!(!raw.contains("token"));
+            assert!(!raw.contains("otp"));
+        }
+
+        // Phase 2: Manager restarts (fresh Store handle). Must NOT auto-execute; loads persisted batch,
+        // and upon explicit OWNER resume, replays ONLY item 1 with EXACT original revision (11) & idempotency_key!
+        {
+            let store = Store::open(&db_path).unwrap();
+            let loaded = store.load_delete_batch().unwrap().expect("batch must survive restart");
+            assert_eq!(loaded.batch_id, "b1");
+            assert_eq!(loaded.items[0].revision, 11);
+            assert_eq!(loaded.items[0].idempotency_key, "delbatch:b1:aaaa");
+            assert_eq!(loaded.items[1].state, "deleted");
+
+            let mut replayed = Vec::new();
+            let resumed = store.execute_durable_delete_batch("b1", "tamnv2", Vec::new(), |item| {
+                replayed.push((item.serial.clone(), item.revision, item.idempotency_key.clone()));
+                // Server returns idempotent cached reply for item 1
+                Ok(serde_json::json!({"pending": true, "revision": 12}))
+            }).unwrap();
+            assert_eq!(replayed, vec![("SER-1".into(), 11, "delbatch:b1:aaaa".into())]);
+            assert_eq!(resumed.items[0].state, "pending_ack");
+            assert_eq!(resumed.items[1].state, "deleted");
+            assert!(store.load_delete_batch().unwrap().is_none(), "cleared once all items terminal");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://supra.cc/contracts/pda-v21/schemas/delete_device.json",
+  "title": "delete_device",
+  "type": "object",
+  "request": {
+    "type": "object",
+    "properties": {
+      "device_key": { "$ref": "common.json#/$defs/device_key" },
+      "serial": { "type": "string", "minLength": 1 },
+      "expected_revision": { "type": "integer", "minimum": 0 },
+      "mode": { "type": "string", "enum": ["normal", "emergency"] },
+      "reason": { "type": "string", "maxLength": 500 },
+      "idempotency_key": { "type": "string", "pattern": "^[A-Za-z0-9._:-]{8,128}$" }
+    },
+    "required": ["device_key", "serial", "expected_revision"]
+  },
+  "response": {
+    "type": "object",
+    "properties": {
+      "device_key": { "$ref": "common.json#/$defs/device_key" },
+      "serial": { "type": "string" },
+      "deleted": { "type": "boolean" },
+      "pending": { "type": "boolean" },
+      "delete_pending": { "type": "boolean" },
+      "revision": { "type": "integer", "minimum": 0 },
+      "delete_revision": { "type": "integer", "minimum": 0 },
+      "state_rev": { "type": "integer", "minimum": 0 },
+      "loan_rev": { "type": "integer", "minimum": 0 },
+      "session_revision": { "type": "integer", "minimum": 0 },
+      "manual_asset": { "type": "boolean" },
+      "mode": { "type": "string", "enum": ["normal", "emergency"] },
+      "reason": { "type": "string" },
+      "server_revoked": { "type": "boolean" },
+      "device_acknowledged": { "type": "boolean" }
+    },
+    "required": ["device_key", "deleted", "state_rev", "mode", "server_revoked", "device_acknowledged"]
+  },
+  "errors": [
+    { "error_code": "ACTIVE_LOAN", "http": 409 },
+    { "error_code": "PDA_OFFLINE_REQUIRES_EMERGENCY", "http": 409 },
+    { "error_code": "PDA_STATE_CHANGED", "http": 409 },
+    { "error_code": "REASON_REQUIRED", "http": 400 },
+    { "error_code": "IDEMPOTENCY_KEY_REQUIRED", "http": 400 },
+    { "error_code": "AUTH_DENIED", "http": 403 }
+  ]
+}

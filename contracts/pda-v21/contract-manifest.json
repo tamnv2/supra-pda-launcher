@@ -6,12 +6,12 @@
   "baseline": {
     "supra-inventory": {
       "branch": "feat/v21-contract",
-      "head": "5aad972ddb8105a445412de79eb290fa7eea339f",
+      "head": "7e72e6e369fbdf01c2b14a1bf277611e04f9217d",
       "note": "HEAD at manifest generation (this branch)."
     },
     "supra-pda-launcher": {
       "branch": "feat/v21-contract",
-      "head": "138b8f2ae8b641f2713897568d591ae89f671745",
+      "head": "35d1a4da1de417c0867101d9f86b84d2e676a346",
       "note": "HEAD at manifest generation; contracts are mirrored to this repo's contracts/pda-v21/."
     }
   },
@@ -62,6 +62,22 @@
       "sha256": "5a4e993b95c956311c95e6670fa928dc56e2dcf0c4ec4dbf98f01a6ae8f77049",
       "size_bytes": 280
     },
+    "fixtures/delete_device.active_loan.json": {
+      "sha256": "7a230d2d8ce09eace500ddd17715b84da7604268e1b06ef5a3fd8ce127368344",
+      "size_bytes": 71
+    },
+    "fixtures/delete_device.offline_requires_emergency.json": {
+      "sha256": "9e9c67f5696dcc5e93869f39863b4f0d21d007a373396907a6fef5ce46960cd6",
+      "size_bytes": 90
+    },
+    "fixtures/delete_device.request.json": {
+      "sha256": "43c91c11746c8f3ca8b42fdb7c0aac613431c8815ed77f8d34abdcf98971d39e",
+      "size_bytes": 267
+    },
+    "fixtures/delete_device.success.json": {
+      "sha256": "00e64df6bc13f8942740549a1ab2a1fc9746a2dba70f2952327181eda990ec00",
+      "size_bytes": 316
+    },
     "fixtures/device-keys.json": {
       "sha256": "8750ad88cd010eae566b133ab76248142abcb70d1243e53fa764e57e5bf23979",
       "size_bytes": 233
@@ -77,6 +93,18 @@
     "fixtures/device_sync.success.json": {
       "sha256": "864e6ee697355fab8043af77ea73d257adebde8581f6b30b2ec77a46faf1c673",
       "size_bytes": 943
+    },
+    "fixtures/launcher_log_status.content_mismatch.json": {
+      "sha256": "8fe2d6dad4139b321b405bcc66fae27a7e38a313405b0b83dc2313f8983547d5",
+      "size_bytes": 89
+    },
+    "fixtures/launcher_log_status.request.json": {
+      "sha256": "b19e425ed2cf2c4a31fb9ca0f48301192dc7448768f46a327f9b097397f98fe3",
+      "size_bytes": 226
+    },
+    "fixtures/launcher_log_status.success.json": {
+      "sha256": "17952ad06a04a6da6c90e5ef854027246e6041471c67f18fc069baa24c51b4a3",
+      "size_bytes": 79
     },
     "fixtures/offline_journal.request.json": {
       "sha256": "e42a404c3277c84bfb8a1d3a9d77d0cee394479cae7ca7f1980f6723c03ce8d7",
@@ -166,9 +194,17 @@
       "sha256": "0184755c4ff831ccb132774b931f43a2cbffaf094a7ce20f5b2668364825d80a",
       "size_bytes": 1262
     },
+    "schemas/delete_device.json": {
+      "sha256": "5ae2836c25a9d41f863a8407b8f5a25db68adcb5fb6801bc91f92fc44a3b66c2",
+      "size_bytes": 2015
+    },
     "schemas/device_sync.json": {
       "sha256": "44d3a34907e01c80ead5a011d2868b94aef0379e7cc7d81ca41663ec5ba0612c",
       "size_bytes": 2908
+    },
+    "schemas/launcher_log_status.json": {
+      "sha256": "c47b623a297e72c162ab443f06f80bf046092d94f3af60830ddadff834963620",
+      "size_bytes": 1064
     },
     "schemas/offline_journal.json": {
       "sha256": "eed196efe0cb96f888d5b30be9f6a2fa0870960c691640285a96538a8c9590f5",
@@ -187,5 +223,5 @@
       "size_bytes": 2627
     }
   },
-  "file_count": 41
+  "file_count": 50
 }
