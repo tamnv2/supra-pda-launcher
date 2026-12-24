@@ -956,7 +956,7 @@ impl Dashboard{
                                 let device_delivery=if let Some(lr)=live_row{
                                     match lr.status{
                                         v2_contract::PolicyBatchLiveStatus::AppliedOnDevice=>("Đã áp dụng trên PDA",green()),
-                                        v2_contract::PolicyBatchLiveStatus::AppliedLimited=>("Áp dụng hạn chế (Thường)",amber()),
+                                        v2_contract::PolicyBatchLiveStatus::AppliedLimited=>("Áp dụng hạn chế",amber()),
                                         v2_contract::PolicyBatchLiveStatus::AlreadyMatched=>("Đã đúng trạng thái",green()),
                                         v2_contract::PolicyBatchLiveStatus::ReceivedPendingApply=>("PDA đã nhận (chờ guard)",amber()),
                                         v2_contract::PolicyBatchLiveStatus::WaitingConnection=>("Chờ kết nối PDA",amber()),

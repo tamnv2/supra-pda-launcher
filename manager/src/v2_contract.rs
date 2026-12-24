@@ -145,7 +145,9 @@ impl LauncherCapabilities {
         if cap.lock_level.is_none() { cap.lock_level = top_str("lock_level"); }
         if cap.home_verified.is_none() { cap.home_verified = v.get("home_verified").and_then(Value::as_bool); }
         if cap.guard_connected.is_none() { cap.guard_connected = v.get("guard_connected").and_then(Value::as_bool); }
-        if !cap.reported
+        let explicit_reported = v.pointer("/launcher_capabilities/reported").and_then(Value::as_bool);
+        if explicit_reported.is_none()
+            && !cap.reported
             && (cap.launcher_mode.is_some()
                 || cap.enforcement_health.is_some()
                 || cap.home_verified.is_some()
@@ -154,6 +156,20 @@ impl LauncherCapabilities {
             cap.reported = true;
         }
         cap
+    }
+    pub fn has_full_system_enforcement(&self) -> bool {
+        if !self.reported {
+            return false;
+        }
+        let owner = self.launcher_mode.as_deref().is_some_and(|m| {
+            let up = m.trim().to_ascii_uppercase();
+            up == "DEVICE_OWNER" || up == "OWNER" || up == "DO" || up == "FULL_DO"
+        });
+        let healthy = self.enforcement_health.as_deref().is_some_and(|h| {
+            let up = h.trim().to_ascii_uppercase();
+            up == "HEALTHY" || up == "FULL"
+        });
+        owner && healthy && self.home_verified == Some(true) && self.guard_connected == Some(true)
     }
     pub fn is_owner_mode(&self, row: &Value) -> bool {
         if let Some(mode) = self.launcher_mode.as_deref() {
@@ -744,9 +760,7 @@ impl PolicyBatchResponse {
                         let live_received = d.get("policy_received_rev").and_then(Value::as_i64).unwrap_or(-1);
                         let live_applied = d.get("policy_applied_rev").and_then(Value::as_i64).unwrap_or(-1);
                         let connectivity = d.get("connectivity").and_then(Value::as_str).unwrap_or("");
-                        let launcher_mode = d.get("launcher_mode").and_then(Value::as_str).unwrap_or("");
-                        let enforcement_health = d.get("enforcement_health").and_then(Value::as_str).unwrap_or("");
-                        let guard_connected = d.get("guard_connected").and_then(Value::as_bool);
+                        let cap = LauncherCapabilities::from_row(d);
                         let live_pkg_deny: HashSet<&str> = d
                             .get("package_deny")
                             .and_then(Value::as_array)
@@ -780,10 +794,7 @@ impl PolicyBatchResponse {
                             summary.superseded += 1;
                             PolicyBatchLiveStatus::Superseded
                         } else if target_policy_rev > 0 && live_applied >= target_policy_rev {
-                            let limited = launcher_mode.eq_ignore_ascii_case("NORMAL")
-                                || enforcement_health.eq_ignore_ascii_case("LIMITED")
-                                || enforcement_health.eq_ignore_ascii_case("DEGRADED")
-                                || guard_connected == Some(false);
+                            let limited = !cap.has_full_system_enforcement();
                             if item.status == PolicyBatchItemStatus::Unchanged
                                 && item.changed == Some(false)
                                 && !item.app_results.is_empty()
@@ -815,9 +826,17 @@ impl PolicyBatchResponse {
                             .as_ref()
                             .is_some_and(|del| del.state == "APPLIED_ON_DEVICE" || (del.target_policy_rev > 0 && del.applied_rev >= del.target_policy_rev))
                             || matches!(item.policy_applied_rev, Some(app) if target_policy_rev > 0 && app >= target_policy_rev);
-                        if fallback_applied {
-                            summary.applied_on_device += 1;
-                            PolicyBatchLiveStatus::AppliedOnDevice
+                        if item.status == PolicyBatchItemStatus::Unchanged
+                            && item.changed == Some(false)
+                            && !item.app_results.is_empty()
+                            && item.app_results.iter().all(|a| a.status == "ALREADY_MATCHED")
+                        {
+                            summary.already_matched += 1;
+                            PolicyBatchLiveStatus::AlreadyMatched
+                        } else if fallback_applied {
+                            // No live capability metadata available: never overclaim full system enforcement from ACK alone.
+                            summary.applied_limited += 1;
+                            PolicyBatchLiveStatus::AppliedLimited
                         } else {
                             summary.saved_pending_sync += 1;
                             PolicyBatchLiveStatus::SavedPendingSync
@@ -1759,7 +1778,7 @@ pub(crate) mod tests {
 
         // Live sync snapshot arrives: Owner applied, Normal applied (limited), Received only (guard not ready), Offline waiting, Superseded by rev 3!
         let live_devices = vec![
-            json!({ "device_key": dk_owner, "serial": "PDA-01", "device_policy_revision": 2, "policy_received_rev": 10, "policy_applied_rev": 10, "connectivity": "ONLINE", "launcher_mode": "DEVICE_OWNER", "enforcement_health": "FULL", "guard_connected": true, "package_deny": ["com.ext.scan"] }),
+            json!({ "device_key": dk_owner, "serial": "PDA-01", "device_policy_revision": 2, "policy_received_rev": 10, "policy_applied_rev": 10, "connectivity": "ONLINE", "launcher_mode": "DEVICE_OWNER", "enforcement_health": "FULL", "home_verified": true, "guard_connected": true, "package_deny": ["com.ext.scan"] }),
             json!({ "device_key": dk_normal, "serial": "PDA-02", "device_policy_revision": 2, "policy_received_rev": 10, "policy_applied_rev": 10, "connectivity": "ONLINE", "launcher_mode": "NORMAL", "enforcement_health": "LIMITED", "guard_connected": true, "package_deny": ["com.ext.scan"] }),
             json!({ "device_key": dk_received, "serial": "PDA-03", "device_policy_revision": 2, "policy_received_rev": 10, "policy_applied_rev": 9, "connectivity": "ONLINE", "launcher_mode": "NORMAL", "enforcement_health": "DEGRADED", "guard_connected": false, "package_deny": ["com.ext.scan"] }),
             json!({ "device_key": dk_offline, "serial": "PDA-04", "device_policy_revision": 2, "policy_received_rev": 9, "policy_applied_rev": 9, "connectivity": "OFFLINE", "launcher_mode": "DEVICE_OWNER", "package_deny": ["com.ext.scan"] }),
@@ -1789,5 +1808,176 @@ pub(crate) mod tests {
         assert_eq!(report.rows[4].status, PolicyBatchLiveStatus::Superseded);
         assert_eq!(report.rows[5].status, PolicyBatchLiveStatus::Unsupported);
         assert_eq!(report.rows[5].launcher_version.as_deref(), Some("0.4.12"));
+    }
+
+    #[test]
+    fn policy_batch_evaluate_live_uses_real_launcher_capabilities_without_overclaiming_enforcement() {
+        let dk_std_healthy = "1".repeat(64);
+        let dk_do_healthy = "2".repeat(64);
+        let dk_do_maint = "3".repeat(64);
+        let dk_do_degraded = "4".repeat(64);
+        let dk_do_no_home = "5".repeat(64);
+        let dk_do_no_guard = "6".repeat(64);
+        let dk_unreported = "7".repeat(64);
+        let dk_legacy_full = "8".repeat(64);
+        let dk_legacy_normal = "9".repeat(64);
+        let dk_matched = "a".repeat(64);
+        let dk_superseded = "b".repeat(64);
+        let dk_missing_live = "c".repeat(64);
+
+        let mk_result = |dk: &str, serial: &str, status: &str, changed: bool, app_status: &str, app_applied: Option<i64>| {
+            json!({
+                "device_key": dk,
+                "serial": serial,
+                "status": status,
+                "applied": true,
+                "changed": changed,
+                "device_policy_revision": 4,
+                "policy_rev": 20,
+                "policy_applied_rev": app_applied,
+                "package_deny": ["com.ext.camera"],
+                "policy_delivery": {
+                    "state": if app_applied.is_some() { "APPLIED_ON_DEVICE" } else { "PENDING_DELIVERY" },
+                    "sent_rev": 20,
+                    "received_rev": app_applied.unwrap_or(19),
+                    "applied_rev": app_applied.unwrap_or(19),
+                    "target_policy_rev": 20,
+                    "device_policy_revision": 4
+                },
+                "app_results": [
+                    {
+                        "package_name": "com.ext.camera",
+                        "action": "DENY",
+                        "status": app_status,
+                        "reason": if app_status == "ALREADY_MATCHED" { "ALREADY_DENIED" } else { "ADD_PACKAGE_DENY" },
+                        "will_change": changed,
+                        "effective_before": changed,
+                        "effective_after": false,
+                        "effective_changed": changed
+                    }
+                ]
+            })
+        };
+
+        let mut results = vec![
+            mk_result(&dk_std_healthy, "PDA-STD", "UPDATED", true, "WILL_CHANGE", None),
+            mk_result(&dk_do_healthy, "PDA-DO-OK", "UPDATED", true, "WILL_CHANGE", None),
+            mk_result(&dk_do_maint, "PDA-DO-MAINT", "UPDATED", true, "WILL_CHANGE", None),
+            mk_result(&dk_do_degraded, "PDA-DO-DEG", "UPDATED", true, "WILL_CHANGE", None),
+            mk_result(&dk_do_no_home, "PDA-DO-HOME", "UPDATED", true, "WILL_CHANGE", None),
+            mk_result(&dk_do_no_guard, "PDA-DO-GUARD", "UPDATED", true, "WILL_CHANGE", None),
+            mk_result(&dk_unreported, "PDA-OLD-META", "UPDATED", true, "WILL_CHANGE", None),
+            mk_result(&dk_legacy_full, "PDA-LEG-FULL", "UPDATED", true, "WILL_CHANGE", None),
+            mk_result(&dk_legacy_normal, "PDA-LEG-NORM", "UPDATED", true, "WILL_CHANGE", None),
+            mk_result(&dk_matched, "PDA-MATCHED", "UNCHANGED", false, "ALREADY_MATCHED", None),
+            mk_result(&dk_superseded, "PDA-SUPER", "UPDATED", true, "WILL_CHANGE", None),
+            mk_result(&dk_missing_live, "PDA-NOLIVE", "UPDATED", true, "WILL_CHANGE", Some(20)),
+        ];
+        // Include a protected package on PDA-DO-OK to verify package stats remain accurate.
+        results[1]["app_results"].as_array_mut().unwrap().push(json!({
+            "package_name": "cd.cc.supra.inventory.beta",
+            "action": "DENY",
+            "status": "PROTECTED",
+            "reason": "PROTECTED_PACKAGE",
+            "will_change": false,
+            "effective_before": true,
+            "effective_after": true,
+            "effective_changed": false
+        }));
+
+        let resp: PolicyBatchResponse = serde_json::from_value(json!({
+            "phase": "APPLY",
+            "policy_rev": 20,
+            "summary": { "selected": 12, "total": 12, "applied": 12, "updated": 11, "unchanged": 1 },
+            "results": results
+        }))
+        .unwrap();
+
+        // Exact wire shape emitted by I: service/src/pda-manager-relay.ts::safeDevice
+        let mk_live = |dk: &str, serial: &str, mode: Option<&str>, health: Option<&str>, home: Option<bool>, guard: Option<bool>, reported: bool, owner_str: &str, dev_rev: i64, deny: Vec<&str>| {
+            json!({
+                "device_key": dk,
+                "serial": serial,
+                "device_policy_revision": dev_rev,
+                "policy_received_rev": 20,
+                "policy_applied_rev": 20,
+                "connectivity": "ONLINE",
+                "launcher_mode": mode,
+                "enforcement_health": health,
+                "home_verified": home,
+                "guard_connected": guard,
+                "launcher_capabilities": {
+                    "reported": reported,
+                    "launcher_mode": mode,
+                    "enforcement_health": health,
+                    "lock_level": "UNLOCKED",
+                    "home_verified": home,
+                    "guard_connected": guard,
+                    "updated_at": if reported { 1766590000000_i64 } else { 0 }
+                },
+                "device_info": { "android_version": "11", "launcher_version": "0.4.16", "owner": owner_str },
+                "package_deny": deny
+            })
+        };
+
+        let live_devices = vec![
+            // Real STANDARD + HEALTHY + guard_connected=true MUST NOT claim full system enforcement
+            mk_live(&dk_std_healthy, "PDA-STD", Some("STANDARD"), Some("HEALTHY"), Some(true), Some(true), true, "Không", 4, vec!["com.ext.camera"]),
+            // Real DEVICE_OWNER + HEALTHY + home_verified=true + guard_connected=true -> full enforcement
+            mk_live(&dk_do_healthy, "PDA-DO-OK", Some("DEVICE_OWNER"), Some("HEALTHY"), Some(true), Some(true), true, "Có", 4, vec!["com.ext.camera"]),
+            // Real DEVICE_OWNER + MAINTENANCE_PAUSED -> limited
+            mk_live(&dk_do_maint, "PDA-DO-MAINT", Some("DEVICE_OWNER"), Some("MAINTENANCE_PAUSED"), Some(true), Some(true), true, "Có", 4, vec!["com.ext.camera"]),
+            // Real DEVICE_OWNER + DEGRADED -> limited
+            mk_live(&dk_do_degraded, "PDA-DO-DEG", Some("DEVICE_OWNER"), Some("DEGRADED"), Some(true), Some(true), true, "Có", 4, vec!["com.ext.camera"]),
+            // Home unverified -> limited
+            mk_live(&dk_do_no_home, "PDA-DO-HOME", Some("DEVICE_OWNER"), Some("HEALTHY"), Some(false), Some(true), true, "Có", 4, vec!["com.ext.camera"]),
+            // Missing guard_connected -> limited
+            mk_live(&dk_do_no_guard, "PDA-DO-GUARD", Some("DEVICE_OWNER"), Some("HEALTHY"), Some(true), None, true, "Có", 4, vec!["com.ext.camera"]),
+            // Unreported / legacy metadata (even if device_info.owner == "Có") -> limited
+            mk_live(&dk_unreported, "PDA-OLD-META", None, None, None, None, false, "Có", 4, vec!["com.ext.camera"]),
+            // Legacy alias DEVICE_OWNER + FULL + home_verified=true + guard_connected=true -> full enforcement
+            json!({
+                "device_key": dk_legacy_full, "serial": "PDA-LEG-FULL",
+                "device_policy_revision": 4, "policy_received_rev": 20, "policy_applied_rev": 20,
+                "connectivity": "ONLINE", "launcher_mode": "DEVICE_OWNER", "enforcement_health": "FULL",
+                "home_verified": true, "guard_connected": true, "package_deny": ["com.ext.camera"]
+            }),
+            // Legacy alias NORMAL + LIMITED -> limited
+            json!({
+                "device_key": dk_legacy_normal, "serial": "PDA-LEG-NORM",
+                "device_policy_revision": 4, "policy_received_rev": 20, "policy_applied_rev": 20,
+                "connectivity": "ONLINE", "launcher_mode": "NORMAL", "enforcement_health": "LIMITED",
+                "home_verified": true, "guard_connected": true, "package_deny": ["com.ext.camera"]
+            }),
+            // AlreadyMatched on STANDARD remains AlreadyMatched
+            mk_live(&dk_matched, "PDA-MATCHED", Some("STANDARD"), Some("HEALTHY"), Some(true), Some(true), true, "Không", 4, vec!["com.ext.camera"]),
+            // Superseded by device_policy_revision 5
+            mk_live(&dk_superseded, "PDA-SUPER", Some("DEVICE_OWNER"), Some("HEALTHY"), Some(true), Some(true), true, "Có", 5, vec![]),
+            // dk_missing_live intentionally omitted from live_devices
+        ];
+
+        let report = resp.evaluate_live(&live_devices, &[]);
+        assert_eq!(report.rows[0].status, PolicyBatchLiveStatus::AppliedLimited, "STANDARD + HEALTHY must be AppliedLimited");
+        assert_eq!(report.rows[1].status, PolicyBatchLiveStatus::AppliedOnDevice, "DEVICE_OWNER + HEALTHY + home + guard must be AppliedOnDevice");
+        assert_eq!(report.rows[2].status, PolicyBatchLiveStatus::AppliedLimited, "MAINTENANCE_PAUSED must be AppliedLimited");
+        assert_eq!(report.rows[3].status, PolicyBatchLiveStatus::AppliedLimited, "DEGRADED must be AppliedLimited");
+        assert_eq!(report.rows[4].status, PolicyBatchLiveStatus::AppliedLimited, "home_verified=false must be AppliedLimited");
+        assert_eq!(report.rows[5].status, PolicyBatchLiveStatus::AppliedLimited, "missing guard_connected must be AppliedLimited");
+        assert_eq!(report.rows[6].status, PolicyBatchLiveStatus::AppliedLimited, "unreported metadata must not claim full enforcement");
+        assert_eq!(report.rows[7].status, PolicyBatchLiveStatus::AppliedOnDevice, "legacy DEVICE_OWNER + FULL with home + guard must be AppliedOnDevice");
+        assert_eq!(report.rows[8].status, PolicyBatchLiveStatus::AppliedLimited, "legacy NORMAL + LIMITED must be AppliedLimited");
+        assert_eq!(report.rows[9].status, PolicyBatchLiveStatus::AlreadyMatched, "unchanged ALREADY_MATCHED must remain AlreadyMatched");
+        assert_eq!(report.rows[10].status, PolicyBatchLiveStatus::Superseded, "superseded revision must remain Superseded");
+        assert_eq!(report.rows[11].status, PolicyBatchLiveStatus::AppliedLimited, "missing live capability data must not claim full enforcement");
+
+        assert_eq!(report.summary.total_pdas, 12);
+        assert_eq!(report.summary.saved_on_server, 12);
+        assert_eq!(report.summary.applied_on_device, 2);
+        assert_eq!(report.summary.applied_limited, 8);
+        assert_eq!(report.summary.already_matched, 1);
+        assert_eq!(report.summary.superseded, 1);
+        assert_eq!(report.summary.pkg_protected, 1);
+        assert_eq!(report.summary.pkg_changed, 11);
+        assert_eq!(report.summary.pkg_already_matched, 1);
     }
 }
