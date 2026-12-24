@@ -14,30 +14,54 @@ import android.provider.Settings;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.util.TimeZone;
-import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import javax.net.ssl.HttpsURLConnection;
 
-/** Use verified HTTPS requests as clock samples; coalesced recovery without bypassing TLS. */
+/** Use verified HTTPS requests as clock samples; coalesced monotonic recovery without bypassing TLS. */
 final class ManagedNetworkPolicy {
     private static final String PROBE_URL = "https://inventory.supra.cc.cd/downloads/launcher/manifest";
     private static final String RECOVERY_PREF = "managed_clock_recovery_v1";
     private static final long PERIOD = 15 * 60_000L;
-    private static final AtomicBoolean BUSY = new AtomicBoolean();
-    private static final AtomicBoolean DIRTY = new AtomicBoolean();
-    private static final ExecutorService IO = Executors.newSingleThreadExecutor(r -> {
+    private static final ScheduledExecutorService IO = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "pda-network-policy");
         t.setDaemon(true);
         return t;
     });
-    private static volatile long last = -PERIOD;
-    private static volatile long nextRetryAt = 0L;
-    private static volatile int consecutiveFailures = 0;
+    private static volatile Context appContext;
     private static volatile long networkValidatedAt = -1L;
     private static volatile boolean tlsSkewSuspected = false;
     private static final long[] SELF_ZONE_CHANGE_ELAPSED = new long[]{0L};
     private static volatile Sample sample;
+    private static final ClockPolicy.ClockRecoveryCoordinator COORDINATOR =
+            new ClockPolicy.ClockRecoveryCoordinator(
+                    SystemClock::elapsedRealtime,
+                    new ClockPolicy.ClockRecoveryScheduler() {
+                        @Override
+                        public ClockPolicy.Cancellable schedule(long delayMs, Runnable task) {
+                            ScheduledFuture<?> future = IO.schedule(task, Math.max(0L, delayMs), TimeUnit.MILLISECONDS);
+                            return () -> future.cancel(false);
+                        }
+
+                        @Override
+                        public void execute(Runnable task) {
+                            IO.execute(task);
+                        }
+                    },
+                    () -> {
+                        Context c = appContext;
+                        return c == null || OfflineSessionJournal.revoked(c) || OfflineSessionJournal.maintenanceLocked(c);
+                    },
+                    trigger -> {
+                        Context c = appContext;
+                        if (c == null) {
+                            return new ClockPolicy.RecoveryOutcome(new ClockPolicy.ReconcileReport(), false);
+                        }
+                        return apply(c, trigger);
+                    },
+                    PERIOD);
 
     private static final class Sample {
         final long epoch, elapsed;
@@ -74,9 +98,9 @@ final class ManagedNetworkPolicy {
         long estimated = date + rtt / 2L + 500L;
         sample = new Sample(estimated, received);
         tlsSkewSuspected = false;
-        consecutiveFailures = 0;
-        nextRetryAt = 0L;
         TrustedServerClock.observeEpoch(c, estimated);
+        appContext = c.getApplicationContext();
+        COORDINATOR.onTrustedSampleObserved();
         maintain(c, true);
     }
 
@@ -87,10 +111,13 @@ final class ManagedNetworkPolicy {
         return delta < 0 || delta > ClockPolicy.MAX_SAMPLE_AGE_MS ? null : s.epoch + delta;
     }
 
+    static void onNetworkLost() {
+        networkValidatedAt = -1L;
+        COORDINATOR.onNetworkLost();
+    }
+
     static void onTimezoneOrTimeChanged(Context context) {
         if (shouldIgnoreSelfZoneBroadcast()) return;
-        consecutiveFailures = 0;
-        nextRetryAt = 0L;
         triggerRecovery(context, "system_time_change");
     }
 
@@ -98,43 +125,26 @@ final class ManagedNetworkPolicy {
     static void triggerRecovery(Context context, String trigger) {
         if (context == null) return;
         Context c = context.getApplicationContext();
-        if (OfflineSessionJournal.revoked(c) || OfflineSessionJournal.maintenanceLocked(c)) return;
-        long now = SystemClock.elapsedRealtime();
-        if ("network_validated".equals(trigger)) {
-            networkValidatedAt = now;
-            consecutiveFailures = 0;
-            nextRetryAt = 0L;
-        } else if ("resume".equals(trigger) || "boot".equals(trigger)) {
-            if (nextRetryAt > now && consecutiveFailures >= ClockPolicy.MAX_BACKOFF_ATTEMPTS) return;
+        appContext = c;
+        if (OfflineSessionJournal.revoked(c) || OfflineSessionJournal.maintenanceLocked(c)) {
+            COORDINATOR.cancelPending("revoked_or_maintenance");
+            return;
         }
-        submit(c, true, trigger);
+        if ("network_validated".equals(trigger) && networkValidatedAt < 0L) {
+            networkValidatedAt = SystemClock.elapsedRealtime();
+        }
+        COORDINATOR.triggerRecovery(trigger);
     }
 
     static void maintain(Context context, boolean freshSample) {
+        if (context == null) return;
         Context c = context.getApplicationContext();
-        if (OfflineSessionJournal.revoked(c) || OfflineSessionJournal.maintenanceLocked(c)) return;
-        long now = SystemClock.elapsedRealtime();
-        if (!freshSample && now - last >= 0 && now - last < PERIOD) return;
-        if (!freshSample && nextRetryAt > now) return;
-        submit(c, freshSample, freshSample ? "fresh_sample" : "periodic");
-    }
-
-    private static void submit(Context c, boolean force, String trigger) {
-        if (!BUSY.compareAndSet(false, true)) {
-            if (force) DIRTY.set(true);
+        appContext = c;
+        if (OfflineSessionJournal.revoked(c) || OfflineSessionJournal.maintenanceLocked(c)) {
+            COORDINATOR.cancelPending("revoked_or_maintenance");
             return;
         }
-        last = SystemClock.elapsedRealtime();
-        IO.execute(() -> {
-            try {
-                apply(c, trigger);
-            } finally {
-                BUSY.set(false);
-                if (DIRTY.compareAndSet(true, false)) {
-                    submit(c, false, "coalesced");
-                }
-            }
-        });
+        COORDINATOR.maintain(freshSample);
     }
 
     private static boolean isNetworkValidated(Context c) {
@@ -188,8 +198,10 @@ final class ManagedNetworkPolicy {
         }
     }
 
-    private static void apply(Context c, String trigger) {
-        if (OfflineSessionJournal.revoked(c) || OfflineSessionJournal.maintenanceLocked(c)) return;
+    private static ClockPolicy.RecoveryOutcome apply(Context c, String trigger) {
+        if (OfflineSessionJournal.revoked(c) || OfflineSessionJournal.maintenanceLocked(c)) {
+            return new ClockPolicy.RecoveryOutcome(new ClockPolicy.ReconcileReport(), false);
+        }
         if (EnterprisePolicy.enabled(c) && OfflineSessionJournal.enrolled(c)) {
             try {
                 WifiManager wifi = (WifiManager) c.getSystemService(Context.WIFI_SERVICE);
@@ -278,14 +290,8 @@ final class ManagedNetworkPolicy {
                 env, controller, store, ManagedNetworkPolicy::probeTrustedHttpsTime,
                 networkValidatedAt, SELF_ZONE_CHANGE_ELAPSED);
 
+        boolean validated = env.isNetworkValidated();
         tlsSkewSuspected = report.tlsSkewSuspected;
-        if (report.appTrustedAcquired || report.systemTimeVerified) {
-            consecutiveFailures = 0;
-            nextRetryAt = 0L;
-        } else if (env.isNetworkValidated()) {
-            consecutiveFailures = Math.min(consecutiveFailures + 1, ClockPolicy.MAX_BACKOFF_ATTEMPTS);
-            nextRetryAt = SystemClock.elapsedRealtime() + ClockPolicy.backoffMs(consecutiveFailures);
-        }
 
         if (report.systemTimeCorrected || report.systemZoneFallbackApplied
                 || report.crashRecoveredAutoTime || report.crashRecoveredAutoTz
@@ -296,5 +302,6 @@ final class ManagedNetworkPolicy {
                             + ";app_ms=" + report.msToAppTrusted
                             + ";sys_ms=" + report.msToSystemVerified);
         }
+        return new ClockPolicy.RecoveryOutcome(report, validated);
     }
 }

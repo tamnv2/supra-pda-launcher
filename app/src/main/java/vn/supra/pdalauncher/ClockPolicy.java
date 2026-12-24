@@ -1,7 +1,12 @@
 package vn.supra.pdalauncher;
 
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.Locale;
+import java.util.Set;
 import java.util.TimeZone;
+import java.util.function.BooleanSupplier;
+import java.util.function.LongSupplier;
 
 /**
  * Pure clock & timezone recovery policy for post-battery-swap / reboot handling (PACK3 C + 3A).
@@ -18,6 +23,275 @@ final class ClockPolicy {
     static final long SELF_EVENT_SUPPRESS_MS = 5_000L;
     static final int MAX_BACKOFF_ATTEMPTS = 5;
     private static final long[] BACKOFF_MS = {5_000L, 15_000L, 30_000L, 60_000L, 120_000L};
+    private static final Set<String> VALID_ZERO_OFFSET_ZONES = new HashSet<>(Arrays.asList(
+            "GMT", "UTC", "ETC/GMT", "ETC/UTC", "GMT0", "UCT", "Z",
+            "GMT+00:00", "GMT-00:00", "UTC+00:00",
+            "GMT+0", "GMT-0", "UTC+0", "UTC-0",
+            "ETC/GMT+0", "ETC/GMT-0", "ETC/GMT0"
+    ));
+
+    interface Cancellable {
+        void cancel();
+    }
+
+    interface ClockRecoveryScheduler {
+        Cancellable schedule(long delayMs, Runnable task);
+        void execute(Runnable task);
+    }
+
+    static final class RecoveryOutcome {
+        final ReconcileReport report;
+        final boolean networkValidated;
+
+        RecoveryOutcome(ReconcileReport report, boolean networkValidated) {
+            this.report = report;
+            this.networkValidated = networkValidated;
+        }
+    }
+
+    interface RecoveryRunner {
+        RecoveryOutcome run(String trigger);
+    }
+
+    /**
+     * Single-flight monotonic recovery scheduler decoupled from the 15-minute
+     * periodic maintenance gate. Guarantees at most one in-flight task and one
+     * scheduled retry handle at a time, with generation-based cancellation.
+     */
+    static final class ClockRecoveryCoordinator {
+        private final LongSupplier elapsedMs;
+        private final ClockRecoveryScheduler scheduler;
+        private final BooleanSupplier blocked;
+        private final RecoveryRunner runner;
+        private final long periodicMs;
+
+        private final Object lock = new Object();
+        private boolean busy = false;
+        private boolean dirty = false;
+        private String dirtyTrigger = "coalesced";
+        private boolean episodeActive = false;
+        private int consecutiveFailures = 0;
+        private long lastPeriodicAt;
+        private long generation = 0L;
+        private Cancellable pendingRetry = null;
+
+        ClockRecoveryCoordinator(
+                LongSupplier elapsedMs,
+                ClockRecoveryScheduler scheduler,
+                BooleanSupplier blocked,
+                RecoveryRunner runner,
+                long periodicMs) {
+            this.elapsedMs = elapsedMs;
+            this.scheduler = scheduler;
+            this.blocked = blocked;
+            this.runner = runner;
+            this.periodicMs = periodicMs;
+            this.lastPeriodicAt = -periodicMs;
+        }
+
+        void onTrustedSampleObserved() {
+            synchronized (lock) {
+                cancelPendingLocked();
+                consecutiveFailures = 0;
+                episodeActive = false;
+                dirty = false;
+                generation++;
+            }
+        }
+
+        void onNetworkLost() {
+            synchronized (lock) {
+                cancelPendingLocked();
+                consecutiveFailures = 0;
+                episodeActive = false;
+                dirty = false;
+                generation++;
+            }
+        }
+
+        void cancelPending(String reason) {
+            synchronized (lock) {
+                cancelPendingLocked();
+                consecutiveFailures = 0;
+                episodeActive = false;
+                dirty = false;
+                generation++;
+            }
+        }
+
+        void triggerRecovery(String trigger) {
+            if (blocked.getAsBoolean()) {
+                cancelPending("blocked");
+                return;
+            }
+            boolean startNow = false;
+            long runGen;
+            synchronized (lock) {
+                if ("system_time_change".equals(trigger)) {
+                    cancelPendingLocked();
+                    consecutiveFailures = 0;
+                    episodeActive = false;
+                } else if ("network_validated".equals(trigger)) {
+                    if (episodeActive) {
+                        // Duplicate validated callback in the same failure episode must not reset budget.
+                        return;
+                    }
+                    cancelPendingLocked();
+                    consecutiveFailures = 0;
+                    episodeActive = true;
+                } else if ("resume".equals(trigger) || "boot".equals(trigger)) {
+                    if (episodeActive && (pendingRetry != null || consecutiveFailures >= MAX_BACKOFF_ATTEMPTS || busy)) {
+                        return;
+                    }
+                }
+                if (busy) {
+                    dirty = true;
+                    dirtyTrigger = trigger;
+                    return;
+                }
+                busy = true;
+                runGen = generation;
+                startNow = true;
+            }
+            if (startNow) {
+                dispatch(trigger, runGen);
+            }
+        }
+
+        void maintain(boolean freshSample) {
+            if (blocked.getAsBoolean()) {
+                cancelPending("blocked");
+                return;
+            }
+            long now = elapsedMs.getAsLong();
+            boolean startNow = false;
+            String trigger = freshSample ? "fresh_sample" : "periodic";
+            long runGen;
+            synchronized (lock) {
+                if (!freshSample) {
+                    if (now - lastPeriodicAt >= 0L && now - lastPeriodicAt < periodicMs) return;
+                    if (pendingRetry != null) return;
+                    lastPeriodicAt = now;
+                } else {
+                    cancelPendingLocked();
+                    consecutiveFailures = 0;
+                    episodeActive = false;
+                    lastPeriodicAt = now;
+                }
+                if (busy) {
+                    if (freshSample) {
+                        dirty = true;
+                        dirtyTrigger = trigger;
+                    }
+                    return;
+                }
+                busy = true;
+                runGen = generation;
+                startNow = true;
+            }
+            if (startNow) {
+                dispatch(trigger, runGen);
+            }
+        }
+
+        private void dispatch(String trigger, long runGen) {
+            synchronized (lock) {
+                lastPeriodicAt = elapsedMs.getAsLong();
+            }
+            scheduler.execute(() -> {
+                RecoveryOutcome outcome = null;
+                try {
+                    if (!blocked.getAsBoolean() && isCurrentGeneration(runGen)) {
+                        outcome = runner.run(trigger);
+                    }
+                } finally {
+                    finishRun(trigger, runGen, outcome);
+                }
+            });
+        }
+
+        private void finishRun(String trigger, long runGen, RecoveryOutcome outcome) {
+            String nextImmediateTrigger = null;
+            long nextImmediateGen = 0L;
+            synchronized (lock) {
+                busy = false;
+                if (blocked.getAsBoolean()) {
+                    cancelPendingLocked();
+                    consecutiveFailures = 0;
+                    episodeActive = false;
+                    dirty = false;
+                    generation++;
+                    return;
+                }
+                if (runGen == generation && outcome != null && outcome.report != null) {
+                    if (outcome.report.appTrustedAcquired || outcome.report.systemTimeVerified) {
+                        cancelPendingLocked();
+                        consecutiveFailures = 0;
+                        episodeActive = false;
+                    } else if (outcome.networkValidated) {
+                        if (consecutiveFailures < MAX_BACKOFF_ATTEMPTS) {
+                            consecutiveFailures++;
+                            episodeActive = true;
+                            long delay = backoffMs(consecutiveFailures);
+                            cancelPendingLocked();
+                            final long scheduledGen = generation;
+                            pendingRetry = scheduler.schedule(delay, () -> onScheduledRetry(scheduledGen));
+                        } else {
+                            // Retry budget exhausted: stop scheduling and let 15-minute maintenance take over.
+                            cancelPendingLocked();
+                            episodeActive = true;
+                        }
+                    } else {
+                        cancelPendingLocked();
+                        consecutiveFailures = 0;
+                        episodeActive = false;
+                    }
+                }
+                if (dirty) {
+                    nextImmediateTrigger = dirtyTrigger;
+                    dirty = false;
+                    dirtyTrigger = "coalesced";
+                    busy = true;
+                    nextImmediateGen = generation;
+                }
+            }
+            if (nextImmediateTrigger != null) {
+                dispatch(nextImmediateTrigger, nextImmediateGen);
+            }
+        }
+
+        private void onScheduledRetry(long scheduledGen) {
+            if (blocked.getAsBoolean()) {
+                cancelPending("blocked");
+                return;
+            }
+            boolean startNow = false;
+            synchronized (lock) {
+                if (scheduledGen != generation || busy) {
+                    return;
+                }
+                pendingRetry = null;
+                busy = true;
+                startNow = true;
+            }
+            if (startNow) {
+                dispatch("retry", scheduledGen);
+            }
+        }
+
+        private boolean isCurrentGeneration(long runGen) {
+            synchronized (lock) {
+                return runGen == generation;
+            }
+        }
+
+        private void cancelPendingLocked() {
+            if (pendingRetry != null) {
+                pendingRetry.cancel();
+                pendingRetry = null;
+            }
+        }
+    }
 
     interface ClockEnv {
         int sdkInt();
@@ -116,23 +390,17 @@ final class ClockPolicy {
     private ClockPolicy() {}
 
     /**
-     * 3A strict indeterminate check: only null/empty, Etc/Unknown, or Android's
-     * uninitialized generic GMT/UTC placeholder is treated as indeterminate.
-     * Any valid IANA region zone (e.g. Asia/Tokyo, Europe/London, America/New_York)
-     * is honored as a valid automatic timezone — never inferred as error from != UTC+7.
+     * 3A strict indeterminate check: valid IANA zones AND valid UTC/GMT/offset-0
+     * identifiers are honored. Only null/empty, Etc/Unknown, or invalid IDs that
+     * Java TimeZone silently maps back to GMT are treated as indeterminate.
      */
     static boolean isIndeterminateZoneId(String zoneId) {
         if (zoneId == null) return true;
         String z = zoneId.trim();
         if (z.isEmpty()) return true;
         String upper = z.toUpperCase(Locale.ROOT);
-        if ("GMT".equals(upper) || "UTC".equals(upper)
-                || "ETC/GMT".equals(upper) || "ETC/UTC".equals(upper)
-                || "ETC/UNKNOWN".equals(upper) || "GMT+00:00".equals(upper)
-                || "GMT-00:00".equals(upper) || "UTC+00:00".equals(upper)
-                || "GMT0".equals(upper) || "UCT".equals(upper)) {
-            return true;
-        }
+        if ("ETC/UNKNOWN".equals(upper)) return true;
+        if (VALID_ZERO_OFFSET_ZONES.contains(upper)) return false;
         // Reject unknown IDs that Java TimeZone silently maps back to GMT.
         TimeZone tz = TimeZone.getTimeZone(z);
         return "GMT".equals(tz.getID()) && !"GMT".equalsIgnoreCase(z);

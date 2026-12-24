@@ -1684,6 +1684,7 @@ public class MainActivity extends Activity {
             @Override public void onAvailable(Network n) { handler.post(MainActivity.this::updateWifiIndicator); }
             @Override public void onLost(Network n) {
                 lastWifiValidated = false;
+                ManagedNetworkPolicy.onNetworkLost();
                 handler.post(MainActivity.this::updateWifiIndicator);
             }
             @Override public void onCapabilitiesChanged(Network n, NetworkCapabilities c) {
@@ -1692,6 +1693,9 @@ public class MainActivity extends Activity {
                     lastWifiValidated = true;
                     ManagedNetworkPolicy.triggerRecovery(MainActivity.this, "network_validated");
                 } else if (!validated) {
+                    if (lastWifiValidated) {
+                        ManagedNetworkPolicy.onNetworkLost();
+                    }
                     lastWifiValidated = false;
                 }
                 handler.post(MainActivity.this::updateWifiIndicator);

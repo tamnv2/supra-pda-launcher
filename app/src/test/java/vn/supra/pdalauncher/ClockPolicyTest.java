@@ -149,10 +149,10 @@ public class ClockPolicyTest {
         assertTrue(r29.appTrustedAcquired);
         assertEquals("app_trusted_api29", r29.outcome);
 
-        // Normal mode (not Device Owner): never touches DPM, still gets in-app trusted time + VN display fallback
+        // Normal mode (not Device Owner): never touches DPM, still gets in-app trusted time + VN display fallback on invalid zone
         FakeEnv envNormal = new FakeEnv();
         envNormal.owner = false;
-        envNormal.zoneId = "GMT";
+        envNormal.zoneId = "Etc/Unknown";
         FakeDpm dpmNormal = new FakeDpm(envNormal);
         FakeStore storeNormal = new FakeStore();
 
@@ -254,26 +254,45 @@ public class ClockPolicyTest {
 
     @Test
     public void threeATimezoneFallbackHonorsValidNonVietnamZonesAndNeverShiftsEpochOrOtp() throws Exception {
-        // Valid non-Vietnam automatic timezones MUST be honored (never overridden with Asia/Ho_Chi_Minh)
-        for (String validZone : new String[]{"Asia/Tokyo", "Europe/London", "America/New_York", "Atlantic/Reykjavik", "Asia/Ho_Chi_Minh"}) {
+        // Valid international AND valid UTC/GMT/offset-0 zones MUST be honored (never overridden with Asia/Ho_Chi_Minh)
+        for (String validZone : new String[]{
+                "Asia/Tokyo", "Europe/London", "America/New_York", "Atlantic/Reykjavik", "Asia/Ho_Chi_Minh",
+                "UTC", "GMT", "Etc/UTC", "Etc/GMT", "GMT+00:00", "GMT-00:00", "UTC+00:00", "GMT0", "UCT"
+        }) {
+            assertFalse("Valid zone must not be indeterminate: " + validZone, ClockPolicy.isIndeterminateZoneId(validZone));
             ClockPolicy.DisplayZoneDecision d = ClockPolicy.resolveDisplayZone(validZone);
             assertFalse("Must not use fallback for " + validZone, d.usingFallback);
             assertEquals(validZone, d.zoneId);
             assertEquals("system", d.source);
         }
 
-        // Indeterminate timezones activate Asia/Ho_Chi_Minh fallback
-        for (String badZone : new String[]{null, "", "GMT", "UTC", "Etc/UTC", "Etc/GMT", "Etc/Unknown"}) {
+        // Only missing, Etc/Unknown, or invalid IDs that Java TimeZone silently maps to GMT are indeterminate
+        for (String badZone : new String[]{null, "", "   ", "Etc/Unknown", "Invalid/Zone", "Mars/Phobos"}) {
+            assertTrue("Bad zone must be indeterminate: " + badZone, ClockPolicy.isIndeterminateZoneId(badZone));
             ClockPolicy.DisplayZoneDecision d = ClockPolicy.resolveDisplayZone(badZone);
             assertTrue("Must use fallback for " + badZone, d.usingFallback);
             assertEquals("Asia/Ho_Chi_Minh", d.zoneId);
             assertEquals("fallback_vn", d.source);
         }
 
+        // DO API 36 with valid UTC/GMT MUST keep system timezone untouched
+        FakeEnv utcEnv = new FakeEnv();
+        utcEnv.zoneId = "Etc/UTC";
+        FakeDpm utcDpm = new FakeDpm(utcEnv);
+        FakeStore utcStore = new FakeStore();
+        ClockPolicy.ReconcileReport utcReport = ClockPolicy.reconcile(
+                utcEnv, utcDpm, utcStore,
+                () -> ClockPolicy.TimeSampleResult.success(REAL_EPOCH_MS, 50L, 0),
+                9_000L, new long[]{0L});
+        assertFalse(utcReport.systemZoneFallbackApplied);
+        assertFalse(utcReport.displayZone.usingFallback);
+        assertEquals("Etc/UTC", utcEnv.zoneId);
+        assertEquals(0, utcDpm.setTimeZoneCalls);
+
         // DO API 36: indeterminate zone applies temporary system fallback AND restores autoTimeZone=true
         // AND sets self-event suppression marker; when Android later switches to Asia/Tokyo, fallback is dropped.
         FakeEnv env = new FakeEnv();
-        env.zoneId = "GMT";
+        env.zoneId = "Etc/Unknown";
         FakeDpm dpm = new FakeDpm(env);
         FakeStore store = new FakeStore();
         long[] selfTz = new long[]{0L};
