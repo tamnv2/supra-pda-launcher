@@ -465,4 +465,3 @@ fn pack1_m9_auto_size_pda_layout_roundtrips() {
     let parsed = Layout::from_json(&layout.to_json());
     assert!(parsed.auto_size_pda);
 }
-
