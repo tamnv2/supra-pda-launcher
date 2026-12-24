@@ -190,10 +190,11 @@ final class OfflineSessionJournal {
             throw new IllegalArgumentException("Enrollment mismatch");
         if(prefs(c).contains(RECORD))throw new IllegalStateException("Already enrolled");
         long revision=initial.getLong("policy_rev");
+        long loanRev=initial.optLong("loan_rev",0L);
         long devPolicyRev=Math.max(0L,initial.optLong("device_policy_revision",0L));
         java.util.Set<String> deny=AppAccessDecision.parsePackageDeny(initial.optJSONArray("package_deny"));
         JSONArray policy=initial.getJSONArray("policy");
-        if(revision<0||!device.equals(initial.getString("device_key")))throw new IllegalArgumentException("Initial policy mismatch");
+        if(revision<0||loanRev<0||!device.equals(initial.getString("device_key")))throw new IllegalArgumentException("Initial policy mismatch");
         java.util.Set<String> approved=ManagedApps.approved(device,policy,apps,deny);
         KeyStore ks=keyStore();
         try {
@@ -204,7 +205,7 @@ final class OfflineSessionJournal {
             record.put("pending",new JSONArray()).put("policy",policy)
                 .put("approved",new JSONArray(approved)).put("policy_rev",revision)
                 .put("device_policy_revision",devPolicyRev).put("package_deny",new JSONArray(deny))
-                .put("loan_rev",0)
+                .put("loan_rev",loanRev)
                 .put("session_revision",initial.optLong("session_revision",0L))
                 .put("v2_journal",new JSONArray()).put("used_otps",new JSONArray()).put("journal_seq",0L);
             save(c,record,OfflineSessionState.empty(device));

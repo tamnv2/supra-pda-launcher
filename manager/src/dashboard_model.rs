@@ -601,6 +601,52 @@ pub fn compute_selection_capabilities(
     cap.can_delete_device=active&&is_owner&&cap.total_selected>0&&(cap.enrolled_count>0||cap.manual_count>0);
     cap
 }
+
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub enum DeleteEligibility{
+    EligibleNormal,
+    RequiresEmergency(&'static str),
+    Denied(&'static str),
+}
+
+/// Shared eligibility check for menu, single-delete modal, and batch-delete preview.
+/// Never infers offline-session safety from missing/offline state.
+pub fn classify_delete_eligibility(row:&Value,is_owner:bool,at_ms:i64)->DeleteEligibility{
+    if !is_owner{
+        return DeleteEligibility::Denied("Chỉ OWNER (tamnv2) có quyền xóa thiết bị.");
+    }
+    if pending(row){
+        return DeleteEligibility::Denied("PDA đang ở trạng thái chờ duyệt.");
+    }
+    if is_unenrolled_asset(row){
+        return DeleteEligibility::EligibleNormal;
+    }
+    if !text(row,"session").is_empty(){
+        return DeleteEligibility::RequiresEmergency("PDA đang có phiên mượn — cần Thu hồi khẩn cấp.");
+    }
+    if row.get("return_pending").and_then(Value::as_i64).unwrap_or(0)!=0{
+        return DeleteEligibility::RequiresEmergency("PDA đang chờ xác nhận trả máy — cần Thu hồi khẩn cấp.");
+    }
+    if !text(row,"conflict_session").is_empty(){
+        return DeleteEligibility::RequiresEmergency("PDA đang có xung đột phiên ngoại tuyến — cần Thu hồi khẩn cấp.");
+    }
+    if row.get("lock_until_ms").and_then(Value::as_i64).unwrap_or(0)>at_ms{
+        return DeleteEligibility::RequiresEmergency("PDA đang bị khóa tạm thời — cần Thu hồi khẩn cấp.");
+    }
+    let online=row.get("online").and_then(Value::as_bool).unwrap_or(false);
+    if !online{
+        return DeleteEligibility::RequiresEmergency("PDA đang mất kết nối (không chứng minh được an toàn phiên offline) — cần Thu hồi khẩn cấp.");
+    }
+    if row.get("delete_supported").and_then(Value::as_bool)!=Some(true){
+        return DeleteEligibility::RequiresEmergency("Launcher chưa hỗ trợ xóa an toàn — cần Thu hồi khẩn cấp.");
+    }
+    DeleteEligibility::EligibleNormal
+}
+
+pub fn delete_batch_item_idempotency_key(batch_id:&str,device_key:&str)->String{
+    let raw=format!("delbatch:{batch_id}:{device_key}");
+    if raw.len()<=128{raw}else{raw[..128].to_owned()}
+}
 /// Client-side UI guard before staging a package into `package_deny`.
 pub fn can_deny_package_ui(package_name:&str)->Result<String,String>{
     let pkg=package_name.trim();

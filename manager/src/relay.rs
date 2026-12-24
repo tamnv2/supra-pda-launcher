@@ -277,7 +277,17 @@ impl RelayClient{
         self.auth_action("condition-update",json!({"device_key":key,"serial":serial,"expected_revision":revision,"broken":broken,"damaged":damaged,"code":code}))
     }
     pub fn delete_device(&self,key:&str,serial:&str,revision:i64)->Result<Value,RelayError>{
-        self.call("delete-device",json!({"device_key":key,"serial":serial,"expected_revision":revision}))
+        self.delete_device_with_mode(key,serial,revision,"normal","","")
+    }
+    pub fn delete_device_with_mode(&self,key:&str,serial:&str,revision:i64,mode:&str,reason:&str,idempotency_key:&str)->Result<Value,RelayError>{
+        let mut body=json!({"device_key":key,"serial":serial,"expected_revision":revision,"mode":mode});
+        if let Some(obj)=body.as_object_mut(){
+            let r=reason.trim();
+            if !r.is_empty(){obj.insert("reason".into(),Value::String(r.to_owned()));}
+            let ik=idempotency_key.trim();
+            if !ik.is_empty(){obj.insert("idempotency_key".into(),Value::String(ik.to_owned()));}
+        }
+        self.call("delete-device",body)
     }
     pub fn reset_device_approval(&self,key:&str,revision:i64)->Result<Value,RelayError>{
         self.call("reset-device-approval",json!({"device_key":key,"expected_revision":revision}))

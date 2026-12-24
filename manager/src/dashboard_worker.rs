@@ -187,6 +187,14 @@ impl std::fmt::Debug for V21OtpOutcome{
             .finish()
     }
 }
+#[derive(Clone)]
+struct DeleteBatchItem{
+    device:String,
+    serial:String,
+    revision:i64,
+    mode:String,
+    reason:String,
+}
 enum Cmd{
     Guarded(Permit,Box<Cmd>),
     WsConnected,WsLost,WsEvent(ManagerEvent),PresenceSweep,
@@ -210,7 +218,7 @@ enum Cmd{
     NoticeSend(String,Vec<String>,String,u32),NoticeStatus(String),
     ApkRemove(String,String,String,u64,String,u32,Zeroizing<String>),
     ApkInspect(PathBuf,PathBuf,PathBuf,PathBuf,Arc<AtomicBool>),ApkSend(String,Vec<String>,u32,supra_pda_manager_core::remote_apk::Manifest,PathBuf,Zeroizing<String>),ApkStatus(String,bool,Zeroizing<String>),
-    Approve(String,String,bool,i64,bool,bool),Condition(String,String,i64,bool,bool,Zeroizing<String>),ResetDeviceApproval(String,i64),ResetDeviceApprovalBatch(Vec<(String,i64)>),DeleteDevice(String,String,i64,Zeroizing<String>),ResolveConflict(String,String,i64),MaintenanceRequest(String,String,String,Zeroizing<String>),MaintenanceCancel(String,String,Zeroizing<String>),MaintenanceStatus(String),Exit,
+    Approve(String,String,bool,i64,bool,bool),Condition(String,String,i64,bool,bool,Zeroizing<String>),ResetDeviceApproval(String,i64),ResetDeviceApprovalBatch(Vec<(String,i64)>),DeleteDevice{device:String,serial:String,revision:i64,mode:String,reason:String,idempotency_key:String,proof:Zeroizing<String>},DeleteDeviceBatch{batch_id:String,targets:Vec<DeleteBatchItem>,proof:Zeroizing<String>},ResolveConflict(String,String,i64),MaintenanceRequest(String,String,String,Zeroizing<String>),MaintenanceCancel(String,String,Zeroizing<String>),MaintenanceStatus(String),Exit,
     ManualAssets,AddAsset(String,String,String,String,v2_contract::AssetState),PolicyPreview(String,String),ConditionReview(String,i64,String,bool,String),ForceReturn(String,i64,String),ForceRecall(String,i64,String),SoftDelete(String,i64,String),LauncherHandover(String,String,String,String,i64,String),LauncherRevoke(String,String,String,i64,String),AuditList,LauncherStatus(String),LauncherVerify(String,Zeroizing<String>),LauncherReset(String),
 }
 impl Cmd{
@@ -221,7 +229,7 @@ impl Cmd{
             |Cmd::BeginOtpPairing(..)|Cmd::ConfirmOtpPairing(..)|Cmd::RevokeOtpKey(..)
             |Cmd::TimedLock(..)|Cmd::Return(..)|Cmd::Save(..)|Cmd::NoticeSend(..)
             |Cmd::ApkRemove(..)|Cmd::ApkSend(..)|Cmd::Approve(..)|Cmd::Condition(..)
-            |Cmd::ResetDeviceApproval(..)|Cmd::ResetDeviceApprovalBatch(..)|Cmd::DeleteDevice(..)
+            |Cmd::ResetDeviceApproval(..)|Cmd::ResetDeviceApprovalBatch(..)|Cmd::DeleteDevice(..)|Cmd::DeleteDeviceBatch(..)
             |Cmd::ResolveConflict(..)|Cmd::MaintenanceRequest(..)|Cmd::MaintenanceCancel(..)
             |Cmd::AddAsset(..)|Cmd::ConditionReview(..)|Cmd::ForceReturn(..)|Cmd::ForceRecall(..)
             |Cmd::SoftDelete(..)|Cmd::LauncherHandover(..)|Cmd::LauncherRevoke(..)=>true,
@@ -1112,17 +1120,71 @@ impl Worker{
                 if result.get("pending").and_then(Value::as_bool)!=Some(true){return Err("Chưa xác nhận yêu cầu chuyển chờ duyệt".into())}
                 self.sync()?;out.rows=Some(self.devices()?);Ok("Đã chuyển PDA sang chờ duyệt; chờ PDA xác nhận".into())
             }
-            Cmd::DeleteDevice(device,serial,revision,proof)=>{
+            Cmd::DeleteDevice{device,serial,revision,mode,reason,idempotency_key,proof}=>{
                 self.relay()?;
                 let saved=crate::vault::remembered_session(&self.store)?.ok_or("Cần phiên OWNER")?;
                 if !string(&saved,"username").eq_ignore_ascii_case("tamnv2"){return Err("Chỉ OWNER có quyền xóa PDA".into())}
+                let mode_norm=if mode.trim().eq_ignore_ascii_case("emergency"){"emergency"}else{"normal"};
+                let reason_trim=reason.trim();
+                if mode_norm=="emergency"&&reason_trim.is_empty(){return Err("Thu hồi khẩn cấp bắt buộc nhập lý do".into())}
+                let idem=if idempotency_key.trim().is_empty(){format!("del-{}-{}",uuid::Uuid::new_v4(),revision)}else{idempotency_key.trim().to_owned()};
                 let client=self.owner_proof(&proof)?;
                 if let Err(e)=client.register(&self.store){client.logout();return Err(err(e));}
-                let result=client.delete_device(&device,&serial,revision);client.logout();
+                let result=client.delete_device_with_mode(&device,&serial,revision,mode_norm,reason_trim,&idem);client.logout();
                 let response=result.map_err(err)?;
-                if response.get("pending").and_then(Value::as_bool)!=Some(true)||number(&response,"revision")<=0{return Err("Chưa xác nhận yêu cầu xóa".into())}
+                let deleted=response.get("deleted").and_then(Value::as_bool)==Some(true)&&number(&response,"delete_revision")>0;
+                let legacy_pending=response.get("pending").and_then(Value::as_bool)==Some(true)&&number(&response,"revision")>0;
+                if !deleted&&!legacy_pending{return Err("Chưa xác nhận yêu cầu xóa".into())}
                 self.sync()?;out.rows=Some(self.devices()?);
-                Ok("Đã gửi yêu cầu xóa; chưa xóa cho đến khi PDA xác nhận an toàn".into())
+                if legacy_pending&&!deleted{
+                    Ok("Đã gửi yêu cầu xóa; chưa xóa cho đến khi PDA xác nhận an toàn".into())
+                }else if response.get("manual_asset").and_then(Value::as_bool)==Some(true){
+                    Ok(format!("Đã xóa tài sản nhập tay {serial} khỏi danh sách hoạt động."))
+                }else if mode_norm=="emergency"{
+                    Ok(format!("Đã thu hồi khẩn cấp {serial} trên máy chủ (credential cũ bị vô hiệu; PDA sẽ nhận khi trực tuyến)."))
+                }else{
+                    Ok(format!("Đã xóa đăng ký PDA {serial} và giữ tài sản vật lý cùng lịch sử."))
+                }
+            }
+            Cmd::DeleteDeviceBatch{batch_id,targets,proof}=>{
+                if targets.is_empty()||targets.len()>100||targets.iter().map(|t|t.device.as_str()).collect::<BTreeSet<_>>().len()!=targets.len(){
+                    return Err("Danh sách xóa hàng loạt không hợp lệ (1–100 thiết bị duy nhất)".into());
+                }
+                let batch_id=batch_id.trim();
+                if batch_id.len()<8||batch_id.len()>64{return Err("Thiếu mã định danh batch hợp lệ".into());}
+                self.relay()?;
+                let saved=crate::vault::remembered_session(&self.store)?.ok_or("Cần phiên OWNER")?;
+                if !string(&saved,"username").eq_ignore_ascii_case("tamnv2"){return Err("Chỉ OWNER có quyền xóa PDA".into());}
+                for item in &targets{
+                    if item.mode.eq_ignore_ascii_case("emergency")&&item.reason.trim().is_empty(){
+                        return Err(format!("PDA {} cần thu hồi khẩn cấp bắt buộc có lý do",item.serial));
+                    }
+                }
+                let client=self.owner_proof(&proof)?;
+                if let Err(e)=client.register(&self.store){client.logout();return Err(err(e));}
+                let mut ok_count=0usize;
+                let mut failed=Vec::new();
+                for item in &targets{
+                    let mode_norm=if item.mode.eq_ignore_ascii_case("emergency"){"emergency"}else{"normal"};
+                    let idem=crate::gui::model::delete_batch_item_idempotency_key(batch_id,&item.device);
+                    match client.delete_device_with_mode(&item.device,&item.serial,item.revision,mode_norm,item.reason.trim(),&idem){
+                        Ok(resp) if resp.get("deleted").and_then(Value::as_bool)==Some(true)&&number(&resp,"delete_revision")>0=>{
+                            ok_count+=1;
+                        }
+                        Ok(_)=>failed.push(format!("{}: chưa xác nhận xóa",item.serial)),
+                        Err(e)=>failed.push(format!("{}: {}",item.serial,err(e))),
+                    }
+                }
+                client.logout();
+                let refresh=self.sync();
+                if refresh.is_ok(){out.rows=Some(self.devices()?);}
+                Ok(format!(
+                    "Xóa hàng loạt: {ok_count}/{} thành công, {} lỗi{}{}",
+                    targets.len(),
+                    failed.len(),
+                    if failed.is_empty(){String::new()}else{format!(" | {}",failed.join("; "))},
+                    if refresh.is_err(){" | Chưa đồng bộ lại danh sách"}else{""}
+                ))
             }
             Cmd::ResetDeviceApprovalBatch(targets)=>{
                 if targets.is_empty()||targets.len()>500||targets.iter().map(|(k,_)|k).collect::<BTreeSet<_>>().len()!=targets.len(){return Err("Danh sách PDA không hợp lệ".into())}

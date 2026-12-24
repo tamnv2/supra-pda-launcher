@@ -79,6 +79,9 @@ final class LauncherDiagnostics {
     private static final int UPLOAD_BUFFERED = 1;
     private static final int UPLOAD_DRIVE_SYNCED = 2;
     private static final int RECEIPT_MISSING = 3;
+    private static final int UPLOAD_CONFLICT = 4;
+    private static final int UPLOAD_LOCAL_INVALID = 5;
+    private static final int UPLOAD_TRANSPORT_ERROR = 6;
     private static final long JOB_INTERVAL_MS = 3L * 60L * 60L * 1000L;
     private static final int WINDOW_1_START_MIN = 12 * 60 + 30; // 12:30 VN
     private static final int WINDOW_1_END_MIN = 13 * 60;        // 13:00 VN
@@ -953,9 +956,13 @@ final class LauncherDiagnostics {
                 name.startsWith(FILE_PREFIX) && name.endsWith(FILE_SUFFIX));
         int files = pending == null ? 0 : pending.length;
         int buffered = 0;
+        int failed = 0;
+        int conflicts = 0;
         if (pending != null) {
             for (File file : pending) {
-                if (bufferedMarker(file).exists()) buffered++;
+                if (conflictMarker(file).exists()) conflicts++;
+                else if (failedMarker(file).exists()) failed++;
+                else if (bufferedMarker(file).exists()) buffered++;
             }
         }
         String key = Prefs.getRegistryDeviceKey(context);
@@ -970,6 +977,8 @@ final class LauncherDiagnostics {
                 "\nGiờ tin cậy: " + (clockTrusted ? "Đã xác minh" : "Chưa xác minh (giữ cục bộ)") +
                 "\nLog còn trên máy: " + files +
                 "\nĐang chờ Drive: " + buffered +
+                "\nGửi lỗi (giữ lại): " + failed +
+                "\nXung đột (giữ lại): " + conflicts +
                 "\nLần thử gần nhất: " + stamp +
                 "\nHTTP: " + prefs.getInt("upload_last_http_status", 0) +
                 "\nKết quả: " + prefs.getString("upload_last_result", "Chưa có dữ liệu") +
@@ -1102,6 +1111,7 @@ final class LauncherDiagnostics {
 
             for (File file : files) {
                 if (sentMarker(file).exists()) continue;
+                if (conflictMarker(file).exists() || failedMarker(file).exists()) continue;
                 String date = dateFromFile(file);
                 if (date.isEmpty()) continue;
                 if (!manual && !isUploadDue(deviceKey, file, trustedNow)) continue;
@@ -1110,7 +1120,7 @@ final class LauncherDiagnostics {
                 int result = UPLOAD_FAILED;
                 File buffered = bufferedMarker(file);
                 if (buffered.isFile()) {
-                    result = checkDriveArchiveReceipt(file, deviceKey);
+                    result = checkDriveArchiveReceipt(file, deviceKey, null);
                     if (result == RECEIPT_MISSING) {
                         buffered.delete();
                     } else if (result == UPLOAD_DRIVE_SYNCED) {
@@ -1120,23 +1130,52 @@ final class LauncherDiagnostics {
                         continue;
                     } else if (result == UPLOAD_BUFFERED) {
                         noteUploadStatus(context, 202, "SERVER_BUFFERED_NOT_DRIVE");
-                        break;
+                        continue;
                     } else {
                         noteUploadStatus(context, 0, "DRIVE_RECEIPT_CHECK_FAILED");
                         break;
                     }
                 }
 
+                String bundleId = "";
+                try { bundleId = bundleIdFor(file, deviceKey, date); } catch (Throwable ignored) { }
                 result = uploadFile(context, file, deviceKey, date, manual);
                 if (result == UPLOAD_DRIVE_SYNCED) {
                     deleteAfterDriveReceipt(file);
                 } else if (result == UPLOAD_BUFFERED) {
-                    try {
-                        String bundleId = bundleIdFor(file, deviceKey, date);
+                    if (!bundleId.isEmpty()) markBuffered(file, bundleId);
+                } else if (result == UPLOAD_LOCAL_INVALID) {
+                    // Retain invalid file locally for inspection, do not head-of-line block queue.
+                    markFailed(file, "LOCAL_VALIDATION_FAILED");
+                    continue;
+                } else if (result == UPLOAD_CONFLICT) {
+                    // Reconcile server receipt first; if truly conflicted, quarantine without deleting.
+                    int receipt = bundleId.isEmpty() ? RECEIPT_MISSING : checkDriveArchiveReceipt(file, deviceKey, bundleId);
+                    if (receipt == UPLOAD_DRIVE_SYNCED) {
+                        deleteAfterDriveReceipt(file);
+                        noteUploadStatus(context, 200, "DRIVE_SYNCED_RECEIPT");
+                        continue;
+                    } else if (receipt == UPLOAD_BUFFERED) {
                         markBuffered(file, bundleId);
-                    } catch (Throwable ignored) { }
+                        noteUploadStatus(context, 202, "SERVER_BUFFERED_NOT_DRIVE");
+                        continue;
+                    } else {
+                        markConflict(file, bundleId);
+                        noteUploadStatus(context, 409, "HTTP_409_LAUNCHER_LOG_BUNDLE_CONFLICT");
+                        continue;
+                    }
+                } else if (result == UPLOAD_TRANSPORT_ERROR && !bundleId.isEmpty()) {
+                    // Lost response after server may have buffered or synced the bundle.
+                    int receipt = checkDriveArchiveReceipt(file, deviceKey, bundleId);
+                    if (receipt == UPLOAD_DRIVE_SYNCED) {
+                        deleteAfterDriveReceipt(file);
+                        noteUploadStatus(context, 200, "DRIVE_SYNCED_RECOVERED");
+                    } else if (receipt == UPLOAD_BUFFERED) {
+                        markBuffered(file, bundleId);
+                        noteUploadStatus(context, 202, "SERVER_BUFFERED_RECOVERED");
+                    }
                 }
-                // L2: At most one attempt per window; never schedule deferred drain/retry outside schedule.
+                // L2: At most one POST attempt per window; never schedule deferred drain/retry outside schedule.
                 break;
             }
         } finally {
@@ -1172,7 +1211,7 @@ final class LauncherDiagnostics {
                                 // Never silently archive a partial segment and
                                 // delete its untransmitted records.
                                 noteUploadStatus(context, 0, "LOG_SEGMENT_OVER_180_EVENTS");
-                                return UPLOAD_FAILED;
+                                return UPLOAD_LOCAL_INVALID;
                             }
                             events.put(sanitizeEventLine(event));
                         } catch (Throwable ignored) {
@@ -1185,13 +1224,13 @@ final class LauncherDiagnostics {
             if (invalidLines > 0 || events.length() != totalLines) {
                 // Invalid JSONL remains on-device for repair/manual analysis.
                 noteUploadStatus(context, 0, "INVALID_LOCAL_JSONL");
-                return UPLOAD_FAILED;
+                return UPLOAD_LOCAL_INVALID;
             }
             if (events.length() == 0) {
                 // Even a damaged/non-parsable log must be retained until
                 // its contents can be inspected or repaired.
                 noteUploadStatus(context, 0, "EMPTY_LOCAL_JSONL");
-                return UPLOAD_FAILED;
+                return UPLOAD_LOCAL_INVALID;
             }
 
             String suffix = file.getName().contains("-s1230") ? "s1230"
@@ -1255,7 +1294,7 @@ final class LauncherDiagnostics {
             byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
             if (bytes.length > 155_000) {
                 noteUploadStatus(context, 0, "LOG_PAYLOAD_TOO_LARGE");
-                return UPLOAD_FAILED;
+                return UPLOAD_LOCAL_INVALID;
             }
 
             connection = (HttpURLConnection) new URL(API_URL).openConnection();
@@ -1290,7 +1329,7 @@ final class LauncherDiagnostics {
                     }
                 } catch (Throwable ignored) { }
                 noteUploadStatus(context, code, reason);
-                return UPLOAD_FAILED;
+                return code == 409 ? UPLOAD_CONFLICT : UPLOAD_FAILED;
             }
             JSONObject reply;
             try (BufferedReader reader = new BufferedReader(
@@ -1311,6 +1350,9 @@ final class LauncherDiagnostics {
             }
             noteUploadStatus(context, code, "INVALID_SERVER_RECEIPT");
             return UPLOAD_FAILED;
+        } catch (java.io.IOException error) {
+            noteUploadStatus(context, 0, "UPLOAD_EXCEPTION_" + error.getClass().getSimpleName());
+            return UPLOAD_TRANSPORT_ERROR;
         } catch (Throwable error) {
             noteUploadStatus(context, 0, "UPLOAD_EXCEPTION_" + error.getClass().getSimpleName());
             return UPLOAD_FAILED;
@@ -1319,7 +1361,7 @@ final class LauncherDiagnostics {
         }
     }
 
-    private static String bundleIdFor(File file, String deviceKey, String date) throws Exception {
+    static String bundleIdFor(File file, String deviceKey, String date) throws Exception {
         String name = file.getName();
         String suffix = name.contains("-s1230") ? "s1230"
                 : name.contains("-s2030") ? "s2030"
@@ -1351,6 +1393,14 @@ final class LauncherDiagnostics {
         return new File(file.getParentFile(), file.getName() + ".buffered");
     }
 
+    private static File conflictMarker(File file) {
+        return new File(file.getParentFile(), file.getName() + ".conflict");
+    }
+
+    private static File failedMarker(File file) {
+        return new File(file.getParentFile(), file.getName() + ".failed");
+    }
+
     private static void markBuffered(File file, String bundleId) {
         synchronized (FILE_LOCK) {
             try (BufferedWriter writer = new BufferedWriter(new FileWriter(bufferedMarker(file), false))) {
@@ -1359,12 +1409,30 @@ final class LauncherDiagnostics {
         }
     }
 
-    private static int checkDriveArchiveReceipt(File file, String deviceKey) {
+    private static void markConflict(File file, String bundleId) {
+        synchronized (FILE_LOCK) {
+            try (BufferedWriter writer = new BufferedWriter(new FileWriter(conflictMarker(file), false))) {
+                writer.write(bundleId == null ? "" : bundleId);
+            } catch (Throwable ignored) { }
+        }
+    }
+
+    private static void markFailed(File file, String reason) {
+        synchronized (FILE_LOCK) {
+            try (BufferedWriter writer = new BufferedWriter(new FileWriter(failedMarker(file), false))) {
+                writer.write(reason == null ? "FAILED" : reason);
+            } catch (Throwable ignored) { }
+        }
+    }
+
+    private static int checkDriveArchiveReceipt(File file, String deviceKey, String explicitBundleId) {
         HttpURLConnection connection = null;
         try {
-            String bundleId;
-            try (BufferedReader reader = new BufferedReader(new FileReader(bufferedMarker(file)))) {
-                bundleId = reader.readLine();
+            String bundleId = explicitBundleId;
+            if (bundleId == null || bundleId.isEmpty()) {
+                try (BufferedReader reader = new BufferedReader(new FileReader(bufferedMarker(file)))) {
+                    bundleId = reader.readLine();
+                }
             }
             if (bundleId == null || !bundleId.matches("[0-9a-f]{32,64}")) return RECEIPT_MISSING;
             String url = API_URL + "/status?device_key=" + deviceKey + "&bundle_id=" + bundleId;
@@ -1403,6 +1471,8 @@ final class LauncherDiagnostics {
                 clearRetry(file);
                 closedMarker(file).delete();
                 bufferedMarker(file).delete();
+                conflictMarker(file).delete();
+                failedMarker(file).delete();
                 sentMarker(file).delete();
             }
         }

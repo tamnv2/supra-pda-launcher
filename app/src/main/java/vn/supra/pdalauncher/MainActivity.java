@@ -1000,7 +1000,7 @@ public class MainActivity extends Activity {
             }
         }catch(Exception e){managedError();return;}
         final String code=managedEmployeeInput.getText().toString().trim();
-        if(!code.matches("[A-Za-z0-9._-]{1,64}")){managedEmployeeInput.setError("Mã nhân viên hoặc tên đăng nhập không hợp lệ");return;}
+        if(!BorrowErrorMapper.isValidEmployeeLookup(code)){managedEmployeeInput.setError("Mã nhân viên hoặc tên đăng nhập không hợp lệ");return;}
         if(!ManagedAccess.enforcementReady(this)){
             Toast.makeText(this,"Cần bật Launcher mặc định và chế độ bảo vệ trước khi mở khóa.",Toast.LENGTH_LONG).show();return;
         }
@@ -1021,8 +1021,10 @@ public class MainActivity extends Activity {
                     if(offline)Toast.makeText(this,"Đã mượn offline • Chờ đồng bộ",Toast.LENGTH_SHORT).show();
                 });
             }catch(ManagedRelay.Rejected e){
-                final String message=BorrowErrorMapper.userMessage(e.status,e.code);
-                runOnUiThread(()->{managedBusy=false;if(isFinishing()||isDestroyed())return;refreshManagedSession();
+                final String message=BorrowErrorMapper.userMessage(e.phase,e.status,e.code);
+                runOnUiThread(()->{managedBusy=false;if(isFinishing()||isDestroyed())return;
+                    if(OfflineSessionJournal.revoked(this)){showRevokedScreen();return;}
+                    refreshManagedSession();
                     Toast.makeText(this,message,Toast.LENGTH_LONG).show();});
             }catch(IllegalArgumentException e){
                 runOnUiThread(()->{managedBusy=false;if(isFinishing()||isDestroyed())return;

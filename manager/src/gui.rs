@@ -558,7 +558,7 @@ struct Dashboard{
     challenge:String,recovery:String,confirm:Option<(String,String)>,global_scope:bool,review:bool,maintenance_proof:String,maintenance_results:BTreeMap<String,Value>,
     apk_panel:RemotePanel,
     ota_rx:Option<mpsc::Receiver<OtaEvent>>,ota_candidate:Option<supra_pda_manager_core::manager_ota::Candidate>,ota_staged:Option<PathBuf>,ota_status:String,ota_checked:Option<Instant>,
-    lock_targets:Vec<String>,lock_minutes:u32,lock_unlock_dialog:Option<(Vec<String>,LockUnlockChoice,String)>,reapproval_target:Option<(String,i64)>,reapproval_batch:Vec<(String,i64)>,delete_target:Option<(String,String,i64)>,delete_batch_targets:Vec<(String,String,i64)>,delete_proof:String,maintenance_target:Option<String>,row_action:Option<String>,detail_target:Option<String>,approval_target:Option<(String,String)>,return_targets:Vec<(String,String,i64)>,panel_fraction:f32,pda_cols:Vec<f32>,app_cols:Vec<f32>,auto_size_pda:bool,layout_saved:ui_prefs::Layout,diag_log_open:bool,diag_log_lines:Vec<String>,diag_log_msg:String,otp_copied:Option<Instant>,lock_dialog_kind:u8,lock_dur:u8,lock_custom:String,manual_add_open:bool,manual_model:String,manual_state:v2_contract::AssetState,adb_panel:adb_panel::Panel,notice_targets:Vec<String>,notice_text:String,notice_id:String,notice_ttl:u32,notice_result:Option<Value>,notice_open:bool,notice_sent:bool,notice_attempted:bool,
+    lock_targets:Vec<String>,lock_minutes:u32,lock_unlock_dialog:Option<(Vec<String>,LockUnlockChoice,String)>,reapproval_target:Option<(String,i64)>,reapproval_batch:Vec<(String,i64)>,delete_target:Option<(String,String,i64)>,delete_batch_targets:Vec<(String,String,i64)>,delete_proof:String,delete_reason:String,delete_emergency_ack:bool,delete_idem_key:String,maintenance_target:Option<String>,row_action:Option<String>,detail_target:Option<String>,approval_target:Option<(String,String)>,return_targets:Vec<(String,String,i64)>,panel_fraction:f32,pda_cols:Vec<f32>,app_cols:Vec<f32>,auto_size_pda:bool,layout_saved:ui_prefs::Layout,diag_log_open:bool,diag_log_lines:Vec<String>,diag_log_msg:String,otp_copied:Option<Instant>,lock_dialog_kind:u8,lock_dur:u8,lock_custom:String,manual_add_open:bool,manual_model:String,manual_state:v2_contract::AssetState,adb_panel:adb_panel::Panel,notice_targets:Vec<String>,notice_text:String,notice_id:String,notice_ttl:u32,notice_result:Option<Value>,notice_open:bool,notice_sent:bool,notice_attempted:bool,
     pairing_open:bool,pairing_device:String,pairing_revoke:bool,pairing_display:Arc<PairingDisplay>,
     offline_otp_open:bool,offline_otp_tab:u8,offline_otp_device:String,offline_otp_employee:String,offline_otp_challenge:String,offline_otp_code:String,
     v21_otp_challenge_4:String,v21_otp_reason:String,v21_otp_outcome:Option<V21OtpOutcome>,
@@ -615,7 +615,7 @@ impl Dashboard{
             reassign_from:None,reassign_to:String::new(),reassign_reason:String::new(),
             v2_cond_target:None,v2_cond_state:Condition::Intact,v2_cond_code:String::new(),
             asset_update_dialog:None,
-            apk_panel:RemotePanel::default(),ota_rx:None,ota_candidate:None,ota_staged:None,ota_status:String::new(),ota_checked:None,tx:None,rx:None,fleet,rows:Vec::new(),stats:None,auth_delivery:None,auth_cooldown_until:None,manual_open:false,manual_serial:String::new(),manual_condition:"INTACT".into(),manual_note:String::new(),manual_assets:None,manual_error:String::new(),policy_preview:None,audit_open:false,audit:None,force_target:None,condition_review_target:None,condition_review_state:"INTACT".into(),condition_review_required:false,condition_review_reason:String::new(),history:Vec::new(),history_offset:0,history_query:String::new(),history_from:String::new(),history_to:String::new(),history_condition:0,history_sort:(4,false),condition_target:None,condition_broken:false,condition_damaged:false,condition_proof:String::new(),approval_broken:false,approval_damaged:false,selected:BTreeSet::new(),app_selected:BTreeSet::new(),focused_device:None,focused_app:None,device_sort:(0,true),app_sort:(0,true),apps:Vec::new(),drafts:BTreeMap::new(),draft_rev:None,revision:-1,online:false,authenticated:false,busy:false,common_only:true,active_only:false,filter_status:0,kpi_filter:KpiFilter::All,page:Page::Pda,user:String::new(),proof:String::new(),search:String::new(),app_search:String::new(),status:"Chưa đăng nhập".into(),latency:None,last_sync:None,challenge:String::new(),recovery:String::new(),confirm:None,global_scope:false,review:false,maintenance_proof:String::new(),maintenance_results:BTreeMap::new(),lock_targets:Vec::new(),lock_minutes:15,lock_unlock_dialog:None,reapproval_target:None,reapproval_batch:Vec::new(),delete_target:None,delete_batch_targets:Vec::new(),delete_proof:String::new(),maintenance_target:None,row_action:None,detail_target:None,approval_target:None,return_targets:Vec::new(),panel_fraction:ui_prefs::DEFAULT_FRACTION,pda_cols:ui_prefs::DEFAULT_PDA.to_vec(),app_cols:ui_prefs::DEFAULT_APP.to_vec(),auto_size_pda:false,layout_saved:ui_prefs::Layout::default(),diag_log_open:false,diag_log_lines:Vec::new(),diag_log_msg:String::new(),otp_copied:None,lock_dialog_kind:2,lock_dur:2,lock_custom:String::new(),manual_add_open:false,manual_model:String::new(),manual_state:v2_contract::AssetState::Available,adb_panel:adb_panel::Panel::default(),notice_targets:Vec::new(),notice_text:String::new(),notice_id:String::new(),notice_ttl:60,notice_result:None,notice_open:false,notice_sent:false,notice_attempted:false,tray:None,window_hwnd:0,hidden:false,initial_hide:false,exiting:false,startup:false,ui_mode:UiMode::Light,ota_open:false,capture:None,capture_requested:false,capture_start:Instant::now(),lifecycle_marker:None,lifecycle_frames:0,#[cfg(test)] approval_bounds:None,
+            apk_panel:RemotePanel::default(),ota_rx:None,ota_candidate:None,ota_staged:None,ota_status:String::new(),ota_checked:None,tx:None,rx:None,fleet,rows:Vec::new(),stats:None,auth_delivery:None,auth_cooldown_until:None,manual_open:false,manual_serial:String::new(),manual_condition:"INTACT".into(),manual_note:String::new(),manual_assets:None,manual_error:String::new(),policy_preview:None,audit_open:false,audit:None,force_target:None,condition_review_target:None,condition_review_state:"INTACT".into(),condition_review_required:false,condition_review_reason:String::new(),history:Vec::new(),history_offset:0,history_query:String::new(),history_from:String::new(),history_to:String::new(),history_condition:0,history_sort:(4,false),condition_target:None,condition_broken:false,condition_damaged:false,condition_proof:String::new(),approval_broken:false,approval_damaged:false,selected:BTreeSet::new(),app_selected:BTreeSet::new(),focused_device:None,focused_app:None,device_sort:(0,true),app_sort:(0,true),apps:Vec::new(),drafts:BTreeMap::new(),draft_rev:None,revision:-1,online:false,authenticated:false,busy:false,common_only:true,active_only:false,filter_status:0,kpi_filter:KpiFilter::All,page:Page::Pda,user:String::new(),proof:String::new(),search:String::new(),app_search:String::new(),status:"Chưa đăng nhập".into(),latency:None,last_sync:None,challenge:String::new(),recovery:String::new(),confirm:None,global_scope:false,review:false,maintenance_proof:String::new(),maintenance_results:BTreeMap::new(),lock_targets:Vec::new(),lock_minutes:15,lock_unlock_dialog:None,reapproval_target:None,reapproval_batch:Vec::new(),delete_target:None,delete_batch_targets:Vec::new(),delete_proof:String::new(),delete_reason:String::new(),delete_emergency_ack:false,delete_idem_key:String::new(),maintenance_target:None,row_action:None,detail_target:None,approval_target:None,return_targets:Vec::new(),panel_fraction:ui_prefs::DEFAULT_FRACTION,pda_cols:ui_prefs::DEFAULT_PDA.to_vec(),app_cols:ui_prefs::DEFAULT_APP.to_vec(),auto_size_pda:false,layout_saved:ui_prefs::Layout::default(),diag_log_open:false,diag_log_lines:Vec::new(),diag_log_msg:String::new(),otp_copied:None,lock_dialog_kind:2,lock_dur:2,lock_custom:String::new(),manual_add_open:false,manual_model:String::new(),manual_state:v2_contract::AssetState::Available,adb_panel:adb_panel::Panel::default(),notice_targets:Vec::new(),notice_text:String::new(),notice_id:String::new(),notice_ttl:60,notice_result:None,notice_open:false,notice_sent:false,notice_attempted:false,tray:None,window_hwnd:0,hidden:false,initial_hide:false,exiting:false,startup:false,ui_mode:UiMode::Light,ota_open:false,capture:None,capture_requested:false,capture_start:Instant::now(),lifecycle_marker:None,lifecycle_frames:0,#[cfg(test)] approval_bounds:None,
         }
     }
     fn production(ctx:&egui::Context,path:PathBuf)->Self{
@@ -2118,10 +2118,16 @@ impl Dashboard{
                     if ui.add_enabled(caps.can_delete_device,egui::Button::new(T::new("Xóa thiết bị").color(red()))).clicked(){
                         if delete_candidates.len()==1&&!delete_candidates[0].0.is_empty(){
                             self.delete_proof.zeroize();
+                            self.delete_reason.clear();
+                            self.delete_emergency_ack=false;
+                            self.delete_idem_key=format!("del-{}",uuid::Uuid::new_v4());
                             self.delete_target=Some(delete_candidates[0].clone());
                         }else{
                             self.delete_batch_targets=delete_candidates.clone();
                             self.delete_proof.zeroize();
+                            self.delete_reason.clear();
+                            self.delete_emergency_ack=false;
+                            self.delete_idem_key=format!("batch-{}",uuid::Uuid::new_v4());
                         }
                         ui.close_menu();
                     }
@@ -2783,7 +2789,7 @@ impl Dashboard{
                 let is_manual=model::manual_asset_only(&r);
                 let locked=number(&r,"lock_until_ms")>now();
                 let can_reapprove=!is_manual&&self.online&&!self.busy&&!self.adb_panel.busy()&&self.drafts.is_empty()&&!locked&&string(&r,"session").is_empty()&&number(&r,"return_pending")==0&&string(&r,"conflict_session").is_empty()&&r.get("reapproval_supported").and_then(Value::as_bool)==Some(true);
-                let can_delete=can_reapprove&&r.get("delete_supported").and_then(Value::as_bool)==Some(true)&&self.user.trim().eq_ignore_ascii_case("tamnv2");
+                let can_delete=self.online&&!self.busy&&!self.adb_panel.busy()&&self.drafts.is_empty()&&self.user.trim().eq_ignore_ascii_case("tamnv2");
                 ui.label(bold_text(&serial).color(white()));
                 let has_loan=!is_manual&&!string(&r,"session").is_empty();
                 if button(ui,"Cập nhật tài sản (trạng thái & ngoại hình)",self.online&&!self.busy,true){
@@ -2804,7 +2810,7 @@ impl Dashboard{
                 }
                 ui.separator();
                 if button(ui,"Chuyển về chờ duyệt",can_reapprove,false){self.reapproval_target=Some((key.clone(),revision));close=true;}
-                if button(ui,"Xóa thông tin PDA (OWNER)",can_delete,false){self.delete_proof.zeroize();self.delete_target=Some((key.clone(),serial.clone(),revision));close=true;}
+                if button(ui,"Xóa thông tin PDA (OWNER)",can_delete,false){self.delete_proof.zeroize();self.delete_reason.clear();self.delete_emergency_ack=false;self.delete_idem_key=format!("del-{}",uuid::Uuid::new_v4());self.delete_target=Some((key.clone(),serial.clone(),revision));close=true;}
                 if button(ui,"Sửa tình trạng máy",self.online&&!self.busy,false){self.condition_target=Some((key.clone(),serial.clone(),revision));self.condition_broken=model::broken(&r);self.condition_damaged=model::damaged(&r);self.condition_proof.zeroize();close=true;}
                 if button(ui,"Bàn giao / thu hồi Launcher",self.online&&!self.busy&&self.user.eq_ignore_ascii_case("tamnv2"),false){self.maintenance_target=Some(key.clone());self.maintenance_proof.zeroize();self.confirm=Some(("owner-maintenance".into(),menu_id.clone()));close=true;}
                 let manager=self.online&&!self.busy&&!self.adb_panel.busy()&&self.drafts.is_empty();
@@ -3048,26 +3054,65 @@ impl Dashboard{
         }
         self.approval_dialog(ctx);
         if let Some((key,serial,revision))=self.delete_target.clone(){
-            let valid=self.online&&!self.busy&&!self.adb_panel.busy()&&self.drafts.is_empty()&&self.user.trim().eq_ignore_ascii_case("tamnv2")&&self.rows.iter().any(|r|string(r,"device_key")==key&&string(r,"serial")==serial&&number(r,"state_rev")==revision&&!pending(r)&&string(r,"session").is_empty()&&number(r,"return_pending")==0&&string(r,"conflict_session").is_empty()&&number(r,"lock_until_ms")<=now()&&r.get("delete_supported").and_then(Value::as_bool)==Some(true));
+            let is_owner=self.user.trim().eq_ignore_ascii_case("tamnv2");
+            let row=self.rows.iter().find(|r|string(r,"device_key")==key&&string(r,"serial")==serial&&number(r,"state_rev")==revision&&!pending(r)).cloned();
+            let base_ready=self.online&&!self.busy&&!self.adb_panel.busy()&&self.drafts.is_empty()&&is_owner;
+            let eligibility=row.as_ref().map(|r|model::classify_delete_eligibility(r,is_owner,now())).unwrap_or(model::DeleteEligibility::Denied("PDA đã thay đổi trạng thái hoặc không còn trong danh sách; hủy và chọn lại."));
+            let is_manual=row.as_ref().is_some_and(model::manual_asset_only);
+            let is_emergency=matches!(eligibility,model::DeleteEligibility::RequiresEmergency(_));
+            let reason_trim=self.delete_reason.trim().to_owned();
+            let reason_ok=!reason_trim.is_empty()&&reason_trim.encode_utf16().count()<=500&&!reason_trim.chars().any(|c|matches!(c as u32,0..=8|11|12|14..=31|127));
+            let can_submit=base_ready&&!self.delete_proof.trim().is_empty()&&match &eligibility{
+                model::DeleteEligibility::EligibleNormal=>true,
+                model::DeleteEligibility::RequiresEmergency(_)=>reason_ok&&self.delete_emergency_ack,
+                model::DeleteEligibility::Denied(_)=>false,
+            };
             let mut close=false;
-            centered_window(ctx,"Xóa thông tin PDA",440.0).resizable(false).show(ctx,|ui|{
-                title(ui,&serial);
-                ui.label(T::new("Xóa đăng ký, chính sách riêng và khóa xác thực cũ. Không reset Android, không gỡ APK.").color(amber()));
-                muted(ui,"Giữ lịch sử mượn/trả. Chỉ xóa sau khi PDA xác nhận không còn phiên offline; lần sau phải duyệt như máy mới.");
+            let title_str=if is_emergency{"Thu hồi khẩn cấp PDA (OWNER)"}else{"Xóa thông tin PDA (OWNER)"};
+            centered_window(ctx,title_str,480.0).resizable(false).show(ctx,|ui|{
+                let model_name=row.as_ref().map(|r|string(r,"model")).unwrap_or("");
+                title(ui,&if model_name.is_empty(){serial.clone()}else{format!("{serial} • {model_name}")});
+                if let Some(r)=&row{
+                    if is_manual{
+                        ui.label(T::new("Tài sản nhập tay: sẽ loại khỏi danh sách hoạt động, giữ lịch sử/audit và có thể thêm lại cùng serial.").color(amber()));
+                    }else if let model::DeleteEligibility::RequiresEmergency(why)=eligibility{
+                        ui.label(T::new(why).color(red()));
+                        let emp=string(r,"employee");let fname=string(r,"full_name");let sess=string(r,"session");
+                        if !sess.is_empty(){
+                            ui.label(bold_text(format!("Đang cho mượn: {} ({}) • Phiên: {}",if fname.is_empty(){emp}else{fname},emp,sess)).color(amber()));
+                        }
+                        muted(ui,"Hậu quả: đóng phiên mượn trên máy chủ, thu hồi credential cũ, giữ tài sản vật lý và lịch sử. Không reset Android, không gỡ APK. Máy chủ thu hồi ngay; PDA sẽ nhận khi trực tuyến và phải đăng ký mới.");
+                        ui.add_space(4.0);
+                        ui.label("Lý do thu hồi khẩn cấp (bắt buộc, tối đa 500 ký tự):");
+                        ui.add(egui::TextEdit::multiline(&mut self.delete_reason).desired_rows(2).char_limit(500).hint_text("Ví dụ: PDA mất kết nối / hỏng / thất lạc").desired_width(f32::INFINITY));
+                        ui.checkbox(&mut self.delete_emergency_ack,"Tôi xác nhận thực hiện Thu hồi khẩn cấp cho thiết bị này");
+                    }else if let model::DeleteEligibility::Denied(why)=eligibility{
+                        ui.label(T::new(why).color(red()));
+                    }else{
+                        ui.label(T::new("Xóa đăng ký, chính sách riêng và khóa xác thực cũ. Giữ tài sản vật lý và lịch sử; không reset Android, không gỡ APK.").color(amber()));
+                    }
+                }else{
+                    ui.label(T::new("PDA đã thay đổi trạng thái hoặc không còn trong danh sách; hủy và chọn lại.").color(red()));
+                }
+                ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui|{
-                    if button(ui,"Gửi OTP Email",valid,false){self.send(Cmd::RequestCode("tamnv2".into()));}
-                    ui.add_sized([180.0,32.0],egui::TextEdit::singleline(&mut self.delete_proof).id(egui::Id::new("otp-delete-proof")).vertical_align(Align::Center).hint_text("OTP PDA / xác thực OWNER"));
+                    if button(ui,"Gửi OTP Email",base_ready,false){self.send(Cmd::RequestCode("tamnv2".into()));}
+                    ui.add_sized([190.0,32.0],egui::TextEdit::singleline(&mut self.delete_proof).id(egui::Id::new("otp-delete-proof")).vertical_align(Align::Center).hint_text("OTP PDA / xác thực OWNER"));
                 });
                 ui.horizontal(|ui|{
-                    if button(ui,"Xác nhận xóa",valid&&!self.delete_proof.is_empty(),true){
+                    let confirm_label=if is_emergency{"Xác nhận thu hồi khẩn cấp"}else{"Xác nhận xóa"};
+                    if button(ui,confirm_label,can_submit,true){
                         let proof=Zeroizing::new(std::mem::take(&mut self.delete_proof));
-                        self.send(Cmd::DeleteDevice(key.clone(),serial.clone(),revision,proof));close=true;
+                        let mode=if is_emergency{"emergency"}else{"normal"}.to_owned();
+                        let reason=if is_emergency{reason_trim.clone()}else{String::new()};
+                        let idem=if self.delete_idem_key.is_empty(){format!("del-{}",uuid::Uuid::new_v4())}else{self.delete_idem_key.clone()};
+                        self.send(Cmd::DeleteDevice{device:key.clone(),serial:serial.clone(),revision,mode,reason,idempotency_key:idem,proof});
+                        close=true;
                     }
                     if button(ui,"Hủy",true,false){close=true;}
                 });
-                if !valid{muted(ui,"PDA chưa hỗ trợ hoặc trạng thái đã thay đổi; chọn lại.");}
             });
-            if close{self.delete_target=None;self.delete_proof.zeroize();}
+            if close{self.delete_target=None;self.delete_proof.zeroize();self.delete_reason.clear();self.delete_emergency_ack=false;self.delete_idem_key.clear();}
         }
         if !self.reapproval_batch.is_empty(){
             let targets=self.reapproval_batch.clone();let mut close=false;
@@ -3472,22 +3517,110 @@ impl Dashboard{
             }else{close=true;}
             if !open||close{self.detail_target=None;}
         }
-        // ---- Dialog: Xóa nhiều thiết bị (hiển thị rõ số lượng & danh sách Serial) ----
+        // ---- Dialog: Xóa hàng loạt (Preview hỗn hợp manual + enrolled, xác thực OWNER một lần) ----
         if !self.delete_batch_targets.is_empty(){
             let targets=self.delete_batch_targets.clone();
-            let mut open=true;let mut close=false;
-            centered_window(ctx,"Xác nhận xóa thiết bị",460.0).id(egui::Id::new("v21-delete-batch")).open(&mut open).resizable(false).show(ctx,|ui|{
-                ui.label(bold_text(format!("Sẽ tác động tới {} thiết bị:",targets.len())).color(red()));
-                muted(ui,"Thao tác phá hủy không thể hoàn tác từ Manager. Kiểm tra kỹ danh sách thiết bị bên dưới:");
-                egui::ScrollArea::vertical().id_salt("delete-batch-list").max_height(130.0).show(ui,|ui|{
-                    for (_,serial,_) in &targets{ui.label(format!("• {serial}"));}
+            let is_owner=self.user.trim().eq_ignore_ascii_case("tamnv2");
+            let base_ready=self.online&&!self.busy&&!self.adb_panel.busy()&&self.drafts.is_empty()&&is_owner;
+            let now_ms=now();
+            let mut normal_items:Vec<DeleteBatchItem>=Vec::new();
+            let mut emergency_items:Vec<DeleteBatchItem>=Vec::new();
+            let mut preview_lines:Vec<(String,String,egui::Color32)>=Vec::new();
+            let mut scope_changed=false;
+            let mut refreshed_targets:Vec<(String,String,i64)>=Vec::new();
+            let reason_trim=self.delete_reason.trim().to_owned();
+            let reason_ok=!reason_trim.is_empty()&&reason_trim.encode_utf16().count()<=500&&!reason_trim.chars().any(|c|matches!(c as u32,0..=8|11|12|14..=31|127));
+            for (key,serial,rev) in &targets{
+                let Some(row)=self.rows.iter().find(|r|string(r,"device_key")==key&&!pending(r)) else {
+                    scope_changed=true;
+                    preview_lines.push((serial.clone(),"Đã xóa / không còn trong danh sách".into(),ui_muted()));
+                    continue;
+                };
+                let cur_rev=number(row,"state_rev");
+                let cur_serial=string(row,"serial").to_owned();
+                refreshed_targets.push((key.clone(),cur_serial.clone(),cur_rev));
+                if cur_rev!=*rev||cur_serial!=*serial{
+                    scope_changed=true;
+                    preview_lines.push((cur_serial,"Xung đột trạng thái (đã thay đổi revision — cần xem trước lại)".into(),red()));
+                    continue;
+                }
+                let kind_tag=if model::manual_asset_only(row){"Nhập tay"}else{"Đã đăng ký"};
+                match model::classify_delete_eligibility(row,is_owner,now_ms){
+                    model::DeleteEligibility::EligibleNormal=>{
+                        preview_lines.push((format!("{serial} ({kind_tag})"),"Đủ điều kiện xóa thường".into(),green()));
+                        normal_items.push(DeleteBatchItem{device:key.clone(),serial:serial.clone(),revision:*rev,mode:"normal".into(),reason:String::new()});
+                    }
+                    model::DeleteEligibility::RequiresEmergency(why)=>{
+                        let emp=string(row,"employee");
+                        let label=if emp.is_empty(){why.to_owned()}else{format!("{why} (MNV: {emp})")};
+                        preview_lines.push((format!("{serial} ({kind_tag})"),label,amber()));
+                        emergency_items.push(DeleteBatchItem{device:key.clone(),serial:serial.clone(),revision:*rev,mode:"emergency".into(),reason:reason_trim.clone()});
+                    }
+                    model::DeleteEligibility::Denied(why)=>{
+                        preview_lines.push((format!("{serial} ({kind_tag})"),why.to_owned(),red()));
+                    }
+                }
+            }
+            let total_actionable=normal_items.len()+emergency_items.len();
+            let emergency_ready=emergency_items.is_empty()||(reason_ok&&self.delete_emergency_ack);
+            let can_submit=base_ready&&!scope_changed&&total_actionable>0&&emergency_ready&&!self.delete_proof.trim().is_empty();
+            let mut open=true;let mut close=false;let mut re_preview=false;
+            centered_window(ctx,"Xem trước xóa hàng loạt (OWNER)",560.0).id(egui::Id::new("v21-delete-batch")).open(&mut open).resizable(false).show(ctx,|ui|{
+                ui.label(bold_text(format!(
+                    "Đã chọn {}: {} xóa thường • {} cần thu hồi khẩn cấp",
+                    targets.len(),normal_items.len(),emergency_items.len()
+                )).color(red()));
+                muted(ui,"Mỗi thiết bị được kiểm tra lại quyền và revision độc lập qua luồng xóa chuẩn. Xác thực OWNER một lần cho toàn batch.");
+                if scope_changed{
+                    ui.label(T::new("Phạm vi hoặc revision đã thay đổi sau khi chọn — cần bấm 'Xem trước lại' trước khi thực thi.").color(red()));
+                }
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical().id_salt("delete-batch-list").max_height(170.0).show(ui,|ui|{
+                    for (name,desc,color) in &preview_lines{
+                        ui.horizontal_wrapped(|ui|{
+                            ui.label(bold_text(format!("• {name}:")));
+                            ui.label(T::new(desc).color(*color));
+                        });
+                    }
+                });
+                if !emergency_items.is_empty(){
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.label(bold_text(format!("Phần thu hồi khẩn cấp ({} thiết bị) — bắt buộc lý do & xác nhận riêng:",emergency_items.len())).color(amber()));
+                    muted(ui,"Đóng phiên mượn trên máy chủ, thu hồi credential cũ, giữ tài sản vật lý và lịch sử. Không reset Android, không gỡ APK.");
+                    ui.add(egui::TextEdit::multiline(&mut self.delete_reason).desired_rows(2).char_limit(500).hint_text("Nhập lý do thu hồi khẩn cấp (bắt buộc, tối đa 500 ký tự)").desired_width(f32::INFINITY));
+                    ui.checkbox(&mut self.delete_emergency_ack,format!("Tôi xác nhận Thu hồi khẩn cấp cho {} PDA không ở trạng thái an toàn",emergency_items.len()));
+                }
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui|{
+                    if button(ui,"Gửi OTP Email",base_ready,false){self.send(Cmd::RequestCode("tamnv2".into()));}
+                    ui.add_sized([200.0,32.0],egui::TextEdit::singleline(&mut self.delete_proof).id(egui::Id::new("otp-delete-batch-proof")).vertical_align(Align::Center).hint_text("OTP PDA / xác thực OWNER"));
                 });
                 ui.add_space(4.0);
-                ui.horizontal(|ui|{
+                ui.horizontal_wrapped(|ui|{
+                    if scope_changed&&button(ui,"Xem trước lại",!refreshed_targets.is_empty(),false){re_preview=true;}
+                    if button(ui,&format!("Xác nhận xóa ({total_actionable} thiết bị)"),can_submit,true){
+                        let mut batch_items=normal_items.clone();
+                        batch_items.extend(emergency_items.clone());
+                        let proof=Zeroizing::new(std::mem::take(&mut self.delete_proof));
+                        let batch_id=if self.delete_idem_key.is_empty(){format!("batch-{}",uuid::Uuid::new_v4())}else{self.delete_idem_key.clone()};
+                        self.send(Cmd::DeleteDeviceBatch{batch_id,targets:batch_items,proof});
+                        close=true;
+                    }
                     if button(ui,"Đóng",true,false){close=true;}
                 });
             });
-            if !open||close{self.delete_batch_targets.clear();}
+            if re_preview{
+                self.delete_batch_targets=refreshed_targets;
+                self.delete_idem_key=format!("batch-{}",uuid::Uuid::new_v4());
+                self.delete_emergency_ack=false;
+            }else if !open||close{
+                self.delete_batch_targets.clear();
+                self.delete_proof.zeroize();
+                self.delete_reason.clear();
+                self.delete_emergency_ack=false;
+                self.delete_idem_key.clear();
+            }
         }
         // ---- Dialog: Recall Loan (single & batch) ----
         if !self.recall_targets.is_empty(){
