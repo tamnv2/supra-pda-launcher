@@ -1,5 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ -n "${EMULATOR_SERIAL:-}" ]]; then
+  export ANDROID_SERIAL="$EMULATOR_SERIAL"
+  if [[ "$ANDROID_SERIAL" != emulator-* ]]; then
+    echo "Refusing to run OTA uninstall script on non-emulator serial: $ANDROID_SERIAL" >&2
+    exit 2
+  fi
+fi
 # Ordinary tests first. Only retry a Gradle dependency throttling error, not a test failure.
 run_gradle() {
   local log status
@@ -41,7 +48,7 @@ esac
 for baseline in "$baseline"; do
   label="${baseline%%:*}"
   BASE="${baseline#*:}"
-  git fetch --no-tags --depth=1 origin "$BASE"
+  git cat-file -e "${BASE}^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$BASE"
   old="$(mktemp -d)"
   rmdir "$old"
   git worktree add --detach "$old" "$BASE"
@@ -81,7 +88,7 @@ for baseline in "$baseline"; do
 done
 # A real signed synthetic APK, not a production package. No live relay calls.
 adb uninstall vn.supra.pkgstatefixture
-adb push package-state-fixture/build/outputs/apk/debug/package-state-fixture-debug.apk /data/local/tmp/supra-owner-apk-fixture.apk
+MSYS_NO_PATHCONV=1 adb push package-state-fixture/build/outputs/apk/debug/package-state-fixture-debug.apk /data/local/tmp/supra-owner-apk-fixture.apk
 run_phase owner-apk verifyOwnerApkInstall
-adb shell rm /data/local/tmp/supra-owner-apk-fixture.apk
+MSYS_NO_PATHCONV=1 adb shell rm /data/local/tmp/supra-owner-apk-fixture.apk
 echo 'REMOTE_APK_DEVICE_OWNER_INSTALL_AND_RECEIPT_PASS'

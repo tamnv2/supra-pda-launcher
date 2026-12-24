@@ -163,4 +163,56 @@ public class CommandAndNoticeTest {
         long trustedNow = 1766554800000L; // 2025-12-24
         assertTrue(LauncherDiagnostics.isUploadDue("a".repeat(64), futureFile, trustedNow));
     }
+
+    @Test
+    public void pack1CandidateBackendWireContract() throws Exception {
+        String path = System.getProperty("pdam.candidate.fixture");
+        if (path == null || path.trim().isEmpty()) {
+            path = System.getenv("PDAM_CANDIDATE_FIXTURE");
+        }
+        if (path == null || path.trim().isEmpty()) {
+            return;
+        }
+        byte[] bytes = java.nio.file.Files.readAllBytes(java.nio.file.Paths.get(path));
+        JSONObject fx = new JSONObject(new String(bytes, java.nio.charset.StandardCharsets.UTF_8));
+        assertEquals("pack1-candidate", fx.getString("contract_kind"));
+        String sha = fx.getString("backend_sha");
+        assertEquals(40, sha.length());
+        String expectedSha = System.getProperty("pdam.candidate.sha");
+        if (expectedSha == null || expectedSha.trim().isEmpty()) {
+            expectedSha = System.getenv("PDAM_CANDIDATE_SHA");
+        }
+        if (expectedSha != null && !expectedSha.trim().isEmpty()) {
+            assertEquals(expectedSha.trim(), sha);
+        }
+        // Lock/unlock wire assertions
+        JSONObject lock = fx.getJSONObject("lock");
+        assertEquals("PERMANENT_LOCK_DISABLED", lock.getJSONObject("sec_blocked").getString("error"));
+        assertEquals("PERMANENT_LOCK_DISABLED", lock.getJSONObject("lock_device_blocked").getString("error"));
+        assertEquals(1, lock.getJSONObject("batch_lock_blocked").getInt("failure_count"));
+        assertEquals(1L, lock.getJSONObject("dev_locked").getLong("revision"));
+        assertEquals(2L, lock.getJSONObject("dev_unlocked").getLong("revision"));
+        assertEquals(0L, lock.getJSONObject("dev_unlocked").getLong("until_ms"));
+        // Recall ACK/RESULT consumer assertions
+        JSONObject recall = fx.getJSONObject("recall");
+        assertTrue(V2Commands.shouldExecuteAfterAck(false, recall.getJSONObject("ack"), false));
+        assertTrue(V2Commands.shouldExecuteAfterAck(false, recall.getJSONObject("ack_replay"), false));
+        assertEquals("EXECUTED", recall.getJSONObject("result").getString("state"));
+        assertTrue(recall.getJSONObject("result_replay").getBoolean("duplicate"));
+        // Policy batch wire assertions
+        JSONObject pb = fx.getJSONObject("policy_batch");
+        assertEquals("UPDATED", pb.getJSONObject("apply").getJSONArray("results").getJSONObject(0).getString("status"));
+        assertTrue(pb.getJSONObject("retry").getBoolean("idempotent_replay"));
+        assertEquals(1L, pb.getLong("device_policy_rev"));
+        // Fallback notice consumer assertions
+        JSONObject notice = fx.getJSONObject("notice");
+        JSONArray syncNotices = notice.getJSONArray("device_sync_notices");
+        NoticeInbox.MergeResult merged = NoticeInbox.mergeSnapshot(
+                new JSONArray(), Collections.emptySet(), syncNotices, 10_000L, 1, true);
+        assertEquals(1, merged.items.length());
+        assertEquals(notice.getString("message_id"), merged.items.getJSONObject(0).getString("message_id"));
+        assertTrue(notice.getJSONObject("after_fallback").getLong("fallback_notified_at") > 0L);
+        assertEquals(0L, notice.getJSONObject("after_fallback").getLong("displayed_at"));
+        assertTrue(notice.getJSONObject("after_dismiss").getLong("dismissed_at") > 0L);
+    }
 }
