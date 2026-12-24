@@ -84,11 +84,16 @@ final class EnterprisePolicy {
         if(!isDefaultHome(c))throw new IllegalStateException("Persistent HOME not verified");
         if(c.checkSelfPermission(android.Manifest.permission.READ_PHONE_STATE)!=PackageManager.PERMISSION_GRANTED)
             policy.setPermissionGrantState(admin(c),c.getPackageName(),android.Manifest.permission.READ_PHONE_STATE,DevicePolicyManager.PERMISSION_GRANT_STATE_GRANTED);
-        if(Build.VERSION.SDK_INT>=30){
-            if(!policy.getAutoTimeEnabled(admin(c)))policy.setAutoTimeEnabled(admin(c),true);
-            if(!policy.getAutoTimeZoneEnabled(admin(c)))policy.setAutoTimeZoneEnabled(admin(c),true);
-        }else{
-            policy.setAutoTimeRequired(admin(c),true);
+        // Isolate clock/timezone policy errors from persistent HOME and guard setup.
+        try{
+            if(Build.VERSION.SDK_INT>=30){
+                if(!policy.getAutoTimeEnabled(admin(c)))policy.setAutoTimeEnabled(admin(c),true);
+                if(!policy.getAutoTimeZoneEnabled(admin(c)))policy.setAutoTimeZoneEnabled(admin(c),true);
+            }else{
+                if(!policy.getAutoTimeRequired())policy.setAutoTimeRequired(admin(c),true);
+            }
+        }catch(RuntimeException e){
+            LauncherDiagnostics.recordOperationalEvent(c,"managed_clock","owner_defaults_clock_rejected");
         }
         if(!prefs(c).getBoolean("owner_defaults",false)){
             policy.setStatusBarDisabled(admin(c),false);

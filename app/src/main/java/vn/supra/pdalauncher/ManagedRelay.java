@@ -669,6 +669,8 @@ final class ManagedRelay {
                 if(currentLocal.optBoolean("conflict"))throw new Rejected(409,BorrowErrorMapper.OFFLINE_CONFLICT_PENDING,-1L,-1L,BorrowErrorMapper.PHASE_BORROW,"","none");
                 if(currentLocal.has("return_ack"))throw new Rejected(409,BorrowErrorMapper.RETURN_ACK_PENDING,-1L,-1L,BorrowErrorMapper.PHASE_BORROW,"","none");
                 if(OfflineSessionJournal.offlineJournalPending(c))throw new Rejected(409,BorrowErrorMapper.OFFLINE_JOURNAL_PENDING,-1L,-1L,BorrowErrorMapper.PHASE_BORROW,"","none");
+                if(OfflineSessionJournal.conditionalHeld(c)||OfflineSessionJournal.hasPendingCommandResults(c))
+                    throw new Rejected(409,BorrowErrorMapper.COMMAND_CONDITION_REQUIRED,-1L,-1L,BorrowErrorMapper.PHASE_PRE_SYNC,"","isolated");
                 long expectedRev=currentLocal.getLong("loan_rev");
                 lastExpectedRev[0]=expectedRev;
                 try{

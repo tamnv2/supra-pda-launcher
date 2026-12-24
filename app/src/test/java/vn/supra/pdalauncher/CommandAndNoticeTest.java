@@ -451,4 +451,92 @@ public class CommandAndNoticeTest {
         assertEquals(1, afterStale.items.length());
         assertEquals(id2, afterStale.items.getJSONObject(0).getString("message_id"));
     }
+
+    @Test
+    public void pack3AObservedValidationIsolatesMissingOr400WithoutDroppingOrFabricatingZero() throws Exception {
+        // Explicit empty session + valid revision 26 is valid; missing session or missing/invalid revision is invalid
+        JSONObject validEmpty = new JSONObject()
+                .put("observed_loan_session_id", "")
+                .put("observed_revision", 26L);
+        assertEquals("empty", V2Commands.sessionPresence(validEmpty));
+        assertEquals(26L, V2Commands.readObservedRevision(validEmpty));
+        assertTrue(V2Commands.hasValidObservedCondition(validEmpty));
+
+        JSONObject missingRev = new JSONObject().put("observed_loan_session_id", "sess-x");
+        assertEquals("present", V2Commands.sessionPresence(missingRev));
+        assertEquals(-1L, V2Commands.readObservedRevision(missingRev));
+        assertFalse(V2Commands.hasValidObservedCondition(missingRev));
+
+        JSONObject badRev = new JSONObject().put("observed_loan_session_id", "").put("observed_revision", "26");
+        assertEquals(-1L, V2Commands.readObservedRevision(badRev));
+        assertFalse(V2Commands.hasValidObservedCondition(badRev));
+
+        JSONObject missingSess = new JSONObject().put("observed_revision", 26L);
+        assertEquals("missing", V2Commands.sessionPresence(missingSess));
+        assertFalse(V2Commands.hasValidObservedCondition(missingSess));
+
+        // buildReconcileAck must NOT fabricate revision=0 or expected session when missing
+        JSONObject ackMissing = V2Commands.buildReconcileAck("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1", missingRev);
+        assertFalse(ackMissing.has("observed_revision"));
+        assertEquals("sess-x", ackMissing.getString("observed_loan_session_id"));
+
+        // flushPendingResults: legacy stored RESULT missing observed_revision is preserved durable & isolated;
+        // a 400 COMMAND_CONDITION_REQUIRED RESULT is also preserved durable & isolated;
+        // a third independent command still flushes cleanly.
+        String cmdMissing = "11111111-1111-4111-8111-111111111111";
+        String cmd400 = "22222222-2222-4222-8222-222222222222";
+        String cmdOk = "33333333-3333-4333-8333-333333333333";
+
+        InMemoryResultStore store = new InMemoryResultStore();
+        store.pending.put(cmdMissing, new JSONObject()
+                .put("command_id", cmdMissing).put("stage", "RESULT").put("command_type", "RECALL_LOAN")
+                .put("status", "EXECUTED").put("outcome", "EXECUTED").put("lock_level", "NONE"));
+        store.pending.put(cmd400, V2Commands.resultPayload(
+                cmd400, "RECALL_LOAN", true, "", LockController.NONE,
+                new JSONObject().put("session", "").put("revision", 26L), true, false));
+        store.pending.put(cmdOk, V2Commands.resultPayload(
+                cmdOk, "UNLOCK", true, "", LockController.NONE,
+                new JSONObject().put("session", "").put("revision", 26L), null, null));
+
+        java.util.List<String> sentIds = new java.util.ArrayList<>();
+        V2Commands.Transport transport = (action, body) -> {
+            String id = body.getString("command_id");
+            sentIds.add(id);
+            if (cmd400.equals(id)) {
+                throw new ManagedRelay.Rejected(400, BorrowErrorMapper.COMMAND_CONDITION_REQUIRED,
+                        -1L, -1L, BorrowErrorMapper.PHASE_PRE_SYNC, "cid-400-test", "none");
+            }
+            if (cmdOk.equals(id)) {
+                return new JSONObject().put("command_id", cmdOk).put("state", "EXECUTED").put("duplicate", false);
+            }
+            throw new AssertionError("Should not have sent missing-observed payload: " + id);
+        };
+
+        assertTrue(V2Commands.flushPendingResults(store, transport));
+        assertEquals(java.util.Arrays.asList(cmd400, cmdOk), sentIds);
+        // Preserved durable, NOT tombstoned
+        assertTrue(store.pending.containsKey(cmdMissing));
+        assertFalse(store.tombstones.contains(cmdMissing));
+        assertTrue(store.pending.containsKey(cmd400));
+        assertFalse(store.tombstones.contains(cmd400));
+        // Independent command succeeded and tombstoned
+        assertTrue(store.tombstones.contains(cmdOk));
+        assertFalse(store.pending.containsKey(cmdOk));
+        // Diagnostics are sanitized and never contain raw session IDs
+        assertEquals(2, store.diagnostics.size());
+        assertTrue(store.diagnostics.get(0).contains("code=MISSING_OBSERVED_CONDITION"));
+        assertTrue(store.diagnostics.get(0).contains("session=missing"));
+        assertTrue(store.diagnostics.get(0).contains("recovery=isolated"));
+        assertTrue(store.diagnostics.get(1).contains("code=COMMAND_CONDITION_REQUIRED"));
+        assertTrue(store.diagnostics.get(1).contains("cid=cid-400-test"));
+        assertTrue(store.diagnostics.get(1).contains("rev=26"));
+        assertTrue(store.diagnostics.get(1).contains("session=empty"));
+        assertTrue(store.diagnostics.get(1).contains("recovery=isolated"));
+
+        // Sanitized user message for COMMAND_CONDITION_REQUIRED
+        String uiMsg = BorrowErrorMapper.userMessage(BorrowErrorMapper.PHASE_PRE_SYNC, 400, BorrowErrorMapper.COMMAND_CONDITION_REQUIRED);
+        assertFalse(uiMsg.contains("COMMAND_CONDITION_REQUIRED"));
+        assertFalse(uiMsg.contains("400"));
+        assertTrue(uiMsg.contains("đồng bộ"));
+    }
 }

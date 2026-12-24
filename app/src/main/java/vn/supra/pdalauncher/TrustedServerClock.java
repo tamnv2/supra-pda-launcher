@@ -96,9 +96,13 @@ final class TrustedServerClock {
     }
 
     static synchronized boolean observe(Context c, JSONObject remote) {
-        long epoch = extractServerEpochMs(remote);
+        return observeEpoch(c, extractServerEpochMs(remote));
+    }
+
+    /** Anchor a verified server epoch (e.g. authenticated HTTPS Date or relay sync) to this boot. */
+    static synchronized boolean observeEpoch(Context c, long epoch) {
         int boot = bootCount(c);
-        if (epoch <= 0L || boot < 0) return false;
+        if (!isValidEpochMs(epoch) || boot < 0) return false;
         return prefs(c).edit()
                 .putLong("anchor_epoch", epoch)
                 .putLong("anchor_elapsed", SystemClock.elapsedRealtime())
