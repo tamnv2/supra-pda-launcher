@@ -230,4 +230,76 @@ public class Step3CHardeningTest {
         assertEquals("LENT_OUT", snap.assetState);
         assertEquals("Bộ phận khác mượn", LauncherOperationalState.assetStateLabel(snap.assetState));
     }
+
+    @Test
+    public void pack2ABorrowValidationPhaseMessagesDiagnosticsAndLostResponseReconcile() throws Exception {
+        // Validation alignment with backend employeeLookupRe (dots + optional role prefix)
+        assertTrue(BorrowErrorMapper.isValidEmployeeLookup("100"));
+        assertTrue(BorrowErrorMapper.isValidEmployeeLookup("nv.100"));
+        assertTrue(BorrowErrorMapper.isValidEmployeeLookup("picker:100"));
+        assertTrue(BorrowErrorMapper.isValidEmployeeLookup("root:nguyen.van.a"));
+        assertFalse(BorrowErrorMapper.isValidEmployeeLookup(""));
+        assertFalse(BorrowErrorMapper.isValidEmployeeLookup("a:b:c"));
+        assertFalse(BorrowErrorMapper.isValidEmployeeLookup("bad code"));
+        assertFalse(BorrowErrorMapper.isValidEmployeeLookup("role.bad:100"));
+
+        assertTrue(BorrowErrorMapper.matchesResolvedEmployee("picker:100", "100"));
+        assertTrue(BorrowErrorMapper.matchesResolvedEmployee("nv.100", "NV.100"));
+        assertFalse(BorrowErrorMapper.matchesResolvedEmployee("100", ""));
+        assertFalse(BorrowErrorMapper.matchesResolvedEmployee("100", "bad:code"));
+
+        // Phase-aware Vietnamese messages for 400/401/403/404/409/429/5xx
+        String[] checkedMessages = new String[] {
+            BorrowErrorMapper.userMessage(BorrowErrorMapper.PHASE_BORROW, 400, BorrowErrorMapper.INVALID_EMPLOYEE_CODE),
+            BorrowErrorMapper.userMessage(BorrowErrorMapper.PHASE_PRE_SYNC, 401, BorrowErrorMapper.PDA_CREDENTIAL_REVOKED),
+            BorrowErrorMapper.userMessage(BorrowErrorMapper.PHASE_PRE_SYNC, 401, BorrowErrorMapper.DEVICE_AUTH_FAILED),
+            BorrowErrorMapper.userMessage(BorrowErrorMapper.PHASE_BORROW, 403, "FORBIDDEN"),
+            BorrowErrorMapper.userMessage(BorrowErrorMapper.PHASE_BORROW, 404, "EMPLOYEE_NOT_ACTIVE_OR_AMBIGUOUS"),
+            BorrowErrorMapper.userMessage(BorrowErrorMapper.PHASE_PRE_SYNC, 409, BorrowErrorMapper.PDA_REAPPROVAL_PENDING),
+            BorrowErrorMapper.userMessage(BorrowErrorMapper.PHASE_BORROW, 409, BorrowErrorMapper.RETURN_ACK_PENDING),
+            BorrowErrorMapper.userMessage(BorrowErrorMapper.PHASE_BORROW, 409, BorrowErrorMapper.OFFLINE_JOURNAL_PENDING),
+            BorrowErrorMapper.userMessage(BorrowErrorMapper.PHASE_BORROW, 429, "RATE_LIMITED"),
+            BorrowErrorMapper.userMessage(BorrowErrorMapper.PHASE_PRE_SYNC, 502, ""),
+            BorrowErrorMapper.userMessage(BorrowErrorMapper.PHASE_BORROW, 503, ""),
+            BorrowErrorMapper.userMessage(BorrowErrorMapper.PHASE_BORROW, 0, BorrowErrorMapper.BORROW_RESPONSE_LOST)
+        };
+        for (String m : checkedMessages) {
+            assertNotNull(m);
+            assertFalse(m.trim().isEmpty());
+            assertNotEquals("Must not fall back to generic unknown message",
+                    "Hệ thống chưa chấp nhận yêu cầu, vui lòng thử lại.", m);
+            assertFalse("Must not leak HTTP 502", m.contains("502"));
+            assertFalse("Must not leak raw code", m.contains("PDA_CREDENTIAL_REVOKED"));
+        }
+        assertNotEquals(
+                BorrowErrorMapper.userMessage(BorrowErrorMapper.PHASE_PRE_SYNC, 502, ""),
+                BorrowErrorMapper.userMessage(BorrowErrorMapper.PHASE_BORROW, 502, ""));
+
+        // Redacted diagnostic includes phase, http, code, cid, rev, recovery — never PII
+        String diag = BorrowErrorMapper.formatDiagnostic(
+                BorrowErrorMapper.PHASE_PRE_SYNC, 401, BorrowErrorMapper.DEVICE_AUTH_FAILED,
+                "ray-12345_abc", 7L, "reconciled_idle");
+        assertEquals("phase=pre_sync;http=401;code=DEVICE_AUTH_FAILED;cid=ray-12345_abc;rev=7;recovery=reconciled_idle", diag);
+        assertEquals("none", BorrowErrorMapper.sanitizeCorrelationId("bad cid with spaces!").isEmpty() ? "none" : "bad");
+
+        // Lost borrow response reconciliation prevents duplicate loan or overwriting another borrower
+        assertEquals(BorrowErrorMapper.LostResponseOutcome.COMMITTED_SAME_EMPLOYEE,
+                BorrowErrorMapper.classifyLostBorrowReconcile("picker:100", 5L, true, "100", 6L));
+        assertEquals(BorrowErrorMapper.LostResponseOutcome.COMMITTED_OTHER_EMPLOYEE,
+                BorrowErrorMapper.classifyLostBorrowReconcile("100", 5L, true, "200", 6L));
+        assertEquals(BorrowErrorMapper.LostResponseOutcome.NOT_COMMITTED,
+                BorrowErrorMapper.classifyLostBorrowReconcile("100", 5L, false, "", 5L));
+
+        // Pairing / re-pair snapshot validation: positive loan_rev allowed, must be idle & clean
+        String devKey = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        JSONObject validRepair = new JSONObject()
+                .put("device_key", devKey).put("session", "").put("return_pending", false)
+                .put("conflict_session", "").put("loan_rev", 12L).put("policy", new org.json.JSONArray());
+        assertTrue(BorrowErrorMapper.validatePairingSnapshot(devKey, validRepair));
+        assertFalse(BorrowErrorMapper.validatePairingSnapshot(devKey, new JSONObject(validRepair.toString()).put("loan_rev", -1L)));
+        assertFalse(BorrowErrorMapper.validatePairingSnapshot(devKey, new JSONObject(validRepair.toString()).put("session", "s1")));
+        assertFalse(BorrowErrorMapper.validatePairingSnapshot(devKey, new JSONObject(validRepair.toString()).put("return_pending", true)));
+        assertFalse(BorrowErrorMapper.validatePairingSnapshot(devKey, new JSONObject(validRepair.toString()).put("conflict_session", "offline:1")));
+        assertFalse(BorrowErrorMapper.validatePairingSnapshot("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", validRepair));
+    }
 }

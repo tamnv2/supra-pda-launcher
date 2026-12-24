@@ -96,7 +96,7 @@ class PdaV2LauncherTests(unittest.TestCase):
         self.assertIn("LockController.locked", service)
         self.assertIn("LockController.securityLocked", service)
         self.assertIn("Đã đọc", service)
-        self.assertIn("Đóng", service)
+        self.assertIn("handleRevoked", service)
 
         ns = "{http://schemas.android.com/apk/res/android}"
         root = ET.parse(ROOT / "app/src/main/AndroidManifest.xml").getroot()
@@ -106,8 +106,8 @@ class PdaV2LauncherTests(unittest.TestCase):
         self.assertEqual(notice_service.get(ns + "foregroundServiceType"), "specialUse")
 
         activity = (JAVA / "MainActivity.java").read_text()
-        self.assertIn("if(Settings.canDrawOverlays(this)){NoticeOverlayService.refresh(this);return;}", activity)
-        self.assertIn("LockController.securityLocked(this)||LockActivity.isActive()||LockOverlayService.isActive()", activity)
+        self.assertIn("NoticeOverlayService.setLauncherForeground(this,true);", activity)
+        self.assertIn("LockActivity.isActive()||LockOverlayService.isActive()", activity)
         relay = (JAVA / "ManagedRelay.java").read_text()
         self.assertIn("NoticeOverlayService.refresh(c)", relay)
         commands = (JAVA / "V2Commands.java").read_text()

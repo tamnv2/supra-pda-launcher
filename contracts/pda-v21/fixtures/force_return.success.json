@@ -1,0 +1,13 @@
+{
+  "device_key": "1111111111111111111111111111111111111111111111111111111111111111",
+  "mode": "server_immediate",
+  "returned": true,
+  "server_closed": true,
+  "device_synced": false,
+  "closed_session": "loan-sess-0001",
+  "closed_employee": "NV001",
+  "loan_rev": 4,
+  "session_revision": 2,
+  "reason": "PDA đã trả vật lý nhưng mất mạng",
+  "state_rev": 15
+}

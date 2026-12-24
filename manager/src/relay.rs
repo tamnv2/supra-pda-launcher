@@ -148,7 +148,10 @@ struct WireLoan {
 struct SyncPage {#[serde(default)] archive:Option<Vec<Value>>,events:Vec<WireEvent>,devices:Vec<Value>,state_cursor:i64,policy_rev:i64,policy:Option<Vec<Value>>,history_floor:i64,history_gap:bool,more:bool,stats:Option<Value>,pending_repair:Option<Value>,
     #[serde(default)] kpi_snapshot:Option<Value>,#[serde(default)] kpi_v2:Option<Value>,#[serde(default)] kpi_v21:Option<Value>,#[serde(default)] connectivity:Option<Value>,
     #[serde(default)] policy_exceptions:Option<Value>,#[serde(default)] manual_assets:Option<Value>,
-    #[serde(default)] global_policy_revision:Option<i64>,#[serde(default)] global_package_deny:Option<Vec<String>>}
+    #[serde(default)] global_policy_revision:Option<i64>,#[serde(default)] global_package_deny:Option<Vec<String>>,
+    #[serde(default)] delete_modes:Option<Vec<String>>,
+    #[serde(default)] force_return_modes:Option<Vec<String>>,
+    #[serde(default)] notice_revoke_v1:Option<bool>}
 const KPI_KEYS:[&str;8]=["available","borrowed","broken","damaged","locked","pending_approval","pending_repair","total"];
 /// The KPI snapshot is a readback assertion: only trust it when it describes
 /// exactly the cursor this sync page returned. Anything else is a legacy or
@@ -277,7 +280,17 @@ impl RelayClient{
         self.auth_action("condition-update",json!({"device_key":key,"serial":serial,"expected_revision":revision,"broken":broken,"damaged":damaged,"code":code}))
     }
     pub fn delete_device(&self,key:&str,serial:&str,revision:i64)->Result<Value,RelayError>{
-        self.call("delete-device",json!({"device_key":key,"serial":serial,"expected_revision":revision}))
+        self.delete_device_with_mode(key,serial,revision,"normal","","")
+    }
+    pub fn delete_device_with_mode(&self,key:&str,serial:&str,revision:i64,mode:&str,reason:&str,idempotency_key:&str)->Result<Value,RelayError>{
+        let mut body=json!({"device_key":key,"serial":serial,"expected_revision":revision,"mode":mode});
+        if let Some(obj)=body.as_object_mut(){
+            let r=reason.trim();
+            if !r.is_empty(){obj.insert("reason".into(),Value::String(r.to_owned()));}
+            let ik=idempotency_key.trim();
+            if !ik.is_empty(){obj.insert("idempotency_key".into(),Value::String(ik.to_owned()));}
+        }
+        self.call("delete-device",body)
     }
     pub fn reset_device_approval(&self,key:&str,revision:i64)->Result<Value,RelayError>{
         self.call("reset-device-approval",json!({"device_key":key,"expected_revision":revision}))
@@ -301,6 +314,12 @@ impl RelayClient{
     pub fn timed_lock(&self,keys:&[String],minutes:u32)->Result<Value,RelayError>{self.call("timed-lock",json!({"device_keys":keys,"minutes":minutes}))}
     pub fn notice_send(&self,id:&str,keys:&[String],text:&str,ttl:u32)->Result<Value,RelayError>{self.call("notice-send",json!({"message_id":id,"device_keys":keys,"text":text,"ttl_minutes":ttl}))}
     pub fn notice_status(&self,id:&str)->Result<Value,RelayError>{self.call("notice-status",json!({"message_id":id}))}
+    pub fn notice_list(&self)->Result<Value,RelayError>{self.call("notice-list",json!({}))}
+    pub fn notice_revoke(&self,id:&str,keys:Option<&[String]>,reason:&str,idempotency_key:&str)->Result<Value,RelayError>{
+        let mut body=json!({"message_id":id,"reason":reason,"idempotency_key":idempotency_key});
+        if let Some(k)=keys{body["device_keys"]=json!(k);}
+        self.call("notice-revoke",body)
+    }
     pub fn apk_create(&self,manifest:Value)->Result<Value,RelayError>{self.call("apk-create",manifest)}
     pub fn apk_upload(&self,id:&str,index:usize,data:&str)->Result<Value,RelayError>{self.call("apk-upload",json!({"job_id":id,"chunk_index":index,"data":data}))}
     pub fn apk_dispatch(&self,id:&str)->Result<Value,RelayError>{self.call("apk-dispatch",json!({"job_id":id}))}
@@ -350,6 +369,21 @@ impl RelayClient{
     }
     pub fn force_return(&self,device_key:&str,expected_revision:i64,reason:&str,idempotency_key:&str)->Result<Value,RelayError>{
         self.forced("force-return",device_key,expected_revision,reason,idempotency_key,json!({}))
+    }
+    pub fn force_return_immediate(
+        &self,
+        device_key:&str,
+        expected_revision:i64,
+        expected_loan_session_id:&str,
+        expected_loan_rev:i64,
+        reason:&str,
+        idempotency_key:&str,
+    )->Result<Value,RelayError>{
+        self.forced("force-return",device_key,expected_revision,reason,idempotency_key,json!({
+            "mode":"server_immediate",
+            "expected_loan_session_id":expected_loan_session_id,
+            "expected_loan_rev":expected_loan_rev
+        }))
     }
     pub fn force_recall(&self,device_key:&str,expected_revision:i64,reason:&str,idempotency_key:&str)->Result<Value,RelayError>{
         self.forced("force-recall",device_key,expected_revision,reason,idempotency_key,json!({}))
@@ -453,10 +487,11 @@ impl RelayClient{
             "truncated":c.get("truncated").cloned().unwrap_or(Value::Null),
         }));
         let stats=if page.stats.is_some()||page.pending_repair.is_some()||kpi.is_some()||page.kpi_v2.is_some()||page.kpi_v21.is_some()||connectivity.is_some()
-            ||page.policy_exceptions.is_some()||page.manual_assets.is_some()||page.global_policy_revision.is_some()||page.global_package_deny.is_some(){
+            ||page.policy_exceptions.is_some()||page.manual_assets.is_some()||page.global_policy_revision.is_some()||page.global_package_deny.is_some()||page.delete_modes.is_some()||page.force_return_modes.is_some()||page.notice_revoke_v1.is_some(){
             Some(json!({"stats":page.stats,"pending_repair":page.pending_repair,"kpi_snapshot":kpi,"kpi_v2":page.kpi_v2,"kpi_v21":page.kpi_v21,
                 "connectivity":connectivity,"policy_exceptions":page.policy_exceptions,"manual_assets":page.manual_assets,
-                "global_policy_revision":page.global_policy_revision,"global_package_deny":page.global_package_deny}))
+                "global_policy_revision":page.global_policy_revision,"global_package_deny":page.global_package_deny,
+                "delete_modes":page.delete_modes,"force_return_modes":page.force_return_modes,"notice_revoke_v1":page.notice_revoke_v1}))
         }else{None};
         if let Some(archive)=&page.archive{if archive.len()>100{return Err(RelayError::Malformed);}store.apply_archive(archive).map_err(|_|RelayError::LocalStorage)?;}
         if let Some(rules)=&page.policy{

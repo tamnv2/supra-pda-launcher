@@ -1,0 +1,9 @@
+{
+  "device_key": "1111111111111111111111111111111111111111111111111111111111111111",
+  "mode": "server_immediate",
+  "expected_revision": 14,
+  "expected_loan_session_id": "loan-sess-0001",
+  "expected_loan_rev": 3,
+  "reason": "PDA đã trả vật lý nhưng mất mạng",
+  "idempotency_key": "fr:batch001:1111111111111111"
+}

@@ -21,13 +21,28 @@ final class ManagedRelay {
     static final class Rejected extends Exception {
         final int status; final String code;
         final long currentLoanRevision; final long expectedLoanRevision;
-        Rejected(int status){this(status,"",-1L,-1L);}
-        Rejected(int status,String code){this(status,code,-1L,-1L);}
+        final String phase; final String correlationId; final String recovery;
+        Rejected(int status){this(status,"",-1L,-1L,BorrowErrorMapper.PHASE_BORROW,"","none");}
+        Rejected(int status,String code){this(status,code,-1L,-1L,BorrowErrorMapper.PHASE_BORROW,"","none");}
         Rejected(int status,String code,long currentLoanRevision,long expectedLoanRevision){
+            this(status,code,currentLoanRevision,expectedLoanRevision,BorrowErrorMapper.PHASE_BORROW,"","none");
+        }
+        Rejected(int status,String code,long currentLoanRevision,long expectedLoanRevision,String phase,String correlationId,String recovery){
             super(code==null||code.isEmpty()?"HTTP "+status:"HTTP "+status+" "+code);
             this.status=status;this.code=code==null?"":code;
             this.currentLoanRevision=currentLoanRevision;this.expectedLoanRevision=expectedLoanRevision;
+            this.phase=phase==null?BorrowErrorMapper.PHASE_BORROW:phase;
+            this.correlationId=BorrowErrorMapper.sanitizeCorrelationId(correlationId);
+            this.recovery=recovery==null?"none":recovery;
         }
+        Rejected withContext(String phase,String recovery){
+            return new Rejected(status,code,currentLoanRevision,expectedLoanRevision,phase,correlationId,recovery);
+        }
+    }
+    private static String correlationId(HttpsURLConnection conn){
+        String id=BorrowErrorMapper.sanitizeCorrelationId(conn.getHeaderField("x-request-id"));
+        if(!id.isEmpty())return id;
+        return BorrowErrorMapper.sanitizeCorrelationId(conn.getHeaderField("cf-ray"));
     }
     private static BorrowErrorMapper.ParsedError parseRejection(int status,HttpsURLConnection conn){
         try(InputStream in=conn.getErrorStream()){
@@ -62,8 +77,9 @@ final class ManagedRelay {
             int code=conn.getResponseCode();
             if(code!=200){
                 BorrowErrorMapper.ParsedError parsed=parseRejection(code,conn);
+                String cid=correlationId(conn);
                 if((code==401||code==409)&&"PDA_CREDENTIAL_REVOKED".equals(parsed.errorCode))revokeQuietly(c);
-                throw new Rejected(code,parsed.errorCode,parsed.currentLoanRevision,parsed.expectedLoanRevision);
+                throw new Rejected(code,parsed.errorCode,parsed.currentLoanRevision,parsed.expectedLoanRevision,BorrowErrorMapper.PHASE_BORROW,cid,"none");
             }
             ManagedNetworkPolicy.observeManifest(c,conn,started);
             try(InputStream in=conn.getInputStream();ByteArrayOutputStream out=new ByteArrayOutputStream()){
@@ -212,6 +228,10 @@ final class ManagedRelay {
             throw new ReapprovalPending();
         }
         TimedLock.accept(c,value.optJSONObject("timed_lock"));
+        try{
+            java.util.List<String> revokedNotices=NoticeInbox.applyRevocations(c,value.optJSONArray("revoked_notices"));
+            if(!revokedNotices.isEmpty())NoticeOverlayService.handleRevoked(c,revokedNotices);
+        }catch(Exception ignored){LauncherDiagnostics.recordOperationalEvent(c,"managed_notice","revoke_invalid");}
         try{NoticeInbox.accept(c,value.optJSONArray("notices"));}catch(Exception ignored){LauncherDiagnostics.recordOperationalEvent(c,"managed_notice","snapshot_invalid");}
         DeviceCondition.accept(c,value);
         LauncherOperationalState.accept(c,value);
@@ -366,7 +386,8 @@ final class ManagedRelay {
             if(!device.equals(result.getString("device_key"))||!result.getString("session").isEmpty()
                 ||result.optBoolean("return_pending")||result.optInt("return_pending",0)!=0
                 ||!result.optString("conflict_session","").isEmpty()
-                ||result.getLong("loan_rev")<0||result.optJSONArray("policy")==null)
+                ||result.getLong("loan_rev")<0||result.optJSONArray("policy")==null
+                ||!BorrowErrorMapper.validatePairingSnapshot(device,result))
                 throw new IllegalStateException("Pairing state mismatch");
             JSONArray apps=ManagedApps.snapshot(c);
             ManagedApps.approved(device,result.getJSONArray("policy"),apps);
@@ -504,9 +525,14 @@ final class ManagedRelay {
         String hash=ManagedApps.hash(apps.toString().getBytes(StandardCharsets.UTF_8));
         android.content.SharedPreferences p=c.getSharedPreferences("managed_relay_sync",Context.MODE_PRIVATE);
         if(!hash.equals(p.getString("app_hash",""))){
-            JSONObject answer=call(c,"apps",new JSONObject().put("app_hash",hash).put("apps",apps));
-            if(!hash.equals(answer.getString("app_hash")))throw new IllegalStateException("Snapshot mismatch");
-            if(!p.edit().putString("app_hash",hash).commit())throw new IllegalStateException("Snapshot cursor failed");
+            try{
+                JSONObject answer=call(c,"apps",new JSONObject().put("app_hash",hash).put("apps",apps));
+                if(!hash.equals(answer.getString("app_hash")))throw new IllegalStateException("Snapshot mismatch");
+                if(!p.edit().putString("app_hash",hash).commit())throw new IllegalStateException("Snapshot cursor failed");
+            }catch(Rejected rejected){
+                if((rejected.status==401||rejected.status==409)&&BorrowErrorMapper.PDA_CREDENTIAL_REVOKED.equals(rejected.code))throw rejected;
+                LauncherDiagnostics.recordOperationalEvent(c,"managed_apps_sync","deferred");
+            }
         }
         if(OfflineSessionJournal.reapprovalPending(c))OfflineSessionJournal.setReapproval(c,0);
         try{DeviceOtpV21.syncProvisioning(c,server,(op,body)->call(c,op,body));}
@@ -516,8 +542,16 @@ final class ManagedRelay {
         }catch(Exception ignored){
             LauncherDiagnostics.recordOperationalEvent(c,"managed_device_otp","provision_deferred");
         }
-        reportPolicyReceipt(c,server);
-        reportLockReceipt(c,server);
+        try{reportPolicyReceipt(c,server);}
+        catch(Rejected rejected){
+            if((rejected.status==401||rejected.status==409)&&BorrowErrorMapper.PDA_CREDENTIAL_REVOKED.equals(rejected.code))throw rejected;
+            LauncherDiagnostics.recordOperationalEvent(c,"managed_policy_receipt","deferred");
+        }
+        try{reportLockReceipt(c,server);}
+        catch(Rejected rejected){
+            if((rejected.status==401||rejected.status==409)&&BorrowErrorMapper.PDA_CREDENTIAL_REVOKED.equals(rejected.code))throw rejected;
+            LauncherDiagnostics.recordOperationalEvent(c,"managed_lock_receipt","deferred");
+        }
         if(android.os.Build.VERSION.SDK_INT>=29){
             String device=OfflineSessionJournal.current(c).deviceKey,token=ManagedCredential.load(c,device);
             RemoteApkInstall.accept(c,server,(op,body)->call(c,device,token,op,body));
@@ -585,13 +619,13 @@ final class ManagedRelay {
      * Return true when the accepted loan is provisional/offline.
      */
     static JSONObject employeePreview(Context c,String code)throws Exception{
-        if(!code.matches("[A-Za-z0-9._-]{1,64}"))throw new IllegalArgumentException("Invalid employee");
+        if(!BorrowErrorMapper.isValidEmployeeLookup(code))throw new IllegalArgumentException("Invalid employee");
         if(OfflineSessionJournal.revoked(c))throw new IllegalStateException("PDA đã bị thu hồi");
         String device=OfflineSessionJournal.current(c).deviceKey;
         android.content.SharedPreferences cache=c.getSharedPreferences("managed_relay_sync",Context.MODE_PRIVATE);
         try{
             JSONObject employee=call(c,"employee-preview",new JSONObject().put("employee_code",code)).getJSONObject("employee");
-            if(!code.equalsIgnoreCase(employee.getString("employee_code")))throw new IllegalStateException("Employee mismatch");
+            if(!BorrowErrorMapper.matchesResolvedEmployee(code,employee.optString("employee_code","")))throw new IllegalStateException("Employee mismatch");
             cache.edit().putString("employee_preview:"+code,employee.toString()).apply();
             return employee;
         }catch(java.net.UnknownHostException|java.net.SocketTimeoutException|java.net.SocketException unavailable){
@@ -600,11 +634,13 @@ final class ManagedRelay {
         }
     }
     static synchronized boolean borrow(Context c,String code)throws Exception{
-        if(OfflineSessionJournal.revoked(c))throw new IllegalStateException("PDA đã bị thu hồi");
+        if(OfflineSessionJournal.revoked(c))throw new Rejected(401,BorrowErrorMapper.PDA_CREDENTIAL_REVOKED,-1L,-1L,BorrowErrorMapper.PHASE_LOCAL_GUARD,"","none");
         if(LockController.gate(c))throw new IllegalStateException("PDA đang bị khóa");
-        if(RemoteApkInstall.removalInProgress(c))throw new IllegalStateException("APK removal in progress");
-        if(OfflineSessionJournal.reapprovalPending(c)||OfflineSessionJournal.maintenanceLocked(c)||!ManagedAccess.enforcementReady(c))throw new IllegalStateException("Managed Home/guard not active");
-        if(!code.matches("[A-Za-z0-9._-]{1,64}"))throw new IllegalArgumentException("Invalid employee");
+        if(RemoteApkInstall.removalInProgress(c))throw new Rejected(409,BorrowErrorMapper.APK_REMOVE_IN_PROGRESS,-1L,-1L,BorrowErrorMapper.PHASE_LOCAL_GUARD,"","none");
+        if(OfflineSessionJournal.reapprovalPending(c))throw new Rejected(409,BorrowErrorMapper.PDA_REAPPROVAL_PENDING,-1L,-1L,BorrowErrorMapper.PHASE_LOCAL_GUARD,"","none");
+        if(OfflineSessionJournal.maintenanceLocked(c))throw new Rejected(409,BorrowErrorMapper.MAINTENANCE_IN_PROGRESS,-1L,-1L,BorrowErrorMapper.PHASE_LOCAL_GUARD,"","none");
+        if(!ManagedAccess.enforcementReady(c))throw new IllegalStateException("Managed Home/guard not active");
+        if(!BorrowErrorMapper.isValidEmployeeLookup(code))throw new IllegalArgumentException("Invalid employee");
         android.net.ConnectivityManager cm=(android.net.ConnectivityManager)c.getSystemService(Context.CONNECTIVITY_SERVICE);
         if(cm!=null&&cm.getActiveNetwork()==null){
             OfflineSessionJournal.borrowLocal(c,code);return true;
@@ -613,32 +649,78 @@ final class ManagedRelay {
         catch(java.net.UnknownHostException|java.net.SocketTimeoutException|java.net.SocketException unavailable){
             if(!ManagedAccess.enforcementReady(c))throw new IllegalStateException("Managed guard unavailable");
             OfflineSessionJournal.borrowLocal(c,code);return true;
+        }catch(Rejected preSyncRejected){
+            long rev=-1L;
+            try{rev=OfflineSessionJournal.syncState(c).optLong("loan_rev",-1L);}catch(Exception ignored){}
+            Rejected tagged=preSyncRejected.withContext(BorrowErrorMapper.PHASE_PRE_SYNC,"none");
+            LauncherDiagnostics.recordOperationalEvent(c,"borrow_rejected",
+                BorrowErrorMapper.formatDiagnostic(tagged.phase,tagged.status,tagged.code,tagged.correlationId,rev,tagged.recovery));
+            throw tagged;
         }
         JSONObject answer;
+        final long[] lastExpectedRev=new long[]{-1L};
         try{
             answer=BorrowErrorMapper.executeWithRevisionRetry(attempt->{
-                if(OfflineSessionJournal.reapprovalPending(c))throw new IllegalStateException("PDA waiting for approval");
+                if(OfflineSessionJournal.revoked(c))throw new Rejected(401,BorrowErrorMapper.PDA_CREDENTIAL_REVOKED,-1L,-1L,BorrowErrorMapper.PHASE_BORROW,"","none");
+                if(OfflineSessionJournal.reapprovalPending(c))throw new Rejected(409,BorrowErrorMapper.PDA_REAPPROVAL_PENDING,-1L,-1L,BorrowErrorMapper.PHASE_BORROW,"","none");
                 if(LockController.gate(c))throw new IllegalStateException("PDA đang bị khóa");
                 JSONObject currentLocal=OfflineSessionJournal.syncState(c);
-                if(OfflineSessionJournal.current(c).active())throw new Rejected(409,BorrowErrorMapper.PDA_ALREADY_BORROWED);
-                if(currentLocal.optBoolean("conflict"))throw new Rejected(409,BorrowErrorMapper.OFFLINE_CONFLICT_PENDING);
-                if(currentLocal.has("return_ack"))throw new IllegalStateException("Already borrowed or pending");
+                if(OfflineSessionJournal.current(c).active())throw new Rejected(409,BorrowErrorMapper.PDA_ALREADY_BORROWED,-1L,-1L,BorrowErrorMapper.PHASE_BORROW,"","none");
+                if(currentLocal.optBoolean("conflict"))throw new Rejected(409,BorrowErrorMapper.OFFLINE_CONFLICT_PENDING,-1L,-1L,BorrowErrorMapper.PHASE_BORROW,"","none");
+                if(currentLocal.has("return_ack"))throw new Rejected(409,BorrowErrorMapper.RETURN_ACK_PENDING,-1L,-1L,BorrowErrorMapper.PHASE_BORROW,"","none");
+                if(OfflineSessionJournal.offlineJournalPending(c))throw new Rejected(409,BorrowErrorMapper.OFFLINE_JOURNAL_PENDING,-1L,-1L,BorrowErrorMapper.PHASE_BORROW,"","none");
                 long expectedRev=currentLocal.getLong("loan_rev");
+                lastExpectedRev[0]=expectedRev;
                 try{
                     return call(c,"borrow",new JSONObject().put("employee_code",code).put("expected_revision",expectedRev));
                 }catch(Rejected rejected){
                     long diagRev=rejected.currentLoanRevision>=0?rejected.currentLoanRevision:expectedRev;
+                    String rec=attempt>0?"retry_failed":(BorrowErrorMapper.isRevisionConflict(rejected.status,rejected.code)?"retry_scheduled":"none");
+                    Rejected tagged=rejected.withContext(BorrowErrorMapper.PHASE_BORROW,rec);
                     LauncherDiagnostics.recordOperationalEvent(c,"borrow_rejected",
-                        BorrowErrorMapper.formatDiagnostic(rejected.status,rejected.code,diagRev));
-                    throw rejected;
+                        BorrowErrorMapper.formatDiagnostic(tagged.phase,tagged.status,tagged.code,tagged.correlationId,diagRev,tagged.recovery));
+                    throw tagged;
                 }
             },serverRev->{
                 sync(c);
             });
         }catch(Rejected rejected){
             throw rejected;
+        }catch(java.io.IOException transportLost){
+            // Lost response after POST /borrow may have committed on server.
+            // Reconcile authoritatively before any retry; never fall back offline.
+            long expRev=lastExpectedRev[0];
+            try{
+                sync(c);
+                OfflineSessionState after=OfflineSessionJournal.current(c);
+                long afterRev=OfflineSessionJournal.syncState(c).optLong("loan_rev",-1L);
+                BorrowErrorMapper.LostResponseOutcome outcome=BorrowErrorMapper.classifyLostBorrowReconcile(
+                    code,expRev,after.active(),after.employee,afterRev);
+                if(outcome==BorrowErrorMapper.LostResponseOutcome.COMMITTED_SAME_EMPLOYEE){
+                    LauncherDiagnostics.recordOperationalEvent(c,"borrow_recovered",
+                        BorrowErrorMapper.formatDiagnostic(BorrowErrorMapper.PHASE_BORROW,200,"RECONCILED_OK","",afterRev,"reconciled_active"));
+                    return false;
+                }
+                if(outcome==BorrowErrorMapper.LostResponseOutcome.COMMITTED_OTHER_EMPLOYEE){
+                    Rejected conflict=new Rejected(409,BorrowErrorMapper.PDA_ALREADY_BORROWED,afterRev,expRev,BorrowErrorMapper.PHASE_BORROW,"","reconciled_other");
+                    LauncherDiagnostics.recordOperationalEvent(c,"borrow_rejected",
+                        BorrowErrorMapper.formatDiagnostic(conflict.phase,conflict.status,conflict.code,"",afterRev,conflict.recovery));
+                    throw conflict;
+                }
+                Rejected lost=new Rejected(0,BorrowErrorMapper.BORROW_RESPONSE_LOST,afterRev,expRev,BorrowErrorMapper.PHASE_BORROW,"","reconciled_idle");
+                LauncherDiagnostics.recordOperationalEvent(c,"borrow_rejected",
+                    BorrowErrorMapper.formatDiagnostic(lost.phase,lost.status,lost.code,"",afterRev,lost.recovery));
+                throw lost;
+            }catch(Rejected r){
+                throw r;
+            }catch(Exception reconcileErr){
+                Rejected lost=new Rejected(0,BorrowErrorMapper.BORROW_RESPONSE_LOST,-1L,expRev,BorrowErrorMapper.PHASE_BORROW,"","reconcile_failed");
+                LauncherDiagnostics.recordOperationalEvent(c,"borrow_rejected",
+                    BorrowErrorMapper.formatDiagnostic(lost.phase,lost.status,lost.code,"",expRev,lost.recovery));
+                throw lost;
+            }
         }
-        if(answer.getString("session").isEmpty()||!code.equalsIgnoreCase(answer.getString("employee_code")))
+        if(answer.getString("session").isEmpty()||!BorrowErrorMapper.matchesResolvedEmployee(code,answer.optString("employee_code","")))
             throw new IllegalStateException("Borrow response mismatch");
         answer.put("return_pending",false);
         OfflineSessionJournal.applyServerSession(c,answer);

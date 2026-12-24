@@ -541,6 +541,7 @@ pub struct SelectionCapabilities{
     pub enrolled_count:usize,
     pub manual_count:usize,
     pub active_loan_count:usize,
+    pub server_loan_count:usize,
     pub reapproval_eligible_count:usize,
     pub can_lock_unlock:bool,
     pub can_notice:bool,
@@ -576,6 +577,7 @@ pub fn compute_selection_capabilities(
             cap.enrolled_count+=1;
             let has_session=!text(r,"session").is_empty();
             let return_pending=r.get("return_pending").and_then(Value::as_i64).unwrap_or(0)!=0;
+            if has_session{cap.server_loan_count+=1;}
             if has_session&&!return_pending{cap.active_loan_count+=1;}
             let lock_until=r.get("lock_until_ms").and_then(Value::as_i64).unwrap_or(0);
             if !has_session&&!return_pending&&text(r,"conflict_session").is_empty()&&lock_until<=at_ms
@@ -589,7 +591,7 @@ pub fn compute_selection_capabilities(
     let only_enrolled=cap.enrolled_count>0&&cap.manual_count==0;
     cap.can_lock_unlock=active&&only_enrolled&&cap.enrolled_count<=100;
     cap.can_notice=active&&only_enrolled&&cap.enrolled_count<=100;
-    cap.can_exit_mnv=active&&cap.manual_count==0&&cap.active_loan_count>0&&cap.active_loan_count<=100;
+    cap.can_exit_mnv=active&&cap.manual_count==0&&cap.server_loan_count>0&&cap.server_loan_count<=100;
     cap.can_offline_otp=(online||authenticated)&&!busy&&cap.total_selected==1&&cap.enrolled_count==1&&cap.manual_count==0;
     cap.can_timed_lock=active&&only_enrolled&&cap.enrolled_count<=100;
     cap.can_update_asset=active&&cap.total_selected==1&&(cap.enrolled_count==1||cap.manual_count==1);
@@ -600,6 +602,95 @@ pub fn compute_selection_capabilities(
     cap.can_view_detail_log=cap.total_selected==1&&(cap.enrolled_count==1||cap.manual_count==1);
     cap.can_delete_device=active&&is_owner&&cap.total_selected>0&&(cap.enrolled_count>0||cap.manual_count>0);
     cap
+}
+
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub enum DeleteEligibility{
+    EligibleNormal,
+    RequiresEmergency(&'static str),
+    Denied(&'static str),
+}
+
+/// Shared eligibility check for menu, single-delete modal, and batch-delete preview.
+/// Never infers offline-session safety from missing/offline state.
+pub fn classify_delete_eligibility(row:&Value,is_owner:bool,at_ms:i64)->DeleteEligibility{
+    if !is_owner{
+        return DeleteEligibility::Denied("Chỉ OWNER (tamnv2) có quyền xóa thiết bị.");
+    }
+    if pending(row){
+        return DeleteEligibility::Denied("PDA đang ở trạng thái chờ duyệt.");
+    }
+    if is_unenrolled_asset(row){
+        return DeleteEligibility::EligibleNormal;
+    }
+    if !text(row,"session").is_empty(){
+        return DeleteEligibility::RequiresEmergency("PDA đang có phiên mượn — cần Thu hồi khẩn cấp.");
+    }
+    if row.get("return_pending").and_then(Value::as_i64).unwrap_or(0)!=0{
+        return DeleteEligibility::RequiresEmergency("PDA đang chờ xác nhận trả máy — cần Thu hồi khẩn cấp.");
+    }
+    if !text(row,"conflict_session").is_empty(){
+        return DeleteEligibility::RequiresEmergency("PDA đang có xung đột phiên ngoại tuyến — cần Thu hồi khẩn cấp.");
+    }
+    if row.get("lock_until_ms").and_then(Value::as_i64).unwrap_or(0)>at_ms{
+        return DeleteEligibility::RequiresEmergency("PDA đang bị khóa tạm thời — cần Thu hồi khẩn cấp.");
+    }
+    let online=row.get("online").and_then(Value::as_bool).unwrap_or(false);
+    if !online{
+        return DeleteEligibility::RequiresEmergency("PDA đang mất kết nối (không chứng minh được an toàn phiên offline) — cần Thu hồi khẩn cấp.");
+    }
+    if row.get("delete_supported").and_then(Value::as_bool)!=Some(true){
+        return DeleteEligibility::RequiresEmergency("Launcher chưa hỗ trợ xóa an toàn — cần Thu hồi khẩn cấp.");
+    }
+    DeleteEligibility::EligibleNormal
+}
+
+pub fn delete_batch_item_idempotency_key(batch_id:&str,device_key:&str)->String{
+    let raw=format!("delbatch:{batch_id}:{device_key}");
+    if raw.len()<=128{raw}else{raw[..128].to_owned()}
+}
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct ForceReturnTarget{
+    pub device_key:String,
+    pub serial:String,
+    pub employee:String,
+    pub session:String,
+    pub loan_rev:i64,
+    pub state_rev:i64,
+    pub return_pending:bool,
+    pub online:bool,
+}
+
+/// Captures exact server-recorded loan target for Thoát MNV preview & execution.
+/// Allows active loans even when return_pending=1, offline, recall already sent, or legacy launcher.
+/// Rejects pending-approval rows, manual assets, idle devices, or missing revisions.
+pub fn collect_force_return_target(row:&Value,_at_ms:i64)->Option<ForceReturnTarget>{
+    if pending(row)||is_unenrolled_asset(row){return None;}
+    let key=text(row,"device_key");
+    let session=text(row,"session");
+    let loan_rev=row.get("loan_rev")?.as_i64()?;
+    let state_rev=row.get("state_rev")?.as_i64()?;
+    if key.len()!=64||session.is_empty()||loan_rev<0||state_rev<0{return None;}
+    let serial=text(row,"serial");
+    let employee=text(row,"employee");
+    let return_pending=row.get("return_pending").and_then(Value::as_i64).unwrap_or(0)!=0;
+    let online=row.get("online").and_then(Value::as_bool).unwrap_or(false);
+    Some(ForceReturnTarget{
+        device_key:key.to_owned(),
+        serial:if serial.is_empty(){key.to_owned()}else{serial.to_owned()},
+        employee:employee.to_owned(),
+        session:session.to_owned(),
+        loan_rev,
+        state_rev,
+        return_pending,
+        online,
+    })
+}
+
+pub fn force_return_batch_item_idempotency_key(batch_id:&str,device_key:&str)->String{
+    let raw=format!("fr:{batch_id}:{device_key}");
+    if raw.len()<=128{raw}else{raw[..128].to_owned()}
 }
 /// Client-side UI guard before staging a package into `package_deny`.
 pub fn can_deny_package_ui(package_name:&str)->Result<String,String>{
@@ -1053,5 +1144,57 @@ mod tests{
         assert_eq!(deduped.total,2,"manual placeholder must not double-count an already-enrolled serial");
         assert_eq!(deduped.available,2);
         assert_eq!(deduped.damaged_at_dc,0);
+    }
+
+    #[test]
+    fn force_return_capabilities_and_target_collection(){
+        let at=1_000_000i64;
+        let offline_return_pending=json!({
+            "device_key":"a".repeat(64),
+            "serial":"PDA-OFF-1",
+            "employee":"NV001",
+            "session":"sess-x",
+            "loan_rev":4,
+            "state_rev":10,
+            "return_pending":1,
+            "online":false
+        });
+        let manual=json!({
+            "device_key":"manual:SER-1",
+            "serial":"SER-1",
+            "manual_asset_only":true,
+            "session":"fake",
+            "loan_rev":1,
+            "state_rev":2
+        });
+        let idle=json!({
+            "device_key":"b".repeat(64),
+            "serial":"PDA-IDLE",
+            "session":"",
+            "loan_rev":2,
+            "state_rev":5
+        });
+
+        let caps=compute_selection_capabilities(&[&offline_return_pending],true,true,false,false,at);
+        assert_eq!(caps.active_loan_count,0,"return_pending excluded from Launcher recall count");
+        assert_eq!(caps.server_loan_count,1,"return_pending still eligible for server immediate");
+        assert!(caps.can_exit_mnv,"Thoát MNV enabled for non-OWNER operator on offline return_pending loan");
+
+        let manual_caps=compute_selection_capabilities(&[&manual],true,true,false,true,at);
+        assert!(!manual_caps.can_exit_mnv);
+        assert!(collect_force_return_target(&manual,at).is_none());
+        assert!(collect_force_return_target(&idle,at).is_none());
+
+        let target=collect_force_return_target(&offline_return_pending,at).expect("valid server loan target");
+        assert_eq!(target.serial,"PDA-OFF-1");
+        assert_eq!(target.employee,"NV001");
+        assert_eq!(target.session,"sess-x");
+        assert_eq!(target.loan_rev,4);
+        assert_eq!(target.state_rev,10);
+        assert!(target.return_pending);
+        assert!(!target.online);
+
+        let key=force_return_batch_item_idempotency_key("batch-01",&target.device_key);
+        assert!(key.len()<=128&&key.starts_with("fr:batch-01:"));
     }
 }

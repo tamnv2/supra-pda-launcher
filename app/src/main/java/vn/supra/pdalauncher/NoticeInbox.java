@@ -16,12 +16,22 @@ import java.util.Set;
  * No execution, links, external intents, or network access on the main thread. */
 final class NoticeInbox {
     private static final int MAX_DISMISSED_IDS=200;
+    private static final int MAX_REVOKED_IDS=200;
     private NoticeInbox(){}
     interface Transport{JSONObject call(String operation,JSONObject body)throws Exception;}
     static final class MergeResult{
         final JSONArray items;
         final Set<String> dismissedIds;
         MergeResult(JSONArray items,Set<String> dismissedIds){this.items=items;this.dismissedIds=dismissedIds;}
+    }
+    static final class RevokeResult{
+        final JSONArray items;
+        final Set<String> revokedIds;
+        final Set<String> pendingRevokeAcks;
+        final List<String> affectedIds;
+        RevokeResult(JSONArray items,Set<String> revokedIds,Set<String> pendingRevokeAcks,List<String> affectedIds){
+            this.items=items;this.revokedIds=revokedIds;this.pendingRevokeAcks=pendingRevokeAcks;this.affectedIds=affectedIds;
+        }
     }
     private static SharedPreferences prefs(Context c){return c.getSharedPreferences("managed_notice_v1",Context.MODE_PRIVATE);}
     private static int boot(Context c){return android.provider.Settings.Global.getInt(c.getContentResolver(),"boot_count",-1);}
@@ -30,11 +40,11 @@ final class NoticeInbox {
         if(device.isEmpty()||!device.equals(prefs(c).getString("device","")))return new JSONArray();
         try{return new JSONArray(prefs(c).getString("items","[]"));}catch(Exception e){return new JSONArray();}
     }
-    private static Set<String> readDismissed(Context c,String device){
+    private static Set<String> readIdSet(Context c,String device,String prefKey){
         Set<String> out=new LinkedHashSet<>();
         if(device.isEmpty()||!device.equals(prefs(c).getString("device","")))return out;
         try{
-            JSONArray a=new JSONArray(prefs(c).getString("dismissed_ids","[]"));
+            JSONArray a=new JSONArray(prefs(c).getString(prefKey,"[]"));
             for(int i=0;i<a.length();i++){
                 String id=canonicalMessageId(a.optString(i,""));
                 if(validId(id))out.add(id);
@@ -42,15 +52,26 @@ final class NoticeInbox {
         }catch(Exception ignored){}
         return out;
     }
-    private static void save(Context c,String device,JSONArray rows,Set<String> dismissed)throws Exception{
-        JSONArray dismissedArr=new JSONArray();
-        if(dismissed!=null){
-            List<String> list=new ArrayList<>(dismissed);
-            int start=Math.max(0,list.size()-MAX_DISMISSED_IDS);
-            for(int i=start;i<list.size();i++)dismissedArr.put(list.get(i));
+    private static Set<String> readDismissed(Context c,String device){return readIdSet(c,device,"dismissed_ids");}
+    private static Set<String> readRevoked(Context c,String device){return readIdSet(c,device,"revoked_ids");}
+    private static Set<String> readPendingRevokeAcks(Context c,String device){return readIdSet(c,device,"pending_revoke_acks");}
+    private static JSONArray boundedIdArray(Set<String> ids,int max){
+        JSONArray arr=new JSONArray();
+        if(ids!=null){
+            List<String> list=new ArrayList<>(ids);
+            int start=Math.max(0,list.size()-max);
+            for(int i=start;i<list.size();i++)arr.put(list.get(i));
         }
+        return arr;
+    }
+    private static void save(Context c,String device,JSONArray rows,Set<String> dismissed)throws Exception{
+        saveAll(c,device,rows,dismissed,readRevoked(c,device),readPendingRevokeAcks(c,device));
+    }
+    private static void saveAll(Context c,String device,JSONArray rows,Set<String> dismissed,Set<String> revoked,Set<String> pendingRevokeAcks)throws Exception{
         if(!prefs(c).edit().putString("device",device).putString("items",rows.toString())
-            .putString("dismissed_ids",dismissedArr.toString()).commit())
+            .putString("dismissed_ids",boundedIdArray(dismissed,MAX_DISMISSED_IDS).toString())
+            .putString("revoked_ids",boundedIdArray(revoked,MAX_REVOKED_IDS).toString())
+            .putString("pending_revoke_acks",boundedIdArray(pendingRevokeAcks,MAX_REVOKED_IDS).toString()).commit())
             throw new IllegalStateException("Notice persistence failed");
     }
     private static JSONObject find(JSONArray items,String id){
@@ -61,10 +82,17 @@ final class NoticeInbox {
     static String canonicalMessageId(String raw){return raw==null?"":raw.trim().toLowerCase(Locale.ROOT);}
     static boolean validId(String id){return id!=null&&id.matches("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}");}
     static MergeResult mergeSnapshot(JSONArray prior,Set<String> priorDismissed,JSONArray incoming,long now,int boot,boolean replaceAll)throws Exception{
+        return mergeSnapshot(prior,priorDismissed,java.util.Collections.emptySet(),incoming,now,boot,replaceAll);
+    }
+    static MergeResult mergeSnapshot(JSONArray prior,Set<String> priorDismissed,Set<String> priorRevoked,JSONArray incoming,long now,int boot,boolean replaceAll)throws Exception{
         if(incoming==null||incoming.length()>20)throw new IllegalArgumentException("Invalid notice snapshot");
         Set<String> dismissed=new LinkedHashSet<>();
         if(priorDismissed!=null){
             for(String id:priorDismissed){String cId=canonicalMessageId(id);if(validId(cId))dismissed.add(cId);}
+        }
+        Set<String> revoked=new LinkedHashSet<>();
+        if(priorRevoked!=null){
+            for(String id:priorRevoked){String cId=canonicalMessageId(id);if(validId(cId))revoked.add(cId);}
         }
         Map<String,JSONObject> priorById=new LinkedHashMap<>();
         if(prior!=null){
@@ -73,6 +101,7 @@ final class NoticeInbox {
                 String id=canonicalMessageId(r.optString("message_id",""));
                 if(!validId(id))continue;
                 if(r.optInt("stage",0)>=2)dismissed.add(id);
+                if(revoked.contains(id)&&r.optInt("stage",0)<2)continue;
                 priorById.put(id,r);
             }
         }
@@ -84,6 +113,11 @@ final class NoticeInbox {
             String text=row.optString("text","");
             long remaining=row.optLong("remaining_ms",0L);
             if(!validId(id)||text.trim().isEmpty()||text.length()>500||remaining>86400000L)throw new IllegalArgumentException("Invalid notice");
+            if(revoked.contains(id)){
+                // Revoked message must never re-appear from a stale snapshot.
+                merged.remove(id);
+                continue;
+            }
             boolean incomingDismissed=row.optBoolean("dismissed",false);
             if(incomingDismissed){
                 dismissed.add(id);
@@ -128,36 +162,86 @@ final class NoticeInbox {
         }
         return new MergeResult(new JSONArray(merged.values()),dismissed);
     }
+    static RevokeResult applyRevocationsToState(JSONArray prior,Set<String> priorRevoked,Set<String> priorPendingAcks,JSONArray revokedNotices){
+        Set<String> revoked=new LinkedHashSet<>();
+        if(priorRevoked!=null)for(String id:priorRevoked){String cId=canonicalMessageId(id);if(validId(cId))revoked.add(cId);}
+        Set<String> pendingAcks=new LinkedHashSet<>();
+        if(priorPendingAcks!=null)for(String id:priorPendingAcks){String cId=canonicalMessageId(id);if(validId(cId))pendingAcks.add(cId);}
+        Set<String> newlyRevoked=new LinkedHashSet<>();
+        List<String> affected=new ArrayList<>();
+        if(revokedNotices!=null){
+            for(int i=0;i<revokedNotices.length();i++){
+                JSONObject item=revokedNotices.optJSONObject(i);
+                String id=item!=null?canonicalMessageId(item.optString("message_id","")):canonicalMessageId(revokedNotices.optString(i,""));
+                if(!validId(id))continue;
+                boolean isNew=revoked.add(id);
+                if(isNew)pendingAcks.add(id);
+                newlyRevoked.add(id);
+                affected.add(id);
+            }
+        }
+        JSONArray kept=new JSONArray();
+        if(prior!=null){
+            for(int i=0;i<prior.length();i++){
+                JSONObject r=prior.optJSONObject(i);
+                if(r==null)continue;
+                String id=canonicalMessageId(r.optString("message_id",""));
+                if(revoked.contains(id)){
+                    // Keep only if user already tapped "Đã đọc" (stage>=2) and dismissed receipt is not yet acked.
+                    if(r.optInt("stage",0)>=2&&r.optInt("ack",0)<2)kept.put(r);
+                    else if(!affected.contains(id))affected.add(id);
+                    continue;
+                }
+                kept.put(r);
+            }
+        }
+        while(revoked.size()>MAX_REVOKED_IDS){
+            String first=revoked.iterator().next();
+            revoked.remove(first);
+        }
+        return new RevokeResult(kept,revoked,pendingAcks,affected);
+    }
+    static synchronized List<String> applyRevocations(Context c,JSONArray revokedNotices)throws Exception{
+        String key=device(c);
+        if(key.isEmpty()||revokedNotices==null||revokedNotices.length()==0)return java.util.Collections.emptyList();
+        RevokeResult res=applyRevocationsToState(read(c,key),readRevoked(c,key),readPendingRevokeAcks(c,key),revokedNotices);
+        saveAll(c,key,res.items,readDismissed(c,key),res.revokedIds,res.pendingRevokeAcks);
+        return res.affectedIds;
+    }
     static synchronized void accept(Context c,JSONArray incoming)throws Exception{
         String key=device(c);if(!key.isEmpty()&&incoming!=null)acceptForDevice(c,key,incoming);
     }
     static synchronized void acceptForDevice(Context c,String key,JSONArray incoming)throws Exception{
         if(!key.matches("[0-9a-f]{64}")||incoming==null||incoming.length()>20)throw new IllegalArgumentException("Invalid notice snapshot");
-        MergeResult res=mergeSnapshot(read(c,key),readDismissed(c,key),incoming,SystemClock.elapsedRealtime(),boot(c),true);
-        save(c,key,res.items,res.dismissedIds);
+        Set<String> revoked=readRevoked(c,key);
+        MergeResult res=mergeSnapshot(read(c,key),readDismissed(c,key),revoked,incoming,SystemClock.elapsedRealtime(),boot(c),true);
+        saveAll(c,key,res.items,res.dismissedIds,revoked,readPendingRevokeAcks(c,key));
     }
     static synchronized void mergeOneForDevice(Context c,String key,JSONObject incoming)throws Exception{
         if(!key.matches("[0-9a-f]{64}")||incoming==null)throw new IllegalArgumentException("Invalid notice");
-        MergeResult res=mergeSnapshot(read(c,key),readDismissed(c,key),new JSONArray().put(incoming),SystemClock.elapsedRealtime(),boot(c),false);
-        save(c,key,res.items,res.dismissedIds);
+        Set<String> revoked=readRevoked(c,key);
+        MergeResult res=mergeSnapshot(read(c,key),readDismissed(c,key),revoked,new JSONArray().put(incoming),SystemClock.elapsedRealtime(),boot(c),false);
+        saveAll(c,key,res.items,res.dismissedIds,revoked,readPendingRevokeAcks(c,key));
     }
     private static boolean live(Context c,JSONObject row){int current=boot(c);return current>=0&&row.optInt("boot",-2)==current&&SystemClock.elapsedRealtime()<row.optLong("deadline",0);}
     static synchronized JSONObject next(Context c){return nextForDevice(c,device(c));}
     static synchronized JSONObject nextForDevice(Context c,String key){
-        JSONArray rows=read(c,key);Set<String> dismissed=readDismissed(c,key);
+        JSONArray rows=read(c,key);Set<String> dismissed=readDismissed(c,key);Set<String> revoked=readRevoked(c,key);
         for(int i=0;i<rows.length();i++){
             JSONObject r=rows.optJSONObject(i);
-            if(r!=null&&r.optInt("stage")<2&&!dismissed.contains(canonicalMessageId(r.optString("message_id","")))&&live(c,r))return r;
+            String id=r==null?"":canonicalMessageId(r.optString("message_id",""));
+            if(r!=null&&r.optInt("stage")<2&&!dismissed.contains(id)&&!revoked.contains(id)&&live(c,r))return r;
         }
         return null;
     }
     static synchronized int pendingDisplayCount(Context c){return pendingDisplayCountForDevice(c,device(c));}
     static synchronized int pendingDisplayCountForDevice(Context c,String key){
-        JSONArray rows=read(c,key);Set<String> dismissed=readDismissed(c,key);
+        JSONArray rows=read(c,key);Set<String> dismissed=readDismissed(c,key);Set<String> revoked=readRevoked(c,key);
         int count=0;
         for(int i=0;i<rows.length();i++){
             JSONObject r=rows.optJSONObject(i);
-            if(r!=null&&r.optInt("stage")<2&&!dismissed.contains(canonicalMessageId(r.optString("message_id","")))&&live(c,r))count++;
+            String id=r==null?"":canonicalMessageId(r.optString("message_id",""));
+            if(r!=null&&r.optInt("stage")<2&&!dismissed.contains(id)&&!revoked.contains(id)&&live(c,r))count++;
         }
         return count;
     }
@@ -186,14 +270,39 @@ final class NoticeInbox {
         }
         try{r.put("stage",stage);save(c,key,rows,dismissed);return true;}catch(Exception e){return false;}
     }
+    enum SurfaceDecision {
+        SUPPRESSED_LOCK_OR_MAINTENANCE,
+        IN_APP_DIALOG,
+        OVERLAY,
+        NOTIFICATION_FALLBACK,
+        DEFERRED_NO_PERMISSION
+    }
+    /** Pure single-surface arbitration: at most one interactive surface per notice at any instant. */
+    static SurfaceDecision decideSurface(
+            boolean hasNotice,
+            boolean revoked,
+            boolean securityOrTimedLocked,
+            boolean maintenanceLocked,
+            boolean launcherForeground,
+            boolean canDrawOverlays,
+            boolean notificationsEnabled){
+        if(!hasNotice||revoked||securityOrTimedLocked||maintenanceLocked){
+            return SurfaceDecision.SUPPRESSED_LOCK_OR_MAINTENANCE;
+        }
+        if(launcherForeground)return SurfaceDecision.IN_APP_DIALOG;
+        if(canDrawOverlays)return SurfaceDecision.OVERLAY;
+        if(notificationsEnabled)return SurfaceDecision.NOTIFICATION_FALLBACK;
+        return SurfaceDecision.DEFERRED_NO_PERMISSION;
+    }
     private static synchronized List<JSONObject> pending(Context c,String key){
         List<JSONObject> out=new ArrayList<>();JSONArray rows=read(c,key);
         for(int i=0;i<rows.length();i++){
             JSONObject r=rows.optJSONObject(i);
-            if(r==null||!live(c,r))continue;
-            boolean needFallback=r.optBoolean("fallback_sent",false)&&!r.optBoolean("fallback_ack",false)&&r.optInt("ack")<1;
-            boolean needDisplayed=r.optBoolean("displayed_seen",r.optInt("stage")==1)&&r.optInt("ack")<1;
+            if(r==null)continue;
+            boolean isLive=live(c,r);
             boolean needDismissed=r.optInt("stage")>=2&&r.optInt("ack")<2;
+            boolean needFallback=isLive&&r.optBoolean("fallback_sent",false)&&!r.optBoolean("fallback_ack",false)&&r.optInt("ack")<1;
+            boolean needDisplayed=isLive&&r.optBoolean("displayed_seen",r.optInt("stage")==1)&&r.optInt("ack")<1;
             if(needFallback||needDisplayed||needDismissed)out.add(r);
         }
         return out;
@@ -208,9 +317,32 @@ final class NoticeInbox {
         if(stage>0)r.put("ack",Math.max(stage,r.optInt("ack")));
         save(c,key,rows,dismissed);
     }
-    static boolean hasPendingReceipts(Context c){String key=device(c);return !key.isEmpty()&&!pending(c,key).isEmpty();}
+    private static synchronized void confirmRevokeAck(Context c,String key,String id)throws Exception{
+        if(!key.equals(device(c)))return;
+        Set<String> pendingAcks=readPendingRevokeAcks(c,key);
+        if(pendingAcks.remove(canonicalMessageId(id))){
+            saveAll(c,key,read(c,key),readDismissed(c,key),readRevoked(c,key),pendingAcks);
+        }
+    }
+    static boolean hasPendingReceipts(Context c){String key=device(c);return !key.isEmpty()&&(!pending(c,key).isEmpty()||!readPendingRevokeAcks(c,key).isEmpty());}
     static void flush(Context c,Transport transport)throws Exception{
         String key=device(c);if(key.isEmpty())return;
+        for(String revId:new ArrayList<>(readPendingRevokeAcks(c,key))){
+            try{
+                JSONObject answer=transport.call("notice-ack",new JSONObject().put("message_id",revId).put("stage","revoked_ack"));
+                String status=answer.optString("status");
+                if(revId.equals(canonicalMessageId(answer.optString("message_id","")))
+                        &&("revoked_ack".equals(status)||"dismissed".equals(status)||"revoked".equals(status))){
+                    confirmRevokeAck(c,key,revId);
+                }
+            }catch(ManagedRelay.Rejected rejected){
+                if(rejected.status==409&&("NOTICE_NOT_DELIVERED".equals(rejected.code)||"NOTICE_NOT_REVOKED".equals(rejected.code))){
+                    confirmRevokeAck(c,key,revId);
+                }else{
+                    throw rejected;
+                }
+            }
+        }
         for(JSONObject r:pending(c,key)){
             String id=canonicalMessageId(r.getString("message_id"));
             int ack=r.optInt("ack",0);

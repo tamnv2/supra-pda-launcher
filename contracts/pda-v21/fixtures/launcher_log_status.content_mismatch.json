@@ -1,0 +1,5 @@
+{
+  "ok": false,
+  "error_code": "LAUNCHER_LOG_CONTENT_MISMATCH",
+  "http_status": 409
+}

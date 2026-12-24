@@ -87,6 +87,7 @@ public class MainActivity extends Activity {
     private boolean managedTextInput;
     private boolean revokedUiShown;
     private AlertDialog noticeDialog;
+    private String noticeDialogId="";
     private boolean noticeForeground;
     private LinearLayout timedLockPanel;
     private TextView timedLockCountdown,timedLockHint;
@@ -261,6 +262,7 @@ public class MainActivity extends Activity {
         handler.removeCallbacks(clockTick);
         handler.post(clockTick);
         handler.removeCallbacks(managedTick);handler.post(managedTick);
+        NoticeOverlayService.setLauncherForeground(this,true);
         showManagedNotice();
 
         if (!timeReceiverRegistered) {
@@ -287,7 +289,8 @@ public class MainActivity extends Activity {
 
     @Override protected void onPause() {
         noticeForeground=false;
-        if(noticeDialog!=null){noticeDialog.dismiss();noticeDialog=null;}
+        if(noticeDialog!=null){noticeDialog.dismiss();noticeDialog=null;noticeDialogId="";}
+        NoticeOverlayService.setLauncherForeground(this,false);
         super.onPause();
         stopWifiIndicator();
         OfflineSessionJournal.prefs(this).unregisterOnSharedPreferenceChangeListener(journalUiListener);handler.removeCallbacks(managedUiRefresh);
@@ -922,22 +925,58 @@ public class MainActivity extends Activity {
             else timedLockOtp.setError("Mã sai, hết hạn hoặc trạng thái khóa đã thay đổi");
         }catch(Exception e){timedLockOtp.setError("Không xác thực được OTP");}
     }
+    private void hideSoftKeyboardKeepingInput(){
+        try{
+            android.view.inputmethod.InputMethodManager imm=(android.view.inputmethod.InputMethodManager)getSystemService(Context.INPUT_METHOD_SERVICE);
+            View focus=getCurrentFocus();
+            if(focus==null)focus=getWindow()!=null?getWindow().getDecorView():null;
+            if(imm!=null&&focus!=null){
+                imm.hideSoftInputFromWindow(focus.getWindowToken(),0);
+            }
+        }catch(RuntimeException ignored){ }
+    }
     private void showManagedNotice(){
         if(OfflineSessionJournal.revoked(this)){showRevokedScreen();return;}
-        if(!noticeForeground||isFinishing()||isDestroyed()||noticeDialog!=null||OfflineSessionJournal.maintenanceLocked(this)
-                ||LockController.locked(this)||LockController.securityLocked(this)||LockActivity.isActive()||LockOverlayService.isActive())return;
-        JSONObject next=NoticeInbox.next(this);if(next==null)return;
-        if(Settings.canDrawOverlays(this)){NoticeOverlayService.refresh(this);return;}
+        boolean blocked=!noticeForeground||isFinishing()||isDestroyed()||OfflineSessionJournal.maintenanceLocked(this)
+            ||LockController.locked(this)||LockController.securityLocked(this)||LockController.gate(this)
+            ||LockActivity.isActive()||LockOverlayService.isActive();
+        if(blocked){
+            if(noticeDialog!=null){noticeDialog.dismiss();noticeDialog=null;noticeDialogId="";}
+            return;
+        }
+        JSONObject next=NoticeInbox.next(this);
+        if(next==null){
+            if(noticeDialog!=null){noticeDialog.dismiss();noticeDialog=null;noticeDialogId="";}
+            return;
+        }
         String id=next.optString("message_id");
+        if(noticeDialog!=null){
+            if(id.equals(noticeDialogId)&&noticeDialog.isShowing())return;
+            noticeDialog.dismiss();noticeDialog=null;noticeDialogId="";
+        }
+        // Launcher is foreground: single in-app popup surface; yield overlay/fallback without faking read.
+        NoticeOverlayService.stop(this);
+        NoticeOverlayService.cancelFallbackForId(this,id);
+        hideSoftKeyboardKeepingInput();
         AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Thông báo từ Chuyên viên")
-            .setMessage(next.optString("text")).setPositiveButton("Đóng",null).setCancelable(false).create();
+            .setMessage(next.optString("text")).setPositiveButton("Đã đọc",null).setCancelable(false).create();
+        dialog.setCanceledOnTouchOutside(false);
         noticeDialog=dialog;
-        dialog.setOnDismissListener(d->{if(noticeDialog==dialog)noticeDialog=null;});
+        noticeDialogId=id;
+        dialog.setOnDismissListener(d->{if(noticeDialog==dialog){noticeDialog=null;noticeDialogId="";}});
         dialog.setOnShowListener(d->{
+            hideSoftKeyboardKeepingInput();
             if(NoticeInbox.mark(this,id,1))ManagedSync.invalidate(this);
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
-                if(NoticeInbox.mark(this,id,2)){dialog.dismiss();ManagedSync.invalidate(this);handler.post(this::showManagedNotice);}
-                else{dialog.dismiss();}
+                NoticeOverlayService.cancelFallbackForId(this,id);
+                if(NoticeInbox.mark(this,id,2)){
+                    dialog.dismiss();
+                    refreshManagedSession();
+                    ManagedSync.invalidate(this);
+                    handler.post(this::showManagedNotice);
+                }else{
+                    dialog.dismiss();
+                }
             });
         });
         dialog.show();
@@ -1000,7 +1039,7 @@ public class MainActivity extends Activity {
             }
         }catch(Exception e){managedError();return;}
         final String code=managedEmployeeInput.getText().toString().trim();
-        if(!code.matches("[A-Za-z0-9._-]{1,64}")){managedEmployeeInput.setError("Mã nhân viên hoặc tên đăng nhập không hợp lệ");return;}
+        if(!BorrowErrorMapper.isValidEmployeeLookup(code)){managedEmployeeInput.setError("Mã nhân viên hoặc tên đăng nhập không hợp lệ");return;}
         if(!ManagedAccess.enforcementReady(this)){
             Toast.makeText(this,"Cần bật Launcher mặc định và chế độ bảo vệ trước khi mở khóa.",Toast.LENGTH_LONG).show();return;
         }
@@ -1021,8 +1060,10 @@ public class MainActivity extends Activity {
                     if(offline)Toast.makeText(this,"Đã mượn offline • Chờ đồng bộ",Toast.LENGTH_SHORT).show();
                 });
             }catch(ManagedRelay.Rejected e){
-                final String message=BorrowErrorMapper.userMessage(e.status,e.code);
-                runOnUiThread(()->{managedBusy=false;if(isFinishing()||isDestroyed())return;refreshManagedSession();
+                final String message=BorrowErrorMapper.userMessage(e.phase,e.status,e.code);
+                runOnUiThread(()->{managedBusy=false;if(isFinishing()||isDestroyed())return;
+                    if(OfflineSessionJournal.revoked(this)){showRevokedScreen();return;}
+                    refreshManagedSession();
                     Toast.makeText(this,message,Toast.LENGTH_LONG).show();});
             }catch(IllegalArgumentException e){
                 runOnUiThread(()->{managedBusy=false;if(isFinishing()||isDestroyed())return;
@@ -1358,8 +1399,7 @@ public class MainActivity extends Activity {
     }
     private void openNoticeInbox(){
         if(NoticeInbox.next(this)==null){Toast.makeText(this,"Không có thông báo mới",Toast.LENGTH_SHORT).show();return;}
-        if(Settings.canDrawOverlays(this))NoticeOverlayService.refresh(this);
-        else showManagedNotice();
+        showManagedNotice();
     }
     private void showQuickSettingsMenu(){
         final String[] items=new String[]{"Wi-Fi","Ngày giờ","Cài đặt nhanh Android"};

@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "NoticeRevokeV21",
+  "request": {
+    "type": "object",
+    "properties": {
+      "message_id": {
+        "type": "string"
+      },
+      "device_keys": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "reason": {
+        "type": "string"
+      },
+      "idempotency_key": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "message_id"
+    ]
+  },
+  "response": {
+    "type": "object",
+    "properties": {
+      "message_id": {
+        "type": "string"
+      },
+      "revoked_count": {
+        "type": "integer"
+      },
+      "already_revoked_count": {
+        "type": "integer"
+      },
+      "pending_ack_count": {
+        "type": "integer"
+      },
+      "confirmed_ack_count": {
+        "type": "integer"
+      },
+      "idempotent_replay": {
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "message_id",
+      "revoked_count",
+      "already_revoked_count",
+      "pending_ack_count",
+      "confirmed_ack_count"
+    ]
+  }
+}

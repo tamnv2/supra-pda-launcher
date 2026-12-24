@@ -190,10 +190,11 @@ final class OfflineSessionJournal {
             throw new IllegalArgumentException("Enrollment mismatch");
         if(prefs(c).contains(RECORD))throw new IllegalStateException("Already enrolled");
         long revision=initial.getLong("policy_rev");
+        long loanRev=initial.optLong("loan_rev",0L);
         long devPolicyRev=Math.max(0L,initial.optLong("device_policy_revision",0L));
         java.util.Set<String> deny=AppAccessDecision.parsePackageDeny(initial.optJSONArray("package_deny"));
         JSONArray policy=initial.getJSONArray("policy");
-        if(revision<0||!device.equals(initial.getString("device_key")))throw new IllegalArgumentException("Initial policy mismatch");
+        if(revision<0||loanRev<0||!device.equals(initial.getString("device_key")))throw new IllegalArgumentException("Initial policy mismatch");
         java.util.Set<String> approved=ManagedApps.approved(device,policy,apps,deny);
         KeyStore ks=keyStore();
         try {
@@ -204,7 +205,7 @@ final class OfflineSessionJournal {
             record.put("pending",new JSONArray()).put("policy",policy)
                 .put("approved",new JSONArray(approved)).put("policy_rev",revision)
                 .put("device_policy_revision",devPolicyRev).put("package_deny",new JSONArray(deny))
-                .put("loan_rev",0)
+                .put("loan_rev",loanRev)
                 .put("session_revision",initial.optLong("session_revision",0L))
                 .put("v2_journal",new JSONArray()).put("used_otps",new JSONArray()).put("journal_seq",0L);
             save(c,record,OfflineSessionState.empty(device));
@@ -876,7 +877,22 @@ final class OfflineSessionJournal {
             return results!=null&&results.length()>0;
         }catch(Exception e){return true;}
     }
-    /** Drop holds whose command is gone once the snapshot agrees with local. */
+    static boolean shouldReleaseConditionalHold(
+            String commandId,
+            java.util.Set<String> activeIds,
+            boolean aligned,
+            long localSessionRev,
+            long remoteSessionRev,
+            boolean hasPendingResult,
+            boolean journalPending,
+            boolean securityLocked
+    ){
+        if(activeIds.contains(commandId))return false;
+        if(aligned)return true;
+        return !journalPending&&!securityLocked&&!hasPendingResult&&remoteSessionRev>localSessionRev;
+    }
+    /** Drop holds whose command is gone once the snapshot agrees with local or
+     *  server session_revision advanced past a superseded recall. */
     static synchronized void reconcileConditionalHolds(Context c,JSONObject remote)throws Exception{
         if(remote==null)return;
         JSONObject j=read(c);JSONArray holds=conditionalHolds(j);if(holds.length()==0)return;
@@ -890,11 +906,20 @@ final class OfflineSessionJournal {
         String localSession=s.active()?s.session:"";
         boolean aligned=remote.has("session")&&localSession.equals(remote.optString("session",""))
             &&remote.has("loan_rev")&&j.optLong("loan_rev",0L)==remote.optLong("loan_rev",-1L);
+        long localSessionRev=j.optLong("session_revision",0L);
+        long remoteSessionRev=remote.optLong("session_revision",-1L);
+        JSONObject pendingResults=j.optJSONObject("v2_results");
+        JSONArray pendingBorrows=j.optJSONArray("pending");
+        boolean journalPending=journal(j).length()>0||(pendingBorrows!=null&&pendingBorrows.length()>0);
+        boolean securityLocked=LockController.securityLocked(c)||V2Commands.hasCommand(remote,"SECURITY_LOCK");
         JSONArray next=new JSONArray();boolean changed=false;
         for(int i=0;i<holds.length();i++){
             JSONObject hold=holds.getJSONObject(i);
             String id=hold.optString("command_id");
-            if(activeIds.contains(id)||!aligned){next.put(hold);continue;}
+            boolean hasPendingResult=pendingResults!=null&&pendingResults.has(id);
+            if(!shouldReleaseConditionalHold(id,activeIds,aligned,localSessionRev,remoteSessionRev,hasPendingResult,journalPending,securityLocked)){
+                next.put(hold);continue;
+            }
             changed=true;
         }
         if(changed){

@@ -215,4 +215,240 @@ public class CommandAndNoticeTest {
         assertEquals(0L, notice.getJSONObject("after_fallback").getLong("displayed_at"));
         assertTrue(notice.getJSONObject("after_dismiss").getLong("dismissed_at") > 0L);
     }
+
+    @Test
+    public void supersededRecallAndConditionalHoldReleaseAfterServerImmediateForceReturn() throws Exception {
+        // Stale RECALL_LOAN ACK/RESULT response after server_immediate force-return returns SUPERSEDED / LOAN_CLOSED
+        JSONObject superseded = new JSONObject()
+                .put("state", "SUPERSEDED")
+                .put("error_code", "LOAN_CLOSED")
+                .put("condition_matched", false)
+                .put("execute_allowed", false)
+                .put("duplicate", true);
+        assertTrue(V2Commands.isTerminalAckState(superseded));
+        assertFalse(V2Commands.shouldExecuteAfterAck(false, superseded, false));
+
+        // Conditional hold released when RECALL_LOAN disappeared from active commands and server session_revision advanced
+        Set<String> noActive = Collections.emptySet();
+        Set<String> stillActive = Collections.singleton("cmd-recall-1");
+        assertTrue(OfflineSessionJournal.shouldReleaseConditionalHold(
+                "cmd-recall-1", noActive, false, 1L, 2L, false, false, false));
+        // Must NOT release if command is still active on server
+        assertFalse(OfflineSessionJournal.shouldReleaseConditionalHold(
+                "cmd-recall-1", stillActive, false, 1L, 2L, false, false, false));
+        // Must NOT release while local RESULT is still pending flush
+        assertFalse(OfflineSessionJournal.shouldReleaseConditionalHold(
+                "cmd-recall-1", noActive, false, 1L, 2L, true, false, false));
+        // Must NOT release while offline journal is pending flush (server deferred non-security commands)
+        assertFalse(OfflineSessionJournal.shouldReleaseConditionalHold(
+                "cmd-recall-1", noActive, false, 1L, 2L, false, true, false));
+        // Must NOT release while security lock is active
+        assertFalse(OfflineSessionJournal.shouldReleaseConditionalHold(
+                "cmd-recall-1", noActive, false, 1L, 2L, false, false, true));
+        // Must NOT release if server session_revision has NOT advanced and not aligned
+        assertFalse(OfflineSessionJournal.shouldReleaseConditionalHold(
+                "cmd-recall-1", noActive, false, 2L, 2L, false, false, false));
+    }
+
+    private static final class InMemoryResultStore implements V2Commands.PendingResultStore {
+        final java.util.Map<String, JSONObject> pending = new java.util.LinkedHashMap<>();
+        final Set<String> tombstones = new HashSet<>();
+        final java.util.List<String> diagnostics = new java.util.ArrayList<>();
+
+        @Override
+        public java.util.Map<String, JSONObject> pendingResults() throws Exception {
+            java.util.Map<String, JSONObject> copy = new java.util.LinkedHashMap<>();
+            for (java.util.Map.Entry<String, JSONObject> e : pending.entrySet()) {
+                copy.put(e.getKey(), new JSONObject(e.getValue().toString()));
+            }
+            return copy;
+        }
+
+        @Override
+        public void recordTombstone(String commandId) {
+            tombstones.add(commandId);
+            pending.remove(commandId);
+        }
+
+        @Override
+        public void recordDiagnostic(String detail) {
+            diagnostics.add(detail);
+        }
+    }
+
+    @Test
+    public void flushPendingResultsReconcilesSentWithoutDroppingAndPreservesDurableAcrossRestart() throws Exception {
+        // 1. Server still in SENT when RESULT arrives -> 409 COMMAND_NOT_ACKED -> reconciles via ACK (exact id/session/rev) -> replays RESULT -> EXECUTED -> tombstoned
+        String cmdSent = "11111111-1111-4111-8111-111111111111";
+        JSONObject recallResult = V2Commands.resultPayload(
+                cmdSent, "RECALL_LOAN", true, "", LockController.NONE,
+                new JSONObject().put("session", "loan-x").put("revision", 5L), true, false);
+        InMemoryResultStore store = new InMemoryResultStore();
+        store.pending.put(cmdSent, recallResult);
+
+        final String[] serverState = {"SENT"};
+        java.util.List<String> stages = new java.util.ArrayList<>();
+        V2Commands.Transport transport = (action, body) -> {
+            assertEquals("command-ack", action);
+            assertEquals(cmdSent, body.getString("command_id"));
+            String stage = body.getString("stage");
+            stages.add(stage);
+            assertEquals("loan-x", body.getString("observed_loan_session_id"));
+            assertEquals(5L, body.getLong("observed_revision"));
+            if ("RESULT".equals(stage)) {
+                if (!"ACKED".equals(serverState[0])) {
+                    throw new ManagedRelay.Rejected(409, "COMMAND_NOT_ACKED");
+                }
+                serverState[0] = "EXECUTED";
+                return new JSONObject().put("command_id", cmdSent).put("state", "EXECUTED").put("duplicate", false);
+            }
+            if ("ACK".equals(stage)) {
+                if (!"SENT".equals(serverState[0])) {
+                    throw new ManagedRelay.Rejected(409, "COMMAND_NOT_SENT");
+                }
+                serverState[0] = "ACKED";
+                return new JSONObject().put("command_id", cmdSent).put("state", "ACKED")
+                        .put("condition_matched", true).put("execute_allowed", true).put("duplicate", false);
+            }
+            throw new AssertionError("Unexpected stage: " + stage);
+        };
+
+        assertTrue(V2Commands.flushPendingResults(store, transport));
+        assertEquals(java.util.Arrays.asList("RESULT", "ACK", "RESULT"), stages);
+        assertTrue(store.tombstones.contains(cmdSent));
+        assertTrue(store.pending.isEmpty());
+
+        // 2. Interrupted ACK / server still QUEUED -> 409 COMMAND_NOT_ACKED + 409 COMMAND_NOT_SENT:
+        //    MUST keep RESULT durable (no tombstone), bounded calls, and MUST NOT block a second pending command (e.g., UNLOCK or new session Y)
+        String cmdQueued = "22222222-2222-4222-8222-222222222222";
+        String cmdUnlock = "33333333-3333-4333-8333-333333333333";
+        InMemoryResultStore restartStore = new InMemoryResultStore();
+        restartStore.pending.put(cmdQueued, V2Commands.resultPayload(
+                cmdQueued, "RECALL_LOAN", true, "", LockController.NONE,
+                new JSONObject().put("session", "loan-x").put("revision", 5L), true, false));
+        restartStore.pending.put(cmdUnlock, V2Commands.resultPayload(
+                cmdUnlock, "UNLOCK", true, "", LockController.NONE,
+                new JSONObject().put("session", "loan-y").put("revision", 9L), null, null));
+
+        final int[] queuedCalls = {0};
+        V2Commands.Transport mixedTransport = (action, body) -> {
+            String id = body.getString("command_id");
+            String stage = body.getString("stage");
+            if (cmdQueued.equals(id)) {
+                queuedCalls[0]++;
+                if ("RESULT".equals(stage)) throw new ManagedRelay.Rejected(409, "COMMAND_NOT_ACKED");
+                throw new ManagedRelay.Rejected(409, "COMMAND_NOT_SENT");
+            }
+            if (cmdUnlock.equals(id)) {
+                return new JSONObject().put("command_id", cmdUnlock).put("state", "EXECUTED").put("duplicate", true);
+            }
+            throw new AssertionError("Unexpected id: " + id);
+        };
+
+        assertTrue(V2Commands.flushPendingResults(restartStore, mixedTransport));
+        assertEquals(2, queuedCalls[0]); // bounded: 1 RESULT + 1 ACK probe
+        assertFalse(restartStore.tombstones.contains(cmdQueued));
+        assertTrue(restartStore.pending.containsKey(cmdQueued)); // preserved durable for restart
+        assertTrue(restartStore.tombstones.contains(cmdUnlock)); // later command NOT blocked
+        assertFalse(restartStore.pending.containsKey(cmdUnlock));
+
+        // 3. After restart, server superseded old recall via force-return (SUPERSEDED / LOAN_CLOSED) -> cleaned up
+        V2Commands.Transport afterForceReturn = (action, body) -> new JSONObject()
+                .put("command_id", body.getString("command_id"))
+                .put("state", "SUPERSEDED")
+                .put("error_code", "LOAN_CLOSED")
+                .put("condition_matched", false)
+                .put("execute_allowed", false)
+                .put("duplicate", true);
+        assertTrue(V2Commands.flushPendingResults(restartStore, afterForceReturn));
+        assertTrue(restartStore.tombstones.contains(cmdQueued));
+        assertTrue(restartStore.pending.isEmpty());
+
+        // 4. Session Y moved on: RESULT gets 409 COMMAND_NOT_ACKED, ACK probe gets FAILED/CONDITION_MISMATCH -> terminal -> tombstoned
+        String cmdStale = "44444444-4444-4444-8444-444444444444";
+        InMemoryResultStore staleStore = new InMemoryResultStore();
+        staleStore.pending.put(cmdStale, V2Commands.resultPayload(
+                cmdStale, "REASSIGN_REVOKE_LOCK", true, "", LockController.FULL_DO,
+                new JSONObject().put("session", "loan-x").put("revision", 5L), true, true));
+        V2Commands.Transport mismatchTransport = (action, body) -> {
+            if ("RESULT".equals(body.getString("stage"))) {
+                throw new ManagedRelay.Rejected(409, "COMMAND_NOT_ACKED");
+            }
+            return new JSONObject().put("command_id", cmdStale)
+                    .put("state", "FAILED")
+                    .put("error_code", "CONDITION_MISMATCH")
+                    .put("condition_matched", false)
+                    .put("execute_allowed", false);
+        };
+        assertTrue(V2Commands.flushPendingResults(staleStore, mismatchTransport));
+        assertTrue(staleStore.tombstones.contains(cmdStale));
+        assertTrue(staleStore.pending.isEmpty());
+    }
+
+    @Test
+    public void noticeSurfaceArbitrationEnforcesSingleSurfaceLockPriorityAndPermissionTruth() throws Exception {
+        // Launcher foreground always selects IN_APP_DIALOG (even if overlay permission is granted)
+        assertEquals(NoticeInbox.SurfaceDecision.IN_APP_DIALOG,
+                NoticeInbox.decideSurface(true, false, false, false, true, true, true));
+        // Background with overlay permission selects OVERLAY
+        assertEquals(NoticeInbox.SurfaceDecision.OVERLAY,
+                NoticeInbox.decideSurface(true, false, false, false, false, true, true));
+        // Background with overlay denied + notifications enabled selects NOTIFICATION_FALLBACK
+        assertEquals(NoticeInbox.SurfaceDecision.NOTIFICATION_FALLBACK,
+                NoticeInbox.decideSurface(true, false, false, false, false, false, true));
+        // Background with BOTH overlay and notification restricted -> DEFERRED_NO_PERMISSION (never fakes displayed/fallback!)
+        assertEquals(NoticeInbox.SurfaceDecision.DEFERRED_NO_PERMISSION,
+                NoticeInbox.decideSurface(true, false, false, false, false, false, false));
+        // Security lock, maintenance, or revoked ALWAYS suppress notice surface without faking read
+        assertEquals(NoticeInbox.SurfaceDecision.SUPPRESSED_LOCK_OR_MAINTENANCE,
+                NoticeInbox.decideSurface(true, false, true, false, true, true, true));
+        assertEquals(NoticeInbox.SurfaceDecision.SUPPRESSED_LOCK_OR_MAINTENANCE,
+                NoticeInbox.decideSurface(true, false, false, true, false, true, true));
+        assertEquals(NoticeInbox.SurfaceDecision.SUPPRESSED_LOCK_OR_MAINTENANCE,
+                NoticeInbox.decideSurface(true, true, false, false, true, true, true));
+
+        // Per-message fallback notification IDs are deterministic and distinct per message_id
+        String m1 = "11111111-1111-4111-8111-111111111111";
+        String m2 = "22222222-2222-4222-8222-222222222222";
+        assertEquals(NoticeOverlayService.fallbackNotificationId(m1),
+                NoticeOverlayService.fallbackNotificationId("  11111111-1111-4111-8111-111111111111 "));
+        assertNotEquals(NoticeOverlayService.fallbackNotificationId(m1),
+                NoticeOverlayService.fallbackNotificationId(m2));
+    }
+
+    @Test
+    public void noticeRevocationRemovesOnlyTargetIdBlocksStaleSnapshotAndPreservesReadReceipt() throws Exception {
+        String id1 = "11111111-1111-4111-8111-111111111111";
+        String id2 = "22222222-2222-4222-8222-222222222222";
+        String idRead = "33333333-3333-4333-8333-333333333333";
+
+        // Two notices with identical text (different IDs) + one already locally read (stage=2, ack=1)
+        JSONArray prior = new JSONArray()
+                .put(new JSONObject().put("message_id", id1).put("text", "Thông báo trùng text").put("deadline", 90_000L).put("boot", 1).put("stage", 1).put("ack", 1))
+                .put(new JSONObject().put("message_id", id2).put("text", "Thông báo trùng text").put("deadline", 90_000L).put("boot", 1).put("stage", 0).put("ack", 0))
+                .put(new JSONObject().put("message_id", idRead).put("text", "Đã đọc cục bộ").put("deadline", 90_000L).put("boot", 1).put("stage", 2).put("ack", 1));
+
+        JSONArray revokes = new JSONArray()
+                .put(new JSONObject().put("message_id", id1).put("revoked_at", 50_000L).put("revoke_revision", 1))
+                .put(new JSONObject().put("message_id", idRead).put("revoked_at", 50_000L).put("revoke_revision", 1));
+
+        NoticeInbox.RevokeResult res = NoticeInbox.applyRevocationsToState(
+                prior, Collections.emptySet(), Collections.emptySet(), revokes);
+        // id1 removed, id2 kept (duplicate text different ID!), idRead kept so its un-acked dismissed receipt still flushes!
+        assertEquals(2, res.items.length());
+        assertEquals(id2, res.items.getJSONObject(0).getString("message_id"));
+        assertEquals(idRead, res.items.getJSONObject(1).getString("message_id"));
+        assertTrue(res.revokedIds.contains(id1));
+        assertTrue(res.pendingRevokeAcks.contains(id1));
+        assertTrue(res.affectedIds.contains(id1));
+
+        // Stale snapshot trying to re-deliver id1 must NOT resurrect it, while id2 remains active
+        JSONArray staleSnapshot = new JSONArray()
+                .put(new JSONObject().put("message_id", id1).put("text", "Thông báo trùng text").put("remaining_ms", 60_000L))
+                .put(new JSONObject().put("message_id", id2).put("text", "Thông báo trùng text").put("remaining_ms", 60_000L));
+        NoticeInbox.MergeResult afterStale = NoticeInbox.mergeSnapshot(
+                res.items, Collections.emptySet(), res.revokedIds, staleSnapshot, 20_000L, 1, true);
+        assertEquals(1, afterStale.items.length());
+        assertEquals(id2, afterStale.items.getJSONObject(0).getString("message_id"));
+    }
 }

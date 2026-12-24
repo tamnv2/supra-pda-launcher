@@ -1,0 +1,6 @@
+{
+  "ok": false,
+  "http_status": 400,
+  "error": "INVALID_FORCE_RETURN_MODE",
+  "error_code": "INVALID_FORCE_RETURN_MODE"
+}
