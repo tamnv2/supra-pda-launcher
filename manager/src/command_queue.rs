@@ -223,8 +223,9 @@ impl CommandQueue {
         self.in_flight.as_ref()
     }
 
-    /// Always reclaims the matching in-flight slot so stale completions never deadlock the queue.
-    /// `is_current_session` tells the UI whether it may display the result/toast.
+    /// Always reclaims the matching in-flight slot (exact op_id AND session_gen) so stale
+    /// completions never deadlock the queue and wrong/duplicate completions never free another op.
+    /// `is_current_session` tells the UI whether it may display/apply the payload.
     pub fn complete(
         &mut self,
         op_id: u64,
@@ -233,10 +234,11 @@ impl CommandQueue {
         message: impl Into<String>,
         refresh_failed: bool,
     ) -> Option<CompleteResult> {
-        let mut entry = self.in_flight.take_if(|e| e.id == op_id)?;
-        let is_current_session = (entry.session_gen == self.session_gen
-            && session_gen == self.session_gen)
-            || matches!(entry.kind, OpKind::AuthBarrier);
+        let mut entry = self
+            .in_flight
+            .take_if(|e| e.id == op_id && e.session_gen == session_gen)?;
+        let is_current_session =
+            entry.session_gen == self.session_gen && session_gen == self.session_gen;
         entry.state = state;
         entry.message = sanitize_message(&message.into());
         entry.refresh_failed = refresh_failed;

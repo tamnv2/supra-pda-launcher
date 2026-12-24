@@ -450,6 +450,7 @@ struct Worker{
     stats:Option<Value>,
     server_supports_emergency_delete:bool,
     server_supports_immediate_force_return:bool,
+    server_supports_safe_asset_update:bool,
     forced_pending:Option<(String,String)>,
 }
 impl Worker{
@@ -464,7 +465,7 @@ impl Worker{
             operator:String::new(),projection:Projection::default(),battery_tracker:BatteryTracker::default(),
             presence_tracker:PresenceTracker::default(),command_tracker:CommandTracker::default(),exit_issuer:ExitCodeIssuer::default(),pairing_display,
             tracked_keys:BTreeSet::new(),tracked_command_ids:Vec::new(),
-            pending:Vec::new(),discovery_available:false,maintenance_session:None,apk_session:None,stats:None,server_supports_emergency_delete:false,server_supports_immediate_force_return:false,forced_pending:None,
+            pending:Vec::new(),discovery_available:false,maintenance_session:None,apk_session:None,stats:None,server_supports_emergency_delete:false,server_supports_immediate_force_return:false,server_supports_safe_asset_update:false,forced_pending:None,
         })
     }
     fn snapshot_batteries(&self)->BTreeMap<String,Battery>{
@@ -602,6 +603,9 @@ impl Worker{
                 }
                 if let Some(modes)=st.get("force_return_modes").and_then(Value::as_array){
                     self.server_supports_immediate_force_return=modes.iter().any(|m|m.as_str()==Some("server_immediate"));
+                }
+                if let Some(modes)=st.get("asset_update_modes").and_then(Value::as_array){
+                    self.server_supports_safe_asset_update=modes.iter().any(|m|m.as_str()==Some("safe_no_recall"));
                 }
                 self.stats=Some(st);
             }
@@ -856,6 +860,17 @@ impl Worker{
             }
             Cmd::V2AssetUpdate(req)=>{
                 let is_manual=req.device_key.as_deref().map_or(true,str::is_empty);
+                let dangerous_on_legacy=!self.server_supports_safe_asset_update
+                    &&req.allow_loan_recall==Some(false)
+                    &&!is_manual
+                    &&(req.asset_state==Some(v2_contract::AssetState::DamagedAtDc)
+                        ||req.physical_state.as_deref()==Some("DAMAGED"));
+                if dangerous_on_legacy{
+                    let msg="Máy chủ chưa hỗ trợ chế độ bảo vệ phiên mượn khi cập nhật Hư hỏng tại DC.".to_owned();
+                    out.op_outcome=Some(supra_pda_manager_core::command_queue::OpOutcome::Failed);
+                    out.asset_update_result=Some(Err((false,msg.clone())));
+                    return Err(msg);
+                }
                 let relay=self.relay()?;
                 match V2Client::new(relay).asset_update(&req){
                     Ok(resp)=>{
@@ -900,6 +915,20 @@ impl Worker{
                 let mut any_manual=false;
                 for item in items{
                     if item.is_manual{any_manual=true;}
+                    let dangerous_on_legacy=!self.server_supports_safe_asset_update
+                        &&item.request.allow_loan_recall==Some(false)
+                        &&!item.is_manual
+                        &&(item.request.asset_state==Some(v2_contract::AssetState::DamagedAtDc)
+                            ||item.request.physical_state.as_deref()==Some("DAMAGED"));
+                    if dangerous_on_legacy{
+                        results.push(AssetBatchItemResult{
+                            target:item,
+                            outcome:AssetBatchItemOutcome::Failed,
+                            message:"Máy chủ chưa hỗ trợ chế độ bảo vệ phiên mượn khi cập nhật Hư hỏng tại DC.".into(),
+                            new_revision:None,
+                        });
+                        continue;
+                    }
                     let res=match client.asset_update(&item.request){
                         Ok(resp)=>AssetBatchItemResult{
                             target:item,
@@ -1899,6 +1928,7 @@ fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,ctx:egui::
     let mut last_cmd_poll=Instant::now();
     let mut events:Option<EventWatch>=None;
     let mut snapshot_seq:u64=0;
+    let mut active_session_gen:u64=1;
     let _=wake.send(Cmd::Resume);
     let mut known_idle=false;
     loop{
@@ -1908,6 +1938,7 @@ fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,ctx:egui::
                 planner.ws_connected(now_u64());
                 let mut u=Update::blank();
                 u.command_done=false;u.ws_live=true;
+                u.op_session_gen=Some(active_session_gen);
                 u.authenticated=worker.relay.as_ref().is_some_and(|r|r.session_valid());
                 u.online=u.authenticated&&worker.state_ready;u.policy_rev=worker.policy_rev;
                 u.status="WebSocket realtime đã kết nối".into();
@@ -1919,6 +1950,7 @@ fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,ctx:egui::
                 planner.ws_lost(now_u64());
                 let mut u=Update::blank();
                 u.command_done=false;u.ws_live=false;
+                u.op_session_gen=Some(active_session_gen);
                 u.authenticated=worker.relay.as_ref().is_some_and(|r|r.session_valid());
                 u.online=u.authenticated&&worker.state_ready;u.policy_rev=worker.policy_rev;
                 u.status="Mất WebSocket — chuyển HTTP fallback".into();
@@ -1936,6 +1968,7 @@ fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,ctx:egui::
                         if worker.battery_tracker.apply(&device_key,battery){
                             let mut u=Update::blank();
                             u.command_done=false;u.ws_live=planner.ws_live();
+                            u.op_session_gen=Some(active_session_gen);
                             u.authenticated=worker.relay.as_ref().is_some_and(|r|r.session_valid());
                             u.online=u.authenticated&&worker.state_ready;u.policy_rev=worker.policy_rev;
                             u.live_batteries=Some(worker.snapshot_batteries());
@@ -1950,6 +1983,7 @@ fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,ctx:egui::
                         worker.presence_tracker.disconnecting(&device_key,generation,ts);
                         let mut u=Update::blank();
                         u.command_done=false;u.ws_live=planner.ws_live();
+                        u.op_session_gen=Some(active_session_gen);
                         u.authenticated=worker.relay.as_ref().is_some_and(|r|r.session_valid());
                         u.online=u.authenticated&&worker.state_ready;u.policy_rev=worker.policy_rev;
                         u.live_presence=Some(worker.snapshot_presence());
@@ -2006,8 +2040,13 @@ fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,ctx:egui::
         let net=matches!(inner_cmd,Cmd::Sync|Cmd::RefreshState|Cmd::RealtimeWake|Cmd::Login(..)|Cmd::Resume|Cmd::ResumeOtp(..));
         if login||logout{known_idle=false;}
         if let Some((op_id,session_gen))=tracked_meta{
+            if login||logout||session_gen>active_session_gen{
+                active_session_gen=session_gen;
+            }
             u.completed_op_id=Some(op_id);
             u.op_session_gen=Some(session_gen);
+        }else{
+            u.op_session_gen=Some(active_session_gen);
         }
         let res=worker.action(cmd,&mut u);
         u.op_ok=res.is_ok();
@@ -2068,7 +2107,6 @@ fn reconcile_add_asset_fallback<A:v2_contract::Api>(
         .get("asset_revision")
         .and_then(Value::as_i64)
         .or_else(||reply.get("asset_revision").and_then(Value::as_i64))
-        .or_else(||asset.get("state_rev").and_then(Value::as_i64))
         .filter(|r|*r>=1);
     let expected_rev=reply_rev.unwrap_or(1);
     let req=v2_contract::AssetUpdateRequest{
@@ -2084,6 +2122,7 @@ fn reconcile_add_asset_fallback<A:v2_contract::Api>(
         expected_revision:None,
         review_required:None,
         expected_manual_only:None,
+        allow_loan_recall:None,
     };
     match client.asset_update(&req){
         Ok(_)=>Ok(()),
@@ -2107,7 +2146,7 @@ mod account_id_tests{
         let store=Store::open(":memory:").unwrap();
         let gate=Arc::new(SessionGate::new(supra_pda_manager_core::session_gate::IdlePolicy::MIN5,0));
         let fleet_cache=Arc::new(FleetKeyCache::new(Dpapi));
-        Worker{auth_pending:None,store,legacy_client_id:uuid::Uuid::new_v4().to_string(),relay:None,state_ready:false,policy_rev:0,fleet:Arc::new(Mutex::new(None)),fleet_cache,gate,operator:String::new(),projection:Projection::default(),battery_tracker:BatteryTracker::default(),presence_tracker:PresenceTracker::default(),command_tracker:CommandTracker::default(),exit_issuer:ExitCodeIssuer::default(),pairing_display:Arc::new(PairingDisplay::default()),tracked_keys:BTreeSet::new(),tracked_command_ids:Vec::new(),pending:Vec::new(),discovery_available:false,maintenance_session:None,apk_session:None,stats:None,server_supports_emergency_delete:true,server_supports_immediate_force_return:true,forced_pending:None}
+        Worker{auth_pending:None,store,legacy_client_id:uuid::Uuid::new_v4().to_string(),relay:None,state_ready:false,policy_rev:0,fleet:Arc::new(Mutex::new(None)),fleet_cache,gate,operator:String::new(),projection:Projection::default(),battery_tracker:BatteryTracker::default(),presence_tracker:PresenceTracker::default(),command_tracker:CommandTracker::default(),exit_issuer:ExitCodeIssuer::default(),pairing_display:Arc::new(PairingDisplay::default()),tracked_keys:BTreeSet::new(),tracked_command_ids:Vec::new(),pending:Vec::new(),discovery_available:false,maintenance_session:None,apk_session:None,stats:None,server_supports_emergency_delete:true,server_supports_immediate_force_return:true,server_supports_safe_asset_update:true,forced_pending:None}
     }
     fn authenticate_offline_otp_test_worker(worker:&mut Worker){
         // No remember token, so the synthetic session is constructed locally.
@@ -2426,6 +2465,32 @@ mod account_id_tests{
         assert!(err.contains("SN-V20"),"unexpected error: {err}");
         assert!(err.contains("Gửi sửa chữa"),"unexpected error: {err}");
         assert!(err.contains("thủ công"),"unexpected error: {err}");
+    }
+
+    #[test]fn legacy_backend_blocks_dangerous_r2_damaged_asset_update_without_safe_mode(){
+        let mut w=test_worker();
+        w.state_ready=true;
+        w.server_supports_safe_asset_update=false;
+        let req=v2_contract::AssetUpdateRequest{
+            device_key:Some("a".repeat(64)),
+            serial:Some("PDA-OLD".into()),
+            request_id:"legacy-block-1".into(),
+            expected_asset_revision:2,
+            asset_state:Some(v2_contract::AssetState::DamagedAtDc),
+            exterior:None,
+            physical_state:None,
+            employee_code:None,
+            expected_loan_session_id:None,
+            expected_revision:None,
+            review_required:None,
+            expected_manual_only:None,
+            allow_loan_recall:Some(false),
+        };
+        let mut out=Update::blank();
+        let err=w.action(Cmd::V2AssetUpdate(req),&mut out).unwrap_err();
+        assert!(err.contains("bảo vệ phiên mượn"),"unexpected err: {err}");
+        assert_eq!(out.op_outcome,Some(supra_pda_manager_core::command_queue::OpOutcome::Failed));
+        assert!(matches!(out.asset_update_result,Some(Err((false,_)))));
     }
 }
 

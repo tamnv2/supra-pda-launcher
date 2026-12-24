@@ -26,9 +26,17 @@
       "sha256": "9e31565ed3e60e86918d924b6250fe9360e8fb71bccfe73a7a43a2e319f277df",
       "size_bytes": 123
     },
+    "fixtures/asset_update.device_mismatch.json": {
+      "sha256": "2181e3c18c58729bac9622a712fd56e2f0fc75d745ed31af69a1ebca84f41e12",
+      "size_bytes": 156
+    },
     "fixtures/asset_update.idempotency_conflict.json": {
       "sha256": "811b2824657865e18577ca9c57c75c5dba4f902b028ebebb4b0dc2af33e1ad66",
       "size_bytes": 186
+    },
+    "fixtures/asset_update.loan_active_conflict.json": {
+      "sha256": "6496255c384028e7f7aa70a4276b5b6edd56119030fea6324ce679d3f4058be1",
+      "size_bytes": 212
     },
     "fixtures/asset_update.replay.json": {
       "sha256": "9d22f889d60121ca6d6d23fb0a4b5a3ef3e3de4ef0f0ea892a229dfb93bdb5d0",
@@ -203,8 +211,8 @@
       "size_bytes": 285
     },
     "gen-fixtures.js": {
-      "sha256": "b1196932bfb4701417771a4d36ad3b748ffc5e11a34cb120b07a57fa5317f631",
-      "size_bytes": 15444
+      "sha256": "f90050fdfcaae9443e3745950ca4553b2a2eb85edb2f7c9dae0ae20a58f8a885",
+      "size_bytes": 15614
     },
     "gen-manifest.js": {
       "sha256": "b0eda4779d50dc3f7d1d87670d0571e57a5814ce2ae2ef10213ce908f61381be",
@@ -223,8 +231,8 @@
       "size_bytes": 10973
     },
     "schemas/asset_update.json": {
-      "sha256": "f90727fba24d7b864fd681b0ba4cbab8b482b3bfc092d94c4fd5807f1ed439f7",
-      "size_bytes": 2323
+      "sha256": "df1909cf4492a80b8b735b043ba1227554f378fe8706537ca506816f6951d080",
+      "size_bytes": 2379
     },
     "schemas/command_ack.json": {
       "sha256": "7c3001ed7d3678c3c019bcb2ca134841baf35ec5c015ec438cf42523214a50a0",

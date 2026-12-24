@@ -311,6 +311,8 @@ pub struct AssetUpdateRequest {
     pub review_required: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_manual_only: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_loan_recall: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1342,6 +1344,10 @@ impl<'a, A: Api> V2Client<'a, A> {
         };
         if reply.get("ok").and_then(Value::as_bool) == Some(false) {
             let code = reply.get("error_code").or_else(|| reply.get("error")).and_then(Value::as_str).unwrap_or("");
+            let reason = reply.get("reason").and_then(Value::as_str).unwrap_or("");
+            if reason == "LOAN_ACTIVE" {
+                return Err(ApiError::RevisionConflict("Thiết bị đang cho mượn — dùng Thu hồi/Trả máy trước khi đổi trạng thái.".into()));
+            }
             if matches!(code, "CAS_CONFLICT" | "PDA_STATE_CHANGED") {
                 return Err(ApiError::RevisionConflict(REVISION_CONFLICT_PROMPT.into()));
             }
@@ -1636,7 +1642,7 @@ pub(crate) mod tests {
             device_key: Some(k('a')), serial: None, request_id: "req-au-1".into(),
             expected_asset_revision: 2, asset_state: Some(AssetState::Available),
             exterior: Some(Exterior::Good), physical_state: Some("INTACT".into()),
-            employee_code: None, expected_loan_session_id: None, expected_revision: None, review_required: None, expected_manual_only: None,
+            employee_code: None, expected_loan_session_id: None, expected_revision: None, review_required: None, expected_manual_only: None, allow_loan_recall: None,
         };
         let res1 = c.asset_update(&enrolled_req).unwrap();
         assert_eq!(res1.asset_revision, 3);
@@ -1647,7 +1653,7 @@ pub(crate) mod tests {
             device_key: None, serial: Some("SN-MANUAL-01".into()), request_id: "req-au-2".into(),
             expected_asset_revision: 4, asset_state: Some(AssetState::DamagedAtDc),
             exterior: Some(Exterior::ScreenBroken), physical_state: Some("DAMAGED".into()),
-            employee_code: None, expected_loan_session_id: Some("sess-1".into()), expected_revision: Some(2), review_required: Some(true), expected_manual_only: None,
+            employee_code: None, expected_loan_session_id: Some("sess-1".into()), expected_revision: Some(2), review_required: Some(true), expected_manual_only: None, allow_loan_recall: None,
         };
         let res2 = c.asset_update(&manual_req).unwrap();
         assert_eq!(res2.asset_state, AssetState::DamagedAtDc);

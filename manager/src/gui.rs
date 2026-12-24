@@ -486,6 +486,7 @@ struct AssetSnapshotItem{
     is_manual:bool,
     is_pending:bool,
     is_lent_out:bool,
+    missing_asset_revision:bool,
     expected_asset_revision:i64,
     asset_state:v2_contract::AssetState,
     exterior:v2_contract::Exterior,
@@ -517,13 +518,15 @@ impl AssetSnapshotItem{
         let exterior=canonical.exterior.unwrap_or_else(||{
             if model::broken(r){v2_contract::Exterior::ScreenBroken}else{v2_contract::Exterior::Good}
         });
-        let expected_asset_revision=if canonical.asset_revision>0{canonical.asset_revision}else{number(r,"state_rev").max(0)};
+        let missing_asset_revision=canonical.asset_revision<=0;
+        let expected_asset_revision=canonical.asset_revision.max(0);
         Self{
             device_key,
             serial,
             is_manual,
             is_pending,
             is_lent_out:has_session||asset_state==v2_contract::AssetState::LentOut,
+            missing_asset_revision,
             expected_asset_revision,
             asset_state,
             exterior,
@@ -680,6 +683,10 @@ impl AssetUpdateDialogState{
                 skipped.push((item.serial.clone(),"Đang chờ duyệt"));
                 continue;
             }
+            if item.missing_asset_revision{
+                skipped.push((item.serial.clone(),"Thiếu asset_revision — vui lòng làm mới dữ liệu"));
+                continue;
+            }
             if let Some(target_state)=self.batch_asset_state{
                 if item.is_lent_out&&target_state!=v2_contract::AssetState::LentOut{
                     skipped.push((item.serial.clone(),"Đang cho mượn — dùng Thu hồi/Trả máy trước khi đổi trạng thái"));
@@ -703,6 +710,7 @@ impl AssetUpdateDialogState{
                 expected_revision:None,
                 review_required:self.batch_review_required.as_option(),
                 expected_manual_only:if item.is_manual{Some(true)}else{None},
+                allow_loan_recall:Some(false),
             };
             eligible.push(AssetBatchTarget{
                 device_key:item.device_key.clone(),
@@ -727,6 +735,7 @@ impl AssetUpdateDialogState{
             expected_revision:None,
             review_required:if self.review_required!=self.initial_review_required{Some(self.review_required)}else{None},
             expected_manual_only:if self.is_manual{Some(true)}else{None},
+            allow_loan_recall:Some(false),
         }
     }
     fn refresh_from_row(&mut self,r:&Value){
@@ -789,6 +798,7 @@ struct Dashboard{
     recent_asset_outcomes:std::collections::VecDeque<(u64,String)>,
     capture:Option<PathBuf>,capture_requested:bool,capture_start:Instant,lifecycle_marker:Option<PathBuf>,lifecycle_frames:u64,
     #[cfg(test)] approval_bounds:Option<(egui::Rect,egui::Rect)>,
+    #[cfg(test)] test_rects:BTreeMap<String,egui::Rect>,
 }
 fn app_policy_summary(selected:usize,applied:usize,count:usize)->(bool,String){
     if selected==0{(false,"Chưa chọn PDA • Chưa có trạng thái áp dụng".into())}
@@ -839,7 +849,7 @@ impl Dashboard{
             reassign_from:None,reassign_to:String::new(),reassign_reason:String::new(),
             v2_cond_target:None,v2_cond_state:Condition::Intact,v2_cond_code:String::new(),
             asset_update_dialog:None,
-            apk_panel:RemotePanel::default(),ota_rx:None,ota_candidate:None,ota_staged:None,ota_status:String::new(),ota_checked:None,tx:None,rx:None,fleet,rows:Vec::new(),stats:None,auth_delivery:None,auth_cooldown_until:None,manual_open:false,manual_serial:String::new(),manual_condition:"INTACT".into(),manual_note:String::new(),manual_assets:None,manual_error:String::new(),policy_preview:None,audit_open:false,audit:None,force_target:None,condition_review_target:None,condition_review_state:"INTACT".into(),condition_review_required:false,condition_review_reason:String::new(),history:Vec::new(),history_offset:0,history_query:String::new(),history_from:String::new(),history_to:String::new(),history_condition:0,history_sort:(4,false),condition_target:None,condition_broken:false,condition_damaged:false,condition_proof:String::new(),approval_broken:false,approval_damaged:false,selected:BTreeSet::new(),app_selected:BTreeSet::new(),focused_device:None,focused_app:None,device_sort:(0,true),app_sort:(0,true),apps:Vec::new(),drafts:BTreeMap::new(),draft_rev:None,revision:-1,online:false,authenticated:false,busy:false,common_only:true,active_only:false,filter_status:0,kpi_filter:KpiFilter::All,page:Page::Pda,user:String::new(),proof:String::new(),search:String::new(),app_search:String::new(),status:"Chưa đăng nhập".into(),latency:None,last_sync:None,challenge:String::new(),recovery:String::new(),confirm:None,global_scope:false,review:false,maintenance_proof:String::new(),maintenance_results:BTreeMap::new(),lock_targets:Vec::new(),lock_minutes:15,lock_unlock_dialog:None,reapproval_target:None,reapproval_batch:Vec::new(),delete_target:None,delete_batch_targets:Vec::new(),pending_delete_batch:None,delete_proof:String::new(),delete_reason:String::new(),delete_emergency_ack:false,delete_idem_key:String::new(),maintenance_target:None,row_action:None,detail_target:None,approval_target:None,return_targets:Vec::new(),panel_fraction:ui_prefs::DEFAULT_FRACTION,pda_cols:ui_prefs::DEFAULT_PDA.to_vec(),app_cols:ui_prefs::DEFAULT_APP.to_vec(),auto_size_pda:false,layout_saved:ui_prefs::Layout::default(),diag_log_open:false,diag_log_lines:Vec::new(),diag_log_msg:String::new(),otp_copied:None,lock_dialog_kind:2,lock_dur:2,lock_custom:String::new(),manual_add_open:false,manual_model:String::new(),manual_state:v2_contract::AssetState::Available,adb_panel:adb_panel::Panel::default(),notice_targets:Vec::new(),notice_text:String::new(),notice_id:String::new(),notice_ttl:60,notice_result:None,notice_open:false,notice_sent:false,notice_attempted:false,notice_tab:0,notice_list:Vec::new(),notice_revoke_id:String::new(),notice_revoke_targets:BTreeSet::new(),notice_revoke_all:true,notice_revoke_reason:String::new(),notice_revoke_confirm:false,notice_revoke_idem:String::new(),tray:None,window_hwnd:0,hidden:false,initial_hide:false,exiting:false,startup:false,ui_mode:UiMode::Light,ota_open:false,capture:None,capture_requested:false,capture_start:Instant::now(),lifecycle_marker:None,lifecycle_frames:0,#[cfg(test)] approval_bounds:None,
+            apk_panel:RemotePanel::default(),ota_rx:None,ota_candidate:None,ota_staged:None,ota_status:String::new(),ota_checked:None,tx:None,rx:None,fleet,rows:Vec::new(),stats:None,auth_delivery:None,auth_cooldown_until:None,manual_open:false,manual_serial:String::new(),manual_condition:"INTACT".into(),manual_note:String::new(),manual_assets:None,manual_error:String::new(),policy_preview:None,audit_open:false,audit:None,force_target:None,condition_review_target:None,condition_review_state:"INTACT".into(),condition_review_required:false,condition_review_reason:String::new(),history:Vec::new(),history_offset:0,history_query:String::new(),history_from:String::new(),history_to:String::new(),history_condition:0,history_sort:(4,false),condition_target:None,condition_broken:false,condition_damaged:false,condition_proof:String::new(),approval_broken:false,approval_damaged:false,selected:BTreeSet::new(),app_selected:BTreeSet::new(),focused_device:None,focused_app:None,device_sort:(0,true),app_sort:(0,true),apps:Vec::new(),drafts:BTreeMap::new(),draft_rev:None,revision:-1,online:false,authenticated:false,busy:false,common_only:true,active_only:false,filter_status:0,kpi_filter:KpiFilter::All,page:Page::Pda,user:String::new(),proof:String::new(),search:String::new(),app_search:String::new(),status:"Chưa đăng nhập".into(),latency:None,last_sync:None,challenge:String::new(),recovery:String::new(),confirm:None,global_scope:false,review:false,maintenance_proof:String::new(),maintenance_results:BTreeMap::new(),lock_targets:Vec::new(),lock_minutes:15,lock_unlock_dialog:None,reapproval_target:None,reapproval_batch:Vec::new(),delete_target:None,delete_batch_targets:Vec::new(),pending_delete_batch:None,delete_proof:String::new(),delete_reason:String::new(),delete_emergency_ack:false,delete_idem_key:String::new(),maintenance_target:None,row_action:None,detail_target:None,approval_target:None,return_targets:Vec::new(),panel_fraction:ui_prefs::DEFAULT_FRACTION,pda_cols:ui_prefs::DEFAULT_PDA.to_vec(),app_cols:ui_prefs::DEFAULT_APP.to_vec(),auto_size_pda:false,layout_saved:ui_prefs::Layout::default(),diag_log_open:false,diag_log_lines:Vec::new(),diag_log_msg:String::new(),otp_copied:None,lock_dialog_kind:2,lock_dur:2,lock_custom:String::new(),manual_add_open:false,manual_model:String::new(),manual_state:v2_contract::AssetState::Available,adb_panel:adb_panel::Panel::default(),notice_targets:Vec::new(),notice_text:String::new(),notice_id:String::new(),notice_ttl:60,notice_result:None,notice_open:false,notice_sent:false,notice_attempted:false,notice_tab:0,notice_list:Vec::new(),notice_revoke_id:String::new(),notice_revoke_targets:BTreeSet::new(),notice_revoke_all:true,notice_revoke_reason:String::new(),notice_revoke_confirm:false,notice_revoke_idem:String::new(),tray:None,window_hwnd:0,hidden:false,initial_hide:false,exiting:false,startup:false,ui_mode:UiMode::Light,ota_open:false,capture:None,capture_requested:false,capture_start:Instant::now(),lifecycle_marker:None,lifecycle_frames:0,#[cfg(test)] approval_bounds:None,#[cfg(test)] test_rects:BTreeMap::new(),
         }
     }
     fn production(ctx:&egui::Context,path:PathBuf)->Self{
@@ -1389,6 +1399,13 @@ impl Dashboard{
                 self.cmd_queue.complete(entry.id,entry.session_gen,supra_pda_manager_core::command_queue::OpState::Failed,"Mất nội dung lệnh",false);
                 continue;
             };
+            let is_auth=matches!(entry.kind,supra_pda_manager_core::command_queue::OpKind::AuthBarrier);
+            let locked=self.locked||self.gate.is_locked();
+            if entry.session_gen!=self.cmd_queue.session_gen()||(locked&&!is_auth&&cmd.is_mutation()){
+                self.cmd_queue.complete(entry.id,entry.session_gen,supra_pda_manager_core::command_queue::OpState::Failed,"Đã hủy do thay đổi phiên hoặc khóa màn hình",false);
+                self.asset_op_meta.remove(&entry.id);
+                continue;
+            }
             if self.tx.as_ref().is_some_and(|t|t.send(cmd).is_ok()){
                 self.busy=true;
                 if !entry.label.is_empty(){
@@ -1865,6 +1882,66 @@ impl Dashboard{
     fn updates(&mut self){
         let mut updates=Vec::new();if let Some(rx)=&self.rx{while let Ok(u)=rx.try_recv(){updates.push(u);}}
         for u in updates{
+            let cur_gen=self.cmd_queue.session_gen();
+            let allow_display=if u.command_done{
+                self.apk_panel.inspect_cancel.take();
+                let allowed=if let Some(op_id)=u.completed_op_id{
+                    if let Some(op_gen)=u.op_session_gen{
+                        use supra_pda_manager_core::command_queue::{OpOutcome,OpState,ToastKind};
+                        let outcome=u.op_outcome.unwrap_or_else(||{
+                            if let Some(rep)=u.asset_batch_report.as_ref(){
+                                let (ok,conflict,failed,unknown)=rep.counts();
+                                if ok==0{OpOutcome::Failed}
+                                else if conflict>0||failed>0||unknown>0{OpOutcome::Partial}
+                                else if rep.refresh_failed{OpOutcome::SavedRefreshFailed}
+                                else{OpOutcome::Succeeded}
+                            }else if !u.op_ok{
+                                OpOutcome::Failed
+                            }else if u.op_refresh_failed{
+                                OpOutcome::SavedRefreshFailed
+                            }else{
+                                OpOutcome::Succeeded
+                            }
+                        });
+                        let (state,toast_kind)=match outcome{
+                            OpOutcome::Succeeded=>(OpState::Succeeded,ToastKind::Success),
+                            OpOutcome::Partial=>(OpState::ServerSaved,ToastKind::Partial),
+                            OpOutcome::SavedRefreshFailed=>(OpState::ServerSaved,ToastKind::Partial),
+                            OpOutcome::Failed=>(OpState::Failed,ToastKind::Error),
+                        };
+                        if let Some(done)=self.cmd_queue.complete(op_id,op_gen,state,&u.status,u.op_refresh_failed){
+                            let is_read=matches!(done.entry.kind,supra_pda_manager_core::command_queue::OpKind::ReadOnly);
+                            if done.is_current_session&&!self.locked&&!is_read&&!done.entry.label.is_empty(){
+                                let ts=self.toast_now_ms();
+                                self.toasts.push(toast_kind,done.entry.label,u.status.clone(),ts);
+                            }
+                            done.is_current_session
+                        }else{
+                            // Unknown, duplicate, or mismatched (op_id, op_gen): never reclaim another op or apply payload.
+                            false
+                        }
+                    }else{
+                        false
+                    }
+                }else{
+                    match u.op_session_gen{
+                        Some(g)=>g==cur_gen,
+                        // Untracked update missing generation is only accepted during initial unauthenticated bootstrap.
+                        None=>cur_gen==1&&!self.locked&&!self.authenticated&&!self.online,
+                    }
+                };
+                self.pump_queue();
+                self.busy=self.cmd_queue.in_flight().is_some();
+                allowed
+            }else{
+                match u.op_session_gen{
+                    Some(g)=>g==cur_gen,
+                    None=>cur_gen==1&&!self.locked&&!self.authenticated&&!self.online,
+                }
+            };
+            if !allow_display{
+                continue;
+            }
             if let Some(delivery)=u.auth_delivery{
                 let seconds=delivery.get("cooldown_seconds").and_then(Value::as_u64).or_else(||delivery.get("retry_after_seconds").and_then(Value::as_u64)).unwrap_or(0).min(3600);
                 self.auth_cooldown_until=if seconds>0{Some(Instant::now()+Duration::from_secs(seconds))}else{None};
@@ -1884,53 +1961,6 @@ impl Dashboard{
             }
             if let Some(v)=u.audit{self.audit=Some(v);}
             if let Some(v)=u.launcher_password{self.apply_launcher_password(&v);}
-            if u.command_done{
-                self.apk_panel.inspect_cancel.take();
-                let mut allow_display=true;
-                if let Some(op_id)=u.completed_op_id{
-                    use supra_pda_manager_core::command_queue::{OpOutcome,OpState,ToastKind};
-                    let op_gen=u.op_session_gen.unwrap_or(self.cmd_queue.session_gen());
-                    let outcome=u.op_outcome.unwrap_or_else(||{
-                        if let Some(rep)=u.asset_batch_report.as_ref(){
-                            let (ok,conflict,failed,unknown)=rep.counts();
-                            if ok==0{OpOutcome::Failed}
-                            else if conflict>0||failed>0||unknown>0{OpOutcome::Partial}
-                            else if rep.refresh_failed{OpOutcome::SavedRefreshFailed}
-                            else{OpOutcome::Succeeded}
-                        }else if !u.op_ok{
-                            OpOutcome::Failed
-                        }else if u.op_refresh_failed{
-                            OpOutcome::SavedRefreshFailed
-                        }else{
-                            OpOutcome::Succeeded
-                        }
-                    });
-                    let (state,toast_kind)=match outcome{
-                        OpOutcome::Succeeded=>(OpState::Succeeded,ToastKind::Success),
-                        OpOutcome::Partial=>(OpState::ServerSaved,ToastKind::Partial),
-                        OpOutcome::SavedRefreshFailed=>(OpState::ServerSaved,ToastKind::Partial),
-                        OpOutcome::Failed=>(OpState::Failed,ToastKind::Error),
-                    };
-                    if let Some(done)=self.cmd_queue.complete(op_id,op_gen,state,&u.status,u.op_refresh_failed){
-                        allow_display=done.is_current_session;
-                        let is_read=matches!(done.entry.kind,supra_pda_manager_core::command_queue::OpKind::ReadOnly);
-                        if allow_display&&!self.locked&&!is_read&&!done.entry.label.is_empty(){
-                            let ts=self.toast_now_ms();
-                            self.toasts.push(toast_kind,done.entry.label,u.status.clone(),ts);
-                        }
-                    }else{
-                        allow_display=op_gen==self.cmd_queue.session_gen();
-                    }
-                }
-                self.pump_queue();
-                self.busy=self.cmd_queue.in_flight().is_some();
-                if !allow_display{
-                    continue;
-                }
-            }
-            if u.op_session_gen.is_some_and(|g|g!=self.cmd_queue.session_gen())&&!u.command_done{
-                continue;
-            }
             if let Some(seed)=u.authenticator{if self.auth_open==Some(seed.0){self.auth_seed=Some(seed);}}if let Some(name)=u.operator{self.user=name;}let was_active=self.online||self.authenticated;self.online=u.online;self.ws_live=u.ws_live;self.authenticated=u.authenticated;if !was_active&&(self.online||self.authenticated){self.last_activity=Instant::now();self.gate.activity(now_u64());}if !u.status.is_empty(){if u.status.contains("worker-startup.log"){self.worker_init_error=Some(u.status.clone());}self.status=u.status.clone();}self.revision=u.policy_rev;
             if let Some(b)=u.live_batteries{self.live_batteries=b;}
             if let Some(p)=u.live_presence{self.live_presence=p;}
@@ -2708,7 +2738,9 @@ impl Dashboard{
                         ui.close_menu();
                     }
                     ui.separator();
-                    if ui.add_enabled(caps.can_update_asset,egui::Button::new("Cập nhật tài sản")).clicked(){
+                    let btn_upd=ui.add_enabled(caps.can_update_asset,egui::Button::new("Cập nhật tài sản"));
+                    #[cfg(test)] {self.test_rects.insert("menu:update_asset".into(),btn_upd.rect);}
+                    if btn_upd.clicked(){
                         let refs:Vec<&Value>=asset_update_rows.iter().collect();
                         if let Some(dlg)=AssetUpdateDialogState::from_rows(&refs){self.open_asset_dialog(dlg);}
                         ui.close_menu();
@@ -2748,12 +2780,15 @@ impl Dashboard{
                         self.manual_open=true;self.manual_error.clear();self.send(Cmd::ManualAssets);
                         ui.close_menu();
                     }
-                    if ui.add_enabled(self.online&&!self.barrier_busy(),egui::Button::new("Nhật ký quản trị")).clicked(){
+                    let btn_aud=ui.add_enabled(self.online&&!self.barrier_busy(),egui::Button::new("Nhật ký quản trị"));
+                    #[cfg(test)] {self.test_rects.insert("menu:audit".into(),btn_aud.rect);}
+                    if btn_aud.clicked(){
                         self.audit_open=true;self.send(Cmd::AuditList);
                         ui.close_menu();
                     }
                 });
                 let rc=menu.response.rect;let cy=rc.center().y;
+                #[cfg(test)] {self.test_rects.insert("menu:ops".into(),rc);}
                 ui.painter().add(egui::Shape::convex_polygon(vec![egui::pos2(rc.right()-17.0,cy-2.5),egui::pos2(rc.right()-8.0,cy-2.5),egui::pos2(rc.right()-12.5,cy+3.0)],white(),Stroke::NONE));
             });
             ui.add_space(2.0);
@@ -2870,6 +2905,7 @@ impl Dashboard{
                     ];
                     let is_focused=self.selected.is_empty()&&self.focused_device.as_ref()==Some(&id);
                     let response=table_line(ui,&cols,is_focused,false,Some(checked),Some(status_col));
+                    #[cfg(test)] {self.test_rects.insert(format!("row:{serial_display}"),response.rect);}
                     // Biểu tượng vẽ bằng Painter: chấm OTA, khóa, tia sét khi sạc.
                     {
                         let avail=(response.rect.width()-36.0).max(1.0);
@@ -4581,6 +4617,7 @@ impl Dashboard{
                     title(ui,&format!("{} • {}",dlg.serial,if dlg.is_manual{"Tài sản nhập tay"}else{"Thiết bị đã đăng ký"}));
                     ui.add_space(4.0);
                     ui.label(bold_text("Trạng thái tài sản"));
+                    let is_lent_out=dlg.items.first().is_some_and(|i|i.is_lent_out);
                     ui.horizontal_wrapped(|ui|{
                         for st in [
                             v2_contract::AssetState::Available,
@@ -4588,14 +4625,22 @@ impl Dashboard{
                             v2_contract::AssetState::SentForRepair,
                             v2_contract::AssetState::DamagedAtDc,
                         ]{
-                            ui.selectable_value(&mut dlg.asset_state,st,st.label());
+                            let enabled=if is_lent_out{st==v2_contract::AssetState::LentOut}else{st!=v2_contract::AssetState::LentOut};
+                            ui.add_enabled_ui(enabled,|ui|{ui.selectable_value(&mut dlg.asset_state,st,st.label());});
                         }
                     });
+                    if is_lent_out{
+                        muted(ui,"Đang cho mượn — dùng Thu hồi/Trả máy để đổi trạng thái; vẫn sửa được ngoại quan và cờ kiểm tra.");
+                    }
+                    if dlg.expected_asset_revision<=0{
+                        ui.label(T::new("Thiếu asset_revision — vui lòng tải lại dữ liệu trước khi lưu.").color(amber()));
+                    }
                     ui.add_space(4.0);
                     ui.label(bold_text("Ngoại quan"));
                     ui.horizontal_wrapped(|ui|{
                         for ext in [v2_contract::Exterior::Good,v2_contract::Exterior::ScreenBroken]{
-                            ui.selectable_value(&mut dlg.exterior,ext,ext.label());
+                            let r=ui.selectable_value(&mut dlg.exterior,ext,ext.label());
+                            #[cfg(test)] if ext==v2_contract::Exterior::ScreenBroken{self.test_rects.insert("asset:ext_broken".into(),r.rect);}
                         }
                     });
                     ui.add_space(4.0);
@@ -4615,7 +4660,10 @@ impl Dashboard{
                     ui.add_space(6.0);
                     let has_conflict=dlg.conflict_message.is_some();
                     ui.horizontal(|ui|{
-                        if button(ui,"Lưu",self.online&&!self.barrier_busy()&&!has_conflict&&!dlg.awaiting_reload&&dlg.has_changes(),true){submit=true;}
+                        let save_en=self.online&&!self.barrier_busy()&&!has_conflict&&!dlg.awaiting_reload&&dlg.expected_asset_revision>0&&dlg.has_changes();
+                        let save_r=ui.scope(|ui|button(ui,"Lưu",save_en,true));
+                        #[cfg(test)] {self.test_rects.insert("asset:save".into(),save_r.response.rect);}
+                        if save_r.inner{submit=true;}
                         if button(ui,"Đóng",true,false){close=true;}
                     });
                 }
@@ -5176,9 +5224,12 @@ mod dashboard_tests{
         assert!(!d.online&&!d.authenticated);
         assert!(d.rows.is_empty()&&d.history.is_empty());
         assert!(d.fleet.lock().unwrap().is_none());
-        assert!(matches!(rx.try_recv().unwrap(),Cmd::Tracked{cmd,..} if matches!(*cmd,Cmd::Logout)));
+        let (logout_op_id,logout_gen)=match rx.try_recv().unwrap(){
+            Cmd::Tracked{op_id,session_gen,cmd} if matches!(*cmd,Cmd::Logout)=>(op_id,session_gen),
+            _=>panic!("expected tracked Logout"),
+        };
         // Once worker confirms logout, lock clears to clean unauthenticated login screen
-        let mut u=Update::blank();u.command_done=true;u.online=false;u.authenticated=false;u.rows=Some(Vec::new());
+        let mut u=Update::blank();u.command_done=true;u.completed_op_id=Some(logout_op_id);u.op_session_gen=Some(logout_gen);u.online=false;u.authenticated=false;u.rows=Some(Vec::new());
         utx.send(u).unwrap();
         d.updates();
         assert!(!d.locked);
@@ -5546,6 +5597,30 @@ mod telemetry_tests {
         assert!(manual_dlg.is_manual);
         assert!(manual_dlg.device_key.is_none());
         assert_eq!(manual_dlg.expected_asset_revision,2);
+        let manual_req=manual_dlg.to_request();
+        assert_eq!(manual_req.allow_loan_recall,Some(false));
+        let wire=serde_json::to_value(&manual_req).unwrap();
+        assert_eq!(wire["allow_loan_recall"],false);
+        assert_eq!(wire["expected_manual_only"],true);
+        assert!(wire.get("device_key").is_none());
+        assert!(wire.get("asset_state").is_none());
+        assert!(wire.get("review_required").is_none());
+
+        // Missing asset_revision MUST NOT substitute state_rev
+        let no_rev_row=serde_json::json!({
+            "device_key":"b".repeat(64),
+            "serial":"PDA-NO-REV",
+            "state_rev":99,
+            "asset_state":"AVAILABLE",
+            "exterior":"GOOD"
+        });
+        let no_rev_dlg=AssetUpdateDialogState::from_row(&no_rev_row);
+        assert_eq!(no_rev_dlg.expected_asset_revision,0);
+        assert!(no_rev_dlg.items[0].missing_asset_revision);
+        let (elig,skipped)=no_rev_dlg.plan_batch();
+        assert!(elig.is_empty());
+        assert_eq!(skipped.len(),1);
+        assert!(skipped[0].1.contains("asset_revision"));
     }
     #[test]
     fn send_keeps_worker_initialization_error_instead_of_generic_channel_message(){
@@ -6053,6 +6128,7 @@ mod ui_refinement_tests{
         // Stale snapshot_seq is ignored; newer snapshot updates rows without overwriting open dialog B form
         let mut s_new=Update::blank();
         s_new.online=true;s_new.authenticated=true;s_new.command_done=false;
+        s_new.op_session_gen=Some(d.cmd_queue.session_gen());
         s_new.snapshot_seq=5;s_new.rows=Some(vec![pda1.clone(),pda2.clone()]);
         upd_tx.send(s_new).unwrap();
         d.updates();
@@ -6062,6 +6138,7 @@ mod ui_refinement_tests{
 
         let mut s_old=Update::blank();
         s_old.online=true;s_old.authenticated=true;s_old.command_done=false;
+        s_old.op_session_gen=Some(d.cmd_queue.session_gen());
         s_old.snapshot_seq=3;s_old.rows=Some(vec![pda1.clone()]);
         upd_tx.send(s_old).unwrap();
         d.updates();
@@ -6149,7 +6226,7 @@ mod ui_refinement_tests{
             asset_state:Some(v2_contract::AssetState::SentForRepair),
             exterior:None,physical_state:None,employee_code:None,
             expected_loan_session_id:None,expected_revision:None,
-            review_required:None,expected_manual_only:None,
+            review_required:None,expected_manual_only:None,allow_loan_recall:Some(false),
         };
         let targets=vec![AssetBatchTarget{
             device_key:Some("1".repeat(64)),serial:"PDA-1".into(),is_manual:false,request:req,
@@ -6192,5 +6269,275 @@ mod ui_refinement_tests{
         assert_eq!(vis[0].title,"T2");
         d.toast_now_override=Some(17_000);
         assert_eq!(d.toasts.visible(d.toast_now_ms()).len(),0);
+    }
+    #[test]fn pack3_r2_final_s2_headless_egui_slow_network_real_clicks_and_worker_gate(){
+        use std::sync::mpsc;
+        let mut d=Dashboard::empty();
+        d.online=true;d.authenticated=true;d.revision=5;d.user="mgr1".into();
+        let (cmd_tx,cmd_rx)=mpsc::channel::<Cmd>();
+        let (upd_tx,upd_rx)=mpsc::channel::<Update>();
+        let (a_arrived_tx,a_arrived_rx)=mpsc::channel::<()>();
+        let (release_a_tx,release_a_rx)=mpsc::channel::<()>();
+        let (worker_seen_tx,worker_seen_rx)=mpsc::channel::<String>();
+        d.tx=Some(cmd_tx);
+        d.rx=Some(upd_rx);
+
+        let a_key="a".repeat(64);
+        let b_key="b".repeat(64);
+        d.rows=vec![
+            serde_json::json!({"device_key":a_key,"serial":"PDA-A","asset_state":"AVAILABLE","exterior":"GOOD","asset_revision":1,"apps":[]}),
+            serde_json::json!({"device_key":b_key,"serial":"PDA-B","asset_state":"AVAILABLE","exterior":"GOOD","asset_revision":2,"apps":[]}),
+        ];
+
+        // Fake worker thread with controlled hold/release for Command A
+        let a_key_w=a_key.clone();
+        let worker_handle=std::thread::spawn(move||{
+            while let Ok(cmd)=cmd_rx.recv(){
+                if matches!(cmd,Cmd::Exit){break;}
+                let (op_id,op_gen,inner)=match cmd{
+                    Cmd::Tracked{op_id,session_gen,cmd}=>(op_id,session_gen,*cmd),
+                    other=>(0,1,other),
+                };
+                let inner=match inner{Cmd::Guarded(_,c)=>*c,other=>other};
+                match inner{
+                    Cmd::V2AssetUpdate(req)=>{
+                        let serial=req.serial.clone().unwrap_or_default();
+                        let _=worker_seen_tx.send(format!("asset:{serial}"));
+                        if req.device_key.as_deref()==Some(a_key_w.as_str()){
+                            let _=a_arrived_tx.send(());
+                            let _=release_a_rx.recv();
+                        }
+                        let mut u=Update::blank();
+                        u.online=true;u.authenticated=true;u.command_done=true;
+                        u.completed_op_id=Some(op_id);u.op_session_gen=Some(op_gen);
+                        u.op_ok=true;u.status=format!("Đã cập nhật {serial}");
+                        u.asset_update_result=Some(Ok(v2_contract::AssetUpdateResponse{
+                            ok:true,request_id:req.request_id,applied_rule:Some("ASSET_UPDATE".into()),
+                            asset_state:req.asset_state.unwrap_or(v2_contract::AssetState::Available),
+                            exterior:req.exterior.unwrap_or(v2_contract::Exterior::ScreenBroken),
+                            recall_state:v2_contract::RecallState::Idle,
+                            review_required:false,asset_revision:req.expected_asset_revision+1,
+                            loan_session_revoked:false,tombstone_id:None,idempotent_replay:false,server_now_ms:None,
+                        }));
+                        let _=upd_tx.send(u);
+                    }
+                    Cmd::AuditList=>{
+                        let _=worker_seen_tx.send("audit".into());
+                        let mut u=Update::blank();
+                        u.online=true;u.authenticated=true;u.command_done=true;
+                        u.completed_op_id=Some(op_id);u.op_session_gen=Some(op_gen);
+                        u.audit=Some(serde_json::json!({"events":[]}));
+                        let _=upd_tx.send(u);
+                    }
+                    _=>{
+                        let mut u=Update::blank();
+                        u.online=true;u.authenticated=true;u.command_done=true;
+                        u.completed_op_id=Some(op_id);u.op_session_gen=Some(op_gen);
+                        let _=upd_tx.send(u);
+                    }
+                }
+            }
+        });
+
+        let ctx=egui::Context::default();
+        configure(&ctx);
+        apply_theme(&ctx,true);
+        let vp=egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1366.0,768.0));
+        let run_frame=|d:&mut Dashboard,events:Vec<egui::Event>|{
+            d.updates();
+            let _=ctx.run(egui::RawInput{screen_rect:Some(vp),events,..Default::default()},|ctx|{
+                d.render(ctx);
+            });
+        };
+        let click_pos=|d:&mut Dashboard,pos:egui::Pos2|{
+            run_frame(d,vec![egui::Event::PointerMoved(pos)]);
+            run_frame(d,vec![egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed:true,modifiers:egui::Modifiers::NONE}]);
+            run_frame(d,vec![egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed:false,modifiers:egui::Modifiers::NONE}]);
+            run_frame(d,vec![]);
+        };
+        let click_rect=|d:&mut Dashboard,key:&str|{
+            let r=*d.test_rects.get(key).unwrap_or_else(||panic!("missing widget rect {key}"));
+            // For table rows, click right of the checkbox column so it selects/focuses the row
+            let pos=if key.starts_with("row:"){egui::pos2(r.left()+60.0,r.center().y)}else{r.center()};
+            click_pos(d,pos);
+        };
+
+        // Initial layout frame
+        run_frame(&mut d,vec![]);
+        run_frame(&mut d,vec![]);
+
+        // 1. Click PDA-A -> Nghiệp vụ -> Cập nhật tài sản -> Vỡ màn hình -> Lưu (Command A starts and is HELD in worker)
+        click_rect(&mut d,"row:PDA-A");
+        assert_eq!(d.focused_device.as_deref(),Some(a_key.as_str()));
+        click_rect(&mut d,"menu:ops");
+        click_rect(&mut d,"menu:update_asset");
+        assert_eq!(d.asset_update_dialog.as_ref().map(|x|x.serial.as_str()),Some("PDA-A"));
+        click_rect(&mut d,"asset:ext_broken");
+        click_rect(&mut d,"asset:save");
+        // Wait until worker actually holds A in-flight
+        a_arrived_rx.recv_timeout(Duration::from_secs(2)).expect("worker received A");
+        assert_eq!(worker_seen_rx.recv_timeout(Duration::from_secs(2)).unwrap(),"asset:PDA-A");
+        assert!(d.busy,"A is in-flight");
+        assert!(d.target_busy(&a_key));
+        // Double-click / duplicate A while in-flight is rejected
+        click_rect(&mut d,"asset:save");
+        assert_eq!(d.cmd_queue.pending_count(),0,"duplicate A must not enqueue");
+
+        // Close A dialog while A is still held in-flight
+        d.asset_update_dialog=None;
+        run_frame(&mut d,vec![]);
+
+        // 2. While A is STILL held: open Nhật ký quản trị via real menu click
+        click_rect(&mut d,"menu:ops");
+        click_rect(&mut d,"menu:audit");
+        assert!(d.audit_open,"audit window must open via real click while A is held");
+        d.audit_open=false;
+        run_frame(&mut d,vec![]);
+
+        // 3. While A is STILL held: select PDA-B via real click, open Cập nhật tài sản, change exterior, click Lưu
+        click_rect(&mut d,"row:PDA-B");
+        assert_eq!(d.focused_device.as_deref(),Some(b_key.as_str()));
+        click_rect(&mut d,"menu:ops");
+        click_rect(&mut d,"menu:update_asset");
+        assert_eq!(d.asset_update_dialog.as_ref().map(|x|x.serial.as_str()),Some("PDA-B"));
+        click_rect(&mut d,"asset:ext_broken");
+        click_rect(&mut d,"asset:save");
+
+        // B MUST be queued BEFORE A replies (alongside AuditList queued earlier)
+        assert!(d.target_busy(&b_key),"B must be queued while A is still held");
+        assert!(d.cmd_queue.pending_count()>=1,"B must be pending in queue before A replies");
+        assert!(worker_seen_rx.try_recv().is_err(),"worker must NOT receive B before A is released");
+
+        // 4. Release A -> worker finishes A, pumps queue, executes AuditList and B in order!
+        release_a_tx.send(()).unwrap();
+        let mut seen=Vec::new();
+        for _ in 0..40{
+            run_frame(&mut d,vec![]);
+            while let Ok(item)=worker_seen_rx.try_recv(){seen.push(item);}
+            if seen.iter().any(|s|s=="asset:PDA-B")&&!d.busy&&d.asset_update_dialog.is_none(){break;}
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(seen.contains(&"audit".to_owned()),"queued audit must run after A");
+        assert!(seen.contains(&"asset:PDA-B".to_owned()),"queued B must reach worker after A released");
+        assert!(d.asset_update_dialog.is_none(),"dialog B closes after B succeeds");
+        assert!(!d.busy,"queue drained cleanly");
+
+        // 5. Queue full (32 pending), barrier, and auto-lock dropping pending mutations
+        let mut q=supra_pda_manager_core::command_queue::CommandQueue::new();
+        let _=q.enqueue(supra_pda_manager_core::command_queue::OpKind::ReadOnly,"in-flight").unwrap();
+        let _=q.start_next().unwrap();
+        for i in 0..supra_pda_manager_core::command_queue::MAX_QUEUED{
+            q.enqueue(supra_pda_manager_core::command_queue::OpKind::ReadOnly,format!("r{i}")).unwrap();
+        }
+        assert_eq!(
+            q.enqueue(supra_pda_manager_core::command_queue::OpKind::ReadOnly,"overflow"),
+            Err(supra_pda_manager_core::command_queue::QueueError::Full)
+        );
+        // Auto-lock drops queued non-auth ops and clears open dialog
+        d.request_lock("idle");
+        assert!(d.locked);
+        assert!(d.asset_update_dialog.is_none());
+        assert!(d.send(Cmd::V2Unlock(vec![b_key])).is_none(),"locked state rejects new mutations");
+
+        drop(d.tx.take());
+        let _=worker_handle.join();
+    }
+    #[test]fn pack3_r2_final_s2_delayed_updates_and_all_fields_isolated_across_sessions_and_lock(){
+        let mut d=Dashboard::empty();
+        d.online=true;d.authenticated=true;d.user="user_a".into();
+        d.lock_device_key="9".repeat(64);
+        let (tx,cmd_rx)=mpsc::channel();
+        let (upd_tx,upd_rx)=mpsc::channel();
+        d.tx=Some(tx);d.rx=Some(upd_rx);
+
+        // Start op A in session gen 1
+        let old_gen=d.cmd_queue.session_gen();
+        let op_a=d.send(Cmd::V2Unlock(vec!["a".repeat(64)])).expect("op A enqueued");
+        let _=cmd_rx.try_recv();
+
+        // Wrong (op_id, op_gen) must NOT reclaim op A's in-flight slot!
+        let mut wrong_gen=Update::blank();
+        wrong_gen.command_done=true;wrong_gen.completed_op_id=Some(op_a);wrong_gen.op_session_gen=Some(old_gen+99);
+        wrong_gen.status="SENTINEL_WRONG_GEN".into();
+        upd_tx.send(wrong_gen).unwrap();
+        d.updates();
+        assert!(d.cmd_queue.in_flight().is_some(),"mismatched session_gen must NOT free op A slot");
+        assert!(!d.status.contains("SENTINEL_WRONG_GEN"));
+
+        // Lock (bumps session_gen -> 2)
+        d.request_lock("idle");
+        assert!(d.locked);
+        let locked_gen=d.cmd_queue.session_gen();
+        assert!(locked_gen>old_gen);
+
+        // Inject delayed completion of A with distinct sentinel values in EVERY field (including launcher_password valid=true!)
+        let mut stale_done=Update::blank();
+        stale_done.command_done=true;
+        stale_done.completed_op_id=Some(op_a);
+        stale_done.op_session_gen=Some(old_gen);
+        stale_done.online=true;stale_done.authenticated=true;
+        stale_done.status="SENTINEL_STATUS_DONE".into();
+        stale_done.auth_delivery=Some(serde_json::json!({"status":"code_sent","delivery_status":"SENTINEL_AUTH"}));
+        stale_done.policy_preview=Some(serde_json::json!({"package_name":"SENTINEL_PREVIEW"}));
+        stale_done.manual_assets=Some(serde_json::json!({"assets":[{"serial":"SENTINEL_MANUAL"}]}));
+        stale_done.audit=Some(serde_json::json!({"events":[{"id":"SENTINEL_AUDIT"}]}));
+        stale_done.launcher_password=Some(serde_json::json!({"action":"verify","device_key":d.lock_device_key,"http":200,"body":{"valid":true,"revision":1}}));
+        stale_done.verifier_session=Some(Some(uuid::Uuid::new_v4()));
+        stale_done.offline_exit_code=Some("999888".into());
+        stale_done.rows=Some(vec![serde_json::json!({"serial":"SENTINEL_ROW"})]);
+        let toasts_before=d.toasts.history().count();
+        upd_tx.send(stale_done).unwrap();
+        d.updates();
+
+        // Slot IS reclaimed (queue not deadlocked), ZERO sentinels leaked, screen stays LOCKED!
+        assert!(d.cmd_queue.in_flight().is_none(),"stale A completion must reclaim in-flight slot");
+        assert!(d.locked,"stale launcher_password must NEVER unlock screen");
+        assert!(d.auth_delivery.is_none(),"auth_delivery must not leak");
+        assert!(d.policy_preview.is_none(),"policy_preview must not leak");
+        assert!(d.manual_assets.is_none(),"manual_assets must not leak");
+        assert!(d.audit.is_none(),"audit must not leak");
+        assert!(d.lock_pw_status.is_none(),"launcher_password status must not leak");
+        assert!(d.verifier_session.is_none(),"verifier_session must not leak");
+        assert!(d.offline_otp_code.is_empty(),"offline_exit_code must not leak");
+        assert!(d.rows.is_empty(),"rows must not leak");
+        assert!(!d.status.contains("SENTINEL_STATUS_DONE"),"status must not leak");
+        assert_eq!(d.toasts.history().count(),toasts_before,"toast must not leak");
+
+        // Also inject intermediate (command_done=false) and missing-generation (op_session_gen=None) updates -> all blocked!
+        for gen_opt in [Some(old_gen),None]{
+            let mut inter=Update::blank();
+            inter.command_done=false;
+            inter.op_session_gen=gen_opt;
+            inter.auth_delivery=Some(serde_json::json!({"status":"code_sent"}));
+            inter.policy_preview=Some(serde_json::json!({"package_name":"SENTINEL_INTER"}));
+            inter.manual_assets=Some(serde_json::json!({"assets":[]}));
+            inter.audit=Some(serde_json::json!({"events":[]}));
+            inter.launcher_password=Some(serde_json::json!({"action":"status","device_key":d.lock_device_key,"http":200,"body":{"revision":9}}));
+            inter.status="SENTINEL_INTER_STATUS".into();
+            upd_tx.send(inter).unwrap();
+            d.updates();
+        }
+        assert!(d.auth_delivery.is_none());
+        assert!(d.policy_preview.is_none());
+        assert!(d.manual_assets.is_none());
+        assert!(d.audit.is_none());
+        assert!(d.lock_pw_status.is_none());
+        assert!(!d.status.contains("SENTINEL_INTER_STATUS"));
+
+        // Unlock into new session -> queue still works and valid current-gen update displays properly!
+        d.apply_unlock(AttemptResult::Unlocked);
+        assert!(!d.locked);
+        let cur_gen=d.cmd_queue.session_gen();
+        let op_valid=d.send(Cmd::AuditList).expect("queue still accepts commands after stale reclaim");
+        let _=cmd_rx.try_recv();
+        let mut valid_u=Update::blank();
+        valid_u.online=true;valid_u.authenticated=true;valid_u.command_done=true;
+        valid_u.completed_op_id=Some(op_valid);valid_u.op_session_gen=Some(cur_gen);
+        valid_u.audit=Some(serde_json::json!({"events":[{"id":"VALID_CURRENT_AUDIT"}]}));
+        valid_u.status="Đã tải nhật ký".into();
+        upd_tx.send(valid_u).unwrap();
+        d.updates();
+        assert_eq!(d.audit.as_ref().unwrap()["events"][0]["id"],"VALID_CURRENT_AUDIT");
+        assert_eq!(d.status,"Đã tải nhật ký");
     }
 }

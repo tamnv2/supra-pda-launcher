@@ -1,0 +1,6 @@
+{
+  "ok": false,
+  "error_code": "DEVICE_MISMATCH",
+  "http_status": 409,
+  "message": "Serial và mã thiết bị không trỏ cùng một tài sản."
+}

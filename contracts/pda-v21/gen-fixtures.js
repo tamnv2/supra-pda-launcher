@@ -229,6 +229,14 @@ add("asset_update", "response", "asset_update.idempotency_conflict.json", {
   ok: false, error_code: "IDEMPOTENCY_CONFLICT", http_status: 409,
   message: "Mã chống trùng đã dùng cho nội dung khác; đồng bộ lại rồi thử lại.",
 });
+add("asset_update", "response", "asset_update.loan_active_conflict.json", {
+  ok: false, error_code: "CAS_CONFLICT", reason: "LOAN_ACTIVE", http_status: 409,
+  message: "Thiết bị đang cho mượn — dùng Thu hồi/Trả máy trước khi đổi trạng thái.",
+});
+add("asset_update", "response", "asset_update.device_mismatch.json", {
+  ok: false, error_code: "DEVICE_MISMATCH", http_status: 409,
+  message: "Serial và mã thiết bị không trỏ cùng một tài sản.",
+});
 
 // policy_batch
 add("policy_batch", "request", "policy_batch.request.json", {

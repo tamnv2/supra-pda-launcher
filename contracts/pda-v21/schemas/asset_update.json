@@ -17,7 +17,8 @@
       "expected_loan_session_id": { "type": ["string", "null"] },
       "expected_revision": { "type": ["integer", "null"], "minimum": 0 },
       "review_required": { "type": "boolean" },
-      "expected_manual_only": { "type": "boolean" }
+      "expected_manual_only": { "type": "boolean" },
+      "allow_loan_recall": { "type": "boolean" }
     },
     "required": ["request_id", "expected_asset_revision"]
   },
@@ -41,6 +42,7 @@
   },
   "errors": [
     { "error_code": "CAS_CONFLICT", "http": 409 },
+    { "error_code": "DEVICE_MISMATCH", "http": 409 },
     { "error_code": "IDEMPOTENCY_CONFLICT", "http": 409 },
     { "error_code": "INVALID_ASSET_STATE", "http": 400 },
     { "error_code": "NOT_FOUND", "http": 404 }
