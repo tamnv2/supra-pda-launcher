@@ -219,6 +219,24 @@ add("asset_update", "response", "asset_update.cas_conflict.json", {
   ok: false, error_code: "CAS_CONFLICT", http_status: 409,
   message: "Kiểm tra CAS thất bại.",
 });
+add("asset_update", "response", "asset_update.replay.json", {
+  ok: true, request_id: "req-au-0001", applied_rule: "ASSET_UPDATE",
+  asset_state: "AVAILABLE", exterior: "GOOD", recall_state: "IDLE", review_required: false,
+  asset_revision: 3, loan_session_revoked: false, tombstone_id: null,
+  idempotent_replay: true, server_now_ms: 1733300003000,
+});
+add("asset_update", "response", "asset_update.idempotency_conflict.json", {
+  ok: false, error_code: "IDEMPOTENCY_CONFLICT", http_status: 409,
+  message: "Mã chống trùng đã dùng cho nội dung khác; đồng bộ lại rồi thử lại.",
+});
+add("asset_update", "response", "asset_update.loan_active_conflict.json", {
+  ok: false, error_code: "CAS_CONFLICT", reason: "LOAN_ACTIVE", http_status: 409,
+  message: "Thiết bị đang cho mượn — dùng Thu hồi/Trả máy trước khi đổi trạng thái.",
+});
+add("asset_update", "response", "asset_update.device_mismatch.json", {
+  ok: false, error_code: "DEVICE_MISMATCH", http_status: 409,
+  message: "Serial và mã thiết bị không trỏ cùng một tài sản.",
+});
 
 // policy_batch
 add("policy_batch", "request", "policy_batch.request.json", {

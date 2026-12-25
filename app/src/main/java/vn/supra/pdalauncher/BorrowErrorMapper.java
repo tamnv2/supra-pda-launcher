@@ -11,6 +11,7 @@ final class BorrowErrorMapper {
     static final String LOAN_REVISION_CONFLICT = "LOAN_REVISION_CONFLICT";
     static final String OFFLINE_CONFLICT_PENDING = "OFFLINE_CONFLICT_PENDING";
     static final String PDA_DAMAGED = "PDA_DAMAGED";
+    static final String PDA_DEPARTMENT_LENT_OUT = "PDA_DEPARTMENT_LENT_OUT";
     static final String EMPLOYEE_LIMIT_REACHED = "EMPLOYEE_LIMIT_REACHED";
     static final String APK_REMOVE_IN_PROGRESS = "APK_REMOVE_IN_PROGRESS";
     static final String MAINTENANCE_IN_PROGRESS = "MAINTENANCE_IN_PROGRESS";
@@ -23,10 +24,13 @@ final class BorrowErrorMapper {
     static final String RETURN_SESSION_MISMATCH = "RETURN_SESSION_MISMATCH";
     static final String OFFLINE_JOURNAL_PENDING = "OFFLINE_JOURNAL_PENDING";
     static final String BORROW_RESPONSE_LOST = "BORROW_RESPONSE_LOST";
+    static final String COMMAND_CONDITION_REQUIRED = "COMMAND_CONDITION_REQUIRED";
 
     static final String PHASE_PRE_SYNC = "pre_sync";
     static final String PHASE_BORROW = "borrow";
     static final String PHASE_LOCAL_GUARD = "local_guard";
+    static final String PHASE_MANUAL_SYNC = "manual_sync";
+    static final String PHASE_BG_SYNC = "bg_sync";
 
     static final int MAX_REVISION_RETRIES = 1;
 
@@ -143,6 +147,9 @@ final class BorrowErrorMapper {
         if (PDA_DAMAGED.equals(code)) {
             return "PDA đang được đánh dấu hư hỏng / không khả dụng.";
         }
+        if (PDA_DEPARTMENT_LENT_OUT.equals(code)) {
+            return "Thiết bị đang cho bộ phận khác mượn. Liên hệ quản trị viên để trả về Khả dụng.";
+        }
         if (EMPLOYEE_LIMIT_REACHED.equals(code)) {
             return "Mã nhân viên đang mượn PDA khác (đạt giới hạn thiết bị cùng lúc).";
         }
@@ -166,6 +173,9 @@ final class BorrowErrorMapper {
         }
         if (OFFLINE_JOURNAL_PENDING.equals(code)) {
             return "PDA còn dữ liệu phiên ngoại tuyến chưa đồng bộ xong, vui lòng thử lại.";
+        }
+        if (COMMAND_CONDITION_REQUIRED.equals(code)) {
+            return "Lệnh đồng bộ từ máy chủ chưa hoàn tất, vui lòng bấm Đồng bộ lại.";
         }
         if (INVALID_EMPLOYEE_CODE.equals(code) || (status == 400 && PHASE_BORROW.equals(p))) {
             return "Mã nhân viên hoặc tên đăng nhập không đúng định dạng.";
@@ -225,6 +235,38 @@ final class BorrowErrorMapper {
         String rec = (recovery == null || !recovery.matches("[a-z0-9_]{1,32}")) ? "none" : recovery;
         return "phase=" + p + ";http=" + status + ";code=" + code
                 + ";cid=" + cid + ";rev=" + loanRevision + ";recovery=" + rec;
+    }
+
+    /**
+     * Sanitized V2 command diagnostic: operation, stage, command_type, state,
+     * HTTP status, error_code, correlation ID, revision, session presence
+     * (present/empty/missing — never raw session ID), and recovery outcome.
+     */
+    static String formatCommandDiagnostic(
+            String operation,
+            String stage,
+            String commandType,
+            String state,
+            int status,
+            String errorCode,
+            String correlationId,
+            long revision,
+            String sessionPresence,
+            String recovery) {
+        String op = (operation == null || !operation.matches("[a-z0-9_-]{1,32}")) ? "command-ack" : operation;
+        String stg = (stage == null || !stage.matches("[A-Z0-9_]{1,16}")) ? "UNKNOWN" : stage;
+        String type = (commandType == null || !commandType.matches("[A-Z0-9_]{1,32}")) ? "UNKNOWN" : commandType;
+        String st = (state == null || !state.matches("[A-Z0-9_]{1,32}")) ? "UNKNOWN" : state;
+        String code = sanitizeCode(errorCode);
+        if (code.isEmpty()) code = "UNKNOWN";
+        String cid = sanitizeCorrelationId(correlationId);
+        if (cid.isEmpty()) cid = "none";
+        String sess = ("present".equals(sessionPresence) || "empty".equals(sessionPresence) || "missing".equals(sessionPresence))
+                ? sessionPresence : "missing";
+        String rec = (recovery == null || !recovery.matches("[a-z0-9_]{1,32}")) ? "none" : recovery;
+        return "op=" + op + ";stage=" + stg + ";type=" + type + ";state=" + st
+                + ";http=" + status + ";code=" + code + ";cid=" + cid
+                + ";rev=" + revision + ";session=" + sess + ";recovery=" + rec;
     }
 
     enum LostResponseOutcome {

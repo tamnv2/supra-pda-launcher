@@ -31,6 +31,13 @@ These algorithms use a distinct 32-byte raw `device_otp_key` provisioned for eac
 3. Compute HMAC-SHA256, apply RFC 4226 dynamic truncation, modulo 1,000,000 and format `%06d`.
 4. Bind the four-digit challenge to the local session. Retain it on screen reopen in the same session; clear it on session change; never replay a challenge within the same `otp_key_version`. After three failures, lock for five minutes measured with `elapsedRealtime`; reboot rearms the full five minutes.
 
+### V2.2 Purpose-Bound Offline Recovery 4 digits to 6 digits (`REC4P`)
+
+1. Use the same 32-byte raw `device_otp_key`.
+2. The UTF-8 message is exactly `SUPRA-PDA-OTP-V22-REC4P\n<purpose>\n<device_key>\n<serial>\n<otp_key_version>\n<challenge_4_digits>`, where `<purpose>` is strictly `EXIT_SESSION` or `ADMIN`.
+3. Compute HMAC-SHA256, apply RFC 4226 dynamic truncation, modulo 1,000,000 and format `%06d`.
+4. `EXIT_SESSION` and `ADMIN` maintain separate single-use challenges and anti-bruteforce state on the PDA. A code issued for `EXIT_SESSION` is never accepted for `ADMIN` and vice versa; never fall back to unscoped `REC4` to cross purposes.
+
 ### Vector compatibility
 
-`otp-vectors.json` retains the original `totp` and `offline_exit` arrays unchanged. `v21_device_totp` and `v21_recovery_4to6` test the additive V2.1 per-device algorithms; `legacy_admin_recovery` tests the running `SUPRA-PDA-ADMIN-RECOVERY-V2` behavior. Test-only keys are never production material.
+`otp-vectors.json` retains the original `totp` and `offline_exit` arrays unchanged. `v21_device_totp` and `v21_recovery_4to6` test the additive V2.1 per-device algorithms; `v22_recovery_4to6_purpose` tests the additive V2.2 purpose-bound recovery algorithm; `legacy_admin_recovery` tests the running `SUPRA-PDA-ADMIN-RECOVERY-V2` behavior. Test-only keys are never production material.

@@ -1,0 +1,7 @@
+{
+  "ok": false,
+  "error_code": "CAS_CONFLICT",
+  "reason": "LOAN_ACTIVE",
+  "http_status": 409,
+  "message": "Thiết bị đang cho mượn — dùng Thu hồi/Trả máy trước khi đổi trạng thái."
+}

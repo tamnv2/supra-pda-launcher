@@ -143,6 +143,57 @@ pub fn v21_recovery_4to6(
     Ok(rfc4226_truncate_6(&digest))
 }
 
+/// Purpose binding for V2.2 4-to-6 offline recovery OTP (`SUPRA-PDA-OTP-V22-REC4P`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OtpPurpose {
+    ExitSession,
+    Admin,
+}
+impl OtpPurpose {
+    pub fn wire(self) -> &'static str {
+        match self {
+            Self::ExitSession => "EXIT_SESSION",
+            Self::Admin => "ADMIN",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ExitSession => "Thoát phiên nhân viên",
+            Self::Admin => "Quản trị thiết bị",
+        }
+    }
+}
+
+/// V2.2 Purpose-Bound Recovery 4-to-6 (clock-independent, offline):
+/// `HMAC-SHA256(device_otp_key, "SUPRA-PDA-OTP-V22-REC4P\n<purpose>\n<device_key>\n<serial>\n<otp_key_version>\n<challenge_4_digits>")`
+/// followed by RFC 4226 dynamic truncation modulo 1,000,000, zero-padded to 6 digits.
+pub fn v22_recovery_4to6_purpose(
+    device_otp_key: &[u8; 32],
+    purpose: OtpPurpose,
+    device_key: &str,
+    serial: &str,
+    otp_key_version: u64,
+    challenge_4_digits: &str,
+) -> Result<String, &'static str> {
+    let serial = serial.trim();
+    if !is_hex_64(device_key)
+        || serial.is_empty()
+        || otp_key_version == 0
+        || challenge_4_digits.len() != 4
+        || !challenge_4_digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err("invalid v22 purpose recovery input");
+    }
+    let mut mac = Hmac::<Sha256>::new_from_slice(device_otp_key).map_err(|_| "invalid key")?;
+    let msg = format!(
+        "SUPRA-PDA-OTP-V22-REC4P\n{}\n{device_key}\n{serial}\n{otp_key_version}\n{challenge_4_digits}",
+        purpose.wire()
+    );
+    mac.update(msg.as_bytes());
+    let digest: [u8; 32] = mac.finalize().into_bytes().into();
+    Ok(rfc4226_truncate_6(&digest))
+}
+
 /// Accepts a 6-digit code within ±60s. Returns the accepted step so the caller can persist `last_step`.
 pub fn verify_totp(fleet_key: &[u8; 32], code: &str, now_secs: u64, last_step: Option<u64>) -> Option<u64> {
     if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) { return None; }
@@ -357,6 +408,32 @@ mod tests {
             ).unwrap();
             assert_eq!(code.len(), 6);
             assert_eq!(code, v["expected_code"].as_str().unwrap(), "v21_rec id={}", v["id"]);
+        }
+
+        // 6. v22_recovery_4to6_purpose (EXIT_SESSION vs ADMIN)
+        let v22_arr = root["v22_recovery_4to6_purpose"].as_array().expect("v22_recovery_4to6_purpose array");
+        assert!(v22_arr.len() >= 4);
+        for v in v22_arr {
+            let key = decode_hex_32(v["device_otp_key_hex"].as_str().unwrap()).unwrap();
+            let dk = v["device_key"].as_str().unwrap();
+            let serial = v["serial"].as_str().unwrap();
+            let ver = v["otp_key_version"].as_u64().unwrap();
+            let ch4 = v["challenge_4_digits"].as_str().unwrap();
+            let purpose = match v["purpose"].as_str().unwrap() {
+                "EXIT_SESSION" => OtpPurpose::ExitSession,
+                "ADMIN" => OtpPurpose::Admin,
+                other => panic!("unexpected purpose {other}"),
+            };
+            let code = v22_recovery_4to6_purpose(&key, purpose, dk, serial, ver, ch4).unwrap();
+            assert_eq!(code, v["expected_code"].as_str().unwrap(), "v22 id={}", v["id"]);
+            let other_purpose = match purpose {
+                OtpPurpose::ExitSession => OtpPurpose::Admin,
+                OtpPurpose::Admin => OtpPurpose::ExitSession,
+            };
+            let other_code = v22_recovery_4to6_purpose(&key, other_purpose, dk, serial, ver, ch4).unwrap();
+            assert_ne!(code, other_code, "EXIT_SESSION and ADMIN must never match");
+            let legacy_rec4 = v21_recovery_4to6(&key, dk, serial, ver, ch4).unwrap();
+            assert_ne!(code, legacy_rec4, "purpose-bound code must differ from unscoped REC4");
         }
     }
     #[test] fn v21_otp_rejects_invalid_inputs() {

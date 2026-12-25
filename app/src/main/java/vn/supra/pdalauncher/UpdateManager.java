@@ -71,6 +71,161 @@ final class UpdateManager {
         checkInternal(activity, showUpToDate);
     }
 
+    enum CheckStatus {
+        UPDATE_AVAILABLE,
+        UP_TO_DATE,
+        AHEAD_OF_CHANNEL,
+        HTTP_ERROR,
+        NETWORK_TIMEOUT,
+        DNS_ERROR,
+        TLS_ERROR,
+        INVALID_MANIFEST,
+        UNKNOWN_ERROR
+    }
+
+    static final class CheckResult {
+        final CheckStatus status;
+        final int httpStatus;
+        final String version;
+        final int versionCode;
+        final String sha256;
+        final String apkPath;
+        final boolean required;
+        final String policyId;
+        final String diagnosticDetail;
+        final String userMessage;
+
+        CheckResult(CheckStatus status, int httpStatus, String version, int versionCode,
+                    String sha256, String apkPath, boolean required, String policyId,
+                    String diagnosticDetail, String userMessage) {
+            this.status = status;
+            this.httpStatus = httpStatus;
+            this.version = version;
+            this.versionCode = versionCode;
+            this.sha256 = sha256;
+            this.apkPath = apkPath;
+            this.required = required;
+            this.policyId = policyId;
+            this.diagnosticDetail = diagnosticDetail;
+            this.userMessage = userMessage;
+        }
+    }
+
+    static boolean isSafeApkPath(String apkPath) {
+        if (apkPath == null) return false;
+        String trimmed = apkPath.trim();
+        return trimmed.equals("/downloads/launcher/latest")
+                || trimmed.matches("/downloads/launcher/releases/\\d+\\.\\d+\\.\\d+");
+    }
+
+    private static String sanitizePolicyId(String raw) {
+        if (raw == null) return "foundation";
+        String trimmed = raw.trim();
+        return trimmed.matches("[A-Za-z0-9._-]{1,64}") ? trimmed : "foundation";
+    }
+
+    static CheckResult evaluateManifest(
+            int httpStatus, String rawBody, int installedVersionCode, String installedVersionName) {
+        if (httpStatus != 200) {
+            String msg;
+            if (httpStatus == 403) {
+                msg = "Không có quyền truy cập dịch vụ cập nhật (403).";
+            } else if (httpStatus == 429) {
+                msg = "Hệ thống cập nhật đang giới hạn tần suất, vui lòng thử lại sau.";
+            } else if (httpStatus == 503 || httpStatus >= 500) {
+                msg = "Dịch vụ cập nhật tạm thời gián đoạn, vui lòng thử lại sau.";
+            } else {
+                msg = "Không thể kiểm tra cập nhật (HTTP " + httpStatus + ").";
+            }
+            return new CheckResult(CheckStatus.HTTP_ERROR, httpStatus, "", 0, "", "", false, "",
+                    "kind=http;http=" + httpStatus + ";installed=" + installedVersionCode, msg);
+        }
+        if (rawBody == null || rawBody.trim().isEmpty()) {
+            return new CheckResult(CheckStatus.INVALID_MANIFEST, 200, "", 0, "", "", false, "",
+                    "kind=invalid_manifest;reason=empty;installed=" + installedVersionCode,
+                    "Dữ liệu cập nhật từ máy chủ không hợp lệ.");
+        }
+        try {
+            JSONObject manifest = new JSONObject(rawBody);
+            String latestVersion = normalizeVersion(manifest.optString("version", ""));
+            int latestVersionCode = manifest.optInt("version_code", 0);
+            String sha256 = manifest.optString("sha256", "").trim().toLowerCase(Locale.US);
+            String apkPath = manifest.optString("apk_path", "").trim();
+            boolean required = manifest.optBoolean("required", false);
+            String policyId = sanitizePolicyId(manifest.optString("policy_id", "foundation"));
+
+            if (latestVersion.isEmpty() || latestVersionCode <= 0
+                    || releaseVersionCode(latestVersion) != latestVersionCode) {
+                return new CheckResult(CheckStatus.INVALID_MANIFEST, 200, "", 0, "", "", false, policyId,
+                        "kind=invalid_manifest;reason=version;installed=" + installedVersionCode,
+                        "Dữ liệu cập nhật từ máy chủ không hợp lệ.");
+            }
+            if (!sha256.matches("[0-9a-f]{64}")) {
+                return new CheckResult(CheckStatus.INVALID_MANIFEST, 200, latestVersion, latestVersionCode,
+                        "", "", false, policyId,
+                        "kind=invalid_manifest;reason=sha256;installed=" + installedVersionCode,
+                        "Dữ liệu cập nhật từ máy chủ không hợp lệ.");
+            }
+            if (!isSafeApkPath(apkPath)) {
+                return new CheckResult(CheckStatus.INVALID_MANIFEST, 200, latestVersion, latestVersionCode,
+                        sha256, "", false, policyId,
+                        "kind=invalid_manifest;reason=apk_path;installed=" + installedVersionCode,
+                        "Dữ liệu cập nhật từ máy chủ không hợp lệ.");
+            }
+            if (latestVersionCode > installedVersionCode) {
+                return new CheckResult(CheckStatus.UPDATE_AVAILABLE, 200, latestVersion, latestVersionCode,
+                        sha256, apkPath, required, policyId,
+                        "kind=update_available;target=" + latestVersionCode + ";installed=" + installedVersionCode
+                                + ";policy=" + policyId + ";required=" + required,
+                        "Có bản Launcher mới " + latestVersion);
+            }
+            if (latestVersionCode == installedVersionCode) {
+                return new CheckResult(CheckStatus.UP_TO_DATE, 200, latestVersion, latestVersionCode,
+                        sha256, apkPath, false, policyId,
+                        "kind=up_to_date;channel=" + latestVersionCode + ";installed=" + installedVersionCode
+                                + ";policy=" + policyId,
+                        "Đang dùng phiên bản mới nhất: " + installedVersionName);
+            }
+            return new CheckResult(CheckStatus.AHEAD_OF_CHANNEL, 200, latestVersion, latestVersionCode,
+                    sha256, apkPath, false, policyId,
+                    "kind=ahead_of_channel;channel=" + latestVersionCode + ";installed=" + installedVersionCode
+                            + ";policy=" + policyId,
+                    "Đang dùng phiên bản mới nhất: " + installedVersionName);
+        } catch (Exception e) {
+            return new CheckResult(CheckStatus.INVALID_MANIFEST, 200, "", 0, "", "", false, "",
+                    "kind=invalid_manifest;reason=json;installed=" + installedVersionCode,
+                    "Dữ liệu cập nhật từ máy chủ không hợp lệ.");
+        }
+    }
+
+    static CheckResult classifyFailure(Throwable error, int installedVersionCode) {
+        Throwable cursor = error;
+        for (int depth = 0; cursor != null && depth < 6; depth++) {
+            if (cursor instanceof javax.net.ssl.SSLException
+                    || cursor instanceof java.security.cert.CertificateException) {
+                return new CheckResult(CheckStatus.TLS_ERROR, 0, "", 0, "", "", false, "",
+                        "kind=tls;installed=" + installedVersionCode,
+                        "Lỗi bảo mật TLS khi kiểm tra cập nhật (kiểm tra ngày giờ thiết bị).");
+            }
+            if (cursor instanceof java.net.SocketTimeoutException) {
+                return new CheckResult(CheckStatus.NETWORK_TIMEOUT, 0, "", 0, "", "", false, "",
+                        "kind=timeout;installed=" + installedVersionCode,
+                        "Hết thời gian kết nối khi kiểm tra cập nhật.");
+            }
+            if (cursor instanceof java.net.UnknownHostException) {
+                return new CheckResult(CheckStatus.DNS_ERROR, 0, "", 0, "", "", false, "",
+                        "kind=dns;installed=" + installedVersionCode,
+                        "Không kết nối được máy chủ cập nhật (kiểm tra mạng/DNS).");
+            }
+            cursor = cursor.getCause();
+        }
+        String name = error == null ? "Unknown" : error.getClass().getSimpleName();
+        if (!name.matches("[A-Za-z0-9_]{1,48}")) name = "Error";
+        return new CheckResult(CheckStatus.UNKNOWN_ERROR, 0, "", 0, "", "", false, "",
+                "kind=io;err=" + name + ";installed=" + installedVersionCode,
+                "Không thể kiểm tra cập nhật, vui lòng thử lại.");
+    }
+
     private static void checkInternal(final Activity activity, final boolean showUpToDate) {
         if (!CHECK_IN_FLIGHT.compareAndSet(false, true)) {
             if (showUpToDate) {
@@ -100,6 +255,7 @@ final class UpdateManager {
                 }
                 long startedElapsed = android.os.SystemClock.elapsedRealtime();
                 connection = (HttpURLConnection) new URL(checkUrl).openConnection();
+                connection.setInstanceFollowRedirects(false);
                 connection.setUseCaches(false);
                 connection.setConnectTimeout(8000);
                 connection.setReadTimeout(10000);
@@ -108,48 +264,46 @@ final class UpdateManager {
                         "User-Agent", "SUPRA-PDA-Launcher/" + BuildConfig.VERSION_NAME);
 
                 int code = connection.getResponseCode();
-                if (code != 200) throw new IllegalStateException("Dịch vụ cập nhật HTTP " + code);
-
-                BufferedReader reader =
-                        new BufferedReader(new InputStreamReader(connection.getInputStream()));
-                StringBuilder raw = new StringBuilder();
-                String line;
-                while ((line = reader.readLine()) != null && raw.length() < 32768) {
-                    raw.append(line);
-                }
-                reader.close();
-
-                JSONObject manifest = new JSONObject(raw.toString());
-                String latestVersion = normalizeVersion(manifest.optString("version", ""));
-                int latestVersionCode = manifest.optInt("version_code", 0);
-                String sha256 = manifest.optString("sha256", "")
-                        .trim().toLowerCase(Locale.US);
-                String apkPath = manifest.optString("apk_path", "").trim();
-                // Backend policy defaults omitted `required` to OPTIONAL.
-                boolean required = manifest.optBoolean("required", false);
-                String policyId = manifest.optString("policy_id", "foundation");
-
-                if (latestVersion.length() == 0
-                        || latestVersionCode <= 0
-                        || releaseVersionCode(latestVersion)!=latestVersionCode
-                        || !sha256.matches("[0-9a-f]{64}")
-                        || !apkPath.startsWith("/downloads/launcher/")) {
-                    throw new IllegalStateException("Manifest cập nhật không hợp lệ");
+                String rawBody = "";
+                if (code == 200) {
+                    BufferedReader reader =
+                            new BufferedReader(new InputStreamReader(connection.getInputStream()));
+                    StringBuilder raw = new StringBuilder();
+                    String line;
+                    while ((line = reader.readLine()) != null && raw.length() < 32768) {
+                        raw.append(line);
+                    }
+                    reader.close();
+                    rawBody = raw.toString();
                 }
 
-                ManagedNetworkPolicy.observeManifest(activity,connection,startedElapsed);
+                CheckResult evaluated = evaluateManifest(
+                        code, rawBody, BuildConfig.VERSION_CODE, BuildConfig.VERSION_NAME);
+                if (evaluated.status == CheckStatus.HTTP_ERROR || evaluated.status == CheckStatus.INVALID_MANIFEST) {
+                    LauncherDiagnostics.recordUpdateEvent(
+                            activity, "update_check_failed", evaluated.diagnosticDetail);
+                    if (showUpToDate) {
+                        activity.runOnUiThread(() -> Toast.makeText(
+                                activity, evaluated.userMessage, Toast.LENGTH_LONG).show());
+                    }
+                    return;
+                }
 
-                if (latestVersionCode > BuildConfig.VERSION_CODE) {
-                    final String versionToShow = latestVersion;
-                    final String urlToDownload = SERVICE_BASE + apkPath;
-                    final String expectedSha256 = sha256;
+                ManagedNetworkPolicy.observeManifest(activity, connection, startedElapsed);
+
+                if (evaluated.status == CheckStatus.UPDATE_AVAILABLE) {
+                    final String versionToShow = evaluated.version;
+                    final String urlToDownload = SERVICE_BASE + evaluated.apkPath;
+                    final String expectedSha256 = evaluated.sha256;
+                    final boolean required = evaluated.required;
+                    final String policyId = evaluated.policyId;
 
                     boolean silent = required && SelfUpdateInstaller.eligible(activity);
                     // A Device Owner can install without an operator tap. Do not
                     // leave a blocking cache when the OS/Play Protect rejects it.
                     if (!silent && required) {
                         Prefs.markRequiredUpdate(
-                                activity, versionToShow, latestVersionCode,
+                                activity, versionToShow, evaluated.versionCode,
                                 urlToDownload, expectedSha256);
                     } else {
                         Prefs.clearRequiredUpdate(activity);
@@ -167,33 +321,30 @@ final class UpdateManager {
                         } else {
                             dismissRequiredDialog();
                             showOptionalUpdateDialog(activity, versionToShow,
-                                    urlToDownload, expectedSha256,showUpToDate);
+                                    urlToDownload, expectedSha256, showUpToDate);
                         }
                     });
                 } else {
-                    // This also releases the gate if the server/channel was rolled
-                    // back to a known-good version after a bad release.
+                    // UP_TO_DATE or AHEAD_OF_CHANNEL (e.g. 416 installed while channel serves 325/415):
+                    // never downgrade and never treat as connection error.
                     Prefs.clearRequiredUpdate(activity);
                     LauncherDiagnostics.recordUpdateEvent(
-                            activity, "update_channel_current", latestVersion);
+                            activity, "update_channel_current", evaluated.diagnosticDetail);
                     activity.runOnUiThread(() -> {
                         dismissRequiredDialog();
                         if (showUpToDate) {
                             Toast.makeText(
-                                    activity,
-                                    "Đang dùng phiên bản mới nhất: " + BuildConfig.VERSION_NAME,
-                                    Toast.LENGTH_LONG).show();
+                                    activity, evaluated.userMessage, Toast.LENGTH_LONG).show();
                         }
                     });
                 }
             } catch (Exception e) {
+                CheckResult failed = classifyFailure(e, BuildConfig.VERSION_CODE);
                 LauncherDiagnostics.recordUpdateEvent(
-                        activity, "update_check_failed", e.getClass().getSimpleName());
+                        activity, "update_check_failed", failed.diagnosticDetail);
                 if (showUpToDate) {
                     activity.runOnUiThread(() -> Toast.makeText(
-                            activity,
-                            "Không thể kiểm tra cập nhật: " + e.getMessage(),
-                            Toast.LENGTH_LONG).show());
+                            activity, failed.userMessage, Toast.LENGTH_LONG).show());
                 }
                 // Fail open only when no mandatory update has previously been observed.
                 // If a required update is already cached, its blocking dialog remains.

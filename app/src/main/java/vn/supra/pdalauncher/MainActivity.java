@@ -145,6 +145,9 @@ public class MainActivity extends Activity {
 
     private final BroadcastReceiver timeReceiver = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
+            if (!ManagedNetworkPolicy.shouldIgnoreSelfZoneBroadcast()) {
+                ManagedNetworkPolicy.onTimezoneOrTimeChanged(context);
+            }
             updateClock();
             refreshTimeState();
             LauncherDiagnostics.onSystemClockOrBoot(context);
@@ -248,6 +251,7 @@ public class MainActivity extends Activity {
         ChargeEvents.initialize(this);
         ManagedSync.schedule(this);
         syncManaged(false);
+        ManagedNetworkPolicy.triggerRecovery(this, "resume");
         refreshTimeState();
         updateDeviceIdentityUi();
         updateDeviceConditionUi();
@@ -1081,11 +1085,21 @@ public class MainActivity extends Activity {
             OfflineSessionState state=OfflineSessionJournal.current(this);
             if(!state.active()){refreshManagedSession();return;}
             String challenge=OfflineSessionJournal.exitChallenge(this);
+            String purposeCh4="";
+            if(DeviceOtpV21.available(this)){
+                try{purposeCh4=DeviceOtpV21.recoveryChallengeForPurpose(this,DeviceOtpV21.Purpose.EXIT_SESSION);}catch(Exception ignored){}
+            }
             LinearLayout box=new LinearLayout(this);box.setOrientation(LinearLayout.VERTICAL);
             box.setPadding(dp(20),dp(8),dp(20),dp(4));
             TextView hint=new TextView(this);hint.setTextSize(14f);
-            hint.setText("Nhân viên: "+state.employee+"\nMã thách thức EXE: "+challenge+
-                "\n\nNhập OTP Google Authenticator (6 số) hoặc mã phản hồi EXE (8 số). \nOTP chỉ dùng một lần.");
+            if(!purposeCh4.isEmpty()){
+                hint.setText("Mục đích: Thoát phiên nhân viên\nNhân viên: "+state.employee
+                    +"\nMã thử thách (4 số): "+purposeCh4
+                    +"\n\nNhập mã OTP 6 số cấp từ Manager cho mục đích Thoát phiên (hoặc mã phản hồi EXE 8 số). OTP chỉ dùng một lần.");
+            }else{
+                hint.setText("Nhân viên: "+state.employee+"\nMã thách thức EXE: "+challenge+
+                    "\n\nNhập OTP Google Authenticator (6 số) hoặc mã phản hồi EXE (8 số). \nOTP chỉ dùng một lần.");
+            }
             EditText otp=new EditText(this);otp.setHint("OTP 6 số hoặc mã EXE 8 số");
             otp.setInputType(InputType.TYPE_CLASS_NUMBER);otp.setSingleLine(true);
             otp.setFilters(new InputFilter[]{new InputFilter.LengthFilter(8)});
@@ -1516,15 +1530,20 @@ public class MainActivity extends Activity {
         input.setSingleLine(true);input.setInputType(InputType.TYPE_CLASS_NUMBER|InputType.TYPE_NUMBER_VARIATION_PASSWORD);
         input.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(6)});
         final boolean untrusted=AdminOtp.clockUntrusted(this);
+        final boolean hasV21=DeviceOtpV21.available(this);
         final boolean[] recoveryMode={false};
         String initialMessage=LauncherOperationalState.otpPromptText(false,false,"");
         input.setHint("Nhập mã xác thực 6 số");
-        if(untrusted){
+        if(untrusted||hasV21){
             try{
-                String challenge=AdminOtp.recoveryChallenge(this);
+                String challenge=hasV21
+                    ?DeviceOtpV21.recoveryChallengeForPurpose(this,DeviceOtpV21.Purpose.ADMIN)
+                    :AdminOtp.recoveryChallenge(this);
                 recoveryMode[0]=true;
-                input.setHint("Nhập mã khôi phục 6 số");
-                initialMessage=LauncherOperationalState.otpPromptText(true,true,challenge);
+                input.setHint("Nhập mã OTP Quản trị 6 số");
+                initialMessage=hasV21
+                    ?("Mục đích: Quản trị thiết bị\nMã thử thách (4 số): "+challenge+"\nNhập mã OTP 6 số cấp từ Manager cho mục đích Quản trị.")
+                    :LauncherOperationalState.otpPromptText(true,true,challenge);
             }catch(Exception ignored){}
         }
         AlertDialog dialog=new AlertDialog.Builder(this).setTitle(title)
@@ -1534,14 +1553,26 @@ public class MainActivity extends Activity {
         dialog.setOnShowListener(d->{
             dialog.getButton(DialogInterface.BUTTON_NEUTRAL).setOnClickListener(v->{
                 try{
-                    String challenge=AdminOtp.recoveryChallenge(this);
-                    recoveryMode[0]=true;input.setText("");input.setHint("Nhập mã khôi phục 6 số");
-                    dialog.setMessage(LauncherOperationalState.otpPromptText(AdminOtp.clockUntrusted(this),true,challenge));
+                    String challenge=hasV21
+                        ?DeviceOtpV21.recoveryChallengeForPurpose(this,DeviceOtpV21.Purpose.ADMIN)
+                        :AdminOtp.recoveryChallenge(this);
+                    recoveryMode[0]=true;input.setText("");input.setHint("Nhập mã OTP Quản trị 6 số");
+                    dialog.setMessage(hasV21
+                        ?("Mục đích: Quản trị thiết bị\nMã thử thách (4 số): "+challenge+"\nNhập mã OTP 6 số cấp từ Manager cho mục đích Quản trị.")
+                        :LauncherOperationalState.otpPromptText(AdminOtp.clockUntrusted(this),true,challenge));
                 }catch(Exception e){input.setError("Không tạo được mã thử thách");}
             });
             dialog.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener(v->{
                 try{
-                    if(AdminOtp.verify(this,input.getText().toString().trim(),recoveryMode[0])){
+                    String code=input.getText().toString().trim();
+                    boolean ok;
+                    if(hasV21&&recoveryMode[0]){
+                        ok=DeviceOtpV21.verifyPurposeRecovery(this,DeviceOtpV21.Purpose.ADMIN,code);
+                        if(!ok&&!AdminOtp.clockUntrusted(this))ok=AdminOtp.verify(this,code,false);
+                    }else{
+                        ok=AdminOtp.verify(this,code,recoveryMode[0]);
+                    }
+                    if(ok){
                         LauncherDiagnostics.recordSecurityEvent(this,"fleet_admin_otp",true);
                         dialog.dismiss();onSuccess.run();
                     }else{
@@ -1589,10 +1620,12 @@ public class MainActivity extends Activity {
     private void refreshTimeState() {
         boolean autoTime = readGlobalFlag(Settings.Global.AUTO_TIME);
         boolean autoTimeZone = readGlobalFlag(Settings.Global.AUTO_TIME_ZONE);
-        boolean vietnamTimeZone = isVietnamTimeZone();
         systemTimeInvalid = isSystemTimeInvalid();
+        boolean tlsSkew = ManagedNetworkPolicy.isTlsSkewSuspected();
 
-        boolean showWarning = !autoTime || !autoTimeZone || !vietnamTimeZone || systemTimeInvalid;
+        // 3A: Honor valid automatic timezones even outside UTC+7; do not warn
+        // solely because system timezone differs from Vietnam time.
+        boolean showWarning = !autoTime || !autoTimeZone || systemTimeInvalid || tlsSkew;
         if (timeWarningCard != null) {
             timeWarningCard.setVisibility(showWarning ? View.VISIBLE : View.GONE);
         }
@@ -1601,7 +1634,10 @@ public class MainActivity extends Activity {
         }
         if (!showWarning || timeWarningText == null) return;
 
-        if (systemTimeInvalid && autoTime && autoTimeZone) {
+        if (tlsSkew) {
+            timeWarningText.setText(
+                    "Ngày giờ PDA lệch quá nhiều nên chưa xác thực được kết nối bảo mật. Hãy mở Cài đặt ngày giờ và bật đồng bộ tự động.");
+        } else if (systemTimeInvalid && autoTime && autoTimeZone) {
             timeWarningText.setText(
                     "Ngày giờ PDA chưa đồng bộ. Kiểm tra Wi-Fi/mạng và chờ Android cập nhật giờ tự động.");
         } else if (!autoTime && !autoTimeZone) {
@@ -1611,9 +1647,6 @@ public class MainActivity extends Activity {
             timeWarningText.setText("Hãy bật Ngày giờ tự động.");
         } else if (!autoTimeZone) {
             timeWarningText.setText("Hãy bật Múi giờ tự động.");
-        } else if (!vietnamTimeZone) {
-            timeWarningText.setText(
-                    "Múi giờ PDA chưa phải UTC+07:00. Launcher vẫn dùng giờ Việt Nam cho mã quản trị; hãy chỉnh lại múi giờ thiết bị.");
         } else {
             timeWarningText.setText("Ngày giờ PDA chưa đúng. Hãy đồng bộ lại trước khi làm việc.");
         }
@@ -1634,16 +1667,6 @@ public class MainActivity extends Activity {
             return year < 2025 || year > 2100;
         } catch (Exception e) {
             return true;
-        }
-    }
-
-    private boolean isVietnamTimeZone() {
-        try {
-            TimeZone zone = TimeZone.getDefault();
-            long now = System.currentTimeMillis();
-            return zone.getOffset(now) == 7 * 60 * 60 * 1000;
-        } catch (Exception e) {
-            return false;
         }
     }
 
@@ -1677,6 +1700,8 @@ public class MainActivity extends Activity {
         }
     }
 
+    private boolean lastWifiValidated;
+
     private void startWifiIndicator() {
         updateWifiIndicator();
         if (wifiCallback != null) return;
@@ -1684,8 +1709,24 @@ public class MainActivity extends Activity {
         if (cm == null) return;
         ConnectivityManager.NetworkCallback callback = new ConnectivityManager.NetworkCallback() {
             @Override public void onAvailable(Network n) { handler.post(MainActivity.this::updateWifiIndicator); }
-            @Override public void onLost(Network n) { handler.post(MainActivity.this::updateWifiIndicator); }
-            @Override public void onCapabilitiesChanged(Network n, NetworkCapabilities c) { handler.post(MainActivity.this::updateWifiIndicator); }
+            @Override public void onLost(Network n) {
+                lastWifiValidated = false;
+                ManagedNetworkPolicy.onNetworkLost();
+                handler.post(MainActivity.this::updateWifiIndicator);
+            }
+            @Override public void onCapabilitiesChanged(Network n, NetworkCapabilities c) {
+                boolean validated = c != null && c.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                if (validated && !lastWifiValidated) {
+                    lastWifiValidated = true;
+                    ManagedNetworkPolicy.triggerRecovery(MainActivity.this, "network_validated");
+                } else if (!validated) {
+                    if (lastWifiValidated) {
+                        ManagedNetworkPolicy.onNetworkLost();
+                    }
+                    lastWifiValidated = false;
+                }
+                handler.post(MainActivity.this::updateWifiIndicator);
+            }
         };
         try {
             cm.registerNetworkCallback(new NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build(), callback);
@@ -1721,10 +1762,15 @@ public class MainActivity extends Activity {
     private void updateClock() {
         updateWifiIndicator();
         if (clock != null) {
+            // 3A: Prefer valid automatic system timezone; only fall back to Asia/Ho_Chi_Minh
+            // when system timezone is indeterminate. Never add +7h to epoch.
+            ClockPolicy.DisplayZoneDecision zoneDecision = ManagedNetworkPolicy.resolveDisplayZone();
+            Long trusted = TrustedServerClock.trustedTimeMs(this);
+            long epochMs = trusted != null ? trusted : System.currentTimeMillis();
             SimpleDateFormat formatter = new SimpleDateFormat(
                     "HH:mm  •  dd/MM/yyyy", Locale.getDefault());
-            formatter.setTimeZone(TimeZone.getTimeZone("Asia/Ho_Chi_Minh"));
-            clock.setText(formatter.format(new Date()));
+            formatter.setTimeZone(TimeZone.getTimeZone(zoneDecision.zoneId));
+            clock.setText(formatter.format(new Date(epochMs)));
         }
     }
 

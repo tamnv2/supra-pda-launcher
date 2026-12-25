@@ -549,7 +549,6 @@ pub struct SelectionCapabilities{
     pub can_offline_otp:bool,
     pub can_timed_lock:bool,
     pub can_update_asset:bool,
-    pub can_update_exterior:bool,
     pub can_sync_now:bool,
     pub can_remote_uninstall:bool,
     pub can_reset_approval:bool,
@@ -558,7 +557,8 @@ pub struct SelectionCapabilities{
 }
 
 /// M4 capability gating: unenrolled manual assets enable ONLY
-/// `Cập nhật Tài sản & Tình trạng`, `Cập nhật Ngoại quan`, `Xem chi tiết & Nhật ký`, `Xóa thiết bị`.
+/// `Cập nhật tài sản`, `Xem chi tiết & Nhật ký`, `Xóa thiết bị`.
+/// `Cập nhật tài sản` supports single and multi-select (manual, enrolled, or mixed).
 /// `Cấp Offline OTP` is enabled ONLY when exactly 1 enrolled PDA is selected.
 pub fn compute_selection_capabilities(
     targets:&[&Value],
@@ -594,8 +594,7 @@ pub fn compute_selection_capabilities(
     cap.can_exit_mnv=active&&cap.manual_count==0&&cap.server_loan_count>0&&cap.server_loan_count<=100;
     cap.can_offline_otp=(online||authenticated)&&!busy&&cap.total_selected==1&&cap.enrolled_count==1&&cap.manual_count==0;
     cap.can_timed_lock=active&&only_enrolled&&cap.enrolled_count<=100;
-    cap.can_update_asset=active&&cap.total_selected==1&&(cap.enrolled_count==1||cap.manual_count==1);
-    cap.can_update_exterior=active&&cap.total_selected==1&&(cap.enrolled_count==1||cap.manual_count==1);
+    cap.can_update_asset=active&&(cap.enrolled_count+cap.manual_count)>=1;
     cap.can_sync_now=active&&only_enrolled;
     cap.can_remote_uninstall=active&&is_owner&&only_enrolled;
     cap.can_reset_approval=active&&cap.manual_count==0&&cap.reapproval_eligible_count>0;
@@ -1179,6 +1178,10 @@ mod tests{
         assert_eq!(caps.active_loan_count,0,"return_pending excluded from Launcher recall count");
         assert_eq!(caps.server_loan_count,1,"return_pending still eligible for server immediate");
         assert!(caps.can_exit_mnv,"Thoát MNV enabled for non-OWNER operator on offline return_pending loan");
+        assert!(caps.can_update_asset,"Cập nhật tài sản enabled for single enrolled");
+
+        let mixed_caps=compute_selection_capabilities(&[&offline_return_pending,&manual],true,true,false,false,at);
+        assert!(mixed_caps.can_update_asset,"Cập nhật tài sản enabled for mixed multi-select");
 
         let manual_caps=compute_selection_capabilities(&[&manual],true,true,false,true,at);
         assert!(!manual_caps.can_exit_mnv);

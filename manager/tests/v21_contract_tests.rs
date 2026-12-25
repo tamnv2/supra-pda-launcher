@@ -66,6 +66,14 @@ fn m2_asset_update_matches_contract_fixtures_and_handles_cas_conflict() {
     // CAS_CONFLICT fixture returns clear reload prompt
     let err = client.asset_update(&req).expect_err("expected CAS conflict");
     assert_eq!(err, ApiError::RevisionConflict(REVISION_CONFLICT_PROMPT.to_owned()));
+
+    // Replay fixture deserializes with idempotent_replay=true; legacy success defaults to false
+    assert!(!res.idempotent_replay);
+    let replay_val = fixture("asset_update.replay.json");
+    let replay_api = FakeApi::new(vec![Ok(replay_val)]);
+    let replay_res = V2Client::new(&replay_api).asset_update(&req).expect("asset_update replay");
+    assert!(replay_res.idempotent_replay);
+    assert_eq!(replay_res.asset_revision, 3);
 }
 
 #[test]

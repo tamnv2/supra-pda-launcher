@@ -38,9 +38,35 @@ final class V2Commands {
     }
     private static JSONObject observed(Context c)throws Exception{
         OfflineSessionState state=OfflineSessionJournal.current(c);
+        JSONObject syncState=OfflineSessionJournal.syncState(c);
+        long rev=syncState.has("loan_rev")?syncState.optLong("loan_rev",-1L):-1L;
         return new JSONObject().put("session",state.active()?state.session:"")
             .put("employee",state.active()?state.employee:"")
-            .put("revision",OfflineSessionJournal.syncState(c).optLong("loan_rev",0L));
+            .put("revision",rev);
+    }
+    static String sessionPresence(JSONObject payload){
+        if(payload==null||!payload.has("observed_loan_session_id")||payload.isNull("observed_loan_session_id"))return "missing";
+        Object raw=payload.opt("observed_loan_session_id");
+        if(!(raw instanceof String))return "missing";
+        return ((String)raw).isEmpty()?"empty":"present";
+    }
+    static long readObservedRevision(JSONObject payload){
+        if(payload==null||!payload.has("observed_revision")||payload.isNull("observed_revision"))return -1L;
+        Object raw=payload.opt("observed_revision");
+        if(!(raw instanceof Number))return -1L;
+        if(raw instanceof Double||raw instanceof Float){
+            double d=((Number)raw).doubleValue();
+            if(Double.isNaN(d)||Double.isInfinite(d)||Math.floor(d)!=d)return -1L;
+        }
+        long rev=((Number)raw).longValue();
+        return rev>=0L?rev:-1L;
+    }
+    static boolean hasValidObservedCondition(JSONObject payload){
+        return !"missing".equals(sessionPresence(payload))&&readObservedRevision(payload)>=0L;
+    }
+    private static boolean isConditionRequiredRejection(ManagedRelay.Rejected rejected){
+        return rejected!=null&&rejected.status==400
+            &&BorrowErrorMapper.COMMAND_CONDITION_REQUIRED.equals(rejected.code);
     }
     private static String expectedSession(JSONObject command,JSONObject observed)throws Exception{
         return command.optString("expected_loan_session_id",
@@ -84,13 +110,14 @@ final class V2Commands {
         return rejected.status==409
             &&("COMMAND_NOT_ACKED".equals(rejected.code)||"COMMAND_NOT_SENT".equals(rejected.code));
     }
-    private static JSONObject buildReconcileAck(String id,JSONObject payload)throws Exception{
+    static JSONObject buildReconcileAck(String id,JSONObject payload)throws Exception{
         JSONObject ack=new JSONObject().put("command_id",id).put("stage","ACK");
-        if(payload.has("observed_loan_session_id")){
+        if(!"missing".equals(sessionPresence(payload))){
             ack.put("observed_loan_session_id",payload.optString("observed_loan_session_id",""));
         }
-        if(payload.has("observed_revision")){
-            ack.put("observed_revision",payload.optLong("observed_revision",0L));
+        long rev=readObservedRevision(payload);
+        if(rev>=0L){
+            ack.put("observed_revision",rev);
         }
         return ack;
     }
@@ -116,18 +143,39 @@ final class V2Commands {
         for(java.util.Map.Entry<String,JSONObject> entry:pending.entrySet()){
             String id=entry.getKey();
             JSONObject payload=entry.getValue();
+            String cmdType=canonical(payload.optString("command_type",payload.optString("type","UNKNOWN")));
+            if(cmdType.isEmpty())cmdType="UNKNOWN";
+            if(!"SECURITY_LOCK".equals(cmdType)&&!hasValidObservedCondition(payload)){
+                // Never fabricate revision 0 or expected_loan_session_id for a legacy
+                // stored RESULT missing observed fields; preserve it and isolate.
+                store.recordDiagnostic(BorrowErrorMapper.formatCommandDiagnostic(
+                    "command-ack","RESULT",cmdType,"PENDING_RESULT",0,
+                    "MISSING_OBSERVED_CONDITION","",readObservedRevision(payload),
+                    sessionPresence(payload),"isolated"));
+                continue;
+            }
             try{
                 JSONObject answer=transport.call("command-ack",payload);
                 if(isTerminalAckState(answer)){
                     store.recordTombstone(id);
                     flushed=true;
                 }else{
-                    store.recordDiagnostic("non_terminal_result");
+                    store.recordDiagnostic(BorrowErrorMapper.formatCommandDiagnostic(
+                        "command-ack","RESULT",cmdType,answer.optString("state","UNKNOWN"),200,
+                        "NON_TERMINAL_RESULT","",readObservedRevision(payload),
+                        sessionPresence(payload),"kept_durable"));
                 }
             }catch(ManagedRelay.Rejected rejected){
                 if(isConfirmedMissingOrTerminal(rejected)){
                     store.recordTombstone(id);
                     flushed=true;
+                }else if(isConditionRequiredRejection(rejected)){
+                    // Keep RESULT durable and isolate this command so independent
+                    // commands continue without dropping evidence.
+                    store.recordDiagnostic(BorrowErrorMapper.formatCommandDiagnostic(
+                        "command-ack","RESULT",cmdType,"PENDING_RESULT",rejected.status,
+                        rejected.code,rejected.correlationId,readObservedRevision(payload),
+                        sessionPresence(payload),"isolated"));
                 }else if(isUnclearSequenceConflict(rejected)){
                     // 409 COMMAND_NOT_ACKED / COMMAND_NOT_SENT does not prove terminal state.
                     // Reconcile once with ACK for the exact command_id & observed session/revision;
@@ -137,7 +185,10 @@ final class V2Commands {
                             flushed=true;
                         }
                     }else{
-                        store.recordDiagnostic(rejected.code);
+                        store.recordDiagnostic(BorrowErrorMapper.formatCommandDiagnostic(
+                            "command-ack","RESULT",cmdType,"PENDING_RESULT",rejected.status,
+                            rejected.code,rejected.correlationId,readObservedRevision(payload),
+                            sessionPresence(payload),"kept_durable"));
                     }
                 }else{
                     throw rejected;
@@ -147,6 +198,8 @@ final class V2Commands {
         return flushed;
     }
     private static boolean reconcileUnackedResult(PendingResultStore store,Transport transport,String id,JSONObject payload)throws Exception{
+        String cmdType=canonical(payload.optString("command_type",payload.optString("type","UNKNOWN")));
+        if(cmdType.isEmpty())cmdType="UNKNOWN";
         try{
             JSONObject ackAnswer=transport.call("command-ack",buildReconcileAck(id,payload));
             if(isTerminalAckState(ackAnswer)){
@@ -161,29 +214,41 @@ final class V2Commands {
                         store.recordTombstone(id);
                         return true;
                     }
-                    store.recordDiagnostic("reconcile_non_terminal");
+                    store.recordDiagnostic(BorrowErrorMapper.formatCommandDiagnostic(
+                        "command-ack","RESULT",cmdType,replayAnswer.optString("state","UNKNOWN"),200,
+                        "RECONCILE_NON_TERMINAL","",readObservedRevision(payload),
+                        sessionPresence(payload),"kept_durable"));
                     return false;
                 }catch(ManagedRelay.Rejected replayRejected){
                     if(isConfirmedMissingOrTerminal(replayRejected)){
                         store.recordTombstone(id);
                         return true;
                     }
-                    if(isUnclearSequenceConflict(replayRejected)){
-                        store.recordDiagnostic(replayRejected.code);
+                    if(isUnclearSequenceConflict(replayRejected)||isConditionRequiredRejection(replayRejected)){
+                        store.recordDiagnostic(BorrowErrorMapper.formatCommandDiagnostic(
+                            "command-ack","RESULT",cmdType,"ACKED",replayRejected.status,
+                            replayRejected.code,replayRejected.correlationId,readObservedRevision(payload),
+                            sessionPresence(payload),isConditionRequiredRejection(replayRejected)?"isolated":"kept_durable"));
                         return false;
                     }
                     throw replayRejected;
                 }
             }
-            store.recordDiagnostic("reconcile_pending");
+            store.recordDiagnostic(BorrowErrorMapper.formatCommandDiagnostic(
+                "command-ack","ACK",cmdType,ackState.isEmpty()?"UNKNOWN":ackState,200,
+                "RECONCILE_PENDING","",readObservedRevision(payload),
+                sessionPresence(payload),"kept_durable"));
             return false;
         }catch(ManagedRelay.Rejected ackRejected){
             if(isConfirmedMissingOrTerminal(ackRejected)){
                 store.recordTombstone(id);
                 return true;
             }
-            if(isUnclearSequenceConflict(ackRejected)){
-                store.recordDiagnostic(ackRejected.code);
+            if(isUnclearSequenceConflict(ackRejected)||isConditionRequiredRejection(ackRejected)){
+                store.recordDiagnostic(BorrowErrorMapper.formatCommandDiagnostic(
+                    "command-ack","ACK",cmdType,"SENT",ackRejected.status,
+                    ackRejected.code,ackRejected.correlationId,readObservedRevision(payload),
+                    sessionPresence(payload),isConditionRequiredRejection(ackRejected)?"isolated":"kept_durable"));
                 return false;
             }
             throw ackRejected;
@@ -196,7 +261,27 @@ final class V2Commands {
             JSONObject command=commands.optJSONObject(i);if(command==null)continue;
             String type=type(command);
             if("SECURITY_LOCK".equals(type)||!known(type))continue;
-            execute(c,command,transport);
+            try{
+                execute(c,command,transport);
+            }catch(ManagedRelay.Rejected rejected){
+                if(isConditionRequiredRejection(rejected)){
+                    // Isolate this command without dropping holds/results so
+                    // independent commands and sync flows can continue.
+                    String state=command.optString("state","UNKNOWN").trim().toUpperCase(Locale.ROOT);
+                    long rev=-1L;String sessPresence="missing";
+                    try{
+                        JSONObject obs=observed(c);
+                        rev=obs.optLong("revision",-1L);
+                        sessPresence=obs.optString("session","").isEmpty()?"empty":"present";
+                    }catch(Exception ignored){}
+                    LauncherDiagnostics.recordOperationalEvent(c,"v2_command_ack",
+                        BorrowErrorMapper.formatCommandDiagnostic(
+                            "command-ack","ACK",type,state,rejected.status,rejected.code,
+                            rejected.correlationId,rev,sessPresence,"isolated"));
+                    continue;
+                }
+                throw rejected;
+            }
         }
     }
     static boolean isTerminalAckState(JSONObject ackAnswer){
@@ -222,11 +307,31 @@ final class V2Commands {
         JSONObject stored=OfflineSessionJournal.commandResult(c,id);
         boolean tombstoned=OfflineSessionJournal.isCommandTombstoned(c,id);
         if(stored==null&&tombstoned)return;
-        JSONObject observed=stored!=null
-            ?new JSONObject().put("session",stored.optString("observed_loan_session_id",""))
-                .put("revision",stored.optLong("observed_revision",0L))
-            :observed(c);
+        JSONObject observed;
+        if(stored!=null){
+            if(!security&&!hasValidObservedCondition(stored)){
+                LauncherDiagnostics.recordOperationalEvent(c,"v2_command_ack",
+                    BorrowErrorMapper.formatCommandDiagnostic(
+                        "command-ack","ACK",type,command.optString("state","UNKNOWN").trim().toUpperCase(Locale.ROOT),
+                        0,"MISSING_OBSERVED_CONDITION","",readObservedRevision(stored),
+                        sessionPresence(stored),"isolated"));
+                return;
+            }
+            observed=new JSONObject()
+                .put("session",stored.optString("observed_loan_session_id",""))
+                .put("revision",readObservedRevision(stored));
+        }else{
+            observed=observed(c);
+        }
         String observedSession=observed.getString("session");long observedRevision=observed.getLong("revision");
+        if(!security&&observedRevision<0L){
+            LauncherDiagnostics.recordOperationalEvent(c,"v2_command_ack",
+                BorrowErrorMapper.formatCommandDiagnostic(
+                    "command-ack","ACK",type,command.optString("state","UNKNOWN").trim().toUpperCase(Locale.ROOT),
+                    0,"MISSING_OBSERVED_CONDITION","",observedRevision,
+                    observedSession.isEmpty()?"empty":"present","isolated"));
+            return;
+        }
         JSONObject ack=new JSONObject().put("command_id",id).put("stage","ACK");
         if(!security)ack.put("observed_loan_session_id",observedSession).put("observed_revision",observedRevision);
         JSONObject ackAnswer=transport.call("command-ack",ack);

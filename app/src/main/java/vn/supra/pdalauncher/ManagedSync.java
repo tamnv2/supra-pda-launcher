@@ -73,7 +73,17 @@ final class ManagedSync {
             }catch(Exception e){
                 retryInterval=Math.min(60_000L,Math.max(ACTIVE_INTERVAL_MS,retryInterval*2));
                 retryJitter=failureJitter(retryInterval);
-                LauncherDiagnostics.recordOperationalEvent(c,"managed_sync","retry_required");
+                if(e instanceof ManagedRelay.Rejected){
+                    ManagedRelay.Rejected r=(ManagedRelay.Rejected)e;
+                    long rev=-1L;
+                    try{rev=OfflineSessionJournal.syncState(c).optLong("loan_rev",-1L);}catch(Exception ignored){}
+                    LauncherDiagnostics.recordOperationalEvent(c,"managed_sync",
+                        BorrowErrorMapper.formatDiagnostic(
+                            manual?BorrowErrorMapper.PHASE_MANUAL_SYNC:BorrowErrorMapper.PHASE_BG_SYNC,
+                            r.status,r.code,r.correlationId,rev,r.recovery));
+                }else{
+                    LauncherDiagnostics.recordOperationalEvent(c,"managed_sync",manual?"manual_retry_required":"retry_required");
+                }
             }finally{
                 if(!OfflineSessionJournal.revoked(c)){
                     try{EnterprisePolicy.sync(c);}catch(RuntimeException ignored){}

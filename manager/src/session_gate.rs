@@ -11,19 +11,33 @@
 //!   work may continue (spec: "khóa không dừng Setup ADB").
 use std::sync::Mutex;
 
-/// Idle thresholds fixed by the locked spec (5/10/15/30 minutes) or disabled.
+/// Idle thresholds: disabled (`Off`) or custom integer minutes `1..=1440`.
+pub const IDLE_MIN_MINUTES: u32 = 1;
+pub const IDLE_MAX_MINUTES: u32 = 1440;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum IdlePolicy { Off, Min5, Min10, Min15, Min30 }
+pub enum IdlePolicy { Off, Minutes(u32) }
 impl IdlePolicy {
+    pub const MIN5: Self = Self::Minutes(5);
+    pub const MIN10: Self = Self::Minutes(10);
+    pub const MIN15: Self = Self::Minutes(15);
+    pub const MIN30: Self = Self::Minutes(30);
+
     pub fn from_minutes(m: u32) -> Option<Self> {
-        match m { 0 => Some(Self::Off), 5 => Some(Self::Min5), 10 => Some(Self::Min10), 15 => Some(Self::Min15), 30 => Some(Self::Min30), _ => None }
+        match m {
+            0 => Some(Self::Off),
+            IDLE_MIN_MINUTES..=IDLE_MAX_MINUTES => Some(Self::Minutes(m)),
+            _ => None,
+        }
     }
     pub fn threshold_ms(self) -> Option<u64> {
-        let m = match self { Self::Off => return None, Self::Min5 => 5, Self::Min10 => 10, Self::Min15 => 15, Self::Min30 => 30 };
-        Some(m * 60_000)
+        match self {
+            Self::Off => None,
+            Self::Minutes(m) => Some(u64::from(m) * 60_000),
+        }
     }
 }
-impl Default for IdlePolicy { fn default() -> Self { Self::Min5 } }
+impl Default for IdlePolicy { fn default() -> Self { Self::MIN5 } }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LockReason { Idle, Manual, MinimizedTooLong, SessionRevoked }
@@ -191,28 +205,31 @@ mod tests {
     impl HelloVerifier for H { fn status(&self) -> HelloStatus { self.0 } fn verify(&self, _: &str) -> Result<HelloOutcome, ()> { self.1 } }
 
     #[test] fn policy_matches_spec_options() {
-        for (m, ms) in [(5, 5 * MIN), (10, 10 * MIN), (15, 15 * MIN), (30, 30 * MIN)] { assert_eq!(IdlePolicy::from_minutes(m).unwrap().threshold_ms(), Some(ms)); }
+        for (m, ms) in [(1, MIN), (5, 5 * MIN), (7, 7 * MIN), (10, 10 * MIN), (15, 15 * MIN), (30, 30 * MIN), (1440, 1440 * MIN)] {
+            assert_eq!(IdlePolicy::from_minutes(m).unwrap().threshold_ms(), Some(ms));
+        }
         assert_eq!(IdlePolicy::from_minutes(0).unwrap().threshold_ms(), None);
-        assert!(IdlePolicy::from_minutes(7).is_none());
+        assert!(IdlePolicy::from_minutes(1441).is_none());
+        assert!(IdlePolicy::from_minutes(u32::MAX).is_none());
     }
     #[test] fn idle_locks_after_threshold_and_activity_resets() {
-        let g = SessionGate::new(IdlePolicy::Min5, 0);
+        let g = SessionGate::new(IdlePolicy::MIN5, 0);
         assert!(!g.tick(5 * MIN - 1)); g.activity(4 * MIN);
         assert!(!g.tick(9 * MIN - 1)); assert!(g.tick(9 * MIN)); assert!(g.is_locked());
         assert_eq!(g.reason(), Some(LockReason::Idle));
     }
     #[test] fn disabled_policy_and_long_tasks_never_idle_lock() {
         let g = SessionGate::new(IdlePolicy::Off, 0); assert!(!g.tick(99 * MIN));
-        let g = SessionGate::new(IdlePolicy::Min5, 0); g.task_begin();
+        let g = SessionGate::new(IdlePolicy::MIN5, 0); g.task_begin();
         assert!(!g.tick(60 * MIN)); g.task_end(60 * MIN); assert!(!g.tick(64 * MIN)); assert!(g.tick(65 * MIN));
     }
     #[test] fn locked_gate_refuses_new_commands_but_allows_adb_continuation() {
-        let g = SessionGate::new(IdlePolicy::Min5, 0); g.lock(LockReason::Manual);
+        let g = SessionGate::new(IdlePolicy::MIN5, 0); g.lock(LockReason::Manual);
         assert_eq!(g.authorize(OpClass::NewCommand).err(), Some(Locked));
         assert!(g.authorize(OpClass::AdbContinuation).is_ok()); assert!(g.authorize(OpClass::LocalRead).is_ok());
     }
     #[test] fn lock_between_authorize_and_commit_cancels_dispatch() {
-        let g = SessionGate::new(IdlePolicy::Min5, 0);
+        let g = SessionGate::new(IdlePolicy::MIN5, 0);
         let permit = g.authorize(OpClass::NewCommand).unwrap();
         g.lock(LockReason::Manual);
         let sent = AtomicU32::new(0);
@@ -220,30 +237,30 @@ mod tests {
         assert_eq!(r.err(), Some(Locked)); assert_eq!(sent.load(Ordering::SeqCst), 0);
     }
     #[test] fn permit_issued_before_unlock_cycle_stays_dead() {
-        let g = SessionGate::new(IdlePolicy::Min5, 0);
+        let g = SessionGate::new(IdlePolicy::MIN5, 0);
         let permit = g.authorize(OpClass::NewCommand).unwrap();
         g.lock(LockReason::Manual);
         assert!(unlock_with_fallback(&g, 5, || Ok(true)));
         assert!(permit.commit(&g, OpClass::NewCommand, || ()).is_err());
     }
     #[test] fn input_while_locked_does_not_unlock_or_reset() {
-        let g = SessionGate::new(IdlePolicy::Min5, 0); g.lock(LockReason::Idle); g.activity(1); g.activity(2);
+        let g = SessionGate::new(IdlePolicy::MIN5, 0); g.lock(LockReason::Idle); g.activity(1); g.activity(2);
         assert!(g.is_locked());
     }
     #[test] fn minimized_beyond_threshold_locks_on_restore_only() {
-        let g = SessionGate::new(IdlePolicy::Min5, 0); g.set_minimized(true, 0);
+        let g = SessionGate::new(IdlePolicy::MIN5, 0); g.set_minimized(true, 0);
         assert!(!g.tick(20 * MIN)); assert!(!g.is_locked());
         assert!(g.on_restore(20 * MIN)); assert_eq!(g.reason(), Some(LockReason::MinimizedTooLong));
-        let g = SessionGate::new(IdlePolicy::Min5, 0); g.set_minimized(true, 0); assert!(!g.on_restore(MIN)); assert!(!g.is_locked());
+        let g = SessionGate::new(IdlePolicy::MIN5, 0); g.set_minimized(true, 0); assert!(!g.on_restore(MIN)); assert!(!g.is_locked());
     }
     #[test] fn lock_runs_wipe_hook_once() {
-        let g = SessionGate::new(IdlePolicy::Min5, 0); let n = Arc::new(AtomicU32::new(0)); let n2 = n.clone();
+        let g = SessionGate::new(IdlePolicy::MIN5, 0); let n = Arc::new(AtomicU32::new(0)); let n2 = n.clone();
         g.set_on_lock(Box::new(move || { n2.fetch_add(1, Ordering::SeqCst); }));
         g.lock(LockReason::Manual); g.lock(LockReason::Idle); assert_eq!(n.load(Ordering::SeqCst), 1);
     }
     #[test] fn lock_waits_for_secret_install_and_wipes_before_returning() {
         use std::sync::{mpsc, TryLockError};
-        let gate = SessionGate::new(IdlePolicy::Min5, 0);
+        let gate = SessionGate::new(IdlePolicy::MIN5, 0);
         let secret = Arc::new(Mutex::new(None));
         let wiped = secret.clone();
         gate.set_on_lock(Box::new(move || {
@@ -278,33 +295,33 @@ mod tests {
         assert_eq!(gate.run_if_unlocked(|| panic!("locked gate accepted a write")), Err::<(), _>(Locked));
     }
     #[test] fn hello_verified_result_alone_cannot_unlock() {
-        let g = SessionGate::new(IdlePolicy::Min5, 0); g.lock(LockReason::Manual);
+        let g = SessionGate::new(IdlePolicy::MIN5, 0); g.lock(LockReason::Manual);
         assert_eq!(verify_hello(&H(HelloStatus::Available, Ok(HelloOutcome::Verified))), Ok(HelloOutcome::Verified));
         assert!(g.is_locked());
     }
     #[test] fn hello_unavailable_or_error_falls_back_and_stays_locked() {
         for st in [HelloStatus::NotConfigured, HelloStatus::Unsupported, HelloStatus::Error] {
-            let g = SessionGate::new(IdlePolicy::Min5, 0); g.lock(LockReason::Manual);
+            let g = SessionGate::new(IdlePolicy::MIN5, 0); g.lock(LockReason::Manual);
             assert_eq!(verify_hello(&H(st, Ok(HelloOutcome::Verified))), Err(())); assert!(g.is_locked());
         }
-        let g = SessionGate::new(IdlePolicy::Min5, 0); g.lock(LockReason::Manual);
+        let g = SessionGate::new(IdlePolicy::MIN5, 0); g.lock(LockReason::Manual);
         assert_eq!(verify_hello(&H(HelloStatus::Available, Err(()))), Err(())); assert!(g.is_locked());
     }
     #[test] fn hello_canceled_or_failed_never_unlocks() {
         for o in [HelloOutcome::Canceled, HelloOutcome::Failed] {
-            let g = SessionGate::new(IdlePolicy::Min5, 0); g.lock(LockReason::Manual);
+            let g = SessionGate::new(IdlePolicy::MIN5, 0); g.lock(LockReason::Manual);
             assert_eq!(verify_hello(&H(HelloStatus::Available, Ok(o))), Ok(o)); assert!(g.is_locked());
         }
     }
     #[test] fn fallback_unlocks_only_on_explicit_success() {
-        let g = SessionGate::new(IdlePolicy::Min5, 0); g.lock(LockReason::Manual);
+        let g = SessionGate::new(IdlePolicy::MIN5, 0); g.lock(LockReason::Manual);
         assert!(!unlock_with_fallback(&g, 1, || Ok(false))); assert!(!unlock_with_fallback(&g, 1, || Err("x".into())));
         assert!(g.is_locked()); assert!(unlock_with_fallback(&g, 1, || Ok(true))); assert!(!g.is_locked());
     }
     #[test] fn short_minimize_restore_does_not_reset_idle_and_locks_when_idle_exceeds_threshold() {
         let wiped = Arc::new(AtomicU32::new(0));
         let wiped2 = wiped.clone();
-        let g = SessionGate::new(IdlePolicy::Min5, 0);
+        let g = SessionGate::new(IdlePolicy::MIN5, 0);
         g.set_on_lock(Box::new(move || { wiped2.fetch_add(1, Ordering::SeqCst); }));
         // Idle for 4 minutes, minimize for 30s, restore at 4m30s: must NOT reset last_activity_ms
         g.set_minimized(true, 4 * MIN);
@@ -318,7 +335,7 @@ mod tests {
         // Idle for 4m, minimize for 1m30s -> total idle 5m30s >= 5m -> on_restore locks immediately & fires on_lock
         let wiped3 = Arc::new(AtomicU32::new(0));
         let wiped4 = wiped3.clone();
-        let g2 = SessionGate::new(IdlePolicy::Min5, 0);
+        let g2 = SessionGate::new(IdlePolicy::MIN5, 0);
         g2.set_on_lock(Box::new(move || { wiped4.fetch_add(1, Ordering::SeqCst); }));
         g2.set_minimized(true, 4 * MIN);
         assert!(g2.on_restore(5 * MIN + 30_000));

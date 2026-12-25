@@ -6,12 +6,12 @@
   "baseline": {
     "supra-inventory": {
       "branch": "feat/v21-contract",
-      "head": "bff2c42ba784bc45af7ee6739b763b9841de2e85",
+      "head": "b62cc71b84d19f0b2cac729b7c0442b9b84cc5ee",
       "note": "HEAD at manifest generation (this branch)."
     },
     "supra-pda-launcher": {
       "branch": "feat/v21-contract",
-      "head": "7f331a0af1a42870c4de13b4415254f27184d369",
+      "head": "3c216cd45e8236c436e6c3bd37aa445e459371be",
       "note": "HEAD at manifest generation; contracts are mirrored to this repo's contracts/pda-v21/."
     }
   },
@@ -25,6 +25,22 @@
     "fixtures/asset_update.cas_conflict.json": {
       "sha256": "9e31565ed3e60e86918d924b6250fe9360e8fb71bccfe73a7a43a2e319f277df",
       "size_bytes": 123
+    },
+    "fixtures/asset_update.device_mismatch.json": {
+      "sha256": "2181e3c18c58729bac9622a712fd56e2f0fc75d745ed31af69a1ebca84f41e12",
+      "size_bytes": 156
+    },
+    "fixtures/asset_update.idempotency_conflict.json": {
+      "sha256": "811b2824657865e18577ca9c57c75c5dba4f902b028ebebb4b0dc2af33e1ad66",
+      "size_bytes": 186
+    },
+    "fixtures/asset_update.loan_active_conflict.json": {
+      "sha256": "6496255c384028e7f7aa70a4276b5b6edd56119030fea6324ce679d3f4058be1",
+      "size_bytes": 212
+    },
+    "fixtures/asset_update.replay.json": {
+      "sha256": "9d22f889d60121ca6d6d23fb0a4b5a3ef3e3de4ef0f0ea892a229dfb93bdb5d0",
+      "size_bytes": 331
     },
     "fixtures/asset_update.request.json": {
       "sha256": "d7fb03c30ad0b519945b146090c3c1f08f00c44d283af1a5f70ceec64953618b",
@@ -63,20 +79,24 @@
       "size_bytes": 280
     },
     "fixtures/delete_device.active_loan.json": {
-      "sha256": "7a230d2d8ce09eace500ddd17715b84da7604268e1b06ef5a3fd8ce127368344",
-      "size_bytes": 71
+      "sha256": "0880a559ab99713afdcdaad594aeb7694c21ba66fd175dceadbd8e00411a51dd",
+      "size_bytes": 76
     },
     "fixtures/delete_device.offline_requires_emergency.json": {
-      "sha256": "9e9c67f5696dcc5e93869f39863b4f0d21d007a373396907a6fef5ce46960cd6",
-      "size_bytes": 90
+      "sha256": "451ae94e9432861f21e0303274e6d0492ee76605aaf0c800cf05dd1cf8e2cc6a",
+      "size_bytes": 95
     },
     "fixtures/delete_device.request.json": {
-      "sha256": "43c91c11746c8f3ca8b42fdb7c0aac613431c8815ed77f8d34abdcf98971d39e",
-      "size_bytes": 267
+      "sha256": "00c6634eb85dbbdf125b8b5be61133f68705882bf258b4409c51d483ea05c336",
+      "size_bytes": 275
     },
     "fixtures/delete_device.success.json": {
-      "sha256": "00e64df6bc13f8942740549a1ab2a1fc9746a2dba70f2952327181eda990ec00",
-      "size_bytes": 316
+      "sha256": "7da5e52c643203b58943cd7336bcba83672fe5a74be2e1fbf97e7fd80faa6116",
+      "size_bytes": 328
+    },
+    "fixtures/device-keys.json": {
+      "sha256": "8750ad88cd010eae566b133ab76248142abcb70d1243e53fa764e57e5bf23979",
+      "size_bytes": 233
     },
     "fixtures/device_sync.protected_package_deny_forbidden.json": {
       "sha256": "b4c41df2803c922b312a7973d5827dc5ae24e2105189ba4ffa62f79e2b2f7d8b",
@@ -90,61 +110,57 @@
       "sha256": "864e6ee697355fab8043af77ea73d257adebde8581f6b30b2ec77a46faf1c673",
       "size_bytes": 943
     },
-    "fixtures/device-keys.json": {
-      "sha256": "8750ad88cd010eae566b133ab76248142abcb70d1243e53fa764e57e5bf23979",
-      "size_bytes": 233
-    },
     "fixtures/force_return.replay.json": {
-      "sha256": "388761b1d5cd4947ecf7b5535318e5451040fe6797d7b3a691adf3b7e0df78fa",
-      "size_bytes": 377
+      "sha256": "83e34b43448342ff931edcd71d50daf3fd6078d2b022d797e475daef9a600672",
+      "size_bytes": 390
     },
     "fixtures/force_return.request.json": {
-      "sha256": "d55ecc19a4f5b69e078f8d9f898317d475df91171b7442827fb7f5cab4a248fd",
-      "size_bytes": 331
+      "sha256": "e3c6638bca716945f47eb240c1321086f87be7f74be9d99cb85e8fd2255d2dd7",
+      "size_bytes": 340
     },
     "fixtures/force_return.stale.json": {
-      "sha256": "867c6550567463f2144682cb32e553be2242150f67382692ee0843b8a0a04519",
-      "size_bytes": 109
+      "sha256": "f92d725488fafe04a7f9255d4308c74e2962d6328435fdc4abff63e37fcfeef3",
+      "size_bytes": 115
     },
     "fixtures/force_return.success.json": {
-      "sha256": "388761b1d5cd4947ecf7b5535318e5451040fe6797d7b3a691adf3b7e0df78fa",
-      "size_bytes": 377
+      "sha256": "83e34b43448342ff931edcd71d50daf3fd6078d2b022d797e475daef9a600672",
+      "size_bytes": 390
     },
     "fixtures/force_return.unsupported.json": {
-      "sha256": "42a7c09d93e558b25021fef4959dd72505eb0d854997c916b9d1c473b758e7cf",
-      "size_bytes": 125
+      "sha256": "a02f57e5b22a2e136003752d78fa604c9ac0a7a78a999394fbe962d063f3c33e",
+      "size_bytes": 131
     },
     "fixtures/launcher_log_status.content_mismatch.json": {
-      "sha256": "8fe2d6dad4139b321b405bcc66fae27a7e38a313405b0b83dc2313f8983547d5",
-      "size_bytes": 89
+      "sha256": "4b848806118fc412a5a86f2f5a189b7932417a42596a63ff171c814ab82b77ed",
+      "size_bytes": 94
     },
     "fixtures/launcher_log_status.request.json": {
-      "sha256": "b19e425ed2cf2c4a31fb9ca0f48301192dc7448768f46a327f9b097397f98fe3",
-      "size_bytes": 226
+      "sha256": "6c13ea6835e821f864e47b9e831954b88578f1714c03e18194c8618b34209579",
+      "size_bytes": 231
     },
     "fixtures/launcher_log_status.success.json": {
-      "sha256": "17952ad06a04a6da6c90e5ef854027246e6041471c67f18fc069baa24c51b4a3",
-      "size_bytes": 79
+      "sha256": "e7049c92a2bc17a528846f010ebbf17df7430982432dd654f11a63a73c515aad",
+      "size_bytes": 84
     },
     "fixtures/notice_revoke.forbidden.json": {
-      "sha256": "7ee531d8590ec97171bacbc5ec62435241cc8f638defdff1666950c49b877492",
-      "size_bytes": 121
+      "sha256": "eb201c9707318020192e4c9d4a926a11fc512192aacff91b00e5e608038f32d9",
+      "size_bytes": 127
     },
     "fixtures/notice_revoke.not_found.json": {
-      "sha256": "d28568a1da13c1f61a91b910620ae30818934f8254b49e5c6a4f20419eda993d",
-      "size_bytes": 107
+      "sha256": "b43d32a447085c660173e0e6cafbc26e292482f8b766d2bf0de60332f0826aed",
+      "size_bytes": 113
     },
     "fixtures/notice_revoke.replay.json": {
-      "sha256": "f340ac7f8941671030a02e15d381993a62d97973d1c8a457544b5647234782f2",
-      "size_bytes": 194
+      "sha256": "de49c5170610a1eb50dfd50a2f54265bec11c2a099e9c51f9f862d4278bc557d",
+      "size_bytes": 202
     },
     "fixtures/notice_revoke.request.json": {
-      "sha256": "9900b5755ff849c254d9ee95a24911bc70baa05552652b17bfd4fe197bab4c57",
-      "size_bytes": 234
+      "sha256": "4b87c54db6a8abf00a4c579ad7f5787c36460093ff2b89cac0b6906512735f99",
+      "size_bytes": 242
     },
     "fixtures/notice_revoke.success.json": {
-      "sha256": "092579c2f4418f0a9f46b460b8e9b92e3e6760f038ca325b28122d0f486f01c0",
-      "size_bytes": 404
+      "sha256": "ac7363de36e004ff52a6ed4af58cbb4c94573e7c77a1bfe42282a0ae50cc0a3d",
+      "size_bytes": 420
     },
     "fixtures/offline_journal.request.json": {
       "sha256": "e42a404c3277c84bfb8a1d3a9d77d0cee394479cae7ca7f1980f6723c03ce8d7",
@@ -158,14 +174,6 @@
       "sha256": "7b9d2cccff4b3fcbff0d38cf43a08e19e791cc87b0febf5f7da24330a028f556",
       "size_bytes": 126
     },
-    "fixtures/otp_provision_ack.request.json": {
-      "sha256": "5469deb438a3d36dea10dec1097fc90330f2bcfe89f9aa09cb41a5f6853a18ca",
-      "size_bytes": 178
-    },
-    "fixtures/otp_provision_ack.success.json": {
-      "sha256": "06d58075a654816f4764429bef41eaf4d07941d7941c7d8f9402156cac77385d",
-      "size_bytes": 23
-    },
     "fixtures/otp_provision.key_version_mismatch.json": {
       "sha256": "89425d0833fed4f29d7dd784ffd489ec6f335dd5575ed486b3b99dff9130ea23",
       "size_bytes": 121
@@ -177,6 +185,14 @@
     "fixtures/otp_provision.success.json": {
       "sha256": "e8c252e8414bec027043817cf74ca4494df3099747cee0a89519be24b8a37761",
       "size_bytes": 117
+    },
+    "fixtures/otp_provision_ack.request.json": {
+      "sha256": "5469deb438a3d36dea10dec1097fc90330f2bcfe89f9aa09cb41a5f6853a18ca",
+      "size_bytes": 178
+    },
+    "fixtures/otp_provision_ack.success.json": {
+      "sha256": "06d58075a654816f4764429bef41eaf4d07941d7941c7d8f9402156cac77385d",
+      "size_bytes": 23
     },
     "fixtures/policy_batch.apply_success.json": {
       "sha256": "3f903ad5c40d5fca9adb73c9d241e3b953305775ae3a72bc592023a34e724fca",
@@ -195,8 +211,8 @@
       "size_bytes": 285
     },
     "gen-fixtures.js": {
-      "sha256": "4589205892808d0211c347b14d718f89e0f566fd63f50e01b56f8bfc86169adc",
-      "size_bytes": 14829
+      "sha256": "f90050fdfcaae9443e3745950ca4553b2a2eb85edb2f7c9dae0ae20a58f8a885",
+      "size_bytes": 15614
     },
     "gen-manifest.js": {
       "sha256": "b0eda4779d50dc3f7d1d87670d0571e57a5814ce2ae2ef10213ce908f61381be",
@@ -207,16 +223,16 @@
       "size_bytes": 8707
     },
     "otp-algorithm.md": {
-      "sha256": "4d6eb74951b9ffc67d615687b4efe298db66bd413ecfab1952b96061ff61ce8a",
-      "size_bytes": 3251
+      "sha256": "0dce68b08afb7efa7f90d72e279be231f98af64a99615046b19b40e72e9a24da",
+      "size_bytes": 3948
     },
     "otp-vectors.json": {
-      "sha256": "6d8573b2eac1e06cc1aaedd8647380acde5524dab5f3bba05ae0d4dd704051f1",
-      "size_bytes": 10973
+      "sha256": "3067d64e6ec03909a1b3de0aa6cf7f565bab145e41cc4ae72582696454400caf",
+      "size_bytes": 13059
     },
     "schemas/asset_update.json": {
-      "sha256": "6e03f2cee7324e9cdc1743a6de4f7d84891d76fd0476a7330e8b65a791ad25af",
-      "size_bytes": 2109
+      "sha256": "df1909cf4492a80b8b735b043ba1227554f378fe8706537ca506816f6951d080",
+      "size_bytes": 2379
     },
     "schemas/command_ack.json": {
       "sha256": "7c3001ed7d3678c3c019bcb2ca134841baf35ec5c015ec438cf42523214a50a0",
@@ -258,18 +274,18 @@
       "sha256": "eed196efe0cb96f888d5b30be9f6a2fa0870960c691640285a96538a8c9590f5",
       "size_bytes": 1202
     },
-    "schemas/otp_provision_ack.json": {
-      "sha256": "9f60e8adb6cd7025b305de2c6d6e3ebf8b767b73d4dab10d2042f993da05343a",
-      "size_bytes": 908
-    },
     "schemas/otp_provision.json": {
       "sha256": "57164d1b2789a58b026cb53df25d4fea4bcf6fbc9225dc97ef8d08b2b09382e4",
       "size_bytes": 1014
+    },
+    "schemas/otp_provision_ack.json": {
+      "sha256": "9f60e8adb6cd7025b305de2c6d6e3ebf8b767b73d4dab10d2042f993da05343a",
+      "size_bytes": 908
     },
     "schemas/policy_batch.json": {
       "sha256": "e9eb11bb3587db96ff6fdb7bbd952b00aa4b9522f6c3cdc9359c822b1cb19ae6",
       "size_bytes": 2627
     }
   },
-  "file_count": 56
+  "file_count": 64
 }

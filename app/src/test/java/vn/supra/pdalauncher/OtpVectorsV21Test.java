@@ -120,6 +120,46 @@ public class OtpVectorsV21Test {
     }
 
     @Test
+    public void v22PurposeRecoveryVectorsMatch100PercentAndIsolatePurposes() throws Exception {
+        JSONArray arr = vectors.getJSONArray("v22_recovery_4to6_purpose");
+        assertTrue(arr.length() >= 4);
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject v = arr.getJSONObject(i);
+            String id = v.getString("id");
+            byte[] key = ManagedApps.unhex(v.getString("device_otp_key_hex"));
+            DeviceOtpV21.Purpose purpose = DeviceOtpV21.Purpose.valueOf(v.getString("purpose"));
+            String actual = DeviceOtpV21.recoveryPurpose4To6(
+                    key,
+                    purpose,
+                    v.getString("device_key"),
+                    v.getString("serial"),
+                    v.getLong("otp_key_version"),
+                    v.getString("challenge_4_digits"));
+            assertEquals(id, v.getString("expected_code"), actual);
+            assertEquals(6, actual.length());
+
+            DeviceOtpV21.Purpose other = purpose == DeviceOtpV21.Purpose.EXIT_SESSION
+                    ? DeviceOtpV21.Purpose.ADMIN : DeviceOtpV21.Purpose.EXIT_SESSION;
+            String opposite = DeviceOtpV21.recoveryPurpose4To6(
+                    key,
+                    other,
+                    v.getString("device_key"),
+                    v.getString("serial"),
+                    v.getLong("otp_key_version"),
+                    v.getString("challenge_4_digits"));
+            assertNotEquals(id + " must differ across purposes", actual, opposite);
+
+            String legacyRec4 = DeviceOtpV21.recovery4To6(
+                    key,
+                    v.getString("device_key"),
+                    v.getString("serial"),
+                    v.getLong("otp_key_version"),
+                    v.getString("challenge_4_digits"));
+            assertNotEquals(id + " must differ from legacy unscoped REC4", actual, legacyRec4);
+        }
+    }
+
+    @Test
     public void v21Recovery4To6VectorsMatch100PercentIncludingLeadingZeros() throws Exception {
         JSONArray arr = vectors.getJSONArray("v21_recovery_4to6");
         assertTrue(arr.length() >= 5);
