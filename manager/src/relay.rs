@@ -314,7 +314,10 @@ impl RelayClient{
     pub fn timed_lock(&self,keys:&[String],minutes:u32)->Result<Value,RelayError>{self.call("timed-lock",json!({"device_keys":keys,"minutes":minutes}))}
     pub fn notice_send(&self,id:&str,keys:&[String],text:&str,ttl:u32)->Result<Value,RelayError>{self.call("notice-send",json!({"message_id":id,"device_keys":keys,"text":text,"ttl_minutes":ttl}))}
     pub fn notice_status(&self,id:&str)->Result<Value,RelayError>{self.call("notice-status",json!({"message_id":id}))}
-    pub fn notice_list(&self)->Result<Value,RelayError>{self.call("notice-list",json!({}))}
+    pub fn notice_list(&self)->Result<Value,RelayError>{self.notice_list_scoped("active",50,0)}
+    pub fn notice_list_scoped(&self,scope:&str,limit:u32,offset:u32)->Result<Value,RelayError>{
+        self.call("notice-list",json!({"scope":scope,"limit":limit,"offset":offset}))
+    }
     pub fn notice_revoke(&self,id:&str,keys:Option<&[String]>,reason:&str,idempotency_key:&str)->Result<Value,RelayError>{
         let mut body=json!({"message_id":id,"reason":reason,"idempotency_key":idempotency_key});
         if let Some(k)=keys{body["device_keys"]=json!(k);}

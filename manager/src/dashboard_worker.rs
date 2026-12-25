@@ -267,7 +267,7 @@ enum Cmd{
     OfflineExitOtp{device_key:String,challenge:String,employee:String},
     Login(String,Zeroizing<String>),Resume,ResumeOtp(String,Zeroizing<String>),BeginAuthenticator(bool,Zeroizing<String>),ConfirmAuthenticator(Zeroizing<String>),CancelAuthenticator,RequestCode(String),ResendCode(String),Logout,Sync,RefreshState,RealtimeWake,
     Otp(String,String),TimedLock(Vec<String>,u32),Return(Vec<(String,String,i64)>),Save(Vec<Edit>,i64),History(u32),
-    NoticeSend(String,Vec<String>,String,u32),NoticeStatus(String),NoticeList,NoticeRevoke(String,Option<Vec<String>>,String,String),
+    NoticeSend(String,Vec<String>,String,u32),NoticeStatus(String),NoticeList(String,u32,u32,u64),NoticeRevoke(String,Option<Vec<String>>,String,String,String),
     ApkRemove(String,String,String,u64,String,u32,Zeroizing<String>),
     ApkInspect(PathBuf,PathBuf,PathBuf,PathBuf,Arc<AtomicBool>),ApkSend(String,Vec<String>,u32,supra_pda_manager_core::remote_apk::Manifest,PathBuf,Zeroizing<String>),ApkStatus(String,bool,Zeroizing<String>),
     Approve(String,String,bool,i64,bool,bool),Condition(String,String,i64,bool,bool,Zeroizing<String>),ResetDeviceApproval(String,i64),ResetDeviceApprovalBatch(Vec<(String,i64)>),DeleteDevice{device:String,serial:String,revision:i64,mode:String,reason:String,idempotency_key:String,proof:Zeroizing<String>},DeleteDeviceBatch{batch_id:String,targets:Vec<DeleteBatchItem>,proof:Zeroizing<String>},ClearPendingDeleteBatch,ResolveConflict(String,String,i64),MaintenanceRequest(String,String,String,Zeroizing<String>),MaintenanceCancel(String,String,Zeroizing<String>),MaintenanceStatus(String),Exit,
@@ -363,6 +363,13 @@ impl Cmd{
         }
     }
 }
+#[derive(Clone,Debug)]
+struct NoticeListUpdate{
+    req_id:u64,
+    scope:String,
+    offset:u32,
+    result:Result<Value,String>,
+}
 struct Update{
     authenticator:Option<(bool,Zeroizing<[u8;32]>)>,
     operator:Option<String>,verifier_session:Option<Option<uuid::Uuid>>,status:String, rows:Option<Vec<Value>>,
@@ -378,7 +385,7 @@ struct Update{
     pending_delete_batch:Option<Option<supra_pda_manager_core::store::DurableDeleteBatch>>,
     pending_force_return_batch:Option<Option<supra_pda_manager_core::store::DurableForceReturnBatch>>,
     server_supports_immediate_force_return:Option<bool>,
-    notice_list:Option<Value>,
+    notice_list_update:Option<NoticeListUpdate>,
     completed_op_id:Option<u64>,
     op_session_gen:Option<u64>,
     op_ok:bool,
@@ -388,7 +395,7 @@ struct Update{
 }
 impl Update{
     fn blank()->Self{
-        Self{authenticator:None,operator:None,verifier_session:None,status:String::new(),rows:None,stats:None,auth_delivery:None,policy_preview:None,manual_assets:None,audit:None,launcher_password:None,output:None,offline_exit_code:None,online:false,ws_live:false,authenticated:false,sync_changed:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None,notice:None,apk:None,apk_manifest:None,apk_last_id:None,live_batteries:None,live_presence:None,live_commands:None,asset_update_result:None,asset_batch_report:None,v21_otp_outcome:None,policy_batch_update:None,pending_delete_batch:None,pending_force_return_batch:None,server_supports_immediate_force_return:None,notice_list:None,completed_op_id:None,op_session_gen:None,op_ok:true,op_refresh_failed:false,op_outcome:None,snapshot_seq:0}
+        Self{authenticator:None,operator:None,verifier_session:None,status:String::new(),rows:None,stats:None,auth_delivery:None,policy_preview:None,manual_assets:None,audit:None,launcher_password:None,output:None,offline_exit_code:None,online:false,ws_live:false,authenticated:false,sync_changed:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None,notice:None,apk:None,apk_manifest:None,apk_last_id:None,live_batteries:None,live_presence:None,live_commands:None,asset_update_result:None,asset_batch_report:None,v21_otp_outcome:None,policy_batch_update:None,pending_delete_batch:None,pending_force_return_batch:None,server_supports_immediate_force_return:None,notice_list_update:None,completed_op_id:None,op_session_gen:None,op_ok:true,op_refresh_failed:false,op_outcome:None,snapshot_seq:0}
     }
 }
 type RuleKey=(String,String,String);
@@ -1769,6 +1776,9 @@ impl Worker{
                 if reply.get("message_id").and_then(Value::as_str)!=Some(id.as_str())||reply.get("accepted").and_then(Value::as_u64)!=Some(keys.len() as u64){supra_pda_manager_core::diagnostics::record("notice_send","error","NOTICE_ACCEPT_MISMATCH",Some(200),started.elapsed().as_millis() as u64,&id);return Err("Chưa xác nhận đủ PDA; giữ nguyên mã để thử lại".into());}
                 supra_pda_manager_core::diagnostics::record("notice_send","ok","",Some(200),started.elapsed().as_millis() as u64,&id);
                 out.notice=Some(serde_json::json!({"message_id":id,"accepted":keys.len()}));
+                let list_res=self.relay()?.notice_list_scoped("active",50,0).map_err(err);
+                if list_res.is_err(){out.op_refresh_failed=true;}
+                out.notice_list_update=Some(NoticeListUpdate{req_id:0,scope:"active".into(),offset:0,result:list_res});
                 Ok(format!("Service đã nhận thông báo cho {} PDA; chưa xác nhận hiển thị",keys.len()))
             }
             Cmd::NoticeStatus(id)=>{
@@ -1776,12 +1786,20 @@ impl Worker{
                 if reply.get("message_id").and_then(Value::as_str)!=Some(id.as_str())||reply.get("targets").and_then(Value::as_array).is_none(){return Err("Phản hồi thông báo không hợp lệ".into());}
                 out.notice=Some(reply);Ok("Đã kiểm tra trạng thái thông báo".into())
             }
-            Cmd::NoticeList=>{
-                let reply=self.relay()?.notice_list().map_err(err)?;
-                out.notice_list=Some(reply);
-                Ok("Đã tải danh sách thông báo".into())
+            Cmd::NoticeList(scope,limit,offset,req_id)=>{
+                let res=self.relay()?.notice_list_scoped(&scope,limit,offset).map_err(err);
+                match res{
+                    Ok(reply)=>{
+                        out.notice_list_update=Some(NoticeListUpdate{req_id,scope,offset,result:Ok(reply)});
+                        Ok("Đã tải danh sách thông báo".into())
+                    }
+                    Err(m)=>{
+                        out.notice_list_update=Some(NoticeListUpdate{req_id,scope,offset,result:Err(m.clone())});
+                        Err(m)
+                    }
+                }
             }
-            Cmd::NoticeRevoke(id,keys,reason,idem)=>{
+            Cmd::NoticeRevoke(id,keys,reason,idem,scope)=>{
                 let started=Instant::now();
                 let reply=self.relay()?.notice_revoke(&id,keys.as_deref(),&reason,&idem).map_err(|e|{
                     let m=err(e);
@@ -1792,8 +1810,15 @@ impl Worker{
                 let rev_n=reply.get("revoked_count").and_then(Value::as_u64).unwrap_or(0);
                 let pending_n=reply.get("pending_ack_count").and_then(Value::as_u64).unwrap_or(0);
                 out.notice=Some(reply);
-                if let Ok(list)=self.relay()?.notice_list(){out.notice_list=Some(list);}
-                Ok(format!("Đã thu hồi trên server ({rev_n} mới, {pending_n} chờ PDA xác nhận đóng)"))
+                let list_res=self.relay()?.notice_list_scoped(&scope,50,0).map_err(err);
+                let refresh_err=list_res.as_ref().err().cloned();
+                if refresh_err.is_some(){out.op_refresh_failed=true;}
+                out.notice_list_update=Some(NoticeListUpdate{req_id:0,scope,offset:0,result:list_res});
+                if let Some(re)=refresh_err{
+                    Ok(format!("Đã thu hồi trên server ({rev_n} mới, {pending_n} chờ PDA xác nhận đóng) — làm mới danh sách lỗi: {re}"))
+                }else{
+                    Ok(format!("Đã thu hồi trên server ({rev_n} mới, {pending_n} chờ PDA xác nhận đóng)"))
+                }
             }
             Cmd::TimedLock(keys,minutes)=>{
                 if keys.is_empty()||keys.len()>1000||minutes>60{return Err("Lệnh khóa không hợp lệ".into());}

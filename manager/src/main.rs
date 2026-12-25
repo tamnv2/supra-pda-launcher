@@ -14,7 +14,12 @@ mod desktop;
 #[cfg(all(windows,debug_assertions,feature="ui-preview"))]
 fn main(){
     let _=env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).try_init();
-    if std::env::args_os().skip(1).any(|a|a!="--ui-preview"){
+    let args:Vec<_>=std::env::args_os().skip(1).collect();
+    let mut i=0;
+    while i<args.len(){
+        let a=args[i].to_string_lossy();
+        if a=="--ui-review"{i+=2;continue;}
+        if matches!(a.as_ref(),"--ui-preview"|"--ui-review-light"|"--ui-review-dark"|"--ui-review-1366"|"--ui-review-compact"|"--ui-preview-lock"|"--ui-preview-idle-popup"|"--ui-preview-notice-active"|"--ui-preview-notice-error"|"--ui-preview-history"){i+=1;continue;}
         native_windows_gui::simple_message("SUPRA PDA Manager — UI Preview","Bản debug này chỉ mở UI Preview; các lệnh production bị vô hiệu hóa.");
         std::process::exit(2);
     }
