@@ -5,7 +5,7 @@ plugins {
 import java.util.Properties
 import java.util.Base64
 
-final def candidateVersion = '0.4.16'
+final def candidateVersion = '0.4.17'
 final def versionNameProp = project.findProperty('VERSION_NAME') ?: candidateVersion
 final def qaCert = (System.getenv('SESSION_LINK_QA_CERT') ?: '').trim().toLowerCase(java.util.Locale.ROOT)
 if (!qaCert.isEmpty() && !(qaCert ==~ /[a-f0-9]{64}/)) throw new GradleException('Invalid Session Link QA certificate pin')
