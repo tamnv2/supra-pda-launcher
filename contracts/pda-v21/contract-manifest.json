@@ -223,12 +223,12 @@
       "size_bytes": 8707
     },
     "otp-algorithm.md": {
-      "sha256": "4d6eb74951b9ffc67d615687b4efe298db66bd413ecfab1952b96061ff61ce8a",
-      "size_bytes": 3251
+      "sha256": "0dce68b08afb7efa7f90d72e279be231f98af64a99615046b19b40e72e9a24da",
+      "size_bytes": 3948
     },
     "otp-vectors.json": {
-      "sha256": "6d8573b2eac1e06cc1aaedd8647380acde5524dab5f3bba05ae0d4dd704051f1",
-      "size_bytes": 10973
+      "sha256": "3067d64e6ec03909a1b3de0aa6cf7f565bab145e41cc4ae72582696454400caf",
+      "size_bytes": 13059
     },
     "schemas/asset_update.json": {
       "sha256": "df1909cf4492a80b8b735b043ba1227554f378fe8706537ca506816f6951d080",

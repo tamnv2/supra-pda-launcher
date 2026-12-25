@@ -11,6 +11,7 @@ final class BorrowErrorMapper {
     static final String LOAN_REVISION_CONFLICT = "LOAN_REVISION_CONFLICT";
     static final String OFFLINE_CONFLICT_PENDING = "OFFLINE_CONFLICT_PENDING";
     static final String PDA_DAMAGED = "PDA_DAMAGED";
+    static final String PDA_DEPARTMENT_LENT_OUT = "PDA_DEPARTMENT_LENT_OUT";
     static final String EMPLOYEE_LIMIT_REACHED = "EMPLOYEE_LIMIT_REACHED";
     static final String APK_REMOVE_IN_PROGRESS = "APK_REMOVE_IN_PROGRESS";
     static final String MAINTENANCE_IN_PROGRESS = "MAINTENANCE_IN_PROGRESS";
@@ -145,6 +146,9 @@ final class BorrowErrorMapper {
         }
         if (PDA_DAMAGED.equals(code)) {
             return "PDA đang được đánh dấu hư hỏng / không khả dụng.";
+        }
+        if (PDA_DEPARTMENT_LENT_OUT.equals(code)) {
+            return "Thiết bị đang cho bộ phận khác mượn. Liên hệ quản trị viên để trả về Khả dụng.";
         }
         if (EMPLOYEE_LIMIT_REACHED.equals(code)) {
             return "Mã nhân viên đang mượn PDA khác (đạt giới hạn thiết bị cùng lúc).";

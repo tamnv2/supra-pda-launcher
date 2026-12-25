@@ -156,7 +156,13 @@ final class ManagedRelay {
             .put("device_policy_revision",local.optLong("device_policy_revision",0L))
             .put("launcher_version",BuildConfig.VERSION_NAME).put("client_version",BuildConfig.VERSION_NAME)
             .put("reapproval_v1",true).put("delete_v1",true).put("delete_local_idle",deletionLocalIdle(c)).put("reapproval_local_idle",OfflineSessionJournal.reapprovalLocalIdle(c))
-            .put("employee_directory",refresh).put("fleet_version",AdminOtp.version(c)).put("notice_v1",true).put("timed_lock_v1",true).put("lock_received_revision",TimedLock.revision(c));
+            .put("employee_directory",refresh).put("fleet_version",AdminOtp.version(c)).put("notice_v1",true).put("timed_lock_v1",true).put("lock_received_revision",TimedLock.revision(c))
+            .put("department_loan_v1",true);
+        boolean localIdleForDeptAck=!OfflineSessionJournal.current(c).active()
+            &&!OfflineSessionJournal.offlineJournalPending(c)
+            &&OfflineSessionJournal.pending(c).length()==0;
+        long ackedDeptRev=LauncherOperationalState.ackedDepartmentLoanRev(c);
+        if(localIdleForDeptAck&&ackedDeptRev>0L)request.put("department_loan_ack_rev",ackedDeptRev);
         // Offline EXIT/HANDOVER entries block non-security commands on the relay
         // until they are flushed; SECURITY_LOCK is still returned first.
         if(!LockController.securityLocked(c)&&(OfflineSessionJournal.offlineJournalPending(c)||OfflineSessionJournal.pending(c).length()>0))request.put("journal_pending",true);
@@ -235,6 +241,22 @@ final class ManagedRelay {
         try{NoticeInbox.accept(c,value.optJSONArray("notices"));}catch(Exception ignored){LauncherDiagnostics.recordOperationalEvent(c,"managed_notice","snapshot_invalid");}
         DeviceCondition.accept(c,value);
         LauncherOperationalState.accept(c,value);
+        LauncherOperationalState.Snapshot opSnap=LauncherOperationalState.current(c);
+        if(LauncherOperationalState.DEPT_LOAN_PENDING_SYNC.equals(opSnap.departmentLoanState)
+                &&opSnap.departmentLoanRev>0L
+                &&!OfflineSessionJournal.current(c).active()
+                &&!OfflineSessionJournal.offlineJournalPending(c)
+                &&OfflineSessionJournal.pending(c).length()==0){
+            LauncherOperationalState.recordDepartmentLoanAck(c,opSnap.departmentLoanRev);
+            try{
+                JSONObject ackReply=call(c,"sync",new JSONObject()
+                    .put("policy_rev",local.optLong("policy_rev",-1))
+                    .put("department_loan_v1",true)
+                    .put("department_loan_ack_rev",opSnap.departmentLoanRev)
+                    .put("journal_pending",false));
+                LauncherOperationalState.accept(c,ackReply);
+            }catch(Exception ignored){/* Will retry ACK on next sync; local borrow block is already persisted. */}
+        }
         NoticeOverlayService.refresh(c);
         AdminOtp.observe(c,value);
         DeviceOtpV21.observeClock(c,value);
@@ -639,6 +661,7 @@ final class ManagedRelay {
         if(RemoteApkInstall.removalInProgress(c))throw new Rejected(409,BorrowErrorMapper.APK_REMOVE_IN_PROGRESS,-1L,-1L,BorrowErrorMapper.PHASE_LOCAL_GUARD,"","none");
         if(OfflineSessionJournal.reapprovalPending(c))throw new Rejected(409,BorrowErrorMapper.PDA_REAPPROVAL_PENDING,-1L,-1L,BorrowErrorMapper.PHASE_LOCAL_GUARD,"","none");
         if(OfflineSessionJournal.maintenanceLocked(c))throw new Rejected(409,BorrowErrorMapper.MAINTENANCE_IN_PROGRESS,-1L,-1L,BorrowErrorMapper.PHASE_LOCAL_GUARD,"","none");
+        if(LauncherOperationalState.isDepartmentLentOut(c))throw new Rejected(409,BorrowErrorMapper.PDA_DEPARTMENT_LENT_OUT,-1L,-1L,BorrowErrorMapper.PHASE_LOCAL_GUARD,"","none");
         if(!ManagedAccess.enforcementReady(c))throw new IllegalStateException("Managed Home/guard not active");
         if(!BorrowErrorMapper.isValidEmployeeLookup(code))throw new IllegalArgumentException("Invalid employee");
         android.net.ConnectivityManager cm=(android.net.ConnectivityManager)c.getSystemService(Context.CONNECTIVITY_SERVICE);
@@ -664,6 +687,7 @@ final class ManagedRelay {
                 if(OfflineSessionJournal.revoked(c))throw new Rejected(401,BorrowErrorMapper.PDA_CREDENTIAL_REVOKED,-1L,-1L,BorrowErrorMapper.PHASE_BORROW,"","none");
                 if(OfflineSessionJournal.reapprovalPending(c))throw new Rejected(409,BorrowErrorMapper.PDA_REAPPROVAL_PENDING,-1L,-1L,BorrowErrorMapper.PHASE_BORROW,"","none");
                 if(LockController.gate(c))throw new IllegalStateException("PDA đang bị khóa");
+                if(LauncherOperationalState.isDepartmentLentOut(c))throw new Rejected(409,BorrowErrorMapper.PDA_DEPARTMENT_LENT_OUT,-1L,-1L,BorrowErrorMapper.PHASE_BORROW,"","none");
                 JSONObject currentLocal=OfflineSessionJournal.syncState(c);
                 if(OfflineSessionJournal.current(c).active())throw new Rejected(409,BorrowErrorMapper.PDA_ALREADY_BORROWED,-1L,-1L,BorrowErrorMapper.PHASE_BORROW,"","none");
                 if(currentLocal.optBoolean("conflict"))throw new Rejected(409,BorrowErrorMapper.OFFLINE_CONFLICT_PENDING,-1L,-1L,BorrowErrorMapper.PHASE_BORROW,"","none");

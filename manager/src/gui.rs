@@ -485,7 +485,9 @@ struct AssetSnapshotItem{
     serial:String,
     is_manual:bool,
     is_pending:bool,
-    is_lent_out:bool,
+    has_active_session:bool,
+    is_dept_lent_out:bool,
+    dept_loan_pending_sync:bool,
     missing_asset_revision:bool,
     expected_asset_revision:i64,
     asset_state:v2_contract::AssetState,
@@ -508,13 +510,20 @@ impl AssetSnapshotItem{
         let dk=string(r,"device_key");
         let device_key=if !is_manual&&dk.len()==64{Some(dk.to_owned())}else{None};
         let serial=string(r,"serial").to_owned();
-        let has_session=!string(r,"session").is_empty();
-        let asset_state=canonical.asset_state.unwrap_or_else(||{
-            if has_session{v2_contract::AssetState::LentOut}
-            else if repair_blocks_availability(r){v2_contract::AssetState::SentForRepair}
+        let has_session=!string(r,"session").is_empty()||r.get("return_pending").and_then(Value::as_bool)==Some(true);
+        let dept_state=string(r,"department_loan_state");
+        let dept_loan_pending_sync=dept_state=="PENDING_SYNC";
+        let raw_asset_state=canonical.asset_state.unwrap_or_else(||{
+            if repair_blocks_availability(r){v2_contract::AssetState::SentForRepair}
             else if model::damaged(r){v2_contract::AssetState::DamagedAtDc}
             else{v2_contract::AssetState::Available}
         });
+        // 1A/2A: Active MNV session is AVAILABLE (in-use), NOT inter-department LENT_OUT.
+        let asset_state=if has_session&&raw_asset_state==v2_contract::AssetState::LentOut{
+            v2_contract::AssetState::Available
+        }else{
+            raw_asset_state
+        };
         let exterior=canonical.exterior.unwrap_or_else(||{
             if model::broken(r){v2_contract::Exterior::ScreenBroken}else{v2_contract::Exterior::Good}
         });
@@ -525,7 +534,9 @@ impl AssetSnapshotItem{
             serial,
             is_manual,
             is_pending,
-            is_lent_out:has_session||asset_state==v2_contract::AssetState::LentOut,
+            has_active_session:has_session,
+            is_dept_lent_out:!has_session&&(asset_state==v2_contract::AssetState::LentOut||dept_state=="PENDING_SYNC"||dept_state=="ACTIVE"),
+            dept_loan_pending_sync,
             missing_asset_revision,
             expected_asset_revision,
             asset_state,
@@ -687,13 +698,9 @@ impl AssetUpdateDialogState{
                 skipped.push((item.serial.clone(),"Thiếu asset_revision — vui lòng làm mới dữ liệu"));
                 continue;
             }
-            if let Some(target_state)=self.batch_asset_state{
-                if item.is_lent_out&&target_state!=v2_contract::AssetState::LentOut{
-                    skipped.push((item.serial.clone(),"Đang cho mượn — dùng Thu hồi/Trả máy trước khi đổi trạng thái"));
-                    continue;
-                }
-                if !item.is_lent_out&&target_state==v2_contract::AssetState::LentOut{
-                    skipped.push((item.serial.clone(),"Không thể đặt Đang mượn từ cập nhật tài sản"));
+            if self.batch_asset_state.is_some(){
+                if item.has_active_session{
+                    skipped.push((item.serial.clone(),"Đang có phiên MNV — thoát MNV trước khi đổi trạng thái tài sản"));
                     continue;
                 }
             }
@@ -773,7 +780,7 @@ struct Dashboard{
     lock_targets:Vec<String>,lock_minutes:u32,lock_unlock_dialog:Option<(Vec<String>,LockUnlockChoice,String)>,reapproval_target:Option<(String,i64)>,reapproval_batch:Vec<(String,i64)>,delete_target:Option<(String,String,i64)>,delete_batch_targets:Vec<(String,String,i64)>,pending_delete_batch:Option<supra_pda_manager_core::store::DurableDeleteBatch>,delete_proof:String,delete_reason:String,delete_emergency_ack:bool,delete_idem_key:String,maintenance_target:Option<String>,row_action:Option<String>,detail_target:Option<String>,approval_target:Option<(String,String)>,return_targets:Vec<(String,String,i64)>,panel_fraction:f32,pda_cols:Vec<f32>,app_cols:Vec<f32>,auto_size_pda:bool,layout_saved:ui_prefs::Layout,diag_log_open:bool,diag_log_lines:Vec<String>,diag_log_msg:String,otp_copied:Option<Instant>,lock_dialog_kind:u8,lock_dur:u8,lock_custom:String,manual_add_open:bool,manual_model:String,manual_state:v2_contract::AssetState,adb_panel:adb_panel::Panel,notice_targets:Vec<String>,notice_text:String,notice_id:String,notice_ttl:u32,notice_result:Option<Value>,notice_open:bool,notice_sent:bool,notice_attempted:bool,
     notice_tab:u8,notice_list:Vec<Value>,notice_revoke_id:String,notice_revoke_targets:BTreeSet<String>,notice_revoke_all:bool,notice_revoke_reason:String,notice_revoke_confirm:bool,notice_revoke_idem:String,
     pairing_open:bool,pairing_device:String,pairing_revoke:bool,pairing_display:Arc<PairingDisplay>,
-    offline_otp_open:bool,offline_otp_tab:u8,offline_otp_device:String,offline_otp_employee:String,offline_otp_challenge:String,offline_otp_code:String,
+    offline_otp_open:bool,offline_otp_tab:u8,offline_otp_device:String,offline_otp_serial:String,offline_otp_session_gen:u64,offline_otp_purpose:Option<supra_pda_manager_core::offline_otp::OtpPurpose>,offline_otp_employee:String,offline_otp_challenge:String,offline_otp_code:String,
     v21_otp_challenge_4:String,v21_otp_reason:String,v21_otp_outcome:Option<V21OtpOutcome>,
     policy_batch_open:bool,policy_batch_scope:BatchPolicyScope,policy_batch_skip_unavailable:bool,policy_batch_allow_action:bool,policy_batch_selected_pkgs:Vec<String>,policy_batch_session:Option<v2_contract::PolicyBatchSession>,policy_batch_deny_add:Vec<String>,policy_batch_deny_remove:Vec<String>,policy_batch_pkg_input:String,policy_batch_search:String,policy_batch_reason:String,policy_batch_error:String,policy_batch_last_refresh:Option<Instant>,
     sec_lock_targets:Vec<String>,sec_lock_reason:String,
@@ -840,7 +847,7 @@ impl Dashboard{
             asset_op_meta:BTreeMap::new(),
             recent_asset_outcomes:std::collections::VecDeque::new(),
             pairing_open:false,pairing_device:String::new(),pairing_revoke:false,pairing_display,
-            offline_otp_open:false,offline_otp_tab:0,offline_otp_device:String::new(),offline_otp_employee:String::new(),offline_otp_challenge:String::new(),offline_otp_code:String::new(),
+            offline_otp_open:false,offline_otp_tab:0,offline_otp_device:String::new(),offline_otp_serial:String::new(),offline_otp_session_gen:0,offline_otp_purpose:None,offline_otp_employee:String::new(),offline_otp_challenge:String::new(),offline_otp_code:String::new(),
             v21_otp_challenge_4:String::new(),v21_otp_reason:String::new(),v21_otp_outcome:None,
             policy_batch_open:false,policy_batch_scope:BatchPolicyScope::SelectedList,policy_batch_skip_unavailable:true,policy_batch_allow_action:false,policy_batch_selected_pkgs:Vec::new(),policy_batch_session:None,policy_batch_deny_add:Vec::new(),policy_batch_deny_remove:Vec::new(),policy_batch_pkg_input:String::new(),policy_batch_search:String::new(),policy_batch_reason:String::new(),policy_batch_error:String::new(),policy_batch_last_refresh:None,
             sec_lock_targets:Vec::new(),sec_lock_reason:String::new(),
@@ -2716,6 +2723,9 @@ impl Dashboard{
                     if let Some(r)=&single_row{
                         self.offline_otp_open=true;
                         self.offline_otp_device=string(r,"device_key").to_owned();
+                        self.offline_otp_serial=string(r,"serial").to_owned();
+                        self.offline_otp_session_gen=self.cmd_queue.session_gen();
+                        self.offline_otp_purpose=None;
                         self.offline_otp_employee=string(r,"employee").to_owned();
                         self.offline_otp_challenge.clear();
                         self.offline_otp_code.zeroize();
@@ -3294,7 +3304,7 @@ impl Dashboard{
                     muted(ui,"Đang chờ nhận lệnh. Có thể thu hồi trước khi PDA bắt đầu thực thi.");
                     ui.horizontal_wrapped(|ui|{
                         if button(ui,"Gửi OTP Email",can,false){self.send(Cmd::RequestCode("tamnv2".into()));}
-                        ui.add_sized([180.0,32.0],egui::TextEdit::singleline(&mut self.maintenance_proof).id(egui::Id::new("otp-maintenance-proof")).vertical_align(Align::Center).hint_text("OTP PDA / OWNER"));
+                        ui.add_sized([180.0,32.0],egui::TextEdit::singleline(&mut self.maintenance_proof).id(egui::Id::new("otp-maintenance-proof")).vertical_align(Align::Center).hint_text("OTP PDA / OTP EXE (6 số)"));
                         if button(ui,"Hủy lệnh bàn giao",can&&!self.maintenance_proof.is_empty(),false){
                             let proof=Zeroizing::new(std::mem::take(&mut self.maintenance_proof));self.send(Cmd::MaintenanceCancel(device.clone(),id,proof));
                         }
@@ -3379,6 +3389,14 @@ impl Dashboard{
         let adb_allowed=(self.online||self.lock_pending)&&!self.review&&(!self.locked||self.adb_panel.busy());
         self.adb_panel.poll_and_authorize(adb_allowed);
         if self.locked{
+            if self.offline_otp_open||self.v21_otp_outcome.is_some()||!self.v21_otp_challenge_4.is_empty(){
+                self.offline_otp_open=false;
+                self.offline_otp_purpose=None;
+                self.offline_otp_challenge.clear();
+                self.offline_otp_code.zeroize();
+                self.v21_otp_challenge_4.zeroize();
+                self.v21_otp_outcome=None;
+            }
             egui::CentralPanel::default().frame(egui::Frame::default().fill(bg()).inner_margin(8)).show(ctx,|ui|{self.lock_screen(ui,ctx);});
             return;
         }
@@ -3462,7 +3480,17 @@ impl Dashboard{
                     self.v2_cond_code.zeroize();close=true;
                 }
                 if !is_manual&&button(ui,"Cấp mã mở khóa ngoại tuyến",self.online||self.authenticated,false){
-                    self.offline_otp_open=true;self.offline_otp_device=key.clone();self.offline_otp_employee=string(&r,"employee").to_owned();self.offline_otp_challenge.clear();self.offline_otp_code.zeroize();close=true;
+                    self.offline_otp_open=true;
+                    self.offline_otp_device=key.clone();
+                    self.offline_otp_serial=serial.clone();
+                    self.offline_otp_session_gen=self.cmd_queue.session_gen();
+                    self.offline_otp_purpose=None;
+                    self.offline_otp_employee=string(&r,"employee").to_owned();
+                    self.offline_otp_challenge.clear();
+                    self.offline_otp_code.zeroize();
+                    self.v21_otp_challenge_4.zeroize();
+                    self.v21_otp_outcome=None;
+                    close=true;
                 }
                 ui.separator();
                 if button(ui,"Chuyển về chờ duyệt",can_reapprove,false){self.reapproval_target=Some((key.clone(),revision));close=true;}
@@ -3758,7 +3786,7 @@ impl Dashboard{
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui|{
                     if button(ui,"Gửi OTP Email",base_ready,false){self.send(Cmd::RequestCode("tamnv2".into()));}
-                    ui.add_sized([190.0,32.0],egui::TextEdit::singleline(&mut self.delete_proof).id(egui::Id::new("otp-delete-proof")).vertical_align(Align::Center).hint_text("OTP PDA / xác thực OWNER"));
+                    ui.add_sized([190.0,32.0],egui::TextEdit::singleline(&mut self.delete_proof).id(egui::Id::new("otp-delete-proof")).vertical_align(Align::Center).hint_text("OTP PDA / OTP EXE (6 số)"));
                 });
                 ui.horizontal(|ui|{
                     let confirm_label=if is_emergency{"Xác nhận thu hồi khẩn cấp"}else{"Xác nhận xóa"};
@@ -3991,133 +4019,139 @@ impl Dashboard{
             centered_window(ctx,"Quyền Launcher • PDA đã chọn",540.0).open(&mut open).vscroll(true).show(ctx,|ui|{self.maintenance_page(ui,ctx,&target);});
             if !open{self.maintenance_target=None;self.confirm=None;self.maintenance_proof.zeroize();}
         }
-        // ---- Dialog: Offline OTP Zero-touch (6-digit TOTP / 4->6 recovery + 0.4.13 fallback) & 8-digit exit code ----
+        // ---- Dialog: Unified Offline OTP (Purpose-bound EXIT_SESSION vs ADMIN, locked to 1 selected PDA) ----
+        if self.offline_otp_open{
+            // Invalidate immediately if operator session changed, locked, or selection diverged.
+            if self.locked||!self.authenticated||self.offline_otp_session_gen!=self.cmd_queue.session_gen(){
+                self.offline_otp_open=false;
+                self.offline_otp_purpose=None;
+                self.offline_otp_challenge.clear();
+                self.offline_otp_code.zeroize();
+                self.v21_otp_challenge_4.zeroize();
+                self.v21_otp_outcome=None;
+            }
+        }
         if self.offline_otp_open{
             let mut open=true;let mut close=false;
-            centered_window(ctx,"Cấp mã mở khóa ngoại tuyến",520.0).id(egui::Id::new("v2-offline-otp")).open(&mut open).resizable(false).show(ctx,|ui|{
-                title(ui,"CẤP MÃ MỞ KHÓA & KHÔI PHỤC NGOẠI TUYẾN");
-                ui.horizontal(|ui|{
-                    if button(ui,"Mã quản trị & khôi phục (6 số)",true,self.offline_otp_tab==0){self.offline_otp_tab=0;}
-                    if button(ui,"Mã thoát phiên nhân viên (8 số)",true,self.offline_otp_tab==1){self.offline_otp_tab=1;}
-                });
-                ui.add_space(4.0);
+            centered_window(ctx,"Cấp Offline OTP",520.0).id(egui::Id::new("v2-offline-otp")).open(&mut open).resizable(false).show(ctx,|ui|{
+                title(ui,"CẤP OFFLINE OTP THEO MỤC ĐÍCH");
                 let selected_row=self.rows.iter().find(|r|string(r,"device_key")==self.offline_otp_device).cloned();
-                let current_label=selected_row.as_ref()
-                    .map(|r|format!("{} • {}",string(r,"serial"),if string(r,"employee").is_empty(){"Rảnh"}else{string(r,"employee")}))
-                    .unwrap_or_else(||"Chọn thiết bị PDA".into());
-                let mut picked:Option<(String,String)>=None;
-                egui::ComboBox::from_id_salt("offline-otp-dev").selected_text(current_label).width(460.0).show_ui(ui,|ui|{
-                    for r in &self.rows{
-                        if pending(r)||model::manual_asset_only(r){continue;}
-                        let k=string(r,"device_key");if k.len()!=64{continue;}
-                        let lbl=format!("{} • {} • {}",string(r,"serial"),string(r,"model"),if string(r,"employee").is_empty(){"Rảnh"}else{string(r,"employee")});
-                        if ui.selectable_label(k==self.offline_otp_device,lbl).clicked(){
-                            picked=Some((k.to_owned(),string(r,"employee").to_owned()));
-                        }
+                let dev_serial=selected_row.as_ref().map(|r|string(r,"serial").to_owned()).filter(|s|!s.is_empty()).unwrap_or_else(||self.offline_otp_serial.clone());
+                let dev_model=selected_row.as_ref().map(|r|string(r,"model").to_owned()).unwrap_or_default();
+                let dev_emp=selected_row.as_ref().map(|r|string(r,"employee").to_owned()).unwrap_or_default();
+                let dev_key_ver=selected_row.as_ref().map(|r|number(r,"otp_key_version")).unwrap_or(0);
+                let dev_valid=self.offline_otp_device.len()==64&&selected_row.as_ref().is_none_or(|r|!pending(r)&&!model::manual_asset_only(r));
+
+                // Locked target summary (NO device dropdown selector)
+                egui::Frame::new().fill(status_background(accent())).stroke(Stroke::new(1.0_f32,accent())).corner_radius(5).inner_margin(8).show(ui,|ui|{
+                    ui.horizontal_wrapped(|ui|{
+                        ui.label(bold_text(format!("PDA: {}",if dev_serial.is_empty(){"—"}else{&dev_serial})));
+                        if !dev_model.is_empty(){muted(ui,format!("• {dev_model}"));}
+                        muted(ui,format!("• {}",if dev_emp.is_empty(){"Đang rảnh"}else{&dev_emp}));
+                        if dev_key_ver>0{muted(ui,format!("• Khóa #{dev_key_ver}"));}
+                    });
+                });
+                ui.add_space(6.0);
+
+                // Invalidate stale outcome if it doesn't match captured device/purpose/key_version
+                if let Some(o)=&self.v21_otp_outcome{
+                    if o.device_key!=self.offline_otp_device
+                        || (o.purpose.is_some()&&o.purpose!=self.offline_otp_purpose)
+                        || (dev_key_ver>0&&o.key_version.is_some_and(|v|v!=dev_key_ver as u64))
+                    {
+                        self.v21_otp_outcome=None;
+                    }
+                }
+
+                ui.label(bold_text("1. Chọn mục đích cấp OTP (bắt buộc)"));
+                ui.horizontal(|ui|{
+                    let exit_sel=self.offline_otp_purpose==Some(supra_pda_manager_core::offline_otp::OtpPurpose::ExitSession);
+                    let admin_sel=self.offline_otp_purpose==Some(supra_pda_manager_core::offline_otp::OtpPurpose::Admin);
+                    let r_exit=ui.scope(|ui|button(ui,"Thoát phiên nhân viên",dev_valid,exit_sel));
+                    #[cfg(test)] {self.test_rects.insert("otp:purpose_exit".into(),r_exit.response.rect);}
+                    if r_exit.inner{
+                        if !exit_sel{self.v21_otp_outcome=None;}
+                        self.offline_otp_purpose=Some(supra_pda_manager_core::offline_otp::OtpPurpose::ExitSession);
+                    }
+                    let r_admin=ui.scope(|ui|button(ui,"Quản trị thiết bị",dev_valid,admin_sel));
+                    #[cfg(test)] {self.test_rects.insert("otp:purpose_admin".into(),r_admin.response.rect);}
+                    if r_admin.inner{
+                        if !admin_sel{self.v21_otp_outcome=None;}
+                        self.offline_otp_purpose=Some(supra_pda_manager_core::offline_otp::OtpPurpose::Admin);
                     }
                 });
-                if let Some((k,emp))=picked{
-                    self.offline_otp_device=k;
-                    if !emp.is_empty(){self.offline_otp_employee=emp;}
-                    self.offline_otp_code.zeroize();
-                    self.v21_otp_outcome=None;
+                if self.offline_otp_purpose.is_none(){
+                    muted(ui,"Chọn rõ Thoát phiên nhân viên hoặc Quản trị thiết bị trước khi cấp mã. Hai mục đích dùng mã tách biệt.");
                 }
-                let dev_serial=selected_row.as_ref().map(|r|string(r,"serial").to_owned()).unwrap_or_default();
-                let dev_valid=self.offline_otp_device.len()==64;
-                if self.offline_otp_tab==0{
-                    muted(ui,"Tự động dùng khóa riêng cấp tự động cho thiết bị mới; tự chuyển sang mã tương thích với thiết bị đời cũ. Khóa bí mật không bao giờ hiển thị hay lưu trên màn hình.");
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui|{
-                        ui.label("Mã thử thách 4 số:");
-                        let resp=ui.add_sized([220.0,28.0],egui::TextEdit::singleline(&mut self.v21_otp_challenge_4).id(egui::Id::new("otp-v21-challenge4")).char_limit(4).hint_text("Để trống = mã theo giờ; 4 số = khôi phục").vertical_align(Align::Center));
-                        if resp.changed(){self.v21_otp_challenge_4.retain(|c|c.is_ascii_digit());}
-                    });
-                    let ch_ok=self.v21_otp_challenge_4.is_empty()||self.v21_otp_challenge_4.len()==4;
-                    let can_issue=dev_valid&&ch_ok&&self.online&&self.authenticated&&!self.locked&&!self.logout_pending&&!self.busy;
-                    ui.horizontal_wrapped(|ui|{
-                        if button(ui,"Cấp mã mở khóa 6 số",can_issue,true){
+                ui.add_space(4.0);
+
+                ui.label(bold_text("2. Nhập mã thử thách 4 chữ số trên PDA"));
+                ui.horizontal(|ui|{
+                    let resp=ui.add_sized([200.0,28.0],egui::TextEdit::singleline(&mut self.v21_otp_challenge_4).id(egui::Id::new("otp-v21-challenge4")).char_limit(4).hint_text("Nhập đủ 4 số (kể cả số 0 đầu)").vertical_align(Align::Center));
+                    if resp.changed(){
+                        self.v21_otp_challenge_4.retain(|c|c.is_ascii_digit());
+                        self.v21_otp_outcome=None;
+                    }
+                });
+                let ch_ok=self.v21_otp_challenge_4.len()==4;
+                let can_issue=dev_valid&&self.offline_otp_purpose.is_some()&&ch_ok&&self.authenticated&&!self.locked&&!self.logout_pending&&!self.busy;
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui|{
+                    let r_issue=ui.scope(|ui|button(ui,"Cấp mã OTP 6 số",can_issue,true));
+                    #[cfg(test)] {self.test_rects.insert("otp:issue".into(),r_issue.response.rect);}
+                    if r_issue.inner{
+                        if let Some(purpose)=self.offline_otp_purpose{
                             self.v21_otp_outcome=None;
                             self.send(Cmd::V21OtpIssue{
                                 device_key:self.offline_otp_device.clone(),
                                 serial:dev_serial.clone(),
                                 challenge_4:self.v21_otp_challenge_4.clone(),
+                                purpose,
                             });
                         }
-                        if button(ui,"Đóng",true,false){close=true;}
-                    });
-                    if let Some(outcome)=&self.v21_otp_outcome{
-                        ui.separator();
-                        let col=if outcome.used_legacy_fallback{amber()}else{green()};
-                        egui::Frame::new().fill(status_background(col)).stroke(Stroke::new(1.0_f32,col)).corner_radius(6).inner_margin(10).show(ui,|ui|{
-                            ui.horizontal_wrapped(|ui|{
-                                ui.label(bold_text(outcome.mode_label).color(col));
-                                muted(ui,format!("• Trạng thái khóa: {}",outcome.state_label));
-                                if let Some(ver)=outcome.key_version{muted(ui,format!("• Phiên bản #{ver}"));}
-                            });
-                            if let Some(code)=&outcome.code{
-                                ui.add_space(4.0);
-                                paint_pairing_digits(ui,code.as_bytes());
-                            }
-                            muted(ui,&outcome.message);
-                        });
                     }
-                    ui.add_space(4.0);
-                    ui.collapsing("Quản lý khóa tự động trên thiết bị",|ui|{
-                        muted(ui,"Chuẩn bị khóa mới cho thiết bị, xoay khóa định kỳ hoặc thu hồi khi cần. Thiết bị sẽ tự nhận khóa ở lần đồng bộ kế tiếp.");
-                        ui.add(egui::TextEdit::singleline(&mut self.v21_otp_reason).char_limit(200).hint_text("Lý do (tùy chọn)").desired_width(f32::INFINITY));
-                        let can_prov=dev_valid&&self.online&&self.authenticated&&!self.locked&&!self.logout_pending&&!self.busy;
+                    if button(ui,"Đóng",true,false){close=true;}
+                });
+                if let Some(outcome)=&self.v21_otp_outcome{
+                    ui.separator();
+                    let col=if outcome.used_legacy_fallback{amber()}else{green()};
+                    egui::Frame::new().fill(status_background(col)).stroke(Stroke::new(1.0_f32,col)).corner_radius(6).inner_margin(10).show(ui,|ui|{
                         ui.horizontal_wrapped(|ui|{
-                            if button(ui,"Chuẩn bị khóa mới",can_prov,false){
-                                self.send(Cmd::V21OtpProvision{device_key:self.offline_otp_device.clone(),serial:dev_serial.clone(),action:v2_contract::OtpProvisionAction::Prepare,reason:self.v21_otp_reason.trim().to_owned()});
-                            }
-                            if button(ui,"Xoay khóa mới",can_prov,false){
-                                self.send(Cmd::V21OtpProvision{device_key:self.offline_otp_device.clone(),serial:dev_serial.clone(),action:v2_contract::OtpProvisionAction::Rotate,reason:self.v21_otp_reason.trim().to_owned()});
-                            }
-                            if button(ui,"Thu hồi khóa",can_prov,false){
-                                self.send(Cmd::V21OtpProvision{device_key:self.offline_otp_device.clone(),serial:dev_serial.clone(),action:v2_contract::OtpProvisionAction::Revoke,reason:self.v21_otp_reason.trim().to_owned()});
-                            }
+                            ui.label(bold_text(outcome.mode_label).color(col));
+                            muted(ui,format!("• {}",outcome.state_label));
+                            if let Some(ver)=outcome.key_version{muted(ui,format!("• Khóa #{ver}"));}
                         });
-                    });
-                }else{
-                    muted(ui,"Dùng khi mất mạng để thoát hoặc đổi mã nhân viên. Mã 8 số dùng 1 lần, gắn đúng thiết bị + mã nhân viên + mã thử thách 16 số. Không vượt được khóa bảo mật.");
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui|{
-                        ui.label("Mã nhân viên:");
-                        ui.add_sized([180.0,28.0],egui::TextEdit::singleline(&mut self.offline_otp_employee).char_limit(64).hint_text("Ví dụ: NV001").vertical_align(Align::Center));
-                    });
-                    ui.horizontal(|ui|{
-                        ui.label("Mã thử thách (16 số):");
-                        // Spec §05: OTP / challenge digits are displayed directly, never masked with *.
-                        let resp=ui.add_sized([220.0,28.0],egui::TextEdit::singleline(&mut self.offline_otp_challenge).id(egui::Id::new("otp-offline-challenge")).char_limit(16).hint_text("Nhập đủ 16 số trên PDA").vertical_align(Align::Center));
-                        if resp.changed(){self.offline_otp_challenge.retain(|c|c.is_ascii_digit());}
-                    });
-                    let valid=dev_valid&&self.offline_otp_challenge.len()==16&&!self.offline_otp_employee.trim().is_empty();
-                    ui.horizontal(|ui|{
-                        if button(ui,"Cấp mã thoát 8 số",valid&&self.authenticated&&!self.locked&&!self.logout_pending&&!self.busy,true){
-                            self.offline_otp_code.zeroize();
-                            self.send(Cmd::OfflineExitOtp{
-                                device_key:self.offline_otp_device.clone(),
-                                challenge:self.offline_otp_challenge.clone(),
-                                employee:self.offline_otp_employee.trim().to_owned(),
-                            });
+                        if let Some(code)=&outcome.code{
+                            ui.add_space(4.0);
+                            paint_pairing_digits(ui,code.as_bytes());
                         }
-                        if button(ui,"Ghép nối / thu hồi khóa cũ",self.authenticated&&!self.busy,false){
-                            self.pairing_device=self.offline_otp_device.clone();
-                            self.pairing_open=true;
-                        }
-                        if button(ui,"Đóng",true,false){close=true;}
+                        muted(ui,&outcome.message);
                     });
-                    if !self.offline_otp_code.is_empty(){
-                        ui.separator();
-                        egui::Frame::new().fill(status_background(green())).stroke(Stroke::new(1.0_f32,green())).corner_radius(6).inner_margin(10).show(ui,|ui|{
-                            paint_pairing_digits(ui,self.offline_otp_code.as_bytes());
-                            muted(ui,"Hiệu lực: dùng 1 lần cho đúng mã thử thách và mã nhân viên trên. Xóa mã ngay sau khi bàn giao.");
-                        });
-                    }
                 }
+                ui.add_space(4.0);
+                ui.collapsing("Quản lý khóa tự động trên thiết bị",|ui|{
+                    muted(ui,"Chuẩn bị khóa mới cho thiết bị, xoay khóa định kỳ hoặc thu hồi khi cần. Thiết bị sẽ tự nhận khóa ở lần đồng bộ kế tiếp.");
+                    ui.add(egui::TextEdit::singleline(&mut self.v21_otp_reason).char_limit(200).hint_text("Lý do (tùy chọn)").desired_width(f32::INFINITY));
+                    let can_prov=dev_valid&&self.online&&self.authenticated&&!self.locked&&!self.logout_pending&&!self.busy;
+                    ui.horizontal_wrapped(|ui|{
+                        if button(ui,"Chuẩn bị khóa mới",can_prov,false){
+                            self.v21_otp_outcome=None;
+                            self.send(Cmd::V21OtpProvision{device_key:self.offline_otp_device.clone(),serial:dev_serial.clone(),action:v2_contract::OtpProvisionAction::Prepare,reason:self.v21_otp_reason.trim().to_owned()});
+                        }
+                        if button(ui,"Xoay khóa mới",can_prov,false){
+                            self.v21_otp_outcome=None;
+                            self.send(Cmd::V21OtpProvision{device_key:self.offline_otp_device.clone(),serial:dev_serial.clone(),action:v2_contract::OtpProvisionAction::Rotate,reason:self.v21_otp_reason.trim().to_owned()});
+                        }
+                        if button(ui,"Thu hồi khóa",can_prov,false){
+                            self.v21_otp_outcome=None;
+                            self.send(Cmd::V21OtpProvision{device_key:self.offline_otp_device.clone(),serial:dev_serial.clone(),action:v2_contract::OtpProvisionAction::Revoke,reason:self.v21_otp_reason.trim().to_owned()});
+                        }
+                    });
+                });
             });
             if !open||close{
                 self.offline_otp_open=false;
+                self.offline_otp_purpose=None;
                 self.offline_otp_challenge.clear();
                 self.offline_otp_code.zeroize();
                 self.v21_otp_challenge_4.zeroize();
@@ -4617,7 +4651,8 @@ impl Dashboard{
                     title(ui,&format!("{} • {}",dlg.serial,if dlg.is_manual{"Tài sản nhập tay"}else{"Thiết bị đã đăng ký"}));
                     ui.add_space(4.0);
                     ui.label(bold_text("Trạng thái tài sản"));
-                    let is_lent_out=dlg.items.first().is_some_and(|i|i.is_lent_out);
+                    let has_active_session=dlg.items.first().is_some_and(|i|i.has_active_session);
+                    let dept_pending_sync=dlg.items.first().is_some_and(|i|i.dept_loan_pending_sync);
                     ui.horizontal_wrapped(|ui|{
                         for st in [
                             v2_contract::AssetState::Available,
@@ -4625,12 +4660,14 @@ impl Dashboard{
                             v2_contract::AssetState::SentForRepair,
                             v2_contract::AssetState::DamagedAtDc,
                         ]{
-                            let enabled=if is_lent_out{st==v2_contract::AssetState::LentOut}else{st!=v2_contract::AssetState::LentOut};
+                            let enabled=!has_active_session||st==dlg.initial_asset_state;
                             ui.add_enabled_ui(enabled,|ui|{ui.selectable_value(&mut dlg.asset_state,st,st.label());});
                         }
                     });
-                    if is_lent_out{
-                        muted(ui,"Đang cho mượn — dùng Thu hồi/Trả máy để đổi trạng thái; vẫn sửa được ngoại quan và cờ kiểm tra.");
+                    if has_active_session{
+                        muted(ui,"Đang có phiên MNV — hãy thoát MNV trước khi chuyển sang Bộ phận khác mượn hoặc đổi trạng thái; vẫn sửa được ngoại quan và cờ kiểm tra.");
+                    }else if dept_pending_sync{
+                        ui.label(T::new("Đang chờ PDA đồng bộ xác nhận khóa mượn mới (đã chặn mượn online).").color(amber()));
                     }
                     if dlg.expected_asset_revision<=0{
                         ui.label(T::new("Thiếu asset_revision — vui lòng tải lại dữ liệu trước khi lưu.").color(amber()));
@@ -5661,6 +5698,9 @@ mod telemetry_tests {
     #[test]
     fn v21_otp_outcome_redacts_code_in_debug_and_legacy_fallback_works(){
         let outcome=V21OtpOutcome{
+            device_key:"a".repeat(64),
+            serial:"SN-01".into(),
+            purpose:None,
             code:Some(Zeroizing::new("048291".into())),
             mode_label:"Khóa tự động riêng theo thiết bị",
             state_label:"Đang hoạt động",
@@ -5887,17 +5927,133 @@ mod ui_refinement_tests{
             else{assert!(t.request.expected_manual_only.is_none());}
         }
 
-        // Changing asset_state separates lent-out PDA instead of silently recalling MNV
+        // Changing asset_state separates active MNV session PDA instead of silently recalling MNV (1A)
         dlg.batch_asset_state=Some(v2_contract::AssetState::SentForRepair);
         let (elig2,skipped2)=dlg.plan_batch();
         assert_eq!(elig2.len(),2);
         assert_eq!(skipped2.len(),2);
-        assert!(skipped2.iter().any(|(s,r)|s=="PDA-LENT"&&r.contains("Thu hồi")));
+        assert!(skipped2.iter().any(|(s,r)|s=="PDA-LENT"&&r.contains("MNV")));
 
-        // Setting LENT_OUT skips non-lent-out assets
+        // 2A: Setting LENT_OUT (Bộ phận khác mượn) allows idle manual & idle enrolled assets, skips active MNV session & pending
         dlg.batch_asset_state=Some(v2_contract::AssetState::LentOut);
-        let (_elig3,skipped3)=dlg.plan_batch();
-        assert!(skipped3.iter().any(|(s,_)|s=="MAN-01"));
+        let (elig3,skipped3)=dlg.plan_batch();
+        assert_eq!(elig3.len(),2,"MAN-01 and PDA-IDLE must be eligible for LENT_OUT");
+        assert!(elig3.iter().any(|t|t.serial=="MAN-01"));
+        assert!(elig3.iter().any(|t|t.serial=="PDA-IDLE"));
+        assert!(skipped3.iter().any(|(s,r)|s=="PDA-LENT"&&r.contains("MNV")));
+        assert!(skipped3.iter().any(|(s,_)|s=="PDA-PEND"));
+    }
+    #[test]fn pack3_r3_unified_offline_otp_dialog_single_pda_purpose_and_invalidation(){
+        use supra_pda_manager_core::offline_otp::OtpPurpose;
+        let ctx=egui::Context::default();
+        configure(&ctx);
+        apply_theme(&ctx,true);
+        let mut d=Dashboard::empty();
+        d.authenticated=true;
+        d.online=true;
+        d.locked=false;
+        let (_upd_tx,upd_rx)=std::sync::mpsc::channel::<Update>();
+        d.rx=Some(upd_rx);
+        let dk="a".repeat(64);
+        d.rows=vec![serde_json::json!({
+            "device_key":dk,
+            "serial":"SN-OTP-01",
+            "model":"NLS-MT90",
+            "employee":"NV001",
+            "otp_key_version":2,
+            "asset_state":"AVAILABLE",
+            "exterior":"GOOD",
+            "asset_revision":1
+        })];
+        let (tx,rx)=std::sync::mpsc::channel::<Cmd>();
+        d.tx=Some(tx);
+        d.offline_otp_open=true;
+        d.offline_otp_device=dk.clone();
+        d.offline_otp_serial="SN-OTP-01".into();
+        d.offline_otp_session_gen=d.cmd_queue.session_gen();
+        d.offline_otp_purpose=None;
+        d.v21_otp_challenge_4="0042".into();
+
+        let screen=egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1280.0,800.0));
+        // Warmup frames so egui::Window settles at its centered rect before reading button rects
+        for _ in 0..3{
+            let _=ctx.run(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ctx|{d.render(ctx);});
+        }
+        let issue_rect=d.test_rects.get("otp:issue").copied().expect("otp:issue rect");
+        let exit_rect=d.test_rects.get("otp:purpose_exit").copied().expect("otp:purpose_exit rect");
+        let admin_rect=d.test_rects.get("otp:purpose_admin").copied().expect("otp:purpose_admin rect");
+
+        let click=|ctx:&egui::Context,d:&mut Dashboard,pos:egui::Pos2|{
+            let _=ctx.run(egui::RawInput{
+                screen_rect:Some(screen),
+                events:vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed:true,modifiers:Default::default()},
+                ],
+                ..Default::default()
+            },|ctx|{d.render(ctx);});
+            let _=ctx.run(egui::RawInput{
+                screen_rect:Some(screen),
+                events:vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed:false,modifiers:Default::default()},
+                ],
+                ..Default::default()
+            },|ctx|{d.render(ctx);});
+        };
+        // Click Issue while purpose is None -> nothing sent
+        click(&ctx,&mut d,issue_rect.center());
+        assert!(rx.try_recv().is_err(),"Issue must stay disabled until purpose is explicitly chosen");
+
+        // Click "Thoát phiên nhân viên", let layout settle, then click Issue -> emits V21OtpIssue(ExitSession, "0042")
+        click(&ctx,&mut d,exit_rect.center());
+        assert_eq!(d.offline_otp_purpose,Some(OtpPurpose::ExitSession));
+        for _ in 0..2{
+            let _=ctx.run(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ctx|{d.render(ctx);});
+        }
+        let issue_rect2=d.test_rects.get("otp:issue").copied().expect("otp:issue rect2");
+        click(&ctx,&mut d,issue_rect2.center());
+        d.pump_queue();
+        let mut sent=rx.try_recv().ok();
+        while let Some(c)=sent{
+            match c{
+                Cmd::Tracked{cmd,..}|Cmd::Guarded(_,cmd)=>{sent=Some(*cmd);}
+                other=>{sent=Some(other);break;}
+            }
+        }
+        match sent{
+            Some(Cmd::V21OtpIssue{device_key,serial,challenge_4,purpose})=>{
+                assert_eq!(device_key,dk);
+                assert_eq!(serial,"SN-OTP-01");
+                assert_eq!(challenge_4,"0042");
+                assert_eq!(purpose,OtpPurpose::ExitSession);
+            }
+            _=>panic!("Expected V21OtpIssue(ExitSession)"),
+        }
+
+        // Simulate receiving outcome, then switching purpose to Admin -> must clear old outcome immediately
+        d.v21_otp_outcome=Some(V21OtpOutcome{
+            device_key:dk.clone(),
+            serial:"SN-OTP-01".into(),
+            purpose:Some(OtpPurpose::ExitSession),
+            code:Some(Zeroizing::new("952950".into())),
+            mode_label:"Thoát phiên nhân viên",
+            state_label:"Đang hoạt động",
+            key_version:Some(2),
+            used_legacy_fallback:false,
+            message:"Đã tạo mã OTP 6 số".into(),
+        });
+        let admin_rect2=d.test_rects.get("otp:purpose_admin").copied().expect("otp:purpose_admin rect2");
+        click(&ctx,&mut d,admin_rect2.center());
+        assert_eq!(d.offline_otp_purpose,Some(OtpPurpose::Admin));
+        assert!(d.v21_otp_outcome.is_none(),"switching purpose must invalidate prior OTP outcome");
+
+        // Locking session must close dialog and clear OTP state
+        d.locked=true;
+        let _=ctx.run(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ctx|{d.render(ctx);});
+        assert!(!d.offline_otp_open);
+        assert!(d.v21_otp_challenge_4.is_empty());
+        assert!(d.v21_otp_outcome.is_none());
     }
     #[test]fn pack3_r2_layout_centering_drag_version_and_toast_matrix(){
         let cases=[

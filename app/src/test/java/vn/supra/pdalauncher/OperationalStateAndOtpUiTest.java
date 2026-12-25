@@ -107,4 +107,42 @@ public class OperationalStateAndOtpUiTest {
         assertTrue(timedUntrustedHint.contains("7391"));
         assertTrue(timedUntrustedHint.contains("6 số"));
     }
+
+    @Test
+    public void departmentLoanSnapshotIsMonotonicAndBlocksBorrow() throws Exception {
+        JSONObject pending = new JSONObject()
+                .put("asset_state", "LENT_OUT")
+                .put("department_loan_state", "PENDING_SYNC")
+                .put("department_loan_rev", 2)
+                .put("borrow_blocked", true);
+        LauncherOperationalState.Snapshot s1 = LauncherOperationalState.parse(pending, null);
+        assertTrue(s1.isDepartmentLentOut());
+        assertEquals(2L, s1.departmentLoanRev);
+        String banner = LauncherOperationalState.bannerText(s1, false, false, 0);
+        assertTrue(banner.contains("bộ phận khác mượn"));
+        assertCleanVietnamese(banner);
+
+        // Stale snapshot (rev 1 < rev 2) must NOT clear department loan block
+        JSONObject staleAvailable = new JSONObject()
+                .put("asset_state", "AVAILABLE")
+                .put("department_loan_state", "NONE")
+                .put("department_loan_rev", 1)
+                .put("borrow_blocked", false);
+        LauncherOperationalState.Snapshot sStale = LauncherOperationalState.parse(staleAvailable, s1);
+        assertTrue("Stale snapshot must not clear department loan", sStale.isDepartmentLentOut());
+        assertEquals(2L, sStale.departmentLoanRev);
+
+        // Newer snapshot (rev 3 >= rev 2) with NONE unlocks borrow
+        JSONObject returned = new JSONObject()
+                .put("asset_state", "AVAILABLE")
+                .put("department_loan_state", "NONE")
+                .put("department_loan_rev", 3)
+                .put("borrow_blocked", false);
+        LauncherOperationalState.Snapshot sRet = LauncherOperationalState.parse(returned, sStale);
+        assertFalse(sRet.isDepartmentLentOut());
+        assertEquals(3L, sRet.departmentLoanRev);
+
+        String errMsg = BorrowErrorMapper.userMessage(BorrowErrorMapper.PHASE_BORROW, 409, BorrowErrorMapper.PDA_DEPARTMENT_LENT_OUT);
+        assertTrue(errMsg.contains("bộ phận khác mượn"));
+    }
 }

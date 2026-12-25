@@ -275,5 +275,59 @@
       "preimage": "SUPRA-PDA-ADMIN-RECOVERY-V2\\n0000000000000000000000000000000000000000000000000000000000000017\\n0951",
       "expected_code": "070220"
     }
+  ],
+  "v22_recovery_4to6_purpose": [
+    {
+      "id": "v22-rec4p-001",
+      "device_otp_key_hex": "488dbee59a593d2a3074e3a7b00b223dca221aa1052fa2bec5c801230e0a8800",
+      "purpose": "EXIT_SESSION",
+      "device_key": "000000000000000000000000000000000000000000000000000000000000000b",
+      "serial": "SN-V21-001",
+      "otp_key_version": 1,
+      "challenge_4_digits": "0001",
+      "algorithm": "HMAC-SHA256",
+      "digits": 6,
+      "preimage": "SUPRA-PDA-OTP-V22-REC4P\\nEXIT_SESSION\\n000000000000000000000000000000000000000000000000000000000000000b\\nSN-V21-001\\n1\\n0001",
+      "expected_code": "856565"
+    },
+    {
+      "id": "v22-rec4p-002",
+      "device_otp_key_hex": "488dbee59a593d2a3074e3a7b00b223dca221aa1052fa2bec5c801230e0a8800",
+      "purpose": "ADMIN",
+      "device_key": "000000000000000000000000000000000000000000000000000000000000000b",
+      "serial": "SN-V21-001",
+      "otp_key_version": 1,
+      "challenge_4_digits": "0001",
+      "algorithm": "HMAC-SHA256",
+      "digits": 6,
+      "preimage": "SUPRA-PDA-OTP-V22-REC4P\\nADMIN\\n000000000000000000000000000000000000000000000000000000000000000b\\nSN-V21-001\\n1\\n0001",
+      "expected_code": "512536"
+    },
+    {
+      "id": "v22-rec4p-003",
+      "device_otp_key_hex": "161b20252a2f34393e43484d52575c61666b70757a7f84898e93989da2a7acb1",
+      "purpose": "EXIT_SESSION",
+      "device_key": "000000000000000000000000000000000000000000000000000000000000000c",
+      "serial": "SN-V21-002",
+      "otp_key_version": 2,
+      "challenge_4_digits": "0042",
+      "algorithm": "HMAC-SHA256",
+      "digits": 6,
+      "preimage": "SUPRA-PDA-OTP-V22-REC4P\\nEXIT_SESSION\\n000000000000000000000000000000000000000000000000000000000000000c\\nSN-V21-002\\n2\\n0042",
+      "expected_code": "952950"
+    },
+    {
+      "id": "v22-rec4p-004",
+      "device_otp_key_hex": "161b20252a2f34393e43484d52575c61666b70757a7f84898e93989da2a7acb1",
+      "purpose": "ADMIN",
+      "device_key": "000000000000000000000000000000000000000000000000000000000000000c",
+      "serial": "SN-V21-002",
+      "otp_key_version": 2,
+      "challenge_4_digits": "0042",
+      "algorithm": "HMAC-SHA256",
+      "digits": 6,
+      "preimage": "SUPRA-PDA-OTP-V22-REC4P\\nADMIN\\n000000000000000000000000000000000000000000000000000000000000000c\\nSN-V21-002\\n2\\n0042",
+      "expected_code": "364123"
+    }
   ]
 }

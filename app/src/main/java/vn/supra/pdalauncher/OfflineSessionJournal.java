@@ -308,6 +308,7 @@ final class OfflineSessionJournal {
         if(RemoteApkInstall.removalInProgress(c))throw new IllegalStateException("APK removal in progress");
         if(LockController.gate(c))throw new IllegalStateException("PDA đang bị khóa");
         if(reapprovalPending(c)||maintenanceLocked(c))throw new IllegalStateException("Maintenance locked");
+        if(LauncherOperationalState.isDepartmentLentOut(c))throw new IllegalStateException("Thiết bị đang cho bộ phận khác mượn");
         JSONObject j=read(c);
         if(j.optBoolean("conflict")||j.has("return_ack")||j.has("discard_ack")||j.optLong("policy_rev",-1)<0)
             throw new IllegalStateException("Synchronization required");
@@ -330,6 +331,7 @@ final class OfflineSessionJournal {
         if(RemoteApkInstall.removalInProgress(c))throw new IllegalStateException("APK removal in progress");
         if(LockController.gate(c))throw new IllegalStateException("PDA đang bị khóa");
         if(reapprovalPending(c)||maintenanceLocked(c))throw new IllegalStateException("Maintenance locked");
+        if(LauncherOperationalState.isDepartmentLentOut(c))throw new IllegalStateException("Thiết bị đang cho bộ phận khác mượn");
         JSONObject j=read(c);
         if(j.optBoolean("conflict")||j.has("return_ack")||j.optLong("policy_rev",-1)<0)throw new IllegalStateException("Synchronization required");
         OfflineSessionState s=state(j).request(employee,SystemClock.elapsedRealtime());
@@ -340,6 +342,7 @@ final class OfflineSessionJournal {
         if(RemoteApkInstall.removalInProgress(c))throw new IllegalStateException("APK removal in progress");
         if(LockController.gate(c))throw new IllegalStateException("PDA đang bị khóa");
         if(reapprovalPending(c)||maintenanceLocked(c))throw new IllegalStateException("Maintenance locked");
+        if(LauncherOperationalState.isDepartmentLentOut(c))throw new IllegalStateException("Thiết bị đang cho bộ phận khác mượn");
         JSONObject j=read(c);
         if(j.optBoolean("conflict")||j.has("return_ack")||j.optLong("policy_rev",-1)<0)throw new IllegalStateException("Synchronization required");
         OfflineSessionState before=state(j);
@@ -402,6 +405,7 @@ final class OfflineSessionJournal {
     }
     static synchronized void queueLocalPolicy(Context c,String pkg,boolean allowed)throws Exception{
         if(reapprovalPending(c)||maintenanceLocked(c))throw new IllegalStateException("Maintenance locked");
+        if(LauncherOperationalState.isDepartmentLentOut(c))throw new IllegalStateException("Thiết bị đang cho bộ phận khác mượn");
         if(!Prefs.isAdminSession(c))throw new IllegalStateException("Admin session required");
         JSONObject j=read(c);JSONArray queue=localPolicyQueue(j);
         if(queue.length()>=100)throw new IllegalStateException("Pending policy queue full");
@@ -766,6 +770,9 @@ final class OfflineSessionJournal {
             valid=java.security.MessageDigest.isEqual(
                 OfflineUnlockCode.response(key,s.deviceKey,challenge,s.employee).getBytes(java.nio.charset.StandardCharsets.US_ASCII),
                 code.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        }else if(DeviceOtpV21.available(c)){
+            // PACK3 R3 (B.4): Purpose-bound EXIT_SESSION 6-digit OTP only; never accept ADMIN or unscoped REC4.
+            valid=DeviceOtpV21.verifyPurposeRecovery(c,DeviceOtpV21.Purpose.EXIT_SESSION,code);
         }else valid=AdminOtp.verify(c,code,false);
         if(!valid){
             // AdminOtp has its own failure limit for TOTP; zero-knowledge challenge

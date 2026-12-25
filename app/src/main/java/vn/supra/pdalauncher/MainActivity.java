@@ -1085,11 +1085,21 @@ public class MainActivity extends Activity {
             OfflineSessionState state=OfflineSessionJournal.current(this);
             if(!state.active()){refreshManagedSession();return;}
             String challenge=OfflineSessionJournal.exitChallenge(this);
+            String purposeCh4="";
+            if(DeviceOtpV21.available(this)){
+                try{purposeCh4=DeviceOtpV21.recoveryChallengeForPurpose(this,DeviceOtpV21.Purpose.EXIT_SESSION);}catch(Exception ignored){}
+            }
             LinearLayout box=new LinearLayout(this);box.setOrientation(LinearLayout.VERTICAL);
             box.setPadding(dp(20),dp(8),dp(20),dp(4));
             TextView hint=new TextView(this);hint.setTextSize(14f);
-            hint.setText("Nhân viên: "+state.employee+"\nMã thách thức EXE: "+challenge+
-                "\n\nNhập OTP Google Authenticator (6 số) hoặc mã phản hồi EXE (8 số). \nOTP chỉ dùng một lần.");
+            if(!purposeCh4.isEmpty()){
+                hint.setText("Mục đích: Thoát phiên nhân viên\nNhân viên: "+state.employee
+                    +"\nMã thử thách (4 số): "+purposeCh4
+                    +"\n\nNhập mã OTP 6 số cấp từ Manager cho mục đích Thoát phiên (hoặc mã phản hồi EXE 8 số). OTP chỉ dùng một lần.");
+            }else{
+                hint.setText("Nhân viên: "+state.employee+"\nMã thách thức EXE: "+challenge+
+                    "\n\nNhập OTP Google Authenticator (6 số) hoặc mã phản hồi EXE (8 số). \nOTP chỉ dùng một lần.");
+            }
             EditText otp=new EditText(this);otp.setHint("OTP 6 số hoặc mã EXE 8 số");
             otp.setInputType(InputType.TYPE_CLASS_NUMBER);otp.setSingleLine(true);
             otp.setFilters(new InputFilter[]{new InputFilter.LengthFilter(8)});
@@ -1520,15 +1530,20 @@ public class MainActivity extends Activity {
         input.setSingleLine(true);input.setInputType(InputType.TYPE_CLASS_NUMBER|InputType.TYPE_NUMBER_VARIATION_PASSWORD);
         input.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(6)});
         final boolean untrusted=AdminOtp.clockUntrusted(this);
+        final boolean hasV21=DeviceOtpV21.available(this);
         final boolean[] recoveryMode={false};
         String initialMessage=LauncherOperationalState.otpPromptText(false,false,"");
         input.setHint("Nhập mã xác thực 6 số");
-        if(untrusted){
+        if(untrusted||hasV21){
             try{
-                String challenge=AdminOtp.recoveryChallenge(this);
+                String challenge=hasV21
+                    ?DeviceOtpV21.recoveryChallengeForPurpose(this,DeviceOtpV21.Purpose.ADMIN)
+                    :AdminOtp.recoveryChallenge(this);
                 recoveryMode[0]=true;
-                input.setHint("Nhập mã khôi phục 6 số");
-                initialMessage=LauncherOperationalState.otpPromptText(true,true,challenge);
+                input.setHint("Nhập mã OTP Quản trị 6 số");
+                initialMessage=hasV21
+                    ?("Mục đích: Quản trị thiết bị\nMã thử thách (4 số): "+challenge+"\nNhập mã OTP 6 số cấp từ Manager cho mục đích Quản trị.")
+                    :LauncherOperationalState.otpPromptText(true,true,challenge);
             }catch(Exception ignored){}
         }
         AlertDialog dialog=new AlertDialog.Builder(this).setTitle(title)
@@ -1538,14 +1553,26 @@ public class MainActivity extends Activity {
         dialog.setOnShowListener(d->{
             dialog.getButton(DialogInterface.BUTTON_NEUTRAL).setOnClickListener(v->{
                 try{
-                    String challenge=AdminOtp.recoveryChallenge(this);
-                    recoveryMode[0]=true;input.setText("");input.setHint("Nhập mã khôi phục 6 số");
-                    dialog.setMessage(LauncherOperationalState.otpPromptText(AdminOtp.clockUntrusted(this),true,challenge));
+                    String challenge=hasV21
+                        ?DeviceOtpV21.recoveryChallengeForPurpose(this,DeviceOtpV21.Purpose.ADMIN)
+                        :AdminOtp.recoveryChallenge(this);
+                    recoveryMode[0]=true;input.setText("");input.setHint("Nhập mã OTP Quản trị 6 số");
+                    dialog.setMessage(hasV21
+                        ?("Mục đích: Quản trị thiết bị\nMã thử thách (4 số): "+challenge+"\nNhập mã OTP 6 số cấp từ Manager cho mục đích Quản trị.")
+                        :LauncherOperationalState.otpPromptText(AdminOtp.clockUntrusted(this),true,challenge));
                 }catch(Exception e){input.setError("Không tạo được mã thử thách");}
             });
             dialog.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener(v->{
                 try{
-                    if(AdminOtp.verify(this,input.getText().toString().trim(),recoveryMode[0])){
+                    String code=input.getText().toString().trim();
+                    boolean ok;
+                    if(hasV21&&recoveryMode[0]){
+                        ok=DeviceOtpV21.verifyPurposeRecovery(this,DeviceOtpV21.Purpose.ADMIN,code);
+                        if(!ok&&!AdminOtp.clockUntrusted(this))ok=AdminOtp.verify(this,code,false);
+                    }else{
+                        ok=AdminOtp.verify(this,code,recoveryMode[0]);
+                    }
+                    if(ok){
                         LauncherDiagnostics.recordSecurityEvent(this,"fleet_admin_otp",true);
                         dialog.dismiss();onSuccess.run();
                     }else{

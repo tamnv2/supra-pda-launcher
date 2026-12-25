@@ -28,6 +28,11 @@ import javax.crypto.spec.SecretKeySpec;
 final class DeviceOtpV21 {
     interface Transport { JSONObject call(String action, JSONObject body) throws Exception; }
 
+    enum Purpose {
+        EXIT_SESSION,
+        ADMIN
+    }
+
     enum KeyState {
         NONE, PENDING, PROVISIONED, ACTIVE, RETIRING, REVOKED;
 
@@ -130,6 +135,33 @@ final class DeviceOtpV21 {
             throw new IllegalArgumentException("Invalid V2.1 recovery input");
         }
         byte[] message = ("SUPRA-PDA-OTP-V21-REC4\n" + deviceKey + "\n" + serial + "\n" + otpKeyVersion + "\n" + challenge4)
+                .getBytes(StandardCharsets.UTF_8);
+        Mac mac = Mac.getInstance("HmacSHA256");
+        mac.init(key);
+        return dynamicTruncate6(mac.doFinal(message));
+    }
+
+    /**
+     * V2.2 purpose-bound 4-to-6 offline recovery:
+     * HMAC-SHA256(device_otp_key, "SUPRA-PDA-OTP-V22-REC4P\n<purpose>\n<device_key>\n<serial>\n<otp_key_version>\n<challenge4>")
+     */
+    static String recoveryPurpose4To6(byte[] rawKey32, Purpose purpose, String deviceKey, String serial, long otpKeyVersion, String challenge4)
+            throws GeneralSecurityException {
+        if (rawKey32 == null || rawKey32.length != 32) {
+            throw new IllegalArgumentException("Invalid device OTP key length");
+        }
+        return recoveryPurpose4To6(new SecretKeySpec(rawKey32, "HmacSHA256"), purpose, deviceKey, serial, otpKeyVersion, challenge4);
+    }
+
+    static String recoveryPurpose4To6(SecretKey key, Purpose purpose, String deviceKey, String serial, long otpKeyVersion, String challenge4)
+            throws GeneralSecurityException {
+        if (key == null || purpose == null || deviceKey == null || !deviceKey.matches("[0-9a-f]{64}")
+                || serial == null || serial.trim().isEmpty()
+                || otpKeyVersion < 1
+                || challenge4 == null || !challenge4.matches("[0-9]{4}")) {
+            throw new IllegalArgumentException("Invalid V2.2 purpose recovery input");
+        }
+        byte[] message = ("SUPRA-PDA-OTP-V22-REC4P\n" + purpose.name() + "\n" + deviceKey + "\n" + serial.trim() + "\n" + otpKeyVersion + "\n" + challenge4)
                 .getBytes(StandardCharsets.UTF_8);
         Mac mac = Mac.getInstance("HmacSHA256");
         mac.init(key);
@@ -471,6 +503,119 @@ final class DeviceOtpV21 {
             edit.putInt("failures", nextFailures).putLong("blocked", nextFailures >= 3 ? elapsed + LOCK_MS : 0L);
         }
         if (!edit.commit()) throw new IllegalStateException("Device OTP verify persist failed");
+        return valid;
+    }
+
+    private static String purposeSuffix(Purpose purpose) {
+        return purpose == Purpose.EXIT_SESSION ? "_exit" : "_admin";
+    }
+
+    /**
+     * Purpose-bound 4-digit offline challenge (preserving leading zeros).
+     * EXIT_SESSION is bound to the active loan session; ADMIN is bound to device + key version.
+     */
+    static synchronized String recoveryChallengeForPurpose(Context c, Purpose purpose) throws Exception {
+        if (purpose == null || !available(c)) throw new IllegalStateException("Device OTP unavailable");
+        String suf = purposeSuffix(purpose);
+        SharedPreferences p = prefs(c);
+        String session = purpose == Purpose.EXIT_SESSION ? currentSessionId(c) : "";
+        if (purpose == Purpose.EXIT_SESSION && session.isEmpty()) {
+            throw new IllegalStateException("No active loan session");
+        }
+        String current = p.getString("challenge" + suf, "");
+        String boundSession = p.getString("challenge_session" + suf, "");
+        long boundKeyVer = p.getLong("challenge_key_ver" + suf, 0L);
+        long ver = version(c);
+        long elapsed = SystemClock.elapsedRealtime();
+        int b = boot(c);
+
+        if (!session.equals(boundSession) || boundKeyVer != ver) {
+            p.edit().remove("challenge" + suf).remove("challenge_session" + suf).remove("challenge_key_ver" + suf).commit();
+            current = "";
+        }
+        if (current.matches("[0-9]{4}")
+                && session.equals(boundSession)
+                && boundKeyVer == ver
+                && p.getInt("challenge_boot" + suf, -2) == b
+                && elapsed >= p.getLong("challenge_elapsed" + suf, -1L)
+                && elapsed - p.getLong("challenge_elapsed" + suf, -1L) <= LOCK_MS) {
+            return current;
+        }
+
+        BitSet used = BitSet.valueOf(android.util.Base64.decode(p.getString("used_challenges" + suf, ""), android.util.Base64.NO_WRAP));
+        if (used.cardinality() >= 10_000) {
+            throw new IllegalStateException("Recovery challenges exhausted; rotate device OTP key");
+        }
+        int start = new SecureRandom().nextInt(10_000);
+        int index = used.nextClearBit(start);
+        if (index >= 10_000) index = used.nextClearBit(0);
+        used.set(index);
+        String challenge = String.format(Locale.ROOT, "%04d", index);
+        if (!p.edit()
+                .putString("used_challenges" + suf, android.util.Base64.encodeToString(used.toByteArray(), android.util.Base64.NO_WRAP))
+                .putString("challenge" + suf, challenge)
+                .putString("challenge_session" + suf, session)
+                .putLong("challenge_key_ver" + suf, ver)
+                .putLong("challenge_elapsed" + suf, elapsed)
+                .putInt("challenge_boot" + suf, b)
+                .commit()) {
+            throw new IllegalStateException("Device OTP purpose challenge persist failed");
+        }
+        return challenge;
+    }
+
+    /**
+     * Verifies a purpose-bound V2.2 6-digit OTP strictly for the given purpose.
+     * Never falls back to unscoped V2.1 REC4 or the opposite purpose.
+     */
+    static synchronized boolean verifyPurposeRecovery(Context c, Purpose purpose, String supplied) throws Exception {
+        if (purpose == null || !available(c) || supplied == null || !supplied.matches("[0-9]{6}")) return false;
+        String suf = purposeSuffix(purpose);
+        SharedPreferences p = prefs(c);
+        long elapsed = SystemClock.elapsedRealtime();
+        int b = boot(c);
+        int failures = p.getInt("failures" + suf, 0);
+        long blocked = p.getLong("blocked" + suf, 0L);
+
+        if (failures >= 3 && (p.getInt("failure_boot" + suf, -2) != b || elapsed < p.getLong("failure_elapsed" + suf, 0L))) {
+            blocked = elapsed + LOCK_MS;
+            if (!p.edit().putInt("failure_boot" + suf, b).putLong("failure_elapsed" + suf, elapsed).putLong("blocked" + suf, blocked).commit()) {
+                throw new IllegalStateException("Device OTP lock persist failed");
+            }
+        }
+        if (failures >= 3 && elapsed < blocked) return false;
+        if (failures >= 3) failures = 0;
+
+        long ver = version(c);
+        SecretKey key = loadKey(ver);
+        String deviceKey = Prefs.getRegistryDeviceKey(c);
+        String challenge = p.getString("challenge" + suf, "");
+        String session = purpose == Purpose.EXIT_SESSION ? currentSessionId(c) : "";
+        String boundSession = p.getString("challenge_session" + suf, "");
+        long boundKeyVer = p.getLong("challenge_key_ver" + suf, 0L);
+        long delta = elapsed - p.getLong("challenge_elapsed" + suf, -1L);
+        String serial = deviceSerial(c);
+
+        boolean valid = false;
+        if (challenge.matches("[0-9]{4}")
+                && (purpose != Purpose.EXIT_SESSION || !session.isEmpty())
+                && session.equals(boundSession)
+                && boundKeyVer == ver
+                && !serial.isEmpty()
+                && p.getInt("challenge_boot" + suf, -2) == b
+                && delta >= 0 && delta <= LOCK_MS) {
+            valid = constantTimeEquals(recoveryPurpose4To6(key, purpose, deviceKey, serial, ver, challenge), supplied);
+        }
+
+        SharedPreferences.Editor edit = p.edit().putInt("failure_boot" + suf, b).putLong("failure_elapsed" + suf, elapsed);
+        if (valid) {
+            edit.putInt("failures" + suf, 0).putLong("blocked" + suf, 0L)
+                    .remove("challenge" + suf).remove("challenge_session" + suf).remove("challenge_key_ver" + suf);
+        } else {
+            int nextFailures = failures + 1;
+            edit.putInt("failures" + suf, nextFailures).putLong("blocked" + suf, nextFailures >= 3 ? elapsed + LOCK_MS : 0L);
+        }
+        if (!edit.commit()) throw new IllegalStateException("Device OTP purpose verify persist failed");
         return valid;
     }
 }
