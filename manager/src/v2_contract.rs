@@ -1136,6 +1136,7 @@ pub enum ManagerEvent {
     Changed,
     DeviceBattery { device_key: String, battery: Battery },
     DeviceDisconnecting { device_key: String, generation: u64, at_ms: i64 },
+    DeviceScreen { device_key: String, screen: Value },
     Unknown,
 }
 pub fn parse_event(text: &str) -> ManagerEvent {
@@ -1153,6 +1154,7 @@ pub fn parse_event(text: &str) -> ManagerEvent {
             }
         }
         Some("device_disconnecting") if s("device_key").len() == 64 => ManagerEvent::DeviceDisconnecting { device_key: s("device_key"), generation: u("connection_generation"), at_ms: v.get("disconnected_at").and_then(Value::as_i64).unwrap_or(0) },
+        Some("device_screen") if s("device_key").len() == 64 && v.get("screen").is_some_and(Value::is_object) => ManagerEvent::DeviceScreen { device_key: s("device_key"), screen: v.get("screen").cloned().unwrap_or(Value::Null) },
         _ => ManagerEvent::Unknown,
     }
 }

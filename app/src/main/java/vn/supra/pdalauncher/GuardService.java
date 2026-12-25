@@ -27,7 +27,8 @@ public class GuardService extends AccessibilityService {
         android.os.PowerManager pm=(android.os.PowerManager)getSystemService(Context.POWER_SERVICE);
         if(OfflineSessionJournal.revoked(GuardService.this))ManagedEvents.stop();
         else if(pm!=null&&pm.isInteractive()&&OfflineSessionJournal.enrolled(GuardService.this)&&EnterprisePolicy.isDefaultHome(GuardService.this))
-            {ChargeEvents.observeIntent(GuardService.this,BatteryTelemetry.sticky(GuardService.this),null);ManagedEvents.tick(GuardService.this,null);ManagedSync.run(GuardService.this,false,null);}
+            {ScreenPresence.reconcile(GuardService.this,true);ChargeEvents.observeIntent(GuardService.this,BatteryTelemetry.sticky(GuardService.this),null);ManagedEvents.tick(GuardService.this,null);ManagedSync.run(GuardService.this,false,null);}
+        else if(OfflineSessionJournal.enrolled(GuardService.this)){ScreenPresence.reconcile(GuardService.this,false);}
         if(!OfflineSessionJournal.revoked(GuardService.this))TimedLock.reconcile(GuardService.this);
         if(!OfflineSessionJournal.revoked(GuardService.this))LockController.reconcile(GuardService.this);
         maintenanceHandler.postDelayed(this,5000L);
@@ -50,6 +51,7 @@ public class GuardService extends AccessibilityService {
         super.onServiceConnected();
         if(releaseRequested()){disableSelf();return;}
         active=this;connected=true;
+        ScreenPresence.ensureRegistered(this);
         reloadAllowedPackages();
         reloadInputMethodPackages();
 

@@ -488,6 +488,7 @@ impl RelayClient{
             "online":c.get("online").cloned().unwrap_or(Value::Null),
             "offline":c.get("offline").cloned().unwrap_or(Value::Null),
             "truncated":c.get("truncated").cloned().unwrap_or(Value::Null),
+            "devices":c.get("devices").cloned().unwrap_or_else(||json!([])),
         }));
         let stats=if page.stats.is_some()||page.pending_repair.is_some()||kpi.is_some()||page.kpi_v2.is_some()||page.kpi_v21.is_some()||connectivity.is_some()
             ||page.policy_exceptions.is_some()||page.manual_assets.is_some()||page.global_policy_revision.is_some()||page.global_package_deny.is_some()||page.delete_modes.is_some()||page.force_return_modes.is_some()||page.notice_revoke_v1.is_some(){

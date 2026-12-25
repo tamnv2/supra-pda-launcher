@@ -177,6 +177,10 @@ final class ManagedRelay {
             if(telemetry!=null)request.put("telemetry_v1",telemetry);
         } catch(Exception ignored){/* Telemetry must not prevent management sync. */}
         try {
+            JSONObject screen=ScreenPresence.snapshotForHttp(c);
+            if(screen!=null)request.put("screen_v1",screen);
+        } catch(Exception ignored){/* Screen presence must not prevent management sync. */}
+        try {
             request.put("launcher_capabilities",DeviceControlAdapter.capabilitiesJson(c));
         } catch(Exception ignored){/* Capabilities must not prevent management sync. */}
         JSONObject maintenance=OfflineSessionJournal.maintenance(c);

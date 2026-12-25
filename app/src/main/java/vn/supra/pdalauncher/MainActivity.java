@@ -169,6 +169,7 @@ public class MainActivity extends Activity {
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         LauncherDiagnostics.initialize(this);
+        ScreenPresence.ensureRegistered(this);
         acceptSetupIntent(getIntent());
         buildUi();
         if(OfflineSessionJournal.revoked(this)){showRevokedScreen();applyImmersive();return;}
@@ -249,6 +250,7 @@ public class MainActivity extends Activity {
         loadAllowedApps();
         refreshManagedSession();
         ChargeEvents.initialize(this);
+        ScreenPresence.reconcile(this,true);
         ManagedSync.schedule(this);
         syncManaged(false);
         ManagedNetworkPolicy.triggerRecovery(this, "resume");
