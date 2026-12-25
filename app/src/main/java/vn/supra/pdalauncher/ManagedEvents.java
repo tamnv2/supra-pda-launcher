@@ -39,6 +39,7 @@ final class ManagedEvents{
             @Override public void onOpen(WebSocket ws,Response response){
                 synchronized(ManagedEvents.class){if(socket!=ws){ws.cancel();return;}live=true;retry=2_000;}
                 BatteryTelemetry.sendOnOpen(c);
+                ScreenPresence.sendOnOpen(c);
                 hint(c);
             }
             @Override public void onMessage(WebSocket ws,String value){synchronized(ManagedEvents.class){if(socket!=ws)return;}if(value.contains("\"type\":\"changed\""))hint(c);}
@@ -58,6 +59,13 @@ final class ManagedEvents{
         WebSocket ws;
         synchronized(ManagedEvents.class){if(socket==null||!live)return;ws=socket;}
         try{ws.send(message.toString());}catch(RuntimeException ignored){/* reconnect resends */}
+    }
+    /** Screen presence transition/renewal over the existing authenticated socket. */
+    static boolean sendScreen(org.json.JSONObject message){
+        if(message==null)return false;
+        WebSocket ws;
+        synchronized(ManagedEvents.class){if(socket==null||!live)return false;ws=socket;}
+        try{return ws.send(message.toString());}catch(RuntimeException ignored){return false;}
     }
     private static synchronized void failed(WebSocket ws){if(socket!=ws)return;socket=null;live=false;next=SystemClock.elapsedRealtime()+retry+ManagedSync.failureJitter(retry);retry=Math.min(60_000L,retry*2);}
     static synchronized void clearDiscovery(){discovery=null;}

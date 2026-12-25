@@ -11,6 +11,107 @@ pub const WS_RECONCILE_MS: u64 = 600_000; // safety net while the socket is heal
 pub const FALLBACK_BASE_MS: u64 = 15_000;
 pub const FALLBACK_MAX_MS: u64 = 300_000;
 pub const OFFLINE_MAX_MS: u64 = 600_000; // spec: offline 5–10 min
+pub const SCREEN_OFFLINE_MS: i64 = 300_000; // 1A/2A/3A: 300s screen-off expiry
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScreenPresence {
+    pub interactive: bool,
+    pub last_active_at: i64,
+    pub off_since_at: Option<i64>,
+    pub offline_at: Option<i64>,
+    /// local_now_ms - server_now_ms captured when received, so local expiry uses server anchor safely.
+    pub local_offset_ms: i64,
+    pub seq: u64,
+    pub session_id: String,
+}
+
+impl ScreenPresence {
+    pub fn from_wire(v: &serde_json::Value, local_now_ms: i64) -> Option<Self> {
+        if v.get("supported").and_then(serde_json::Value::as_bool) != Some(true) {
+            return None;
+        }
+        let interactive = v.get("interactive").and_then(serde_json::Value::as_bool)?;
+        let last_active_at = v.get("last_active_at").and_then(serde_json::Value::as_i64).unwrap_or(0);
+        let off_since_at = v.get("off_since_at").and_then(serde_json::Value::as_i64).filter(|&t| t > 0);
+        let offline_at = v.get("offline_at").and_then(serde_json::Value::as_i64).filter(|&t| t > 0);
+        let server_now = v.get("server_now_ms").and_then(serde_json::Value::as_i64).unwrap_or(local_now_ms);
+        let seq = v.get("seq").and_then(serde_json::Value::as_u64).unwrap_or(0);
+        let session_id = v.get("session_id").and_then(serde_json::Value::as_str).unwrap_or("").to_owned();
+        Some(Self {
+            interactive,
+            last_active_at,
+            off_since_at,
+            offline_at,
+            local_offset_ms: local_now_ms.saturating_sub(server_now),
+            seq,
+            session_id,
+        })
+    }
+
+    pub fn estimated_server_now(&self, local_now_ms: i64) -> i64 {
+        local_now_ms.saturating_sub(self.local_offset_ms)
+    }
+
+    pub fn is_online_at(&self, local_now_ms: i64) -> bool {
+        let s_now = self.estimated_server_now(local_now_ms);
+        if self.interactive {
+            self.last_active_at > 0 && s_now < self.last_active_at.saturating_add(SCREEN_OFFLINE_MS)
+        } else {
+            self.off_since_at.is_some()
+                && self.offline_at.is_some_and(|dl| s_now < dl)
+        }
+    }
+
+    pub fn local_expiry_ms(&self) -> Option<i64> {
+        let server_dl = if self.interactive {
+            (self.last_active_at > 0).then(|| self.last_active_at.saturating_add(SCREEN_OFFLINE_MS))
+        } else {
+            self.offline_at
+        }?;
+        Some(server_dl.saturating_add(self.local_offset_ms))
+    }
+}
+
+#[derive(Default, Debug)]
+pub struct ScreenPresenceTracker {
+    map: HashMap<String, ScreenPresence>,
+}
+
+impl ScreenPresenceTracker {
+    pub fn get(&self, key: &str) -> Option<&ScreenPresence> {
+        self.map.get(key)
+    }
+
+    pub fn apply(&mut self, key: &str, incoming: ScreenPresence) -> bool {
+        if let Some(prev) = self.map.get(key) {
+            if !prev.session_id.is_empty() && prev.session_id == incoming.session_id {
+                if incoming.seq < prev.seq {
+                    return false;
+                }
+                if incoming.seq == prev.seq
+                    && incoming.last_active_at <= prev.last_active_at
+                    && incoming.interactive == prev.interactive
+                {
+                    return false;
+                }
+            }
+        }
+        self.map.insert(key.to_owned(), incoming);
+        true
+    }
+
+    pub fn remove(&mut self, key: &str) {
+        self.map.remove(key);
+    }
+
+    pub fn clear(&mut self) {
+        self.map.clear();
+    }
+
+    pub fn snapshot(&self) -> std::collections::BTreeMap<String, ScreenPresence> {
+        self.map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action { Idle, HttpSync, Sweep }
@@ -156,5 +257,33 @@ mod tests {
         t.remove("d");
         assert_eq!(t.get("d"), Presence::Offline);
         assert_eq!(t.get("unknown"), Presence::Offline);
+    }
+    #[test] fn screen_presence_299s_300s_local_expiry_and_order_guards() {
+        let mut st = ScreenPresenceTracker::default();
+        let on_wire = serde_json::json!({
+            "supported": true, "interactive": true, "last_active_at": 1_000_000,
+            "off_since_at": null, "offline_at": 1_300_000, "server_now_ms": 1_000_000,
+            "seq": 2, "session_id": "s1"
+        });
+        let sp_on = ScreenPresence::from_wire(&on_wire, 1_005_000).unwrap();
+        assert!(st.apply("k1", sp_on));
+        assert!(st.get("k1").unwrap().is_online_at(1_005_000));
+        // Stale seq=1 ignored
+        let stale_off = serde_json::json!({
+            "supported": true, "interactive": false, "last_active_at": 900_000,
+            "off_since_at": 950_000, "offline_at": 1_250_000, "server_now_ms": 1_000_000,
+            "seq": 1, "session_id": "s1"
+        });
+        assert!(!st.apply("k1", ScreenPresence::from_wire(&stale_off, 1_005_000).unwrap()));
+        // Screen OFF at server t=1_010_000 -> offline_at=1_310_000 (local offset +5000 -> local deadline 1_315_000)
+        let off_wire = serde_json::json!({
+            "supported": true, "interactive": false, "last_active_at": 1_000_000,
+            "off_since_at": 1_010_000, "offline_at": 1_310_000, "server_now_ms": 1_010_000,
+            "seq": 3, "session_id": "s1"
+        });
+        assert!(st.apply("k1", ScreenPresence::from_wire(&off_wire, 1_015_000).unwrap()));
+        assert!(st.get("k1").unwrap().is_online_at(1_314_999), "299.999s after OFF must stay Online");
+        assert!(!st.get("k1").unwrap().is_online_at(1_315_000), "300s after OFF must expire Offline locally");
+        assert_eq!(st.get("k1").unwrap().local_expiry_ms(), Some(1_315_000));
     }
 }

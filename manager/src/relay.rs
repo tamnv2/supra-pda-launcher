@@ -314,7 +314,10 @@ impl RelayClient{
     pub fn timed_lock(&self,keys:&[String],minutes:u32)->Result<Value,RelayError>{self.call("timed-lock",json!({"device_keys":keys,"minutes":minutes}))}
     pub fn notice_send(&self,id:&str,keys:&[String],text:&str,ttl:u32)->Result<Value,RelayError>{self.call("notice-send",json!({"message_id":id,"device_keys":keys,"text":text,"ttl_minutes":ttl}))}
     pub fn notice_status(&self,id:&str)->Result<Value,RelayError>{self.call("notice-status",json!({"message_id":id}))}
-    pub fn notice_list(&self)->Result<Value,RelayError>{self.call("notice-list",json!({}))}
+    pub fn notice_list(&self)->Result<Value,RelayError>{self.notice_list_scoped("active",50,0)}
+    pub fn notice_list_scoped(&self,scope:&str,limit:u32,offset:u32)->Result<Value,RelayError>{
+        self.call("notice-list",json!({"scope":scope,"limit":limit,"offset":offset}))
+    }
     pub fn notice_revoke(&self,id:&str,keys:Option<&[String]>,reason:&str,idempotency_key:&str)->Result<Value,RelayError>{
         let mut body=json!({"message_id":id,"reason":reason,"idempotency_key":idempotency_key});
         if let Some(k)=keys{body["device_keys"]=json!(k);}
@@ -485,6 +488,7 @@ impl RelayClient{
             "online":c.get("online").cloned().unwrap_or(Value::Null),
             "offline":c.get("offline").cloned().unwrap_or(Value::Null),
             "truncated":c.get("truncated").cloned().unwrap_or(Value::Null),
+            "devices":c.get("devices").cloned().unwrap_or_else(||json!([])),
         }));
         let stats=if page.stats.is_some()||page.pending_repair.is_some()||kpi.is_some()||page.kpi_v2.is_some()||page.kpi_v21.is_some()||connectivity.is_some()
             ||page.policy_exceptions.is_some()||page.manual_assets.is_some()||page.global_policy_revision.is_some()||page.global_package_deny.is_some()||page.delete_modes.is_some()||page.force_return_modes.is_some()||page.notice_revoke_v1.is_some(){
