@@ -337,6 +337,7 @@ pub fn parse_strict_semver3(raw:&str)->Option<(u32,u32,u32)>{
 pub fn extract_ota_target(stats:Option<&Value>)->Option<OtaTarget>{
     let t=stats?.get("ota_target")?;
     if t.get("status").and_then(Value::as_str)!=Some("verified"){return None;}
+    if t.get("release_tag").and_then(Value::as_str).is_some_and(|tag|tag.trim().starts_with("manager-v")){return None;}
     let ver=t.get("version").and_then(Value::as_str)?.trim();
     let semver=parse_strict_semver3(ver)?;
     let stale=t.get("stale").and_then(Value::as_bool).unwrap_or(false);
@@ -368,6 +369,8 @@ pub fn is_row_ota_outdated(v:&Value,target:Option<&OtaTarget>)->bool{
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct LauncherCellInfo{
     pub label:String,
+    pub version_label:String,
+    pub mode_label:&'static str,
     pub ota_status:OtaRowStatus,
     pub ota_outdated:bool,
     pub locked:bool,
@@ -380,6 +383,8 @@ pub fn launcher_column_display(v:&Value,at_ms:i64,live_locked:bool,target:Option
     if is_unenrolled_asset(v){
         return LauncherCellInfo{
             label:"Chưa cài".into(),
+            version_label:"Chưa cài".into(),
+            mode_label:"Chưa cài",
             ota_status:OtaRowStatus::NotApplicable,
             ota_outdated:false,
             locked:false,
@@ -390,6 +395,11 @@ pub fn launcher_column_display(v:&Value,at_ms:i64,live_locked:bool,target:Option
     let mode_prefix=if capabilities.is_owner_mode(v){"Owner"}else{"Thường"};
     let ver=row_launcher_version(v);
     let clean_ver=ver.trim().trim_start_matches(['v','V']);
+    let version_label=if clean_ver.is_empty(){
+        "—".into()
+    }else{
+        format!("v{clean_ver}")
+    };
     let label=if clean_ver.is_empty(){
         mode_prefix.to_owned()
     }else{
@@ -399,7 +409,18 @@ pub fn launcher_column_display(v:&Value,at_ms:i64,live_locked:bool,target:Option
     let ota_status=evaluate_row_ota(v,target);
     let ota_outdated=ota_status.is_outdated();
     let health_warning=capabilities.has_health_warning();
-    LauncherCellInfo{label,ota_status,ota_outdated,locked,health_warning,capabilities}
+    LauncherCellInfo{label,version_label,mode_label:mode_prefix,ota_status,ota_outdated,locked,health_warning,capabilities}
+}
+
+pub fn version_sort_key(v:&Value)->String{
+    if is_unenrolled_asset(v){return "0:00000.00000.00000:chua cai".into();}
+    let ver=row_launcher_version(v);
+    if let Some((a,b,c))=parse_strict_semver3(&ver){
+        format!("2:{a:05}.{b:05}.{c:05}")
+    }else{
+        let clean=ver.trim().trim_start_matches(['v','V']).to_lowercase();
+        if clean.is_empty(){"1:00000.00000.00000".into()}else{format!("1:{clean}")}
+    }
 }
 
 pub fn row_locked_from_snapshot(v:&Value,at_ms:i64)->bool{
@@ -1454,5 +1475,64 @@ mod tests{
         let good_review=json!({"device_key":"f".repeat(64),"serial":"GOOD-R","asset_state":"AVAILABLE","exterior":"GOOD","review_required":true,"asset_revision":1});
         assert_eq!(exterior_column_display(&good_review),("Nguyên vẹn",ExteriorTone::Intact));
         assert!(review_flag(&good_review));
+    }
+
+    #[test]
+    fn manager_1024_1a_version_column_labels_no_vv_and_manager_release_excluded(){
+        let target_419=extract_ota_target(Some(&json!({"ota_target":{"status":"verified","version":"0.4.19","release_tag":"v0.4.19","stale":false}}))).unwrap();
+        // Release manager-v* MUST NOT be treated as an APK OTA target
+        let mgr_release_stats=json!({"ota_target":{"status":"verified","version":"1.0.24","release_tag":"manager-v1.0.24","stale":false}});
+        assert!(extract_ota_target(Some(&mgr_release_stats)).is_none(),"manager-v* release must never count as APK target");
+
+        let r_owner_419=json!({"device_key":"1".repeat(64),"serial":"P1","launcher_version":"0.4.19","launcher_mode":"OWNER"});
+        let r_norm_v418=json!({"device_key":"2".repeat(64),"serial":"P2","launcher_version":"v0.4.18","launcher_mode":"STANDARD"});
+        let r_vv_417=json!({"device_key":"3".repeat(64),"serial":"P3","launcher_version":"vv0.4.17","launcher_mode":"OWNER"});
+        let r_missing_ver=json!({"device_key":"4".repeat(64),"serial":"P4","launcher_version":"","launcher_mode":"OWNER"});
+        let r_manual=json!({"device_key":"5".repeat(64),"serial":"P5","manual_asset_only":true});
+        let r_locked=json!({"device_key":"6".repeat(64),"serial":"P6","launcher_version":"0.4.19","lifecycle":"LOCKED"});
+
+        let c1=launcher_column_display(&r_owner_419,1_000_000,false,Some(&target_419));
+        assert_eq!(c1.version_label,"v0.4.19");
+        assert_eq!(c1.label,"Owner_v0.4.19");
+        assert_eq!(c1.mode_label,"Owner");
+        assert!(!c1.ota_outdated);
+
+        let c2=launcher_column_display(&r_norm_v418,1_000_000,false,Some(&target_419));
+        assert_eq!(c2.version_label,"v0.4.18");
+        assert_eq!(c2.label,"Thường_v0.4.18");
+        assert_eq!(c2.mode_label,"Thường");
+        assert!(c2.ota_outdated);
+
+        let c3=launcher_column_display(&r_vv_417,1_000_000,false,Some(&target_419));
+        assert_eq!(c3.version_label,"v0.4.17");
+        assert!(!c3.version_label.starts_with("vv"));
+        assert!(c3.ota_outdated);
+
+        let c4=launcher_column_display(&r_missing_ver,1_000_000,false,Some(&target_419));
+        assert_eq!(c4.version_label,"—");
+        assert!(c4.ota_outdated,"missing version must NOT be treated as up-to-date");
+
+        let c5=launcher_column_display(&r_manual,1_000_000,false,Some(&target_419));
+        assert_eq!(c5.version_label,"Chưa cài");
+        assert_eq!(c5.label,"Chưa cài");
+        assert!(!c5.ota_outdated);
+
+        let c6=launcher_column_display(&r_locked,1_000_000,false,Some(&target_419));
+        assert_eq!(c6.version_label,"v0.4.19");
+        assert!(c6.locked);
+
+        // Version sort keeps semver order (0.4.9 < 0.4.10 < 0.4.18 < 0.4.19)
+        let r_409=json!({"device_key":"7".repeat(64),"serial":"P7","launcher_version":"0.4.9"});
+        let r_410=json!({"device_key":"8".repeat(64),"serial":"P8","launcher_version":"0.4.10"});
+        assert!(version_sort_key(&r_manual)<version_sort_key(&r_missing_ver));
+        assert!(version_sort_key(&r_missing_ver)<version_sort_key(&r_409));
+        assert!(version_sort_key(&r_409)<version_sort_key(&r_410));
+        assert!(version_sort_key(&r_410)<version_sort_key(&r_norm_v418));
+        assert!(version_sort_key(&r_norm_v418)<version_sort_key(&r_owner_419));
+
+        // KPI with manager-v1.0.24 release does NOT mark 0.4.19 rows outdated
+        let kpi_mgr=compute_kpi_12(&[r_owner_419,r_norm_v418],Some(&mgr_release_stats),&BTreeSet::new(),1_000_000);
+        assert!(!kpi_mgr.ota_target_verified);
+        assert_eq!(kpi_mgr.ota_outdated,0);
     }
 }
