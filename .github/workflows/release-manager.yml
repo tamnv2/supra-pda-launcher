@@ -78,8 +78,18 @@ jobs:
           Remove-Item $review
           $name = "SUPRA-PDA-Manager-v$env:VERSION.exe"
           Copy-Item $exe "dist/$name"
+          $size = (Get-Item "dist/$name").Length
           $hash = (Get-FileHash "dist/$name" -Algorithm SHA256).Hash.ToLower()
           "$hash  $name" | Set-Content -Encoding ascii "dist/$name.sha256"
+          $manifest = [ordered]@{
+            schema = "supra.manager.ota.v1"
+            release_tag = "manager-v$env:VERSION"
+            version = $env:VERSION
+            asset = $name
+            size = [int64]$size
+            sha256 = $hash
+          }
+          $manifest | ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 "dist/manager-ota.json"
       - uses: actions/upload-artifact@v4
         with:
           name: approved-manager
@@ -100,7 +110,7 @@ jobs:
         with:
           name: approved-manager
           path: dist
-      - name: Publish only Manager EXE and checksum
+      - name: Publish only Manager EXE, checksum and OTA manifest
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
@@ -115,5 +125,24 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then exit 1; fi
           if git ls-remote --tags --exit-code origin "refs/tags/$TAG" >/dev/null 2>&1; then exit 1; fi
           (cd dist && sha256sum -c "$NAME.sha256")
-          gh release create "$TAG" "dist/$NAME" "dist/$NAME.sha256" --target "$GITHUB_SHA" \
+          python3 - "$VERSION" "$TAG" "$NAME" <<'PY'
+          import hashlib, json, os, sys
+          ver, tag, name = sys.argv[1:4]
+          exe_path = os.path.join("dist", name)
+          manifest_path = os.path.join("dist", "manager-ota.json")
+          with open(exe_path, "rb") as f:
+              actual_hash = hashlib.sha256(f.read()).hexdigest()
+          actual_size = os.path.getsize(exe_path)
+          with open(manifest_path, "r", encoding="utf-8-sig") as f:
+              m = json.load(f)
+          assert m == {
+              "schema": "supra.manager.ota.v1",
+              "release_tag": tag,
+              "version": ver,
+              "asset": name,
+              "size": actual_size,
+              "sha256": actual_hash,
+          }, f"manager-ota.json mismatch: {m}"
+          PY
+          gh release create "$TAG" "dist/$NAME" "dist/$NAME.sha256" "dist/manager-ota.json" --target "$GITHUB_SHA" \
             --title "SUPRA PDA Manager $VERSION" --notes "Owner approved Manager-only desktop release. No Launcher APK, Inventory deployment or PDA rollout change." --latest=false

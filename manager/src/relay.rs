@@ -151,7 +151,8 @@ struct SyncPage {#[serde(default)] archive:Option<Vec<Value>>,events:Vec<WireEve
     #[serde(default)] global_policy_revision:Option<i64>,#[serde(default)] global_package_deny:Option<Vec<String>>,
     #[serde(default)] delete_modes:Option<Vec<String>>,
     #[serde(default)] force_return_modes:Option<Vec<String>>,
-    #[serde(default)] notice_revoke_v1:Option<bool>}
+    #[serde(default)] notice_revoke_v1:Option<bool>,
+    #[serde(default)] ota_target:Option<Value>}
 const KPI_KEYS:[&str;8]=["available","borrowed","broken","damaged","locked","pending_approval","pending_repair","total"];
 /// The KPI snapshot is a readback assertion: only trust it when it describes
 /// exactly the cursor this sync page returned. Anything else is a legacy or
@@ -490,12 +491,41 @@ impl RelayClient{
             "truncated":c.get("truncated").cloned().unwrap_or(Value::Null),
             "devices":c.get("devices").cloned().unwrap_or_else(||json!([])),
         }));
+        let resolved_ota_target=match page.ota_target.as_ref(){
+            Some(t) if t.get("status").and_then(Value::as_str)==Some("verified")&&t.get("version").and_then(Value::as_str).is_some()=>{
+                if let Ok(raw)=serde_json::to_vec(t){
+                    let _=store.save_setting("last_verified_ota_target_v1",&raw);
+                }
+                Some(t.clone())
+            }
+            Some(t)=>{
+                if let Ok(Some(raw))=store.setting("last_verified_ota_target_v1"){
+                    if let Ok(mut cached)=serde_json::from_slice::<Value>(&raw){
+                        if let Some(obj)=cached.as_object_mut(){
+                            obj.insert("stale".into(),Value::Bool(true));
+                        }
+                        Some(cached)
+                    }else{Some(t.clone())}
+                }else{Some(t.clone())}
+            }
+            None=>{
+                if let Ok(Some(raw))=store.setting("last_verified_ota_target_v1"){
+                    if let Ok(mut cached)=serde_json::from_slice::<Value>(&raw){
+                        if let Some(obj)=cached.as_object_mut(){
+                            obj.insert("stale".into(),Value::Bool(true));
+                        }
+                        Some(cached)
+                    }else{None}
+                }else{None}
+            }
+        };
         let stats=if page.stats.is_some()||page.pending_repair.is_some()||kpi.is_some()||page.kpi_v2.is_some()||page.kpi_v21.is_some()||connectivity.is_some()
-            ||page.policy_exceptions.is_some()||page.manual_assets.is_some()||page.global_policy_revision.is_some()||page.global_package_deny.is_some()||page.delete_modes.is_some()||page.force_return_modes.is_some()||page.notice_revoke_v1.is_some(){
+            ||page.policy_exceptions.is_some()||page.manual_assets.is_some()||page.global_policy_revision.is_some()||page.global_package_deny.is_some()||page.delete_modes.is_some()||page.force_return_modes.is_some()||page.notice_revoke_v1.is_some()||resolved_ota_target.is_some(){
             Some(json!({"stats":page.stats,"pending_repair":page.pending_repair,"kpi_snapshot":kpi,"kpi_v2":page.kpi_v2,"kpi_v21":page.kpi_v21,
                 "connectivity":connectivity,"policy_exceptions":page.policy_exceptions,"manual_assets":page.manual_assets,
                 "global_policy_revision":page.global_policy_revision,"global_package_deny":page.global_package_deny,
-                "delete_modes":page.delete_modes,"force_return_modes":page.force_return_modes,"notice_revoke_v1":page.notice_revoke_v1}))
+                "delete_modes":page.delete_modes,"force_return_modes":page.force_return_modes,"notice_revoke_v1":page.notice_revoke_v1,
+                "ota_target":resolved_ota_target}))
         }else{None};
         if let Some(archive)=&page.archive{if archive.len()>100{return Err(RelayError::Malformed);}store.apply_archive(archive).map_err(|_|RelayError::LocalStorage)?;}
         if let Some(rules)=&page.policy{
