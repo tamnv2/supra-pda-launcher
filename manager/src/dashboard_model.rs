@@ -205,47 +205,142 @@ impl OperationalStatus{
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum ExteriorTone{Intact,Broken,Review}
+pub enum ExteriorState{Intact,Broken,Unknown}
 
-/// Column 4 (`Ngoại quan`): NEVER prints "Hư hỏng". Legacy `DAMAGED` rows flagged with
-/// `review_required=true` display "Cần đối soát"; otherwise maps to "Vỡ màn hình" or "Nguyên vẹn".
-/// `review_required` chỉ có nghĩa khi Backend V2.1 trả kèm trường tài sản; Backend cũ dùng cờ này cho luồng khác.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ExteriorTone{Intact,Broken,Unknown}
+
+/// `review_required` là cờ đối soát độc lập với ngoại quan.
+/// Nếu có `canonical_review_required` (từ `pdam_asset`), luôn ưu tiên cờ canonical,
+/// tuyệt đối không để cờ legacy `pdam_condition` ghi đè `false`.
 pub fn review_flag(v:&Value)->bool{
+    if let Some(canon)=v.get("canonical_review_required").and_then(Value::as_bool){
+        return canon;
+    }
     v.get("review_required").and_then(Value::as_bool)==Some(true)
         &&(v.get("asset_state").is_some()||v.get("asset_revision").is_some()||v.get("exterior").is_some())
 }
-pub fn exterior_column_display(v:&Value)->(&'static str,ExteriorTone){
-    if review_flag(v){
-        return ("Cần đối soát",ExteriorTone::Review);
+
+pub fn review_source_mismatch(v:&Value)->bool{
+    if v.get("review_source_mismatch").and_then(Value::as_bool)==Some(true){return true;}
+    match (v.get("canonical_review_required").and_then(Value::as_bool),v.get("legacy_review_required").and_then(Value::as_bool)){
+        (Some(c),Some(l))=>c!=l,
+        _=>false,
     }
-    if is_row_screen_broken(v){
-        ("Vỡ màn hình",ExteriorTone::Broken)
+}
+
+pub fn exterior_tooltip(v:&Value)->Option<String>{
+    let (lbl,_)=exterior_column_display(v);
+    let rev=review_flag(v);
+    let mismatch=review_source_mismatch(v);
+    if rev{
+        if mismatch{
+            Some(format!("Ngoại quan: {lbl} • Cần đối soát (cờ tài sản và cờ cũ khác nhau — không tự gộp)"))
+        }else{
+            Some(format!("Ngoại quan: {lbl} • Cần đối soát"))
+        }
+    }else if mismatch{
+        Some(format!("Ngoại quan: {lbl} • Đã đối soát (giữ dấu vết cờ cũ khác biệt, không tự gộp)"))
+    }else if row_exterior_state(v)==ExteriorState::Unknown{
+        Some("Ngoại quan: Chưa xác định (thiếu dữ liệu ngoại quan; tình trạng hư hỏng không tự suy ra nguyên vẹn hay vỡ)".into())
     }else{
-        ("Nguyên vẹn",ExteriorTone::Intact)
+        None
+    }
+}
+
+pub fn row_exterior_state(v:&Value)->ExteriorState{
+    if let Some(raw)=v.get("exterior").and_then(Value::as_str).map(str::trim).filter(|s|!s.is_empty()){
+        if let Some(ext)=supra_pda_manager_core::v2_contract::Exterior::parse(raw){
+            return match ext{
+                supra_pda_manager_core::v2_contract::Exterior::ScreenBroken=>ExteriorState::Broken,
+                supra_pda_manager_core::v2_contract::Exterior::Good=>ExteriorState::Intact,
+            };
+        }
+        if raw.eq_ignore_ascii_case("UNKNOWN"){
+            return ExteriorState::Unknown;
+        }
+    }
+    match condition_state(v){
+        Some("SCREEN_BROKEN")=>ExteriorState::Broken,
+        Some("DAMAGED")=>{
+            if v.get("broken").and_then(Value::as_bool)==Some(true){
+                ExteriorState::Broken
+            }else{
+                ExteriorState::Unknown
+            }
+        }
+        Some("INTACT")=>if damaged(v)&&v.get("broken").and_then(Value::as_bool)!=Some(true){ExteriorState::Unknown}else{ExteriorState::Intact},
+        _=>{
+            if broken(v){
+                ExteriorState::Broken
+            }else if damaged(v){
+                ExteriorState::Unknown
+            }else{
+                ExteriorState::Intact
+            }
+        }
+    }
+}
+
+/// Column 4 (`Ngoại quan`): NEVER prints "Hư hỏng" and NEVER replaces the exterior label
+/// with "Cần đối soát". `review_required` is rendered independently as a warning icon + tooltip.
+pub fn exterior_column_display(v:&Value)->(&'static str,ExteriorTone){
+    match row_exterior_state(v){
+        ExteriorState::Intact=>("Nguyên vẹn",ExteriorTone::Intact),
+        ExteriorState::Broken=>("Vỡ màn hình",ExteriorTone::Broken),
+        ExteriorState::Unknown=>("Chưa xác định",ExteriorTone::Unknown),
     }
 }
 
 pub fn is_row_screen_broken(v:&Value)->bool{
-    if let Some(ext)=v.get("exterior").and_then(Value::as_str).and_then(supra_pda_manager_core::v2_contract::Exterior::parse){
-        return ext==supra_pda_manager_core::v2_contract::Exterior::ScreenBroken;
-    }
-    match condition_state(v){
-        Some("SCREEN_BROKEN")=>true,
-        Some("INTACT")=>false,
-        Some("DAMAGED")=>v.get("broken").and_then(Value::as_bool)==Some(true),
-        _=>broken(v),
+    row_exterior_state(v)==ExteriorState::Broken
+}
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct OtaTarget{
+    pub version:String,
+    pub semver:(u32,u32,u32),
+    pub stale:bool,
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum OtaRowStatus{
+    NotApplicable,
+    Unverified,
+    UpToDate,
+    Outdated,
+    HigherThanTarget,
+}
+impl OtaRowStatus{
+    pub fn is_outdated(self)->bool{
+        matches!(self,Self::Outdated|Self::HigherThanTarget)
     }
 }
 
-fn parse_semver3(raw:&str)->Option<(u32,u32,u32)>{
-    let s=raw.trim().trim_start_matches(['v','V']);
+pub fn parse_strict_semver3(raw:&str)->Option<(u32,u32,u32)>{
+    let s=raw.trim();
+    let s=s.strip_prefix('v').or_else(||s.strip_prefix('V')).unwrap_or(s);
     let mut parts=s.split('.');
-    let a=parts.next()?.parse::<u32>().ok()?;
-    let b=parts.next()?.parse::<u32>().ok()?;
-    let c_raw=parts.next()?;
-    let c_digits:String=c_raw.chars().take_while(|ch|ch.is_ascii_digit()).collect();
-    let c=c_digits.parse::<u32>().ok()?;
-    Some((a,b,c))
+    let p1=parts.next()?;
+    let p2=parts.next()?;
+    let p3=parts.next()?;
+    if parts.next().is_some(){return None;}
+    let parse_part=|p:&str|->Option<u32>{
+        if p.is_empty()||(p.len()>1&&p.starts_with('0'))||!p.bytes().all(|b|b.is_ascii_digit()){
+            return None;
+        }
+        p.parse::<u32>().ok()
+    };
+    Some((parse_part(p1)?,parse_part(p2)?,parse_part(p3)?))
+}
+
+pub fn extract_ota_target(stats:Option<&Value>)->Option<OtaTarget>{
+    let t=stats?.get("ota_target")?;
+    if t.get("status").and_then(Value::as_str)!=Some("verified"){return None;}
+    let ver=t.get("version").and_then(Value::as_str)?.trim();
+    let semver=parse_strict_semver3(ver)?;
+    let stale=t.get("stale").and_then(Value::as_bool).unwrap_or(false);
+    Some(OtaTarget{version:format!("{}.{}.{}",semver.0,semver.1,semver.2),semver,stale})
 }
 
 pub fn row_launcher_version(v:&Value)->String{
@@ -255,32 +350,37 @@ pub fn row_launcher_version(v:&Value)->String{
     nested.to_owned()
 }
 
-pub fn is_row_ota_outdated(v:&Value)->bool{
-    if pending(v)||is_unenrolled_asset(v){return false;}
-    if let Some(flag)=v.get("ota_outdated").and_then(Value::as_bool){
-        return flag;
-    }
+pub fn evaluate_row_ota(v:&Value,target:Option<&OtaTarget>)->OtaRowStatus{
+    if pending(v)||is_unenrolled_asset(v){return OtaRowStatus::NotApplicable;}
+    let Some(t)=target else{return OtaRowStatus::Unverified;};
     let ver=row_launcher_version(v);
-    if let Some(parsed)=parse_semver3(&ver){
-        return parsed<(0,4,14);
+    match parse_strict_semver3(&ver){
+        Some(cur) if cur==t.semver=>OtaRowStatus::UpToDate,
+        Some(cur) if cur>t.semver=>OtaRowStatus::HigherThanTarget,
+        _=>OtaRowStatus::Outdated,
     }
-    false
+}
+
+pub fn is_row_ota_outdated(v:&Value,target:Option<&OtaTarget>)->bool{
+    evaluate_row_ota(v,target).is_outdated()
 }
 
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct LauncherCellInfo{
     pub label:String,
+    pub ota_status:OtaRowStatus,
     pub ota_outdated:bool,
     pub locked:bool,
     pub health_warning:bool,
     pub capabilities:supra_pda_manager_core::v2_contract::LauncherCapabilities,
 }
 
-pub fn launcher_column_display(v:&Value,at_ms:i64,live_locked:bool)->LauncherCellInfo{
+pub fn launcher_column_display(v:&Value,at_ms:i64,live_locked:bool,target:Option<&OtaTarget>)->LauncherCellInfo{
     let capabilities=supra_pda_manager_core::v2_contract::LauncherCapabilities::from_row(v);
     if is_unenrolled_asset(v){
         return LauncherCellInfo{
             label:"Chưa cài".into(),
+            ota_status:OtaRowStatus::NotApplicable,
             ota_outdated:false,
             locked:false,
             health_warning:false,
@@ -296,9 +396,10 @@ pub fn launcher_column_display(v:&Value,at_ms:i64,live_locked:bool)->LauncherCel
         format!("{mode_prefix}_v{clean_ver}")
     };
     let locked=live_locked||row_locked_from_snapshot(v,at_ms);
-    let ota_outdated=is_row_ota_outdated(v);
+    let ota_status=evaluate_row_ota(v,target);
+    let ota_outdated=ota_status.is_outdated();
     let health_warning=capabilities.has_health_warning();
-    LauncherCellInfo{label,ota_outdated,locked,health_warning,capabilities}
+    LauncherCellInfo{label,ota_status,ota_outdated,locked,health_warning,capabilities}
 }
 
 pub fn row_locked_from_snapshot(v:&Value,at_ms:i64)->bool{
@@ -317,15 +418,17 @@ pub struct RowClassification{
     pub is_manual:bool,
     pub status:OperationalStatus,
     pub asset_available:bool,
+    pub exterior_state:ExteriorState,
     pub screen_broken:bool,
     pub review_required:bool,
     pub launcher_locked:bool,
+    pub ota_status:OtaRowStatus,
     pub ota_outdated:bool,
 }
 
 /// Classifies one non-pending PDA row into the 5 mutually exclusive operational statuses
-/// and orthogonal exterior / lock / OTA flags so all 5 M2 identities hold identically.
-pub fn classify_row(r:&Value,at_ms:i64,live_locked:bool)->Option<RowClassification>{
+/// and orthogonal exterior / lock / OTA flags.
+pub fn classify_row(r:&Value,at_ms:i64,live_locked:bool,target:Option<&OtaTarget>)->Option<RowClassification>{
     use supra_pda_manager_core::v2_contract::{AssetState,DeviceStatus};
     if pending(r){return None;}
     let is_manual=is_unenrolled_asset(r);
@@ -352,17 +455,21 @@ pub fn classify_row(r:&Value,at_ms:i64,live_locked:bool)->Option<RowClassificati
         OperationalStatus::Idle
     };
 
-    let screen_broken=is_row_screen_broken(r);
+    let exterior_state=row_exterior_state(r);
+    let screen_broken=exterior_state==ExteriorState::Broken;
     let review_required=review_flag(r);
     let launcher_locked=!is_manual&&(live_locked||row_locked_from_snapshot(r,at_ms));
-    let ota_outdated=!is_manual&&is_row_ota_outdated(r);
+    let ota_status=if is_manual{OtaRowStatus::NotApplicable}else{evaluate_row_ota(r,target)};
+    let ota_outdated=!is_manual&&ota_status.is_outdated();
     Some(RowClassification{
         is_manual,
         status,
         asset_available:status.is_available(),
+        exterior_state,
         screen_broken,
         review_required,
         launcher_locked,
+        ota_status,
         ota_outdated,
     })
 }
@@ -421,10 +528,13 @@ pub struct Kpi12{
     pub sent_for_repair:usize,
     pub intact:usize,
     pub screen_broken:usize,
+    pub exterior_unknown:usize,
     pub idle:usize,
     pub in_use:usize,
     pub launcher_locked:usize,
     pub ota_outdated:usize,
+    pub ota_target_verified:bool,
+    pub ota_target_stale:bool,
     pub pending_approval:usize,
 }
 impl Kpi12{
@@ -446,9 +556,9 @@ impl Kpi12{
     }
 }
 
-pub fn row_matches_kpi_filter(r:&Value,filter:KpiFilter,at_ms:i64,live_locked:bool)->bool{
+pub fn row_matches_kpi_filter(r:&Value,filter:KpiFilter,at_ms:i64,live_locked:bool,target:Option<&OtaTarget>)->bool{
     if filter==KpiFilter::All{return true;}
-    let Some(c)=classify_row(r,at_ms,live_locked) else{return false;};
+    let Some(c)=classify_row(r,at_ms,live_locked,target) else{return false;};
     match filter{
         KpiFilter::All=>true,
         KpiFilter::Available=>c.asset_available,
@@ -456,8 +566,8 @@ pub fn row_matches_kpi_filter(r:&Value,filter:KpiFilter,at_ms:i64,live_locked:bo
         KpiFilter::LentOut=>c.status==OperationalStatus::LentOut,
         KpiFilter::DamagedAtDc=>c.status==OperationalStatus::DamagedAtDc,
         KpiFilter::SentForRepair=>c.status==OperationalStatus::SentForRepair,
-        KpiFilter::ExteriorIntact=>!c.screen_broken,
-        KpiFilter::ExteriorBroken=>c.screen_broken,
+        KpiFilter::ExteriorIntact=>c.exterior_state==ExteriorState::Intact,
+        KpiFilter::ExteriorBroken=>c.exterior_state==ExteriorState::Broken,
         KpiFilter::Idle=>c.status==OperationalStatus::Idle,
         KpiFilter::InUse=>c.status==OperationalStatus::InUse,
         KpiFilter::LauncherLocked=>c.launcher_locked,
@@ -482,6 +592,9 @@ pub fn compute_kpi_12(
     at_ms:i64,
 )->Kpi12{
     let mut kpi=Kpi12::default();
+    let target=extract_ota_target(stats);
+    kpi.ota_target_verified=target.is_some();
+    kpi.ota_target_stale=target.as_ref().is_some_and(|t|t.stale);
     if !rows.is_empty(){
         let enrolled_serials:BTreeSet<String>=rows.iter()
             .filter(|r|!pending(r)&&!is_unenrolled_asset(r))
@@ -502,7 +615,7 @@ pub fn compute_kpi_12(
             }
             let dk=text(r,"device_key");
             let live_locked=!dk.is_empty()&&live_locked_keys.contains(dk);
-            let Some(c)=classify_row(r,at_ms,live_locked) else{continue;};
+            let Some(c)=classify_row(r,at_ms,live_locked,target.as_ref()) else{continue;};
             match c.status{
                 OperationalStatus::Idle=>kpi.idle+=1,
                 OperationalStatus::InUse=>kpi.in_use+=1,
@@ -510,7 +623,11 @@ pub fn compute_kpi_12(
                 OperationalStatus::DamagedAtDc=>kpi.damaged_at_dc+=1,
                 OperationalStatus::SentForRepair=>kpi.sent_for_repair+=1,
             }
-            if c.screen_broken{kpi.screen_broken+=1;}else{kpi.intact+=1;}
+            match c.exterior_state{
+                ExteriorState::Intact=>kpi.intact+=1,
+                ExteriorState::Broken=>kpi.screen_broken+=1,
+                ExteriorState::Unknown=>kpi.exterior_unknown+=1,
+            }
             if c.launcher_locked{kpi.launcher_locked+=1;}
             if c.ota_outdated{kpi.ota_outdated+=1;}
         }
@@ -1199,5 +1316,143 @@ mod tests{
 
         let key=force_return_batch_item_idempotency_key("batch-01",&target.device_key);
         assert!(key.len()<=128&&key.starts_with("fr:batch-01:"));
+    }
+
+    #[test]
+    fn hotfix_1023_1b_ota_63_row_synthetic_fleet_and_edge_cases(){
+        let mut rows=Vec::new();
+        let mut idx=0usize;
+        let mut push_ver=|ver:Option<&str>,stale_flag:Option<bool>,nested:bool|{
+            idx+=1;
+            let dk=format!("{:064x}",idx);
+            let mut obj=json!({
+                "asset_id":format!("a-{idx}"),
+                "device_key":dk,
+                "serial":format!("SYN-OTA-{idx:02}"),
+                "asset_state":"AVAILABLE",
+                "exterior":"GOOD"
+            });
+            if let Some(v)=ver{
+                if nested{
+                    obj["device_info"]=json!({"launcher_version":v});
+                }else{
+                    obj["launcher_version"]=json!(v);
+                }
+            }
+            if let Some(f)=stale_flag{
+                obj["ota_outdated"]=json!(f);
+            }
+            rows.push(obj);
+        };
+        // 410x1, 412x1, 413x8, 414x21, 415x8, 416x11, 417x1, 418x1, missing x11 => total 63 enrolled
+        push_ver(Some("0.4.10"),Some(false),false);
+        push_ver(Some("0.4.12"),Some(false),false);
+        for _ in 0..8{push_ver(Some("0.4.13"),Some(false),false);}
+        for i in 0..21{push_ver(Some("0.4.14"),Some(false),i%3==0);}
+        for _ in 0..8{push_ver(Some("0.4.15"),Some(false),false);}
+        for _ in 0..11{push_ver(Some("0.4.16"),Some(false),false);}
+        push_ver(Some("0.4.17"),Some(false),false);
+        push_ver(Some("v0.4.18"),Some(true),false); // stale true flag MUST NOT fool 0.4.18
+        for _ in 0..11{push_ver(None,Some(false),false);}
+        assert_eq!(rows.len(),63);
+
+        let stats_418=json!({"ota_target":{"status":"verified","version":"0.4.18","stale":false}});
+        let target_418=extract_ota_target(Some(&stats_418)).unwrap();
+        let kpi=compute_kpi_12(&rows,Some(&stats_418),&BTreeSet::new(),1_000_000);
+        assert!(kpi.ota_target_verified);
+        assert!(!kpi.ota_target_stale);
+        assert_eq!(kpi.total,63);
+        assert_eq!(kpi.ota_outdated,62);
+
+        // Set of IDs with OTA dot == KPI filter set == kpi.ota_outdated
+        let dot_ids:BTreeSet<String>=rows.iter()
+            .filter(|r|launcher_column_display(r,1_000_000,false,Some(&target_418)).ota_outdated)
+            .map(asset_selection_id)
+            .collect();
+        let filter_ids:BTreeSet<String>=rows.iter()
+            .filter(|r|row_matches_kpi_filter(r,KpiFilter::OtaOutdated,1_000_000,false,Some(&target_418)))
+            .map(asset_selection_id)
+            .collect();
+        assert_eq!(dot_ids,filter_ids);
+        assert_eq!(dot_ids.len(),62);
+
+        // Edge cases: 0.4.19 higher than 0.4.18 => HigherThanTarget (counted outdated, warning only), test suffix & bad format => Outdated
+        let higher=json!({"device_key":"9".repeat(64),"serial":"SYN-HI","launcher_version":"0.4.19"});
+        let test_ver=json!({"device_key":"8".repeat(64),"serial":"SYN-TST","launcher_version":"0.4.18-field-test"});
+        let bad_ver=json!({"device_key":"7".repeat(64),"serial":"SYN-BAD","launcher_version":"0.04.18"});
+        let manual=json!({"device_key":"6".repeat(64),"serial":"SYN-MAN","manual_asset_only":true,"asset_state":"AVAILABLE","exterior":"GOOD"});
+        assert_eq!(evaluate_row_ota(&higher,Some(&target_418)),OtaRowStatus::HigherThanTarget);
+        assert!(is_row_ota_outdated(&higher,Some(&target_418)));
+        assert_eq!(evaluate_row_ota(&test_ver,Some(&target_418)),OtaRowStatus::Outdated);
+        assert_eq!(evaluate_row_ota(&bad_ver,Some(&target_418)),OtaRowStatus::Outdated);
+        assert_eq!(evaluate_row_ota(&manual,Some(&target_418)),OtaRowStatus::NotApplicable);
+        assert!(!is_row_ota_outdated(&manual,Some(&target_418)));
+
+        // Unverified target -> never claims up-to-date or fabricates outdated count
+        let kpi_unverified=compute_kpi_12(&rows,None,&BTreeSet::new(),1_000_000);
+        assert!(!kpi_unverified.ota_target_verified);
+        assert_eq!(kpi_unverified.ota_outdated,0);
+        assert_eq!(evaluate_row_ota(&rows[0],None),OtaRowStatus::Unverified);
+
+        // Target updates to 0.4.19 with zero device changes => all 63 rows now outdated
+        let stats_419=json!({"ota_target":{"status":"verified","version":"0.4.19","stale":false}});
+        let kpi_419=compute_kpi_12(&rows,Some(&stats_419),&BTreeSet::new(),1_000_000);
+        assert_eq!(kpi_419.ota_outdated,63);
+    }
+
+    #[test]
+    fn hotfix_1023_2a_exterior_independent_from_review_flag_and_damaged_unknown(){
+        let mut rows=Vec::new();
+        let mut idx=0usize;
+        // 25 SCREEN_BROKEN + review_required=true => label MUST stay "Vỡ màn hình", review_flag=true
+        for _ in 0..25{
+            idx+=1;
+            rows.push(json!({"device_key":format!("{:064x}",idx),"serial":format!("BRK-R-{idx}"),"asset_state":"AVAILABLE","exterior":"SCREEN_BROKEN","review_required":true,"canonical_review_required":true,"asset_revision":1}));
+        }
+        // 8 SCREEN_BROKEN + review_required=false
+        for _ in 0..8{
+            idx+=1;
+            rows.push(json!({"device_key":format!("{:064x}",idx),"serial":format!("BRK-{idx}"),"asset_state":"AVAILABLE","exterior":"SCREEN_BROKEN","review_required":false,"canonical_review_required":false,"legacy_review_required":true,"asset_revision":2}));
+        }
+        // 19 GOOD + review_required=false
+        for _ in 0..19{
+            idx+=1;
+            rows.push(json!({"device_key":format!("{:064x}",idx),"serial":format!("INT-{idx}"),"asset_state":"AVAILABLE","exterior":"GOOD","review_required":false,"asset_revision":1}));
+        }
+        // 11 DAMAGED missing exterior (no broken=true) => "Chưa xác định", not counted in Intact or Broken
+        for _ in 0..11{
+            idx+=1;
+            rows.push(json!({"device_key":format!("{:064x}",idx),"serial":format!("DMG-U-{idx}"),"condition_state":"DAMAGED","damaged":true,"broken":false}));
+        }
+        assert_eq!(rows.len(),63);
+
+        for r in &rows[0..25]{
+            assert_eq!(exterior_column_display(r),("Vỡ màn hình",ExteriorTone::Broken));
+            assert!(review_flag(r));
+        }
+        for r in &rows[25..33]{
+            assert_eq!(exterior_column_display(r),("Vỡ màn hình",ExteriorTone::Broken));
+            assert!(!review_flag(r),"canonical false must not be overridden by legacy true");
+            assert!(review_source_mismatch(r));
+        }
+        for r in &rows[33..52]{
+            assert_eq!(exterior_column_display(r),("Nguyên vẹn",ExteriorTone::Intact));
+            assert!(!review_flag(r));
+        }
+        for r in &rows[52..63]{
+            assert_eq!(exterior_column_display(r),("Chưa xác định",ExteriorTone::Unknown));
+        }
+
+        let kpi=compute_kpi_12(&rows,None,&BTreeSet::new(),1_000_000);
+        assert_eq!(kpi.total,63);
+        assert_eq!(kpi.screen_broken,33);
+        assert_eq!(kpi.intact,19);
+        assert_eq!(kpi.exterior_unknown,11);
+        assert_eq!(kpi.intact+kpi.screen_broken+kpi.exterior_unknown,kpi.total);
+
+        // GOOD + review_required=true => label "Nguyên vẹn" + review_flag=true
+        let good_review=json!({"device_key":"f".repeat(64),"serial":"GOOD-R","asset_state":"AVAILABLE","exterior":"GOOD","review_required":true,"asset_revision":1});
+        assert_eq!(exterior_column_display(&good_review),("Nguyên vẹn",ExteriorTone::Intact));
+        assert!(review_flag(&good_review));
     }
 }
