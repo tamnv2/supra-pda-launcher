@@ -4,10 +4,10 @@ use serde_json::{json,Value};
 use std::path::{Path,PathBuf};
 
 pub const SCHEMA_VERSION:u32=1;
-pub const PDA_COLS:usize=10;
+pub const PDA_COLS:usize=11;
 pub const APP_COLS:usize=3;
 pub const DEFAULT_FRACTION:f32=0.71;
-pub const DEFAULT_PDA:[f32;PDA_COLS]=[0.135,0.085,0.085,0.105,0.115,0.095,0.075,0.080,0.070,0.155];
+pub const DEFAULT_PDA:[f32;PDA_COLS]=[0.134,0.106,0.100,0.100,0.072,0.074,0.050,0.090,0.054,0.106,0.114];
 pub const DEFAULT_APP:[f32;APP_COLS]=[0.33,0.41,0.26];
 const MIN_COL:f32=0.04;
 /// Biên độ phút của `timed-lock` mà worker chấp nhận (0 = mở khóa, nên khóa từ 1).
@@ -146,5 +146,14 @@ mod tests{
         let mut c=DEFAULT_APP.to_vec();drag_boundary(&mut c,0,5.0);
         assert!(c[1]>=MIN_COL-1e-6&&(c.iter().sum::<f32>()-1.0).abs()<1e-5);
         assert_eq!(normalize(&[0.5,0.5],&DEFAULT_APP),DEFAULT_APP.to_vec());
+    }
+    #[test]fn legacy_10_col_layout_migrates_safely_to_11_cols(){
+        let legacy=r#"{"schema_version":1,"panel_fraction":0.68,"pda_cols":[0.135,0.085,0.085,0.105,0.115,0.095,0.075,0.080,0.070,0.155],"app_cols":[0.33,0.41,0.26],"auto_size_pda":true}"#;
+        let loaded=Layout::from_json(legacy);
+        assert!((loaded.panel_fraction-0.68).abs()<1e-6);
+        assert!(loaded.auto_size_pda);
+        assert_eq!(loaded.pda_cols.len(),PDA_COLS);
+        assert_eq!(loaded.pda_cols,DEFAULT_PDA.to_vec());
+        assert!((loaded.pda_cols.iter().sum::<f32>()-1.0).abs()<1e-5);
     }
 }
