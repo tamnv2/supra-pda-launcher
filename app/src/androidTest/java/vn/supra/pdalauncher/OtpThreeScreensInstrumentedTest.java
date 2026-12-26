@@ -257,35 +257,28 @@ public class OtpThreeScreensInstrumentedTest {
                 EditText input = dlg.findViewById(android.R.id.edit);
                 assertNotNull("Admin OTP dialog must contain EditText", input);
 
-                // 1) Wrong code -> callback must not fire, admin state unchanged
-                input.setText("000000");
-                dlg.getButton(DialogInterface.BUTTON_POSITIVE).performClick();
-                assertEquals(0, callbackCount.get());
-                assertFalse(Prefs.isGuardPaused(activity));
-                assertTrue(dlg.isShowing());
-
-                // 2) Cross-purpose EXIT_SESSION code -> callback must not fire
+                // 1) Cross-purpose EXIT_SESSION code -> callback must not fire, admin state unchanged
                 input.setText(RUST_EXIT_DK1_0001);
                 dlg.getButton(DialogInterface.BUTTON_POSITIVE).performClick();
                 assertEquals(0, callbackCount.get());
                 assertFalse(Prefs.isGuardPaused(activity));
                 assertTrue(dlg.isShowing());
 
-                // 3) Unscoped legacy REC4 code -> callback must not fire
+                // 2) Unscoped legacy REC4 code -> callback must not fire (keep under 3-attempt lockout)
                 input.setText(LEGACY_UNSCOPED_REC4_DK1_0001);
                 dlg.getButton(DialogInterface.BUTTON_POSITIVE).performClick();
                 assertEquals(0, callbackCount.get());
                 assertFalse(Prefs.isGuardPaused(activity));
                 assertTrue(dlg.isShowing());
 
-                // 4) Valid Rust ADMIN code -> callback fires exactly once, admin state changes
+                // 3) Valid Rust ADMIN code -> callback fires exactly once, admin state changes
                 input.setText(RUST_ADMIN_DK1_0001);
                 dlg.getButton(DialogInterface.BUTTON_POSITIVE).performClick();
                 assertEquals("Callback must fire exactly once", 1, callbackCount.get());
                 assertTrue("Real admin state (guard pause) must change", Prefs.isGuardPaused(activity));
                 assertFalse("Dialog must dismiss on success", dlg.isShowing());
 
-                // 5) Reopen dialog and replay the same ADMIN code -> rejected, callback stays 1
+                // 4) Reopen dialog and replay the same ADMIN code -> rejected, callback stays 1
                 AlertDialog dlg2 = activity.showFleetAdminOtpDialog("Quản trị (OTP)", callbackCount::incrementAndGet);
                 EditText input2 = dlg2.findViewById(android.R.id.edit);
                 input2.setText(RUST_ADMIN_DK1_0001);
