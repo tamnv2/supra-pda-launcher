@@ -1,7 +1,7 @@
 // Test-only integration: exact backend handler, synthetic SQLite, no network.
 import assert from "node:assert/strict";
 import {DatabaseSync} from "node:sqlite";
-import {createHash} from "node:crypto";
+import {createHash,createHmac} from "node:crypto";
 import {execFileSync} from "node:child_process";
 import {writeFileSync} from "node:fs";
 import {dirname,resolve} from "node:path";
@@ -99,6 +99,70 @@ if(candidateMode){
   await d("notice-ack",{message_id:mid,stage:"dismissed"});
   const statusAfterDismiss=await a("notice-status",{message_id:mid});
   assert.ok(statusAfterDismiss.targets[0].displayed_at>0);assert.ok(statusAfterDismiss.targets[0].dismissed_at>0);
+  // 5. Modern deletion contract (5A): login-only token -> 403 AUTH_DENIED;
+  //    real business_proof token: active loan -> 409 ACTIVE_LOAN (MNV intact);
+  //    idle + active timed-lock -> 409 PDA_NOT_IDLE; idle + delete_v1 ACK -> safe delete complete.
+  const delCaps={launcher_version:"0.4.19",reapproval_v1:true,delete_v1:true,reapproval_local_idle:true,delete_local_idle:true,timed_lock_v1:true,timed_lock_v2:true,locate_v1:true};
+  await d("sync",delCaps);
+  const delLoan=await d("borrow",{employee_code:"NV001",expected_revision:db.prepare("SELECT loan_rev FROM pdam_device WHERE device_key=?").get(key).loan_rev});
+  const delReq=()=>({device_key:key,serial:"SYNTHETIC-a",expected_revision:db.prepare("SELECT state_rev FROM pdam_device WHERE device_key=?").get(key).state_rev});
+  // 5a) Negative: login-only token (proof_type='login') MUST return 403 AUTH_DENIED without mutating state
+  const delNoProof=await a("delete-device",delReq(),403);
+  assert.equal(delNoProof.error,"AUTH_DENIED");
+  assert.equal(db.prepare("SELECT session FROM pdam_device WHERE device_key=?").get(key).session,delLoan.session);
+  // 5b) Obtain real business_proof token via official admin/fleet-key + auth/business-proof contract
+  const fk=await a("fleet-key");
+  const bpSeed=createHmac("sha256",Buffer.from(fk.secret,"hex")).update("SUPRA-PDA-AUTHENTICATOR-FLEET-V1").digest();
+  const bpBuf=Buffer.alloc(8);bpBuf.writeBigUInt64BE(BigInt(Math.floor(Date.now()/30000)));
+  const bpMac=createHmac("sha1",bpSeed).update(bpBuf).digest();
+  const bpOff=bpMac[bpMac.length-1]&15;
+  const bpCode=String((((bpMac[bpOff]&127)<<24)|((bpMac[bpOff+1]&255)<<16)|((bpMac[bpOff+2]&255)<<8)|(bpMac[bpOff+3]&255))%1000000).padStart(6,"0");
+  const bpAuth=await call("auth","business-proof",{token:auth.token,code:bpCode},{"x-pdam-actor":"owner-test"});
+  const aBp=(op,body={},status=200)=>call("admin",op,{client_id:manager,...body},{"x-pdam-actor":"owner-test","x-pdam-maintenance-auth":digest(bpAuth.token)},status);
+  // 5c) Active loan -> 409 ACTIVE_LOAN, MNV & session preserved
+  const delActiveLoan=await aBp("delete-device",delReq(),409);
+  assert.equal(delActiveLoan.error,"ACTIVE_LOAN");
+  assert.equal(db.prepare("SELECT session FROM pdam_device WHERE device_key=?").get(key).session,delLoan.session);
+  // Return loan cleanly
+  await a("return",{device_key:key,session:delLoan.session,expected_revision:delLoan.loan_rev});
+  await d("return-ack",{session:delLoan.session,expected_revision:delLoan.loan_rev});
+  // 5d) Idle loan + active timed-lock -> 409 PDA_NOT_IDLE, device preserved
+  const busyLock=await a("timed-lock",{device_keys:[key],minutes:10});
+  const busyRev=busyLock.revisions[key];
+  await d("sync",{...delCaps,lock_received_revision:busyRev,lock_applied_revision:busyRev});
+  const delBusy=await aBp("delete-device",delReq(),409);
+  assert.equal(delBusy.error,"PDA_NOT_IDLE");
+  assert.ok(db.prepare("SELECT device_key FROM pdam_device WHERE device_key=?").get(key));
+  // 5e) If backend supports timed_lock_v2 + locate_v1, also verify 1A P0 rejected replacement & 3A Locate before deleting
+  const capSnap=await a("sync",{state_cursor:0,policy_rev:-1,delete_v1:true});
+  let pack5Evidence=null;
+  if(capSnap.timed_lock_v2===true){
+    const r2Req=await a("timed-lock",{device_keys:[key],lock_mode:"INDEFINITE",per_target_v1:true,request_id:"cand-p0-r2"});
+    const r2Rev=r2Req.revisions[key];
+    const afterRej=await d("sync",{...delCaps,lock_rejected_revision:r2Rev,lock_reject_reason:"NO_ACTIVE_RECOVERY_KEY"});
+    assert.equal(afterRej.timed_lock.command_status,"REJECTED");
+    assert.equal(afterRej.timed_lock.desired_state,"LOCKED");
+    assert.equal(afterRej.timed_lock.active_lock,true);
+    assert.equal(afterRej.timed_lock.active_revision,busyRev);
+    const locStart=await a("locate",{device_keys:[key],action:"START",per_target_v1:true,request_id:"cand-loc-1"});
+    const locRev1=locStart.revisions[key];
+    await d("sync",{...delCaps,locate_received_revision:locRev1,locate_state:"RINGING",locate_state_revision:locRev1});
+    const locStop=await a("locate",{device_keys:[key],action:"STOP",per_target_v1:true,request_id:"cand-loc-2"});
+    const locRev2=locStop.revisions[key];
+    const locDone=await d("sync",{...delCaps,locate_received_revision:locRev2,locate_state:"STOPPED_REMOTE",locate_state_revision:locRev2,locate_reason:"MANAGER_STOP"});
+    assert.equal(locDone.locate.status,"STOPPED_REMOTE");
+    assert.equal(locDone.locate.end_revision,locRev2);
+    pack5Evidence={p0_lock_after_reject:afterRej.timed_lock,locate_after_stop:locDone.locate};
+  }
+  // Unlock timed-lock -> idle online PDA -> safe delete request + device ACK -> deleted!
+  const unl=await a("timed-lock",{device_keys:[key],minutes:0});
+  await d("sync",{...delCaps,lock_received_revision:unl.revisions[key],lock_applied_revision:unl.revisions[key]});
+  const delRequested=await aBp("delete-device",delReq());
+  assert.equal(delRequested.pending,true);assert.equal(delRequested.delete_pending,true);assert.equal(delRequested.server_revoked,false);
+  const delPendingSync=await d("sync",delCaps);
+  assert.equal(delPendingSync.delete_pending,true);assert.equal(delPendingSync.reapproval_revision,delRequested.revision);
+  const delReceipt=await d("sync",{...delCaps,reapproval_ack:delRequested.revision});
+  assert.equal(delReceipt.deleted,true);assert.ok(delReceipt.delete_revision>=delRequested.revision);
   writeFileSync(outPath,JSON.stringify({
     contract_kind:"pack1-candidate",
     backend_sha:backendSha,
@@ -106,6 +170,8 @@ if(candidateMode){
     recall:{command:recallSent.command,ack:recallAck,ack_replay:recallAckReplay,result:recallRes,result_replay:recallResReplay},
     policy_batch:{preview:policyPreview,apply:policyApply,retry:policyRetry,device_policy_rev:devPolicySync.device_policy_revision,package_deny:devPolicySync.package_deny},
     notice:{message_id:mid,device_sync_notices:devNoticeSync.notices,after_fallback:tFallback,after_dismiss:statusAfterDismiss.targets[0]},
+    deletion_contract:{no_proof:delNoProof,active_loan:delActiveLoan,not_idle:delBusy,requested:delRequested,receipt:delReceipt},
+    ...(pack5Evidence?{pack5_p0_lock_and_locate:pack5Evidence}:{}),
     pages:[pageBeforeRecall,pageAfterRecall,pageAfterPolicy],
   }));
   db.close();
