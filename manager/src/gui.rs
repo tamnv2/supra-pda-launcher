@@ -426,6 +426,12 @@ fn draw_icon(p:&egui::Painter,c:egui::Pos2,kind:&str,color:C){
             line((3.0,2.0),(3.0,6.5));
         },
         "otp"=>{p.rect_stroke(egui::Rect::from_center_size(c,egui::vec2(17.0,17.0)),3.0,s,egui::StrokeKind::Inside);for (x,y) in [(-4.0,-4.0),(0.0,-4.0),(4.0,-4.0),(-4.0,2.0),(0.0,2.0),(4.0,2.0)]{p.circle_filled(c+egui::vec2(x,y),1.2,color);}},
+        "locate"|"bell"=>{
+            let pts=vec![c+egui::vec2(-5.5,4.5),c+egui::vec2(-4.5,-2.5),c+egui::vec2(-2.5,-6.0),c+egui::vec2(2.5,-6.0),c+egui::vec2(4.5,-2.5),c+egui::vec2(5.5,4.5)];
+            p.add(egui::Shape::closed_line(pts,Stroke::new(1.5,color)));
+            line((-7.0,4.5),(7.0,4.5));
+            p.circle_filled(c+egui::vec2(0.0,7.0),1.4,color);
+        },
         "warn"=>{
             let pts=vec![c+egui::vec2(0.0,-6.0),c+egui::vec2(6.5,5.5),c+egui::vec2(-6.5,5.5)];
             p.add(egui::Shape::closed_line(pts,Stroke::new(1.5,color)));
@@ -3508,8 +3514,8 @@ impl Dashboard{
             let labels:Vec<_>=names.iter().enumerate().map(|(i,v)|if i==10{(*v).to_owned()}else{sort_label(v,i,self.device_sort)}).collect();
             let mut auto_need_w=0.0_f32;
             let mut widths=if self.auto_size_pda{
-                // Content-balanced column fractions when Auto size is active (compact Version/Pin/NCC + 4-icon Nghiệp vụ).
-                let mut mins:[f32;ui_prefs::PDA_COLS]=[100.0,90.0,88.0,88.0,68.0,58.0,40.0,82.0,48.0,96.0,102.0];
+                // Content-balanced column fractions when Auto size is active (compact Version/Pin/NCC + 5-icon Nghiệp vụ).
+                let mut mins:[f32;ui_prefs::PDA_COLS]=[100.0,90.0,88.0,88.0,68.0,58.0,40.0,82.0,48.0,96.0,154.0];
                 for &idx in visible.iter().take(80){
                     let r=&self.rows[idx];
                     mins[0]=mins[0].max((string(r,"serial").len() as f32*7.2+22.0).min(190.0));
@@ -3518,12 +3524,24 @@ impl Dashboard{
                     mins[9]=mins[9].max((string(r,"full_name").len() as f32*6.8+16.0).min(190.0));
                 }
                 let sum:f32=mins.iter().sum();
-                auto_need_w=if sum+36.0>ui.available_width(){(sum+36.0).min(1080.0)}else{0.0};
+                auto_need_w=if sum+36.0>ui.available_width(){(sum+36.0).min(1180.0)}else{0.0};
                 mins.iter().map(|m|m/sum).collect::<Vec<_>>()
             }else{
                 self.pda_cols.clone()
             };
             let panel_w=ui.available_width();
+            // Ensure column 10 ("Nghiệp vụ") fits 5 full-size 22px icons + 7px gaps (~152px) on screen
+            // while preserving saved 1.0.24 user widths on disk (no layout reset, no icon shrinking).
+            let avail_for_cols=(panel_w-36.0).max(1.0);
+            let min_col10_frac=(154.0/avail_for_cols).min(0.28);
+            if !self.auto_size_pda&&widths.len()==ui_prefs::PDA_COLS&&widths[10]<min_col10_frac{
+                let rest_old:f32=widths[..10].iter().sum();
+                let rest_new=(1.0-min_col10_frac).max(0.1);
+                if rest_old>0.0{
+                    for w in &mut widths[..10]{*w=*w/rest_old*rest_new;}
+                }
+                widths[10]=min_col10_frac;
+            }
             let narrow_fallback=!self.auto_size_pda&&panel_w<860.0;
             let min_table_w=if self.auto_size_pda{auto_need_w}else if narrow_fallback{860.0_f32}else{0.0_f32};
             let cols:Vec<_>=widths.iter().zip(&labels).map(|(w,l)|(*w,l.as_str(),ui_muted())).collect();
@@ -3531,7 +3549,9 @@ impl Dashboard{
             let count=visible.iter().filter(|i|self.selected.contains(&asset_selection_id(&self.rows[**i]))).count();
             let all=!visible.is_empty()&&count==visible.len();
             let scroll_h=(ui.available_height()-2.0).max(72.0).min(h+64.0);
-            let mut deferred_row_action:Option<(u8,Value)>=None;
+            #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+            enum RowActionId{LockUnlock,Notice,Locate,OfflineOtp,ExitMnv}
+            let mut deferred_row_action:Option<(RowActionId,String,u64,Value)>=None;
             egui::ScrollArea::horizontal().id_salt("devices-hscroll").enable_scrolling(self.auto_size_pda||narrow_fallback).show(ui,|ui|{
             if min_table_w>ui.available_width(){ui.set_min_width(min_table_w);}
             let header=table_line(ui,&cols,false,true,Some(all),None);header_partial(ui,&header,count>0&&!all);
@@ -3686,8 +3706,15 @@ impl Dashboard{
                         }
                     }
 
-                    // 2A: 4 per-row action icons in column 10 ("Nghiệp vụ") with persistent device IDs
+                    // S5: 5 per-row action icons in fixed order: Khóa/Mở khóa -> Thông báo -> Định vị -> Cấp Offline OTP -> Thoát MNV
                     let single_caps=model::compute_selection_capabilities(&[r],self.online,self.authenticated,busy_now,is_owner,at);
+                    let row_dk=string(r,"device_key").to_owned();
+                    let row_sess_gen=self.cmd_queue.session_gen();
+                    let srv_locate=self.stats.as_ref().and_then(|s|s.get("locate_v1")).and_then(Value::as_bool)==Some(true);
+                    let dev_locate_cap=r.get("locate_supported").and_then(Value::as_bool)==Some(true);
+                    let locate_st=string(r,"locate_status");
+                    let locate_active=locate_st=="RINGING"||locate_st=="PENDING_DELIVERY";
+                    let can_locate=self.online&&!busy_now&&!dialog_open&&!row_pending&&!row_manual&&row_dk.len()==64&&srv_locate&&dev_locate_cap;
                     let base_reason=|need_online:bool|->&'static str{
                         if dialog_open{"Đang mở hộp thoại nghiệp vụ khác"}
                         else if busy_now{"Đang xử lý lệnh khác"}
@@ -3697,19 +3724,21 @@ impl Dashboard{
                         else if !need_online&&!(self.online||self.authenticated){"Cần đăng nhập quản trị"}
                         else{"Không đủ điều kiện"}
                     };
-                    let act_defs:[(&str,&str,bool,String,C);4]=[
+                    let act_defs:[(RowActionId,&str,&str,bool,String,C);5]=[
                         (
+                            RowActionId::LockUnlock,
                             "lock",
                             if launcher.locked{"unlock"}else{"lock"},
                             single_caps.can_lock_unlock&&!dialog_open,
                             if single_caps.can_lock_unlock&&!dialog_open{
-                                if launcher.locked{format!("Mở khóa PDA ({serial_display})")}else{format!("Khóa PDA 1–60 phút ({serial_display})")}
+                                if launcher.locked{format!("Mở khóa PDA ({serial_display})")}else{format!("Khóa PDA ({serial_display})")}
                             }else{
                                 format!("Khóa / Mở khóa — {}",base_reason(true))
                             },
                             if launcher.locked{red()}else{white()},
                         ),
                         (
+                            RowActionId::Notice,
                             "notice",
                             "message",
                             single_caps.can_notice&&!dialog_open,
@@ -3721,6 +3750,37 @@ impl Dashboard{
                             white(),
                         ),
                         (
+                            RowActionId::Locate,
+                            "locate",
+                            "locate",
+                            can_locate,
+                            if can_locate{
+                                if locate_st=="RINGING"{format!("Tắt cảnh báo Định vị ({serial_display})")}
+                                else if locate_st=="PENDING_DELIVERY"{format!("Hủy Định vị đang chờ ({serial_display})")}
+                                else{format!("Định vị PDA ({serial_display})")}
+                            }else if !row_pending&&!row_manual&&self.online&&!busy_now&&!dialog_open&&!srv_locate{
+                                "Định vị — Máy chủ chưa hỗ trợ (cần cập nhật)".into()
+                            }else if !row_pending&&!row_manual&&self.online&&!busy_now&&!dialog_open&&!dev_locate_cap{
+                                "Định vị — Launcher trên PDA chưa hỗ trợ (cần cập nhật)".into()
+                            }else{
+                                format!("Định vị — {}",base_reason(true))
+                            },
+                            if locate_active{red()}else{white()},
+                        ),
+                        (
+                            RowActionId::OfflineOtp,
+                            "otp",
+                            "otp",
+                            single_caps.can_offline_otp&&!dialog_open,
+                            if single_caps.can_offline_otp&&!dialog_open{
+                                format!("Cấp Offline OTP ({serial_display})")
+                            }else{
+                                format!("Cấp Offline OTP — {}",base_reason(false))
+                            },
+                            accent(),
+                        ),
+                        (
+                            RowActionId::ExitMnv,
                             "exit",
                             "return",
                             single_caps.can_exit_mnv&&!dialog_open,
@@ -3733,28 +3793,17 @@ impl Dashboard{
                             },
                             white(),
                         ),
-                        (
-                            "otp",
-                            "otp",
-                            single_caps.can_offline_otp&&!dialog_open,
-                            if single_caps.can_offline_otp&&!dialog_open{
-                                format!("Cấp Offline OTP ({serial_display})")
-                            }else{
-                                format!("Cấp Offline OTP — {}",base_reason(false))
-                            },
-                            accent(),
-                        ),
                     ];
-                    let btn_gap=3.0_f32;
-                    let btn_s=((action_col_w-btn_gap*3.0-8.0)/4.0).clamp(16.0,22.0);
-                    let group_w=btn_s*4.0+btn_gap*3.0;
+                    let btn_gap=7.0_f32;
+                    let btn_s=22.0_f32;
+                    let group_w=btn_s*5.0+btn_gap*4.0;
                     let start_x=action_col_left+((action_col_w-group_w)*0.5).max(2.0);
                     let mut icon_interacted=false;
-                    for (a_idx,(tag,icon_kind,enabled,tip,active_fg)) in act_defs.iter().enumerate(){
-                        let bx=start_x+(a_idx as f32)*(btn_s+btn_gap);
+                    for (slot,(act_id,tag,icon_kind,enabled,tip,active_fg)) in act_defs.iter().enumerate(){
+                        let bx=start_x+(slot as f32)*(btn_s+btn_gap);
                         let brect=egui::Rect::from_center_size(egui::pos2(bx+btn_s*0.5,cy),egui::vec2(btn_s,btn_s));
                         #[cfg(test)] {self.test_rects.insert(format!("row_act:{serial_display}:{tag}"),brect);}
-                        let bresp=ui.interact(brect,ui.id().with(("pda-row-act",id.as_str(),a_idx)),Sense::click());
+                        let bresp=ui.interact(brect,ui.id().with(("pda-row-act",id.as_str(),*tag)),Sense::click());
                         let bfill=if *enabled&&bresp.hovered(){ui_header()}else if *enabled{bg()}else{panel()};
                         let bstroke=if *enabled&&bresp.hovered(){accent()}else{border()};
                         let fg=if *enabled{*active_fg}else{ui_muted()};
@@ -3766,7 +3815,7 @@ impl Dashboard{
                         if bresp.clicked(){
                             icon_interacted=true;
                             if *enabled&&deferred_row_action.is_none(){
-                                deferred_row_action=Some((a_idx as u8,r.clone()));
+                                deferred_row_action=Some((*act_id,row_dk.clone(),row_sess_gen,r.clone()));
                             }
                         }
                     }
@@ -3795,13 +3844,26 @@ impl Dashboard{
                 }
             });
             });
-            if let Some((act_idx,target_row))=deferred_row_action{
-                match act_idx{
-                    0=>{self.open_lock_unlock_for_rows(&[&target_row],at);}
-                    1=>{self.open_notice_for_rows(&[&target_row]);}
-                    2=>{self.open_exit_mnv_for_rows(&[&target_row],at);}
-                    3=>{self.open_offline_otp_for_row(&target_row);}
-                    _=>{}
+            if let Some((act_id,target_dk,act_sess_gen,target_row))=deferred_row_action{
+                // Re-verify target device_key and session generation before executing action
+                let fresh_row=self.rows.iter().find(|row|string(row,"device_key")==target_dk).cloned();
+                if act_sess_gen==self.cmd_queue.session_gen(){
+                    if let Some(row)=fresh_row.or(Some(target_row)){
+                        match act_id{
+                            RowActionId::LockUnlock=>{self.open_lock_unlock_for_rows(&[&row],at);}
+                            RowActionId::Notice=>{self.open_notice_for_rows(&[&row]);}
+                            RowActionId::Locate=>{
+                                let lst=string(&row,"locate_status");
+                                if lst=="RINGING"||lst=="PENDING_DELIVERY"{
+                                    self.send(Cmd::LocateStop(vec![target_dk]));
+                                }else{
+                                    self.send(Cmd::LocateStart(vec![target_dk]));
+                                }
+                            }
+                            RowActionId::OfflineOtp=>{self.open_offline_otp_for_row(&row);}
+                            RowActionId::ExitMnv=>{self.open_exit_mnv_for_rows(&[&row],at);}
+                        }
+                    }
                 }
             }
         });
@@ -8682,5 +8744,110 @@ mod ui_refinement_tests{
         tx.send(u4).unwrap();
         d.updates();
         assert!(d.sync_degraded&&!d.ws_live);
+    }
+
+    #[test]
+    fn pack5_s5_five_row_actions_order_spacing_targeting_and_states(){
+        let ctx=egui::Context::default();
+        configure(&ctx);
+        apply_theme(&ctx,true);
+        let (tx_cmd,rx_cmd)=mpsc::channel();
+        let (_tx_upd,rx_upd)=mpsc::channel();
+        let mut d=Dashboard::empty();
+        d.tx=Some(tx_cmd);d.rx=Some(rx_upd);
+        d.authenticated=true;d.online=true;d.user="tamnv2".into();d.page=Page::Pda;
+        d.stats=Some(serde_json::json!({"timed_lock_v2":true,"locate_v1":true}));
+        let dk1=format!("{:064x}",101);
+        let dk2=format!("{:064x}",102);
+        let dk_man=format!("{:064x}",103);
+        let dk_pend=format!("{:064x}",104);
+        d.rows=vec![
+            serde_json::json!({"device_key":dk1,"serial":"PDA-A","launcher_version":"0.4.19","online":true,"locate_supported":true,"locate_status":"IDLE","session":"s1","employee":"NV001","loan_rev":1,"state_rev":1}),
+            serde_json::json!({"device_key":dk2,"serial":"PDA-B","launcher_version":"0.4.19","online":true,"locate_supported":true,"locate_status":"RINGING","session":"s2","employee":"NV002","loan_rev":2,"state_rev":2}),
+            serde_json::json!({"device_key":dk_man,"serial":"MAN-01","manual_asset_only":true}),
+            serde_json::json!({"device_key":dk_pend,"serial":"PEND-01","pending":true}),
+        ];
+        d.selected.insert(dk2.clone());
+
+        let screen=egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1366.0,768.0));
+        let run_dpi=|d:&mut Dashboard,ppp:f32,events:Vec<egui::Event>|{
+            ctx.set_pixels_per_point(ppp);
+            let raw=egui::RawInput{screen_rect:Some(screen),events,..Default::default()};
+            let _=ctx.run(raw,|ctx|{d.render(ctx);});
+        };
+        let click=|d:&mut Dashboard,pos:egui::Pos2|{
+            run_dpi(d,1.0,vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed:true,modifiers:egui::Modifiers::NONE},
+            ]);
+            run_dpi(d,1.0,vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed:false,modifiers:egui::Modifiers::NONE},
+            ]);
+            run_dpi(d,1.0,vec![]);
+        };
+
+        // Check layout geometry at both 100% (1.0) and 150% (1.5) DPI, auto_size false & true
+        for (ppp,auto_sz) in [(1.0_f32,false),(1.5_f32,false),(1.0_f32,true),(1.5_f32,true)]{
+            d.auto_size_pda=auto_sz;
+            run_dpi(&mut d,ppp,vec![]);
+            let r_lock=*d.test_rects.get("row_act:PDA-A:lock").expect("lock rect");
+            let r_notice=*d.test_rects.get("row_act:PDA-A:notice").expect("notice rect");
+            let r_locate=*d.test_rects.get("row_act:PDA-A:locate").expect("locate rect");
+            let r_otp=*d.test_rects.get("row_act:PDA-A:otp").expect("otp rect");
+            let r_exit=*d.test_rects.get("row_act:PDA-A:exit").expect("exit rect");
+            let rects=[r_lock,r_notice,r_locate,r_otp,r_exit];
+            for w in rects.windows(2){
+                assert!(w[0].right()<w[1].left(),"icons must be strictly ordered left-to-right without overlap (ppp={ppp}, auto={auto_sz})");
+                let gap=w[1].left()-w[0].right();
+                assert!((6.9..=8.1).contains(&gap),"gap must be 7-8 egui units, got {gap} (ppp={ppp}, auto={auto_sz})");
+            }
+            for r in rects{
+                assert!((r.width()-22.0).abs()<0.5,"button size must not be shrunk, got {}",r.width());
+            }
+        }
+
+        // Sort + toggle auto-size off -> click Locate on PDA-A (IDLE -> LocateStart) and PDA-B (RINGING -> LocateStop)
+        d.auto_size_pda=false;
+        d.device_sort=(0,false);
+        run_dpi(&mut d,1.0,vec![]);
+        let pos_loc_a=d.test_rects.get("row_act:PDA-A:locate").unwrap().center();
+        click(&mut d,pos_loc_a);
+        assert!(d.selected.contains(&dk2)&&!d.selected.contains(&dk1),"clicking icon must not alter row selection");
+        let mut cmds=Vec::new();
+        while let Ok(mut c)=rx_cmd.try_recv(){
+            loop{c=match c{Cmd::Tracked{cmd,..}=>*cmd,Cmd::Guarded(_,cmd)=>*cmd,other=>{cmds.push(other);break;}}}
+        }
+        assert_eq!(cmds.len(),1);
+        assert!(matches!(&cmds[0],Cmd::LocateStart(k) if k==&vec![dk1.clone()]),"expected LocateStart(dk1)");
+
+        // Clear in-flight op then click Locate on PDA-B -> LocateStop(dk2)
+        if let Some(op)=d.cmd_queue.in_flight().cloned(){
+            let _=d.cmd_queue.complete(op.id,op.session_gen,supra_pda_manager_core::command_queue::OpState::Succeeded,"ok",false);
+            d.busy=false;
+        }
+        run_dpi(&mut d,1.0,vec![]);
+        let pos_loc_b=d.test_rects.get("row_act:PDA-B:locate").unwrap().center();
+        click(&mut d,pos_loc_b);
+        let mut cmds2=Vec::new();
+        while let Ok(mut c)=rx_cmd.try_recv(){
+            loop{c=match c{Cmd::Tracked{cmd,..}=>*cmd,Cmd::Guarded(_,cmd)=>*cmd,other=>{cmds2.push(other);break;}}}
+        }
+        assert!(matches!(cmds2.first(),Some(Cmd::LocateStop(k)) if k==&vec![dk2.clone()]),"expected LocateStop(dk2)");
+
+        // Manual & Pending rows: clicking locate/lock/notice/otp/exit must emit 0 commands and open 0 dialogs
+        if let Some(op)=d.cmd_queue.in_flight().cloned(){
+            let _=d.cmd_queue.complete(op.id,op.session_gen,supra_pda_manager_core::command_queue::OpState::Succeeded,"ok",false);
+            d.busy=false;
+        }
+        run_dpi(&mut d,1.0,vec![]);
+        for ser in ["MAN-01","PEND-01"]{
+            for tag in ["lock","notice","locate","otp","exit"]{
+                let p=d.test_rects.get(&format!("row_act:{ser}:{tag}")).unwrap().center();
+                click(&mut d,p);
+            }
+        }
+        assert!(rx_cmd.try_recv().is_err(),"disabled manual/pending icons must not send commands");
+        assert!(!d.any_row_action_dialog_open());
     }
 }
