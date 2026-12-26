@@ -156,7 +156,7 @@ final class ManagedRelay {
             .put("device_policy_revision",local.optLong("device_policy_revision",0L))
             .put("launcher_version",BuildConfig.VERSION_NAME).put("client_version",BuildConfig.VERSION_NAME)
             .put("reapproval_v1",true).put("delete_v1",true).put("delete_local_idle",deletionLocalIdle(c)).put("reapproval_local_idle",OfflineSessionJournal.reapprovalLocalIdle(c))
-            .put("employee_directory",refresh).put("fleet_version",AdminOtp.version(c)).put("notice_v1",true).put("timed_lock_v1",true).put("lock_received_revision",TimedLock.revision(c))
+            .put("employee_directory",refresh).put("fleet_version",AdminOtp.version(c)).put("notice_v1",true).put("timed_lock_v1",true).put("timed_lock_v2",true).put("lock_received_revision",TimedLock.revision(c))
             .put("department_loan_v1",true);
         boolean localIdleForDeptAck=!OfflineSessionJournal.current(c).active()
             &&!OfflineSessionJournal.offlineJournalPending(c)
@@ -170,6 +170,11 @@ final class ManagedRelay {
         if(SessionLinkQa.trustedPackage(c))request.put("session_link_qa_v1",true);
         long locallyReleased=TimedLock.localUnlockRevision(c);
         if(locallyReleased>0)request.put("lock_local_unlock_revision",locallyReleased);
+        long rejectedLockRev=TimedLock.rejectedRevision(c);
+        if(rejectedLockRev>0){
+            request.put("lock_rejected_revision",rejectedLockRev);
+            request.put("lock_reject_reason",TimedLock.rejectedReason(c));
+        }
         if(OwnerMaintenance.eligible(c))request.put("maintenance_v1",true).put("repair_v2",true).put("owner_present",EnterprisePolicy.ownerPresentVerified(c));
         // HTTP fallback uses the same durable snapshot as the WebSocket path.
         try {
@@ -589,15 +594,27 @@ final class ManagedRelay {
      * receipt. Report once per revision; retry on lost responses. */
     private static void reportLockReceipt(Context c,JSONObject server)throws Exception{
         JSONObject lease=server.optJSONObject("timed_lock");if(lease==null)return;
+        long leaseRev=lease.optLong("revision",-1);
+        long rejectedRev=TimedLock.rejectedRevision(c);
+        if(rejectedRev>0&&rejectedRev==leaseRev){
+            JSONObject rejReq=new JSONObject().put("policy_rev",OfflineSessionJournal.syncState(c).optLong("policy_rev",-1))
+                .put("fleet_version",AdminOtp.version(c)).put("timed_lock_v1",true).put("timed_lock_v2",true)
+                .put("lock_rejected_revision",rejectedRev).put("lock_reject_reason",TimedLock.rejectedReason(c));
+            JSONObject rejResult=call(c,"sync",rejReq);
+            OfflineSessionJournal.applyServerRevision(c,rejResult);
+            TimedLock.accept(c,rejResult.optJSONObject("timed_lock"));
+            return;
+        }
         long revision=TimedLock.revision(c);
-        if(lease.optLong("revision",-1)!=revision)return;
+        if(leaseRev!=revision)return;
         // Application means platform policy is reconciled, not an unverified promise
         // that every OEM allows a foreground activity launch.
         if(EnterprisePolicy.isOwner(c))EnterprisePolicy.sync(c);
-        boolean applied=ManagedAccess.enforcementReady(c)&&!Prefs.isAdminSession(c)&&((lease.optLong("remaining_ms",0)>0)==TimedLock.active(c));
+        boolean serverLocked=("INDEFINITE".equals(lease.optString("mode"))&&"LOCKED".equals(lease.optString("desired_state")))||lease.optLong("remaining_ms",0)>0;
+        boolean applied=ManagedAccess.enforcementReady(c)&&!Prefs.isAdminSession(c)&&(serverLocked==TimedLock.active(c));
         if(lease.optLong("received_revision",-1)>=revision&&(!applied||lease.optLong("applied_revision",-1)>=revision))return;
         JSONObject request=new JSONObject().put("policy_rev",OfflineSessionJournal.syncState(c).optLong("policy_rev",-1))
-            .put("fleet_version",AdminOtp.version(c)).put("timed_lock_v1",true).put("lock_received_revision",revision);
+            .put("fleet_version",AdminOtp.version(c)).put("timed_lock_v1",true).put("timed_lock_v2",true).put("lock_received_revision",revision);
         if(applied)request.put("lock_applied_revision",revision);
         JSONObject result=call(c,"sync",request);JSONObject ack=result.optJSONObject("timed_lock");
         if(ack==null||ack.optLong("received_revision",-1)<revision||(applied&&ack.optLong("applied_revision",-1)<revision))

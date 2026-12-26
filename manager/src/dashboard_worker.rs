@@ -171,6 +171,7 @@ fn night_fleet_idle(rows:&[Value],at:i64)->bool{
         &&r.get("reapproval_pending").and_then(Value::as_bool)==Some(false)
         &&r.get("delete_pending").and_then(Value::as_bool)==Some(false)
         &&!repair_blocks_availability(r)
+        &&r.get("lock_indefinite_active").and_then(Value::as_bool)!=Some(true)
         &&r.get("lock_until_ms").and_then(Value::as_i64).is_some_and(|until|until>=0&&until<=at)
         &&lock_acked&&policy_acked
     })
@@ -276,7 +277,7 @@ enum Cmd{
     BeginOtpPairing(String),ConfirmOtpPairing(String),RevokeOtpKey(String),
     OfflineExitOtp{device_key:String,challenge:String,employee:String},
     Login(String,Zeroizing<String>),Resume,ResumeOtp(String,Zeroizing<String>),BeginAuthenticator(bool,Zeroizing<String>),ConfirmAuthenticator(Zeroizing<String>),CancelAuthenticator,RequestCode(String),ResendCode(String),Logout,Sync,RefreshState,RealtimeWake,
-    Otp(String,String),TimedLock(Vec<String>,u32),Return(Vec<(String,String,i64)>),Save(Vec<Edit>,i64),History(u32),
+    Otp(String,String),TimedLock(Vec<String>,u32),TimedLockIndefinite(Vec<String>),Return(Vec<(String,String,i64)>),Save(Vec<Edit>,i64),History(u32),
     NoticeSend(String,Vec<String>,String,u32,u64),NoticeStatus(String),NoticeList(String,u32,u32,u64),NoticeRevoke(String,Option<Vec<String>>,String,String,String,u64),
     ApkRemove(String,String,String,u64,String,u32,Zeroizing<String>),
     ApkInspect(PathBuf,PathBuf,PathBuf,PathBuf,Arc<AtomicBool>),ApkSend(String,Vec<String>,u32,supra_pda_manager_core::remote_apk::Manifest,PathBuf,Zeroizing<String>),ApkStatus(String,bool,Zeroizing<String>),
@@ -290,7 +291,7 @@ impl Cmd{
             Cmd::Guarded(_,inner)=>inner.is_mutation(),
             Cmd::V2SecurityLock(..)|Cmd::V2LockDevice(..)|Cmd::V2RecallLoan(..)|Cmd::V2Unlock(..)|Cmd::V2ReassignRevokeLock{..}|Cmd::V2Batch{..}|Cmd::V2UpdateCondition{..}|Cmd::V2AssetUpdate(..)|Cmd::V2AssetUpdateBatch(..)|Cmd::V21OtpProvision{..}|Cmd::V21PolicyBatchApply(..)
             |Cmd::BeginOtpPairing(..)|Cmd::ConfirmOtpPairing(..)|Cmd::RevokeOtpKey(..)
-            |Cmd::TimedLock(..)|Cmd::Return(..)|Cmd::Save(..)|Cmd::NoticeSend(..)|Cmd::NoticeRevoke(..)
+            |Cmd::TimedLock(..)|Cmd::TimedLockIndefinite(..)|Cmd::Return(..)|Cmd::Save(..)|Cmd::NoticeSend(..)|Cmd::NoticeRevoke(..)
             |Cmd::ApkRemove(..)|Cmd::ApkSend(..)|Cmd::Approve(..)|Cmd::Condition(..)
             |Cmd::ResetDeviceApproval(..)|Cmd::ResetDeviceApprovalBatch(..)|Cmd::DeleteDevice{..}|Cmd::DeleteDeviceBatch{..}
             |Cmd::ResolveConflict(..)|Cmd::MaintenanceRequest(..)|Cmd::MaintenanceCancel(..)
@@ -339,6 +340,7 @@ impl Cmd{
             Cmd::V21OtpProvision{device_key,..}=>(OpKind::TargetMutation(single(device_key)),"Cấp phát khóa OTP".into()),
             Cmd::BeginOtpPairing(k)|Cmd::ConfirmOtpPairing(k)|Cmd::RevokeOtpKey(k)=>(OpKind::TargetMutation(single(k)),"Ghép nối Offline OTP".into()),
             Cmd::TimedLock(keys,_)=>(OpKind::TargetMutation(multi(keys)),"Khóa hẹn giờ".into()),
+            Cmd::TimedLockIndefinite(keys)=>(OpKind::TargetMutation(multi(keys)),"Khóa vô thời hạn".into()),
             Cmd::Return(items)=>(OpKind::TargetMutation(items.iter().map(|(k,_,_)|k.clone()).collect()),"Trả máy".into()),
             Cmd::NoticeSend(_,keys,..)=>(OpKind::TargetMutation(multi(keys)),"Gửi thông báo".into()),
             Cmd::NoticeRevoke(_,keys,..)=>(OpKind::TargetMutation(keys.as_deref().map(multi).unwrap_or_default()),"Thu hồi thông báo".into()),
@@ -485,6 +487,8 @@ struct Worker{
     server_supports_safe_asset_update:ServerCapability,
     server_supports_department_loan:ServerCapability,
     server_supports_per_target_timed_lock:ServerCapability,
+    server_supports_timed_lock_v2:ServerCapability,
+    server_supports_locate_v1:ServerCapability,
     cached_device_otp_keys:std::collections::HashMap<String,(String,u64,Zeroizing<[u8;32]>)>,
     forced_pending:Option<(String,String)>,
 }
@@ -525,7 +529,9 @@ fn parse_per_target_timed_lock_reply(reply:&Value,sent_keys:&[String],minutes:u3
                 }
             }
             let until_ms=item.get("until_ms").and_then(Value::as_u64).ok_or_else(||"thiếu until_ms".to_owned())?;
-            if (minutes==0&&until_ms!=0)||(minutes>0&&until_ms==0){
+            let item_mode=item.get("mode").and_then(Value::as_str).unwrap_or("");
+            let allow_zero_until=minutes==0||item_mode=="INDEFINITE"||(status=="PENDING_DELIVERY"&&item_mode=="TIMED");
+            if (minutes==0&&until_ms!=0)||(!allow_zero_until&&until_ms==0){
                 return Err("until_ms không khớp chiều khóa/mở".to_owned());
             }
             accepted.push((dk.to_owned(),rev));
@@ -566,6 +572,8 @@ impl Worker{
             server_supports_safe_asset_update:ServerCapability::Unverified,
             server_supports_department_loan:ServerCapability::Unverified,
             server_supports_per_target_timed_lock:ServerCapability::Unverified,
+            server_supports_timed_lock_v2:ServerCapability::Unverified,
+            server_supports_locate_v1:ServerCapability::Unverified,
             cached_device_otp_keys:std::collections::HashMap::new(),forced_pending:None,
         })
     }
@@ -575,6 +583,8 @@ impl Worker{
         self.server_supports_safe_asset_update=ServerCapability::Unverified;
         self.server_supports_department_loan=ServerCapability::Unverified;
         self.server_supports_per_target_timed_lock=ServerCapability::Unverified;
+        self.server_supports_timed_lock_v2=ServerCapability::Unverified;
+        self.server_supports_locate_v1=ServerCapability::Unverified;
     }
     fn clear_v21_otp_ram_cache(&mut self){
         self.cached_device_otp_keys.clear();
@@ -620,7 +630,7 @@ impl Worker{
             }
         }
     }
-    fn apply_sync_capabilities(&mut self,saw_any_stats:bool,saw_asset_modes:bool,safe_no_recall:bool,dept_loan:bool,saw_timed_lock_modes:bool,per_target_lock:bool){
+    fn apply_sync_capabilities(&mut self,saw_any_stats:bool,saw_asset_modes:bool,safe_no_recall:bool,dept_loan:bool,saw_timed_lock_modes:bool,per_target_lock:bool,saw_timed_lock_v2:bool,timed_lock_v2:bool,saw_locate_v1:bool,locate_v1:bool){
         if saw_asset_modes{
             self.server_supports_safe_asset_update=if safe_no_recall{ServerCapability::Supported}else{ServerCapability::Unsupported};
             self.server_supports_department_loan=if dept_loan{ServerCapability::Supported}else{ServerCapability::Unsupported};
@@ -633,6 +643,16 @@ impl Worker{
         }else if saw_any_stats{
             self.server_supports_per_target_timed_lock=ServerCapability::Unsupported;
         }
+        if saw_timed_lock_v2{
+            self.server_supports_timed_lock_v2=if timed_lock_v2{ServerCapability::Supported}else{ServerCapability::Unsupported};
+        }else if saw_any_stats{
+            self.server_supports_timed_lock_v2=ServerCapability::Unsupported;
+        }
+        if saw_locate_v1{
+            self.server_supports_locate_v1=if locate_v1{ServerCapability::Supported}else{ServerCapability::Unsupported};
+        }else if saw_any_stats{
+            self.server_supports_locate_v1=ServerCapability::Unsupported;
+        }
     }
     #[cfg(test)]
     fn ingest_wire_sync_pages(&mut self,pages:Vec<Value>)->Result<bool,String>{
@@ -644,6 +664,10 @@ impl Worker{
         let mut next_dept=false;
         let mut saw_timed_lock_modes=false;
         let mut next_per_target_lock=false;
+        let mut saw_timed_lock_v2=false;
+        let mut next_timed_lock_v2=false;
+        let mut saw_locate_v1=false;
+        let mut next_locate_v1=false;
         let at_u64=now_u64();
         for raw in pages{
             let (more,_next_state,rev,devices,stats,_ack)=RelayClient::ingest_sync_page_json(&mut self.store,raw).map_err(err)?;
@@ -664,6 +688,14 @@ impl Worker{
                 if let Some(modes)=st.get("timed_lock_modes").and_then(Value::as_array){
                     saw_timed_lock_modes=true;
                     next_per_target_lock=modes.iter().any(|m|m.as_str()==Some("per_target_v1"));
+                }
+                if let Some(v2)=st.get("timed_lock_v2").and_then(Value::as_bool){
+                    saw_timed_lock_v2=true;
+                    next_timed_lock_v2=v2;
+                }
+                if let Some(loc)=st.get("locate_v1").and_then(Value::as_bool){
+                    saw_locate_v1=true;
+                    next_locate_v1=loc;
                 }
                 self.stats=Some(st);
             }
@@ -686,7 +718,7 @@ impl Worker{
                 }
             }
             if !more{
-                self.apply_sync_capabilities(saw_any_stats,saw_asset_modes,next_safe,next_dept,saw_timed_lock_modes,next_per_target_lock);
+                self.apply_sync_capabilities(saw_any_stats,saw_asset_modes,next_safe,next_dept,saw_timed_lock_modes,next_per_target_lock,saw_timed_lock_v2,next_timed_lock_v2,saw_locate_v1,next_locate_v1);
                 self.state_ready=true;
                 return Ok(changed);
             }
@@ -728,9 +760,16 @@ impl Worker{
         m
     }
     fn execute_timed_lock(&mut self,keys:Vec<String>,minutes:u32,out:&mut Update)->Result<String,String>{
-        let verb=if minutes==0{"mở khóa"}else{"khóa"};
-        if keys.is_empty()||keys.len()>1000||minutes>60||keys.iter().any(|k|!valid_device_key(k)){
+        self.execute_timed_lock_mode(keys,if minutes==0{"UNLOCK"}else{"TIMED"},minutes,out)
+    }
+    fn execute_timed_lock_mode(&mut self,keys:Vec<String>,lock_mode:&str,minutes:u32,out:&mut Update)->Result<String,String>{
+        let indefinite=lock_mode=="INDEFINITE";
+        let verb=if lock_mode=="UNLOCK"{"mở khóa"}else if indefinite{"khóa vô thời hạn"}else{"khóa"};
+        if keys.is_empty()||keys.len()>1000||(!indefinite&&minutes>60)||(indefinite&&minutes!=0)||keys.iter().any(|k|!valid_device_key(k)){
             return Err(format!("Lệnh {verb} không hợp lệ"));
+        }
+        if indefinite&&self.server_supports_timed_lock_v2!=ServerCapability::Supported{
+            return Err("Máy chủ chưa hỗ trợ khóa vô thời hạn (cần cập nhật backend)".into());
         }
         let distinct:BTreeSet<&str>=keys.iter().map(String::as_str).collect();
         if distinct.len()!=keys.len(){
@@ -767,17 +806,24 @@ impl Worker{
             "PDA_REAPPROVAL_PENDING"=>"đang chờ duyệt lại",
             "PDA_DELETE_PENDING"=>"đang chờ xóa",
             "TIMED_LOCK_UNSUPPORTED"=>"Launcher cũ chưa hỗ trợ",
+            "TIMED_LOCK_V2_UPGRADE_REQUIRED"=>"Launcher cũ cần cập nhật để khóa vô thời hạn",
             "TIMED_LOCK_OFFLINE_OR_STALE"=>"ngoại tuyến/quá hạn đồng bộ",
             "TIMED_LOCK_UNSUPPORTED_OR_STALE"=>"không hỗ trợ hoặc quá hạn đồng bộ",
             _=>"máy chủ từ chối",
         }};
-        if self.server_supports_per_target_timed_lock==ServerCapability::Supported{
-            let reply=self.relay()?.timed_lock_per_target(&keys,minutes).map_err(|e|{
+        if self.server_supports_per_target_timed_lock==ServerCapability::Supported||indefinite{
+            let req_id=uuid::Uuid::new_v4().to_string();
+            let reply=if self.server_supports_timed_lock_v2==ServerCapability::Supported{
+                self.relay()?.timed_lock_v2(&keys,lock_mode,minutes,&req_id)
+            }else{
+                self.relay()?.timed_lock_per_target(&keys,minutes)
+            }.map_err(|e|{
                 let m=err(e);
-                supra_pda_manager_core::diagnostics::record("timed_lock","error",&m,None,started.elapsed().as_millis() as u64,"");
+                supra_pda_manager_core::diagnostics::record("timed_lock","error",&m,None,started.elapsed().as_millis() as u64,&req_id);
                 m
             })?;
-            let parsed=match parse_per_target_timed_lock_reply(&reply,&keys,minutes){
+            let check_mins=if lock_mode=="UNLOCK"{0}else if indefinite{1}else{minutes};
+            let parsed=match parse_per_target_timed_lock_reply(&reply,&keys,check_mins){
                 Ok(p)=>p,
                 Err(reason)=>{
                     supra_pda_manager_core::diagnostics::record("timed_lock","error",&reason,Some(200),started.elapsed().as_millis() as u64,"");
@@ -929,6 +975,10 @@ impl Worker{
         let mut next_dept=false;
         let mut saw_timed_lock_modes=false;
         let mut next_per_target_lock=false;
+        let mut saw_timed_lock_v2=false;
+        let mut next_timed_lock_v2=false;
+        let mut saw_locate_v1=false;
+        let mut next_locate_v1=false;
         let mut prev_state=self.store.state_cursor().unwrap_or(0);
         let mut prev_history=self.store.history_cursor().unwrap_or(0);
         let mut prev_archive=self.store.archive_cursor().unwrap_or_else(|_|(0,String::new()));
@@ -961,6 +1011,14 @@ impl Worker{
                 if let Some(modes)=st.get("timed_lock_modes").and_then(Value::as_array){
                     saw_timed_lock_modes=true;
                     next_per_target_lock=modes.iter().any(|m|m.as_str()==Some("per_target_v1"));
+                }
+                if let Some(v2)=st.get("timed_lock_v2").and_then(Value::as_bool){
+                    saw_timed_lock_v2=true;
+                    next_timed_lock_v2=v2;
+                }
+                if let Some(loc)=st.get("locate_v1").and_then(Value::as_bool){
+                    saw_locate_v1=true;
+                    next_locate_v1=loc;
                 }
                 if let Some(conn_devs)=st.get("connectivity").and_then(|c|c.get("devices")).and_then(Value::as_array){
                     let local_now=now();
@@ -1019,7 +1077,7 @@ impl Worker{
                     Err(RelayError::Http(404))=>{self.pending.clear();self.discovery_available=false;}
                     Err(e)=>return Err(err(e))
                 }
-                self.apply_sync_capabilities(saw_any_stats,saw_asset_modes,next_safe,next_dept,saw_timed_lock_modes,next_per_target_lock);
+                self.apply_sync_capabilities(saw_any_stats,saw_asset_modes,next_safe,next_dept,saw_timed_lock_modes,next_per_target_lock,saw_timed_lock_v2,next_timed_lock_v2,saw_locate_v1,next_locate_v1);
                 self.state_ready=true;
                 return Ok(changed);
             }
@@ -2355,6 +2413,9 @@ impl Worker{
             Cmd::TimedLock(keys,minutes)=>{
                 self.execute_timed_lock(keys,minutes,out)
             }
+            Cmd::TimedLockIndefinite(keys)=>{
+                self.execute_timed_lock_mode(keys,"INDEFINITE",0,out)
+            }
             Cmd::Return(targets)=>{
                 if targets.is_empty()||targets.len()>1000||targets.iter().any(|(key,session,rev)|key.len()!=64||session.is_empty()||*rev<0){
                     return Err("Danh sách trả PDA không hợp lệ".into());
@@ -2764,7 +2825,7 @@ mod account_id_tests{
         let store=Store::open(":memory:").unwrap();
         let gate=Arc::new(SessionGate::new(supra_pda_manager_core::session_gate::IdlePolicy::MIN5,0));
         let fleet_cache=Arc::new(FleetKeyCache::new(Dpapi));
-        Worker{auth_pending:None,store,legacy_client_id:uuid::Uuid::new_v4().to_string(),relay:None,state_ready:false,policy_rev:0,fleet:Arc::new(Mutex::new(None)),fleet_cache,gate,operator:String::new(),projection:Projection::default(),battery_tracker:BatteryTracker::default(),presence_tracker:PresenceTracker::default(),screen_tracker:ScreenPresenceTracker::default(),command_tracker:CommandTracker::default(),exit_issuer:ExitCodeIssuer::default(),pairing_display:Arc::new(PairingDisplay::default()),tracked_keys:BTreeSet::new(),tracked_command_ids:Vec::new(),pending:Vec::new(),discovery_available:false,maintenance_session:None,apk_session:None,stats:None,server_supports_emergency_delete:true,server_supports_immediate_force_return:true,server_supports_safe_asset_update:ServerCapability::Supported,server_supports_department_loan:ServerCapability::Supported,server_supports_per_target_timed_lock:ServerCapability::Supported,cached_device_otp_keys:std::collections::HashMap::new(),forced_pending:None}
+        Worker{auth_pending:None,store,legacy_client_id:uuid::Uuid::new_v4().to_string(),relay:None,state_ready:false,policy_rev:0,fleet:Arc::new(Mutex::new(None)),fleet_cache,gate,operator:String::new(),projection:Projection::default(),battery_tracker:BatteryTracker::default(),presence_tracker:PresenceTracker::default(),screen_tracker:ScreenPresenceTracker::default(),command_tracker:CommandTracker::default(),exit_issuer:ExitCodeIssuer::default(),pairing_display:Arc::new(PairingDisplay::default()),tracked_keys:BTreeSet::new(),tracked_command_ids:Vec::new(),pending:Vec::new(),discovery_available:false,maintenance_session:None,apk_session:None,stats:None,server_supports_emergency_delete:true,server_supports_immediate_force_return:true,server_supports_safe_asset_update:ServerCapability::Supported,server_supports_department_loan:ServerCapability::Supported,server_supports_per_target_timed_lock:ServerCapability::Supported,server_supports_timed_lock_v2:ServerCapability::Supported,server_supports_locate_v1:ServerCapability::Supported,cached_device_otp_keys:std::collections::HashMap::new(),forced_pending:None}
     }
     fn authenticate_offline_otp_test_worker(worker:&mut Worker){
         // No remember token, so the synthetic session is constructed locally.
@@ -3363,6 +3424,8 @@ mod account_id_tests{
             last_timed_lock_body:Option<Value>,
             timed_lock_reply:Option<Value>,
             advertise_per_target:bool,
+            advertise_timed_lock_v2:bool,
+            advertise_locate_v1:bool,
         }
 
         struct LocalMockRelay{
@@ -3476,6 +3539,8 @@ mod account_id_tests{
                                                 "events":[],
                                                 "devices":devs,
                                                 "timed_lock_modes":modes,
+                                                "timed_lock_v2":st.advertise_timed_lock_v2,
+                                                "locate_v1":st.advertise_locate_v1,
                                                 "state_cursor":1,"policy_rev":0,"policy":[],"history_floor":0,"history_gap":false,"more":false
                                             }))
                                         }
@@ -3843,6 +3908,52 @@ mod account_id_tests{
 
             let real_after=real_log_path.as_ref().and_then(|p|std::fs::metadata(p).ok().map(|m|(m.len(),m.modified().ok())));
             assert_eq!(real_before,real_after,"real %LOCALAPPDATA% manager-current.jsonl must remain untouched");
+        }
+
+        #[test]fn pack5_s3_indefinite_lock_capability_gate_and_v2_pending_reply(){
+            let profile=IsolatedTestProfile::new("s3");
+            let a="a".repeat(64);
+            let b="b".repeat(64);
+            let k_hex="488dbee59a593d2a3074e3a7b00b223dca221aa1052fa2bec5c801230e0a8800";
+            let relay=LocalMockRelay::start(MockRelayState{advertise_per_target:true,..Default::default()},&a,"SN-S3-A",k_hex);
+            let _url_guard=supra_pda_manager_core::relay::override_thread_test_base_url(&relay.url);
+
+            let mut w=open_worker_at(&profile.db_path);
+            let mut out=Update::blank();
+            w.action(Cmd::Login("tamnv2".into(),Zeroizing::new("synthetic-proof".into())),&mut out).unwrap();
+
+            // 1) Legacy backend (timed_lock_v2 Unsupported): indefinite lock MUST be blocked locally with 0 HTTP writes
+            assert_eq!(w.server_supports_timed_lock_v2,ServerCapability::Unsupported);
+            let mut out_old=Update::blank();
+            let err_old=w.action(Cmd::TimedLockIndefinite(vec![a.clone()]),&mut out_old).expect_err("legacy backend must block indefinite lock");
+            assert!(err_old.contains("chưa hỗ trợ")||err_old.contains("cập nhật"),"got: {err_old}");
+            assert_eq!(relay.state.lock().unwrap().timed_lock_writes,0);
+
+            // 2) V2 backend (timed_lock_v2 Supported): mixed INDEFINITE (new APK ok, old APK TIMED_LOCK_V2_UPGRADE_REQUIRED)
+            relay.state.lock().unwrap().advertise_timed_lock_v2=true;
+            w.server_supports_timed_lock_v2=ServerCapability::Supported;
+            relay.state.lock().unwrap().timed_lock_reply=Some(serde_json::json!({
+                "accepted":1,"rejected":1,"until_ms":0,"lock_mode":"INDEFINITE","revisions":{&a:11},
+                "results":[
+                    {"device_key":&a,"ok":true,"revision":11,"until_ms":0,"mode":"INDEFINITE","status":"PENDING_DELIVERY"},
+                    {"device_key":&b,"ok":false,"status":"REJECTED","error_code":"TIMED_LOCK_V2_UPGRADE_REQUIRED"}
+                ]
+            }));
+            let mut out_v2=Update::blank();
+            let msg_v2=w.action(Cmd::TimedLockIndefinite(vec![a.clone(),b.clone()]),&mut out_v2).expect("mixed v2 indefinite should succeed partially");
+            assert!(msg_v2.contains("1/2")&&msg_v2.contains("cập nhật"),"got: {msg_v2}");
+            let body=relay.state.lock().unwrap().last_timed_lock_body.clone().unwrap();
+            assert_eq!(body["lock_mode"],serde_json::json!("INDEFINITE"));
+            assert_eq!(body["per_target_v1"],serde_json::json!(true));
+            assert!(body.get("minutes").is_none(),"INDEFINITE must not send minutes");
+
+            // 3) Model invariants: indefinite active is locked; pending delivery is NOT locked
+            let indef_row=serde_json::json!({"device_key":&a,"lock_indefinite_active":true,"lock_until_ms":0,"lock_status":"LOCKED"});
+            assert!(model::row_timed_lock_active(&indef_row,1_700_000_000_000));
+            assert!(model::row_locked_from_snapshot(&indef_row,1_700_000_000_000));
+            let pending_row=serde_json::json!({"device_key":&a,"lock_indefinite_active":false,"lock_until_ms":0,"lock_status":"PENDING_DELIVERY"});
+            assert!(!model::row_timed_lock_active(&pending_row,1_700_000_000_000));
+            assert!(!model::row_locked_from_snapshot(&pending_row,1_700_000_000_000));
         }
     }
 }

@@ -205,6 +205,9 @@ struct SyncPage {#[serde(default)] archive:Option<Vec<Value>>,events:Vec<WireEve
     #[serde(default)] force_return_modes:Option<Vec<String>>,
     #[serde(default)] asset_update_modes:Option<Vec<String>>,
     #[serde(default)] timed_lock_modes:Option<Vec<String>>,
+    #[serde(default)] timed_lock_v2:Option<bool>,
+    #[serde(default)] locate_v1:Option<bool>,
+    #[serde(default)] locate_modes:Option<Vec<String>>,
     #[serde(default)] notice_revoke_v1:Option<bool>,
     #[serde(default)] ota_target:Option<Value>}
 const KPI_KEYS:[&str;8]=["available","borrowed","broken","damaged","locked","pending_approval","pending_repair","total"];
@@ -372,6 +375,15 @@ impl RelayClient{
     }
     pub fn timed_lock(&self,keys:&[String],minutes:u32)->Result<Value,RelayError>{self.call("timed-lock",json!({"device_keys":keys,"minutes":minutes}))}
     pub fn timed_lock_per_target(&self,keys:&[String],minutes:u32)->Result<Value,RelayError>{self.call("timed-lock",json!({"device_keys":keys,"minutes":minutes,"per_target_v1":true}))}
+    pub fn timed_lock_v2(&self,keys:&[String],lock_mode:&str,minutes:u32,request_id:&str)->Result<Value,RelayError>{
+        let mut body=json!({"device_keys":keys,"lock_mode":lock_mode,"per_target_v1":true,"request_id":request_id});
+        if lock_mode=="TIMED"{body["minutes"]=json!(minutes);}
+        else if lock_mode=="UNLOCK"{body["minutes"]=json!(0);}
+        self.call("timed-lock",body)
+    }
+    pub fn locate(&self,keys:&[String],action:&str,request_id:&str)->Result<Value,RelayError>{
+        self.call("locate",json!({"device_keys":keys,"action":action,"per_target_v1":true,"request_id":request_id}))
+    }
     pub fn notice_send(&self,id:&str,keys:&[String],text:&str,ttl:u32)->Result<Value,RelayError>{self.call("notice-send",json!({"message_id":id,"device_keys":keys,"text":text,"ttl_minutes":ttl}))}
     pub fn notice_status(&self,id:&str)->Result<Value,RelayError>{self.call("notice-status",json!({"message_id":id}))}
     pub fn notice_list(&self)->Result<Value,RelayError>{self.notice_list_scoped("active",50,0)}
@@ -581,12 +593,14 @@ impl RelayClient{
         let stats=if page.stats.is_some()||page.pending_repair.is_some()||kpi.is_some()||page.kpi_v2.is_some()||page.kpi_v21.is_some()||connectivity.is_some()
             ||page.policy_exceptions.is_some()||page.manual_assets.is_some()||page.global_policy_revision.is_some()||page.global_package_deny.is_some()
             ||page.delete_modes.is_some()||page.force_return_modes.is_some()||page.asset_update_modes.is_some()||page.timed_lock_modes.is_some()
+            ||page.timed_lock_v2.is_some()||page.locate_v1.is_some()||page.locate_modes.is_some()
             ||page.notice_revoke_v1.is_some()||resolved_ota_target.is_some(){
             Some(json!({"stats":page.stats,"pending_repair":page.pending_repair,"kpi_snapshot":kpi,"kpi_v2":page.kpi_v2,"kpi_v21":page.kpi_v21,
                 "connectivity":connectivity,"policy_exceptions":page.policy_exceptions,"manual_assets":page.manual_assets,
                 "global_policy_revision":page.global_policy_revision,"global_package_deny":page.global_package_deny,
                 "delete_modes":page.delete_modes,"force_return_modes":page.force_return_modes,
                 "asset_update_modes":page.asset_update_modes,"timed_lock_modes":page.timed_lock_modes,
+                "timed_lock_v2":page.timed_lock_v2,"locate_v1":page.locate_v1,"locate_modes":page.locate_modes,
                 "notice_revoke_v1":page.notice_revoke_v1,"ota_target":resolved_ota_target}))
         }else{None};
         if let Some(archive)=&page.archive{if archive.len()>100{return Err(RelayError::Malformed);}store.apply_archive(archive).map_err(|_|RelayError::LocalStorage)?;}

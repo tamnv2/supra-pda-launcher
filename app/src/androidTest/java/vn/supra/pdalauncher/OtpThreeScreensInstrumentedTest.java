@@ -348,6 +348,53 @@ public class OtpThreeScreensInstrumentedTest {
     }
 
     @Test
+    public void screen3_indefiniteLock_requiresRecoveryPrereq_andUnlocksViaAdminOtpPreservingLoan() throws Exception {
+        // 1) Without recovery key provisioned, indefinite lock MUST refuse safely (no hard-lock!)
+        TimedLock.accept(c, new JSONObject()
+                .put("revision", 30)
+                .put("mode", "INDEFINITE")
+                .put("desired_state", "LOCKED")
+                .put("remaining_ms", 0));
+        assertFalse("Indefinite lock without recovery key must NOT hard-lock", TimedLock.active(c));
+        assertFalse(TimedLock.isIndefinite(c));
+        assertEquals(30L, TimedLock.rejectedRevision(c));
+        assertEquals("NO_ACTIVE_RECOVERY_KEY", TimedLock.rejectedReason(c));
+
+        // 2) Provision active REC4P + active MNV -> indefinite lock succeeds
+        byte[] pairingKey = enrollAndProvisionOtp(DK2, SERIAL2, KEY2_HEX, 2L);
+        OfflineSessionState loan = borrowOffline(pairingKey, DK2, "NV001");
+        assertTrue(loan.active());
+        TimedLock.accept(c, new JSONObject()
+                .put("revision", 31)
+                .put("mode", "INDEFINITE")
+                .put("desired_state", "LOCKED")
+                .put("remaining_ms", 0));
+        assertTrue("Indefinite lock must be active", TimedLock.active(c));
+        assertTrue("Indefinite flag must be set", TimedLock.isIndefinite(c));
+        assertEquals(0L, TimedLock.remaining(c));
+        assertEquals(0L, TimedLock.rejectedRevision(c));
+
+        // 3) EXIT_SESSION code must NOT unlock indefinite lock; Rust ADMIN code unlocks & preserves MNV
+        pinNextChallenge(DeviceOtpV21.Purpose.ADMIN, 42);
+        assertEquals("0042", DeviceOtpV21.recoveryChallengeForPurpose(c, DeviceOtpV21.Purpose.ADMIN));
+        assertFalse(TimedLock.unlockWithOtp(c, 31L, RUST_EXIT_DK2_0042, true));
+        assertTrue(TimedLock.isIndefinite(c));
+        assertTrue(TimedLock.unlockWithOtp(c, 31L, RUST_ADMIN_DK2_0042, true));
+        assertFalse(TimedLock.active(c));
+        assertFalse(TimedLock.isIndefinite(c));
+        assertTrue("MNV must remain active after indefinite unlock", OfflineSessionJournal.active(c));
+        assertEquals(loan.session, OfflineSessionJournal.current(c).session);
+
+        // 4) Same revision 31 snapshot after reconnect must NOT resurrect indefinite lock
+        TimedLock.accept(c, new JSONObject()
+                .put("revision", 31)
+                .put("mode", "INDEFINITE")
+                .put("desired_state", "LOCKED")
+                .put("remaining_ms", 0));
+        assertFalse("Same revision must not resurrect after local OTP unlock", TimedLock.active(c));
+    }
+
+    @Test
     public void canonicalIdSerial_keyRotationInvalidatesOldKey_andLockoutAfterThreeFailures() throws Exception {
         enrollAndProvisionOtp(DK1, "ID:DEADBEEF01", KEY1_HEX, 1L);
 

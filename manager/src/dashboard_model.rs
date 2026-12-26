@@ -423,10 +423,13 @@ pub fn version_sort_key(v:&Value)->String{
     }
 }
 
+pub fn row_timed_lock_active(v:&Value,at_ms:i64)->bool{
+    v.get("lock_indefinite_active").and_then(Value::as_bool)==Some(true)
+        ||v.get("lock_until_ms").and_then(Value::as_i64).unwrap_or(0)>at_ms
+}
 pub fn row_locked_from_snapshot(v:&Value,at_ms:i64)->bool{
     if pending(v)||is_unenrolled_asset(v){return false;}
-    let lock_until=v.get("lock_until_ms").and_then(Value::as_i64).unwrap_or(0);
-    if lock_until>at_ms{return true;}
+    if row_timed_lock_active(v,at_ms){return true;}
     if matches!(v.get("lifecycle").and_then(Value::as_str),Some("LOCKED")){return true;}
     matches!(
         v.get("lock_level").and_then(Value::as_str).and_then(supra_pda_manager_core::v2_contract::LockLevel::parse),
@@ -717,8 +720,7 @@ pub fn compute_selection_capabilities(
             let return_pending=r.get("return_pending").and_then(Value::as_i64).unwrap_or(0)!=0;
             if has_session{cap.server_loan_count+=1;}
             if has_session&&!return_pending{cap.active_loan_count+=1;}
-            let lock_until=r.get("lock_until_ms").and_then(Value::as_i64).unwrap_or(0);
-            if !has_session&&!return_pending&&text(r,"conflict_session").is_empty()&&lock_until<=at_ms
+            if !has_session&&!return_pending&&text(r,"conflict_session").is_empty()&&!row_timed_lock_active(r,at_ms)
                 &&r.get("reapproval_supported").and_then(Value::as_bool)==Some(true)
             {
                 cap.reapproval_eligible_count+=1;
@@ -769,8 +771,8 @@ pub fn classify_delete_eligibility(row:&Value,is_owner:bool,at_ms:i64)->DeleteEl
     if !text(row,"conflict_session").is_empty(){
         return DeleteEligibility::RequiresEmergency("PDA đang có xung đột phiên ngoại tuyến — cần Thu hồi khẩn cấp.");
     }
-    if row.get("lock_until_ms").and_then(Value::as_i64).unwrap_or(0)>at_ms{
-        return DeleteEligibility::RequiresEmergency("PDA đang bị khóa tạm thời — cần Thu hồi khẩn cấp.");
+    if row_timed_lock_active(row,at_ms){
+        return DeleteEligibility::RequiresEmergency("PDA đang bị khóa nghiệp vụ — cần Thu hồi khẩn cấp.");
     }
     let online=row.get("online").and_then(Value::as_bool).unwrap_or(false);
     if !online{
@@ -935,7 +937,7 @@ pub fn compute_v2_kpi(
             continue;
         }
         let has_session=!text(r,"session").is_empty();
-        let is_locked=r.get("lock_until_ms").and_then(Value::as_i64).unwrap_or(0)>at_ms
+        let is_locked=row_timed_lock_active(r,at_ms)
             ||matches!(r.get("lifecycle").and_then(Value::as_str),Some("LOCKED"));
         if is_locked{locked+=1;if manual(r){manual_locked+=1;}}
         let is_damaged=damaged(r)||status_v2==Some(DeviceStatus::Damaged);

@@ -107,7 +107,7 @@ fn device_status(r:&Value,at:i64)->(u8,&'static str,C){
         if number(r,"delete_pending")==1{(3,"Chờ xóa",amber())}else if number(r,"reapproval")==1{(3,"Chờ duyệt",amber())}else if number(r,"recovery")==1{(6,"Chờ khôi phục",amber())}else{(3,"Chờ duyệt",amber())}
     }else if number(r,"lock_received_revision")<number(r,"lock_revision"){(7,"Chờ PDA nhận",amber())}
     else if number(r,"lock_applied_revision")<number(r,"lock_revision"){(8,"Chờ áp dụng",amber())}
-    else if number(r,"lock_until_ms")>at{(9,"Đã khóa ứng dụng",red())}
+    else if model::row_timed_lock_active(r,at){(9,if r.get("lock_indefinite_active").and_then(Value::as_bool)==Some(true){"Khóa vô thời hạn"}else{"Đã khóa ứng dụng"},red())}
     else if !string(r,"conflict_session").is_empty(){(4,"Xung đột",red())}
     else if number(r,"return_pending")!=0{(5,"Chờ trả",amber())}
     else if let Some(life)=model::lifecycle_text(r){
@@ -268,12 +268,13 @@ fn v2_lock_and_command_cell(r:&Value,at:i64,cmds:&BTreeMap<String,CommandView>)-
     }
     if number(r,"lock_received_revision")<number(r,"lock_revision"){return ("Đã gửi".into(),amber());}
     if number(r,"lock_applied_revision")<number(r,"lock_revision"){return ("Đã nhận".into(),amber());}
+    if r.get("lock_indefinite_active").and_then(Value::as_bool)==Some(true){return ("Khóa vô thời hạn".into(),red());}
     if number(r,"lock_until_ms")>at{return ("Đang khóa".into(),red());}
     ("Không khóa".into(),ui_muted())
 }
 fn row_is_locked(r:&Value,at:i64,cmds:&BTreeMap<String,CommandView>)->bool{
     let key=string(r,"device_key");
-    number(r,"lock_until_ms")>at
+    model::row_timed_lock_active(r,at)
         ||cmds.get(key).is_some_and(|c|matches!(c.lock_level,Some(LockLevel::FullDo|LockLevel::LimitedOverlay)))
         ||matches!(r.get("lock_level").and_then(Value::as_str).and_then(LockLevel::parse),Some(LockLevel::FullDo|LockLevel::LimitedOverlay))
 }
@@ -2361,7 +2362,9 @@ impl Dashboard{
             let dk=string(r,"device_key");
             if dk.len()!=64{return false;}
             keys.push(dk.to_owned());
-            if model::classify_row(r,at,lk.contains(dk),ota_t.as_ref()).is_some_and(|c|c.launcher_locked){
+            if model::classify_row(r,at,lk.contains(dk),ota_t.as_ref()).is_some_and(|c|c.launcher_locked)
+                ||string(r,"lock_status")=="PENDING_DELIVERY"
+            {
                 locked_count+=1;
             }
         }
@@ -4351,7 +4354,7 @@ impl Dashboard{
                 let Some(r)=row else{close=true;return;};
                 let key=string(&r,"device_key").to_owned();let serial=string(&r,"serial").to_owned();let revision=number(&r,"state_rev");
                 let is_manual=model::manual_asset_only(&r);
-                let locked=number(&r,"lock_until_ms")>now();
+                let locked=model::row_timed_lock_active(&r,now());
                 let can_reapprove=!is_manual&&self.online&&!self.busy&&!self.adb_panel.busy()&&self.drafts.is_empty()&&!locked&&string(&r,"session").is_empty()&&number(&r,"return_pending")==0&&string(&r,"conflict_session").is_empty()&&r.get("reapproval_supported").and_then(Value::as_bool)==Some(true);
                 let can_delete=self.online&&!self.busy&&!self.adb_panel.busy()&&self.drafts.is_empty()&&self.user.trim().eq_ignore_ascii_case("tamnv2");
                 ui.label(bold_text(&serial).color(white()));
@@ -5030,14 +5033,24 @@ impl Dashboard{
         }
         if !self.lock_targets.is_empty(){
             let mut close=false;
+            let srv_v2=self.stats.as_ref().and_then(|s|s.get("timed_lock_v2")).and_then(Value::as_bool)==Some(true);
             centered_window(ctx,"Khóa toàn bộ APP",420.0).resizable(false).show(ctx,|ui|{
                 ui.label(format!("{} PDA đã chọn",self.lock_targets.len()));
                 ui.label("Thời gian khóa");
-                ui.horizontal_wrapped(|ui|{for n in [5,15,30,60]{if ui.selectable_label(self.lock_minutes==n,format!("{n} phút")).clicked(){self.lock_minutes=n;}}});
-                ui.horizontal(|ui|{ui.label("Tùy chỉnh");ui.add(egui::DragValue::new(&mut self.lock_minutes).range(1..=60).suffix(" phút"));});
-                muted(ui,"PDA tự mở khóa khi hết thời gian theo chính sách hiện hành.");
+                ui.horizontal_wrapped(|ui|{
+                    for n in ui_prefs::LOCK_PRESETS{if ui.selectable_label(self.lock_minutes==n,format!("{n} phút")).clicked(){self.lock_minutes=n;}}
+                    if ui.selectable_label(self.lock_minutes==0,"Vô thời hạn").clicked(){self.lock_minutes=0;}
+                });
+                if self.lock_minutes==0&&!srv_v2{
+                    ui.label(T::new("Máy chủ chưa hỗ trợ khóa vô thời hạn (cần cập nhật backend).").size(12.0).color(red()));
+                }
                 ui.horizontal(|ui|{
-                    if button(ui,"Xác nhận khóa",self.online&&!self.barrier_busy(),true){let keys=std::mem::take(&mut self.lock_targets);self.send(Cmd::TimedLock(keys,self.lock_minutes));close=true;}
+                    let can_send=self.online&&!self.barrier_busy()&&(self.lock_minutes!=0||srv_v2);
+                    if button(ui,"Xác nhận khóa",can_send,true){
+                        let keys=std::mem::take(&mut self.lock_targets);
+                        if self.lock_minutes==0{self.send(Cmd::TimedLockIndefinite(keys));}else{self.send(Cmd::TimedLock(keys,self.lock_minutes));}
+                        close=true;
+                    }
                     if button(ui,"Hủy",true,false){close=true;}
                 });
             });
@@ -5268,8 +5281,9 @@ impl Dashboard{
         if let Some((targets,mut choice,reason))=self.lock_unlock_dialog.clone(){
             let mut open=true;let mut close=false;let mut confirm=false;
             let count=targets.len();
-            let kind=self.lock_dialog_kind;let mut dur=if self.lock_dur==0{2}else{self.lock_dur};let mut custom=self.lock_custom.clone();
-            centered_window(ctx,match kind{0=>"Khóa PDA (1–60 phút)",1=>"Mở khóa PDA",_=>"Khóa / Mở khóa PDA"},460.0).id(egui::Id::new("v21-lock-unlock")).open(&mut open).resizable(false).show(ctx,|ui|{
+            let kind=self.lock_dialog_kind;let mut dur=if self.lock_dur==0{2}else{self.lock_dur};
+            let srv_v2=self.stats.as_ref().and_then(|s|s.get("timed_lock_v2")).and_then(Value::as_bool)==Some(true);
+            centered_window(ctx,match kind{0=>"Khóa PDA",1=>"Mở khóa PDA",_=>"Khóa / Mở khóa PDA"},460.0).id(egui::Id::new("v21-lock-unlock")).open(&mut open).resizable(false).show(ctx,|ui|{
                 ui.label(bold_text(format!("Áp dụng cho {count} PDA đích")).color(accent()));
                 if kind==2{muted(ui,"Chọn rõ hành động cần gửi tới các thiết bị (không tự đoán theo trạng thái máy đầu tiên).");}
                 ui.add_space(4.0);
@@ -5278,15 +5292,14 @@ impl Dashboard{
                     ui.selectable_value(&mut choice,LockUnlockChoice::UnlockLauncher,"Mở khóa");
                 });}
                 if choice==LockUnlockChoice::LockLauncher{
-                    ui.label(bold_text("Thời gian khóa (1–60 phút)").size(12.5));
-                    muted(ui,"Bỏ khóa vô thời hạn. Thiết bị có thể mở bằng OTP trên PDA hoặc Mở khóa từ Manager; chỉ báo hoàn tất khi PDA xác nhận.");
+                    ui.label(bold_text("Thời gian khóa").size(12.5));
+                    muted(ui,"Mở khóa qua Manager, OTP quản trị (khi giờ tin cậy) hoặc thử thách khôi phục ADMIN trên PDA.");
                     ui.horizontal_wrapped(|ui|{
                         for (i,m) in ui_prefs::LOCK_PRESETS.iter().enumerate(){ui.selectable_value(&mut dur,i as u8+1,format!("{m} phút"));}
-                        ui.selectable_value(&mut dur,5u8,"Tự điền");
+                        ui.selectable_value(&mut dur,5u8,"Vô thời hạn");
                     });
-                    if dur==5{
-                        ui.horizontal(|ui|{ui.add(egui::TextEdit::singleline(&mut custom).char_limit(3).hint_text("Số phút").desired_width(80.0));muted(ui,"phút (từ 1 đến 60)");});
-                        if let Err(e)=ui_prefs::parse_lock_minutes(&custom){if !custom.trim().is_empty(){ui.label(T::new(e).size(12.0).color(red()));}}
+                    if dur==5&&!srv_v2{
+                        ui.label(T::new("Máy chủ chưa hỗ trợ khóa vô thời hạn (cần cập nhật backend).").size(12.0).color(red()));
                     }
                 }
                 ui.add_space(4.0);
@@ -5299,7 +5312,7 @@ impl Dashboard{
                 ui.add_space(4.0);
                 ui.horizontal(|ui|{
                     let btn_lbl=if choice==LockUnlockChoice::LockLauncher{"Xác nhận Khóa"}else{"Xác nhận Mở khóa"};
-                    let valid=choice!=LockUnlockChoice::LockLauncher||dur!=5||ui_prefs::parse_lock_minutes(&custom).is_ok();
+                    let valid=choice!=LockUnlockChoice::LockLauncher||dur!=5||srv_v2;
                     let r_confirm=ui.scope(|ui|button(ui,btn_lbl,self.online&&!self.busy&&count>0&&count<=100&&valid,true));
                     #[cfg(test)] {self.test_rects.insert("lock:confirm".into(),r_confirm.response.rect);}
                     if r_confirm.inner{confirm=true;}
@@ -5315,8 +5328,12 @@ impl Dashboard{
                 }else{
                     match choice{
                         LockUnlockChoice::LockLauncher=>{
-                            let mins=if dur==5{ui_prefs::parse_lock_minutes(&custom).unwrap_or(10)}else{ui_prefs::LOCK_PRESETS[(dur as usize).saturating_sub(1).min(ui_prefs::LOCK_PRESETS.len()-1)]};
-                            self.send(Cmd::TimedLock(targets,mins));
+                            if dur==5{
+                                self.send(Cmd::TimedLockIndefinite(targets));
+                            }else{
+                                let mins=ui_prefs::LOCK_PRESETS[(dur as usize).saturating_sub(1).min(ui_prefs::LOCK_PRESETS.len()-1)];
+                                self.send(Cmd::TimedLock(targets,mins));
+                            }
                         }
                         LockUnlockChoice::UnlockLauncher=>{
                             self.send(Cmd::V2Unlock(targets));
@@ -5327,7 +5344,7 @@ impl Dashboard{
             }else if !open||close{
                 self.lock_unlock_dialog=None;
             }else{
-                self.lock_dur=dur;self.lock_custom=custom;
+                self.lock_dur=dur;
                 self.lock_unlock_dialog=Some((targets,choice,reason));
             }
         }

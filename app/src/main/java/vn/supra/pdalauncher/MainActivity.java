@@ -98,6 +98,10 @@ public class MainActivity extends Activity {
     private boolean timedLockRecoveryMode;
     private final Runnable lockUiTick=new Runnable(){public void run(){
         if(!noticeForeground||timedLockPanel==null||timedLockPanel.getVisibility()!=View.VISIBLE)return;
+        if(TimedLock.isIndefinite(MainActivity.this)){
+            timedLockCountdown.setText("Khóa vô thời hạn");
+            return;
+        }
         long remaining=TimedLock.remaining(MainActivity.this);
         if(remaining<=0){TimedLock.reconcile(MainActivity.this);refreshManagedSession();loadAllowedApps();return;}
         renderLockCountdown(remaining);
@@ -801,10 +805,16 @@ public class MainActivity extends Activity {
             managedEmployeeRow.setVisibility(View.GONE);setManagedInputVisible(false);
             long rev=TimedLock.revision(this);
             if(displayedLockRevision!=rev){displayedLockRevision=rev;resetTimedLockInput();}
-            long remaining=TimedLock.remaining(this);
-            renderLockCountdown(remaining);
-            timedLockPanel.setVisibility(View.VISIBLE);
-            if(noticeForeground)handler.postDelayed(lockUiTick,remaining>0?((remaining-1)%1000)+1:1);
+            handler.removeCallbacks(lockUiTick);
+            if(TimedLock.isIndefinite(this)){
+                timedLockCountdown.setText("Khóa vô thời hạn");
+                timedLockPanel.setVisibility(View.VISIBLE);
+            }else{
+                long remaining=TimedLock.remaining(this);
+                renderLockCountdown(remaining);
+                timedLockPanel.setVisibility(View.VISIBLE);
+                if(noticeForeground)handler.postDelayed(lockUiTick,remaining>0?((remaining-1)%1000)+1:1);
+            }
             return;
         }
         if(timedLockPanel.getVisibility()!=View.GONE){timedLockPanel.setVisibility(View.GONE);displayedLockRevision=-1;resetTimedLockInput();}
@@ -1453,7 +1463,7 @@ public class MainActivity extends Activity {
     private void showMaintenanceLockMenu(){
         LauncherOperationalState.Snapshot op=LauncherOperationalState.current(this);
         String lockState=LauncherOperationalState.lockLabel(LockController.level(this),false,op.launcherLocked);
-        String timed=TimedLock.active(this)?("Còn "+Math.max(1L,TimedLock.remaining(this)/1000L)+" giây"):"Không khóa";
+        String timed=TimedLock.isIndefinite(this)?"Khóa vô thời hạn":(TimedLock.active(this)?("Còn "+Math.max(1L,TimedLock.remaining(this)/1000L)+" giây"):"Không khóa");
         long leaseLeft=MaintenanceLease.remainingMs(this);
         String lease=leaseLeft>0L?("Đang mở bảo trì (còn "+MaintenanceLease.formatRemaining(leaseLeft)+")"):"Đang khóa bảo vệ";
         new AlertDialog.Builder(this).setTitle("Bảo trì / Gỡ khóa")

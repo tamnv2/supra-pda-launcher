@@ -16,8 +16,12 @@ final class TimedLock {
     private static SharedPreferences prefs(Context c){return c.getSharedPreferences("managed_timed_lock",Context.MODE_PRIVATE);}
     private static int boot(Context c){return Settings.Global.getInt(c.getContentResolver(),Settings.Global.BOOT_COUNT,-1);}
     static long revision(Context c){return prefs(c).getLong("revision",0);}
+    static synchronized boolean isIndefinite(Context c){return prefs(c).getBoolean("indefinite",false);}
+    static synchronized long rejectedRevision(Context c){return prefs(c).getLong("rejected_revision",0);}
+    static synchronized String rejectedReason(Context c){return prefs(c).getString("rejected_reason","");}
     static synchronized long localUnlockRevision(Context c){long rev=prefs(c).getLong("local_unlock_revision",0);return rev==revision(c)?rev:0;}
     static synchronized long remaining(Context c){
+        if(isIndefinite(c))return 0;
         SharedPreferences p=prefs(c);long duration=p.getLong("duration",0);
         if(duration<=0)return 0;
         long now=SystemClock.elapsedRealtime(),start=p.getLong("start",now);
@@ -38,21 +42,68 @@ final class TimedLock {
         }
         return left;
     }
-    static boolean active(Context c){return remaining(c)>0;}
+    static boolean active(Context c){return isIndefinite(c)||remaining(c)>0;}
+    /** Verify at the PDA that a paired local ADMIN recovery path can be generated and used
+     *  before accepting an indefinite lock (prevents hard-locking a device without local exit). */
+    static String checkIndefiniteRecoveryReady(Context c){
+        if(!DeviceOtpV21.available(c)&&!AdminOtp.available(c))return "NO_ACTIVE_RECOVERY_KEY";
+        try{
+            String ch=DeviceOtpV21.available(c)
+                ?DeviceOtpV21.recoveryChallengeForPurpose(c,DeviceOtpV21.Purpose.ADMIN)
+                :AdminOtp.recoveryChallenge(c);
+            if(ch==null||ch.trim().isEmpty())return "RECOVERY_CHALLENGE_UNAVAILABLE";
+        }catch(Exception e){
+            return "RECOVERY_CHALLENGE_UNAVAILABLE";
+        }
+        return null;
+    }
     static void accept(Context c,JSONObject value)throws Exception{
         boolean changedToLocked;
         synchronized(TimedLock.class){
         if(value==null)return;
-        long rev=value.getLong("revision"),duration=value.getLong("remaining_ms");
-        if(rev<0||duration<0||duration>MAX)throw new IllegalStateException("Invalid lock lease");
+        long rev=value.getLong("revision"),duration=value.optLong("remaining_ms",0L);
+        String mode=value.optString("mode","TIMED");
+        String desired=value.optString("desired_state","");
+        String status=value.optString("status","");
+        boolean wantIndef="INDEFINITE".equals(mode)&&"LOCKED".equals(desired);
+        if(rev<0||duration<0||(!wantIndef&&duration>MAX))throw new IllegalStateException("Invalid lock lease");
         long old=revision(c);if(rev<old)return;
+        if(rev==localUnlockRevision(c))return;
         boolean before=active(c);
-        if(rev==old)duration=Math.min(duration,remaining(c));
         SharedPreferences p=prefs(c);
-        if(rev==old&&duration==remaining(c))return;
-        if(!p.edit().putLong("revision",rev).putLong("duration",duration).putLong("start",SystemClock.elapsedRealtime()).putInt("boot",boot(c))
-            .putLong("checkpoint_remaining",duration).putLong("checkpoint_at",SystemClock.elapsedRealtime()).commit())throw new IllegalStateException("Lock persist failed");
-        changedToLocked=!before&&duration>0;
+        boolean wantUnlock="UNLOCKED".equals(desired)||"EXPIRED".equals(status)||"CANCELLED".equals(status)||"REJECTED".equals(status)||(!wantIndef&&duration==0);
+        if(wantUnlock){
+            if(rev==old&&!before&&!isIndefinite(c)&&rejectedRevision(c)==0)return;
+            if(!p.edit().putLong("revision",rev).putBoolean("indefinite",false).putLong("duration",0)
+                .putLong("start",SystemClock.elapsedRealtime()).putInt("boot",boot(c))
+                .putLong("checkpoint_remaining",0).putLong("checkpoint_at",SystemClock.elapsedRealtime())
+                .putLong("rejected_revision",0).putString("rejected_reason","").commit())
+                throw new IllegalStateException("Lock unlock persist failed");
+            changedToLocked=false;
+        }else if(wantIndef){
+            if(rev==old&&isIndefinite(c))return;
+            String prereqErr=checkIndefiniteRecoveryReady(c);
+            if(prereqErr!=null){
+                // Refuse indefinite lock safely and retain prior valid state without hard-locking.
+                p.edit().putLong("rejected_revision",rev).putString("rejected_reason",prereqErr).commit();
+                return;
+            }
+            if(!p.edit().putLong("revision",rev).putBoolean("indefinite",true).putLong("duration",0)
+                .putLong("start",SystemClock.elapsedRealtime()).putInt("boot",boot(c))
+                .putLong("checkpoint_remaining",0).putLong("checkpoint_at",SystemClock.elapsedRealtime())
+                .putLong("rejected_revision",0).putString("rejected_reason","").commit())
+                throw new IllegalStateException("Indefinite lock persist failed");
+            changedToLocked=!before;
+        }else{
+            if(rev==old&&!isIndefinite(c))duration=Math.min(duration,remaining(c));
+            if(rev==old&&!isIndefinite(c)&&duration==remaining(c))return;
+            if(!p.edit().putLong("revision",rev).putBoolean("indefinite",false).putLong("duration",duration)
+                .putLong("start",SystemClock.elapsedRealtime()).putInt("boot",boot(c))
+                .putLong("checkpoint_remaining",duration).putLong("checkpoint_at",SystemClock.elapsedRealtime())
+                .putLong("rejected_revision",0).putString("rejected_reason","").commit())
+                throw new IllegalStateException("Lock persist failed");
+            changedToLocked=!before&&duration>0;
+        }
         }
         if(changedToLocked){
             try{EnterprisePolicy.sync(c);}catch(RuntimeException ignored){}
@@ -74,7 +125,7 @@ final class TimedLock {
                 verified=AdminOtp.verify(c,code,recovery);
             }
             if(!verified)return false;
-            if(!prefs(c).edit().putLong("duration",0).putLong("checkpoint_remaining",0).putLong("local_unlock_revision",expectedRevision)
+            if(!prefs(c).edit().putBoolean("indefinite",false).putLong("duration",0).putLong("checkpoint_remaining",0).putLong("local_unlock_revision",expectedRevision)
                 .putLong("checkpoint_at",SystemClock.elapsedRealtime()).commit())
                 throw new IllegalStateException("Unlock persist failed");
         }
