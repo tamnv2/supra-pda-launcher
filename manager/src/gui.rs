@@ -6916,7 +6916,7 @@ mod telemetry_tests {
     #[test]
     fn copyright_notice_and_version_1021_match_contract(){
         assert_eq!(COPYRIGHT_NOTICE,"Phát triển hệ thống bởi tamnv2 - Pick Pack 1291");
-        assert_eq!(env!("CARGO_PKG_VERSION"),"1.0.24");
+        assert_eq!(env!("CARGO_PKG_VERSION"),"1.0.25");
     }
     #[test]
     fn asset_update_dialog_handles_enrolled_manual_and_revision_conflict_reload(){
