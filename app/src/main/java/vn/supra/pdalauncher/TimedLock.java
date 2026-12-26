@@ -16,6 +16,7 @@ final class TimedLock {
     private static SharedPreferences prefs(Context c){return c.getSharedPreferences("managed_timed_lock",Context.MODE_PRIVATE);}
     private static int boot(Context c){return Settings.Global.getInt(c.getContentResolver(),Settings.Global.BOOT_COUNT,-1);}
     static long revision(Context c){return prefs(c).getLong("revision",0);}
+    static synchronized long commandRevision(Context c){return Math.max(revision(c),prefs(c).getLong("command_revision",0));}
     static synchronized boolean isIndefinite(Context c){return prefs(c).getBoolean("indefinite",false);}
     static synchronized long rejectedRevision(Context c){return prefs(c).getLong("rejected_revision",0);}
     static synchronized String rejectedReason(Context c){return prefs(c).getString("rejected_reason","");}
@@ -57,30 +58,86 @@ final class TimedLock {
         }
         return null;
     }
-    static void accept(Context c,JSONObject value)throws Exception{
-        boolean changedToLocked;
-        synchronized(TimedLock.class){
-        if(value==null)return;
-        long rev=value.getLong("revision"),duration=value.optLong("remaining_ms",0L);
+    enum IncomingAction { IGNORE, SETTLE_FAILED_COMMAND, UNLOCK, APPLY_INDEFINITE, APPLY_TIMED }
+
+    /** Pure classification of a server timed_lock payload separating failed replacement commands
+     *  (REJECTED/EXPIRED) from explicit unlock commands and active lock transitions. */
+    static IncomingAction classifyIncoming(JSONObject value,long oldActiveRev,long localUnlockRev){
+        if(value==null)return IncomingAction.IGNORE;
+        long rev=value.optLong("revision",-1L);
+        long duration=value.optLong("remaining_ms",0L);
         String mode=value.optString("mode","TIMED");
         String desired=value.optString("desired_state","");
         String status=value.optString("status","");
+        String cmdStatus=value.optString("command_status",status);
+        boolean serverActiveLock=value.optBoolean("active_lock",false);
         boolean wantIndef="INDEFINITE".equals(mode)&&"LOCKED".equals(desired);
         if(rev<0||duration<0||(!wantIndef&&duration>MAX))throw new IllegalStateException("Invalid lock lease");
-        long old=revision(c);if(rev<old)return;
-        if(rev==localUnlockRevision(c))return;
+        if(rev<oldActiveRev)return IncomingAction.IGNORE;
+        boolean isFailedCmd="REJECTED".equals(cmdStatus)||"EXPIRED".equals(cmdStatus)
+                ||("CANCELLED".equals(cmdStatus)&&serverActiveLock);
+        if(isFailedCmd)return IncomingAction.SETTLE_FAILED_COMMAND;
+        if(rev==localUnlockRev)return IncomingAction.IGNORE;
+        boolean wantUnlock="UNLOCK_QUEUED".equals(cmdStatus)
+                ||"UNLOCKED".equals(cmdStatus)
+                ||("CANCELLED".equals(cmdStatus)&&!serverActiveLock)
+                ||"UNLOCKED".equals(desired)
+                ||(!wantIndef&&duration==0);
+        if(wantUnlock)return IncomingAction.UNLOCK;
+        if(wantIndef)return IncomingAction.APPLY_INDEFINITE;
+        return IncomingAction.APPLY_TIMED;
+    }
+
+    static void accept(Context c,JSONObject value)throws Exception{
+        boolean changedToLocked=false;
+        synchronized(TimedLock.class){
+        if(value==null)return;
+        long old=revision(c);
+        long oldCmd=commandRevision(c);
+        IncomingAction action=classifyIncoming(value,old,localUnlockRevision(c));
+        if(action==IncomingAction.IGNORE)return;
+        long rev=value.getLong("revision"),duration=value.optLong("remaining_ms",0L);
+        String mode=value.optString("mode","TIMED");
         boolean before=active(c);
         SharedPreferences p=prefs(c);
-        boolean wantUnlock="UNLOCKED".equals(desired)||"EXPIRED".equals(status)||"CANCELLED".equals(status)||"REJECTED".equals(status)||(!wantIndef&&duration==0);
-        if(wantUnlock){
-            if(rev==old&&!before&&!isIndefinite(c)&&rejectedRevision(c)==0)return;
-            if(!p.edit().putLong("revision",rev).putBoolean("indefinite",false).putLong("duration",0)
+        if(action==IncomingAction.SETTLE_FAILED_COMMAND){
+            // Rejected/expired replacement command terminates ONLY that command.
+            // Never clear an already-active prior lock (r1) or mutate its remaining countdown.
+            SharedPreferences.Editor ed=p.edit();
+            boolean dirty=false;
+            if(rev>oldCmd){ed.putLong("command_revision",rev);dirty=true;}
+            if(rejectedRevision(c)>0&&rejectedRevision(c)<=rev){
+                ed.putLong("rejected_revision",0).putString("rejected_reason","");
+                dirty=true;
+            }
+            boolean serverActiveLock=value.optBoolean("active_lock",false);
+            long serverActiveRev=value.optLong("active_revision",0L);
+            if(!before&&serverActiveLock&&serverActiveRev>0&&serverActiveRev!=localUnlockRevision(c)&&serverActiveRev>old){
+                String actMode=value.optString("active_mode",mode);
+                long actRem=value.optLong("active_remaining_ms",duration);
+                if("INDEFINITE".equals(actMode)&&checkIndefiniteRecoveryReady(c)==null){
+                    ed.putLong("revision",serverActiveRev).putBoolean("indefinite",true).putLong("duration",0)
+                        .putLong("start",SystemClock.elapsedRealtime()).putInt("boot",boot(c))
+                        .putLong("checkpoint_remaining",0).putLong("checkpoint_at",SystemClock.elapsedRealtime());
+                    changedToLocked=true;dirty=true;
+                }else if("TIMED".equals(actMode)&&actRem>0&&actRem<=MAX){
+                    ed.putLong("revision",serverActiveRev).putBoolean("indefinite",false).putLong("duration",actRem)
+                        .putLong("start",SystemClock.elapsedRealtime()).putInt("boot",boot(c))
+                        .putLong("checkpoint_remaining",actRem).putLong("checkpoint_at",SystemClock.elapsedRealtime());
+                    changedToLocked=true;dirty=true;
+                }
+            }
+            if(dirty&&!ed.commit())throw new IllegalStateException("Lock command settle persist failed");
+        }else if(action==IncomingAction.UNLOCK){
+            if(rev==old&&!before&&!isIndefinite(c)&&rejectedRevision(c)==0&&oldCmd>=rev)return;
+            if(!p.edit().putLong("revision",rev).putLong("command_revision",Math.max(oldCmd,rev))
+                .putBoolean("indefinite",false).putLong("duration",0)
                 .putLong("start",SystemClock.elapsedRealtime()).putInt("boot",boot(c))
                 .putLong("checkpoint_remaining",0).putLong("checkpoint_at",SystemClock.elapsedRealtime())
                 .putLong("rejected_revision",0).putString("rejected_reason","").commit())
                 throw new IllegalStateException("Lock unlock persist failed");
             changedToLocked=false;
-        }else if(wantIndef){
+        }else if(action==IncomingAction.APPLY_INDEFINITE){
             if(rev==old&&isIndefinite(c))return;
             String prereqErr=checkIndefiniteRecoveryReady(c);
             if(prereqErr!=null){
@@ -88,7 +145,8 @@ final class TimedLock {
                 p.edit().putLong("rejected_revision",rev).putString("rejected_reason",prereqErr).commit();
                 return;
             }
-            if(!p.edit().putLong("revision",rev).putBoolean("indefinite",true).putLong("duration",0)
+            if(!p.edit().putLong("revision",rev).putLong("command_revision",Math.max(oldCmd,rev))
+                .putBoolean("indefinite",true).putLong("duration",0)
                 .putLong("start",SystemClock.elapsedRealtime()).putInt("boot",boot(c))
                 .putLong("checkpoint_remaining",0).putLong("checkpoint_at",SystemClock.elapsedRealtime())
                 .putLong("rejected_revision",0).putString("rejected_reason","").commit())
@@ -97,7 +155,8 @@ final class TimedLock {
         }else{
             if(rev==old&&!isIndefinite(c))duration=Math.min(duration,remaining(c));
             if(rev==old&&!isIndefinite(c)&&duration==remaining(c))return;
-            if(!p.edit().putLong("revision",rev).putBoolean("indefinite",false).putLong("duration",duration)
+            if(!p.edit().putLong("revision",rev).putLong("command_revision",Math.max(oldCmd,rev))
+                .putBoolean("indefinite",false).putLong("duration",duration)
                 .putLong("start",SystemClock.elapsedRealtime()).putInt("boot",boot(c))
                 .putLong("checkpoint_remaining",duration).putLong("checkpoint_at",SystemClock.elapsedRealtime())
                 .putLong("rejected_revision",0).putString("rejected_reason","").commit())

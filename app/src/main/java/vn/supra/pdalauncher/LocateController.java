@@ -140,7 +140,7 @@ final class LocateController {
         if ("IDLE".equals(desired)) {
             p.edit().putLong("revision", rev).commit();
             if (activeRinging && rev >= activeRevision) {
-                stopInternal(c, "STOPPED_REMOTE", "MANAGER_STOP");
+                stopInternalForRevision(c, rev, "STOPPED_REMOTE", "MANAGER_STOP");
             }
             return;
         }
@@ -214,7 +214,11 @@ final class LocateController {
     }
 
     private static void stopInternal(Context c, String terminalState, String reason) {
-        long rev = activeRevision;
+        stopInternalForRevision(c, activeRevision, terminalState, reason);
+    }
+
+    private static void stopInternalForRevision(Context c, long ackRevision, String terminalState, String reason) {
+        long rev = ackRevision > 0L ? ackRevision : activeRevision;
         stopPlaybackOnly(c);
         prefs(c).edit()
                 .putLong("ended_revision", Math.max(prefs(c).getLong("ended_revision", 0L), rev))

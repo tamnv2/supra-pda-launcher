@@ -604,9 +604,16 @@ final class ManagedRelay {
             JSONObject rejReq=new JSONObject().put("policy_rev",OfflineSessionJournal.syncState(c).optLong("policy_rev",-1))
                 .put("fleet_version",AdminOtp.version(c)).put("timed_lock_v1",true).put("timed_lock_v2",true)
                 .put("lock_rejected_revision",rejectedRev).put("lock_reject_reason",TimedLock.rejectedReason(c));
+            long localUnl=TimedLock.localUnlockRevision(c);
+            if(localUnl>0)rejReq.put("lock_local_unlock_revision",localUnl);
             JSONObject rejResult=call(c,"sync",rejReq);
             OfflineSessionJournal.applyServerRevision(c,rejResult);
             TimedLock.accept(c,rejResult.optJSONObject("timed_lock"));
+            return;
+        }
+        String cmdStatus=lease.optString("command_status",lease.optString("status",""));
+        if("REJECTED".equals(cmdStatus)||"EXPIRED".equals(cmdStatus)
+                ||("CANCELLED".equals(cmdStatus)&&lease.optBoolean("active_lock",false))){
             return;
         }
         long revision=TimedLock.revision(c);

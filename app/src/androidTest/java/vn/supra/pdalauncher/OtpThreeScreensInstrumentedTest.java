@@ -400,6 +400,82 @@ public class OtpThreeScreensInstrumentedTest {
     }
 
     @Test
+    public void screen3_p0_rejectedIndefiniteReplacementPreservesActiveTimedLockAndExplicitUnlockClearsIt() throws Exception {
+        // 1) Active TIMED lock r1 = 10 min (without recovery key provisioned so r2 INDEFINITE rejects)
+        TimedLock.accept(c, new JSONObject()
+                .put("revision", 40)
+                .put("mode", "TIMED")
+                .put("desired_state", "LOCKED")
+                .put("status", "PENDING_DELIVERY")
+                .put("command_status", "PENDING_DELIVERY")
+                .put("remaining_ms", 600_000));
+        assertTrue("r1 TIMED lock must be active", TimedLock.active(c));
+        assertFalse(TimedLock.isIndefinite(c));
+        assertEquals(40L, TimedLock.revision(c));
+        long remBeforeReject = TimedLock.remaining(c);
+        assertTrue("r1 must have ~10m remaining", remBeforeReject > 500_000L && remBeforeReject <= 600_000L);
+
+        // 2) Replacement r2 (INDEFINITE) arrives while recovery key is missing -> PDA rejects r2, keeps r1!
+        TimedLock.accept(c, new JSONObject()
+                .put("revision", 41)
+                .put("mode", "INDEFINITE")
+                .put("desired_state", "LOCKED")
+                .put("status", "PENDING_DELIVERY")
+                .put("command_status", "PENDING_DELIVERY")
+                .put("remaining_ms", 0)
+                .put("active_lock", true)
+                .put("active_revision", 40)
+                .put("active_mode", "TIMED"));
+        assertTrue("r1 MUST stay active after rejecting r2", TimedLock.active(c));
+        assertFalse(TimedLock.isIndefinite(c));
+        assertEquals(40L, TimedLock.revision(c));
+        assertEquals(41L, TimedLock.rejectedRevision(c));
+        assertEquals("NO_ACTIVE_RECOVERY_KEY", TimedLock.rejectedReason(c));
+
+        // 3) Server confirms r2 REJECTED while preserving active r1 -> clears pending rejection, keeps r1 intact!
+        TimedLock.accept(c, new JSONObject()
+                .put("revision", 41)
+                .put("received_revision", 41)
+                .put("applied_revision", 40)
+                .put("desired_state", "LOCKED")
+                .put("mode", "TIMED")
+                .put("status", "LOCKED")
+                .put("command_status", "REJECTED")
+                .put("command_reason", "NO_ACTIVE_RECOVERY_KEY")
+                .put("remaining_ms", 480_000)
+                .put("active_lock", true)
+                .put("active_revision", 40)
+                .put("active_mode", "TIMED")
+                .put("active_remaining_ms", 480_000));
+        assertTrue("r1 MUST remain active after server REJECTED response", TimedLock.active(c));
+        assertEquals(40L, TimedLock.revision(c));
+        assertEquals(41L, TimedLock.commandRevision(c));
+        assertEquals(0L, TimedLock.rejectedRevision(c));
+
+        // 4) Even if a broken/old response sends status=REJECTED + desired_state=UNLOCKED + remaining_ms=0, r1 stays active
+        TimedLock.accept(c, new JSONObject()
+                .put("revision", 42)
+                .put("desired_state", "UNLOCKED")
+                .put("mode", "NONE")
+                .put("remaining_ms", 0)
+                .put("status", "REJECTED"));
+        assertTrue("Defensive: REJECTED must never clear active r1", TimedLock.active(c));
+        assertEquals(40L, TimedLock.revision(c));
+
+        // 5) Explicit Manager UNLOCK (r43) cleanly clears r1
+        TimedLock.accept(c, new JSONObject()
+                .put("revision", 43)
+                .put("desired_state", "UNLOCKED")
+                .put("mode", "NONE")
+                .put("remaining_ms", 0)
+                .put("status", "UNLOCK_QUEUED")
+                .put("command_status", "UNLOCK_QUEUED")
+                .put("active_lock", false));
+        assertFalse("Explicit Manager UNLOCK must clear active r1", TimedLock.active(c));
+        assertEquals(43L, TimedLock.revision(c));
+    }
+
+    @Test
     public void canonicalIdSerial_keyRotationInvalidatesOldKey_andLockoutAfterThreeFailures() throws Exception {
         enrollAndProvisionOtp(DK1, "ID:DEADBEEF01", KEY1_HEX, 1L);
 
