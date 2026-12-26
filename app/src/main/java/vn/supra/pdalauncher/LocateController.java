@@ -280,21 +280,19 @@ final class LocateController {
         try {
             Intent i = new Intent(c, LocateAlarmService.class);
             i.setAction(LocateAlarmService.ACTION_START);
+            LocateAlarmService.noteStartDispatched();
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 c.startForegroundService(i);
             } else {
                 c.startService(i);
             }
-        } catch (RuntimeException ignored) {}
+        } catch (RuntimeException ignored) {
+            LocateAlarmService.noteStartFailed();
+        }
     }
 
     private static void stopForegroundAlertService(Context c) {
-        if (!LocateAlarmService.isForegroundStarted()) {
-            return;
-        }
-        try {
-            c.stopService(new Intent(c, LocateAlarmService.class));
-        } catch (RuntimeException ignored) {}
+        LocateAlarmService.requestStop();
     }
 
     private static void notifyListener(boolean ringing) {

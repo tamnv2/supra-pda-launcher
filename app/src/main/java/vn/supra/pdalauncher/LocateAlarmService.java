@@ -7,7 +7,10 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Intent;
 import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Foreground service ensuring the "Tắt chuông cảnh báo" stop action is always reachable
@@ -18,10 +21,31 @@ public class LocateAlarmService extends Service {
     static final String ACTION_STOP_LOCAL = "vn.supra.pdalauncher.ACTION_LOCATE_STOP_LOCAL";
     private static final String CHANNEL_ID = "supra_pda_locate_alarm";
     private static final int NOTIFICATION_ID = 4901;
-    private static volatile boolean foregroundStarted;
+    private static final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private static final AtomicInteger pendingStarts = new AtomicInteger(0);
+    private static volatile LocateAlarmService activeInstance;
 
-    static boolean isForegroundStarted() {
-        return foregroundStarted;
+    static void noteStartDispatched() {
+        pendingStarts.incrementAndGet();
+    }
+
+    static void noteStartFailed() {
+        pendingStarts.updateAndGet(n -> Math.max(0, n - 1));
+    }
+
+    /** Safely stop the foreground service only when no startForegroundService() call is in flight.
+     *  If a start is still queued in AMS, onStartCommand() will satisfy startForeground() first
+     *  and then immediately stopSelf() because LocateController.isRinging() is false. */
+    static void requestStop() {
+        mainHandler.post(() -> {
+            LocateAlarmService svc = activeInstance;
+            if (svc != null && pendingStarts.get() == 0 && !LocateController.isRinging(svc.getApplicationContext())) {
+                try {
+                    svc.stopForeground(true);
+                } catch (RuntimeException ignored) {}
+                svc.stopSelf();
+            }
+        });
     }
 
     @Override
@@ -34,25 +58,25 @@ public class LocateAlarmService extends Service {
         super.onCreate();
         ensureChannel();
         startForeground(NOTIFICATION_ID, buildNotification());
-        foregroundStarted = true;
+        activeInstance = this;
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         ensureChannel();
         startForeground(NOTIFICATION_ID, buildNotification());
-        foregroundStarted = true;
+        activeInstance = this;
         String action = intent != null ? intent.getAction() : null;
+        if (ACTION_START.equals(action)) {
+            pendingStarts.updateAndGet(n -> Math.max(0, n - 1));
+        }
         if (ACTION_STOP_LOCAL.equals(action)) {
             LocateController.stopLocal(getApplicationContext());
             ManagedSync.invalidate(getApplicationContext());
-            stopForeground(true);
-            stopSelf();
-            return START_NOT_STICKY;
         }
-        if (!LocateController.isRinging(getApplicationContext())) {
+        if (!LocateController.isRinging(getApplicationContext()) && pendingStarts.get() == 0) {
             stopForeground(true);
-            stopSelf();
+            stopSelf(startId);
             return START_NOT_STICKY;
         }
         return START_NOT_STICKY;
@@ -60,7 +84,9 @@ public class LocateAlarmService extends Service {
 
     @Override
     public void onDestroy() {
-        foregroundStarted = false;
+        if (activeInstance == this) {
+            activeInstance = null;
+        }
         super.onDestroy();
         try {
             stopForeground(true);
