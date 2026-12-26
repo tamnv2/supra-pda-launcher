@@ -1,8 +1,12 @@
 package vn.supra.pdalauncher;
 
+import android.app.AlertDialog;
 import android.content.Context;
+import android.content.DialogInterface;
 import android.content.SharedPreferences;
 import android.util.Base64;
+import android.widget.EditText;
+import androidx.test.core.app.ActivityScenario;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
 import org.json.JSONArray;
@@ -14,6 +18,8 @@ import org.junit.runner.RunWith;
 
 import java.util.Arrays;
 import java.util.BitSet;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.Assert.*;
 
@@ -223,6 +229,79 @@ public class OtpThreeScreensInstrumentedTest {
         // Replay of the exact same ADMIN code must be rejected (challenge consumed)
         assertFalse("Replayed ADMIN code must be rejected",
                 DeviceOtpV21.verifyPurposeRecovery(c, DeviceOtpV21.Purpose.ADMIN, RUST_ADMIN_DK1_0001));
+    }
+
+    @Test
+    public void screen2_admin_mainActivityRealHandler_invokesCallbackOnce_changesAdminState_andPreservesLoanAndLock() throws Exception {
+        byte[] pairingKey = enrollAndProvisionOtp(DK1, SERIAL1, KEY1_HEX, 1L);
+        OfflineSessionState loan = borrowOffline(pairingKey, DK1, "NV001");
+        assertTrue(loan.active());
+        TimedLock.accept(c, new JSONObject().put("revision", 12).put("remaining_ms", 60_000));
+        assertTrue(TimedLock.active(c));
+        Prefs.clearGuardPause(c);
+        assertFalse(Prefs.isGuardPaused(c));
+
+        pinNextChallenge(DeviceOtpV21.Purpose.ADMIN, 1);
+        AtomicInteger callbackCount = new AtomicInteger(0);
+        AtomicReference<AlertDialog> dialogRef = new AtomicReference<>();
+
+        try (ActivityScenario<MainActivity> scenario = ActivityScenario.launch(MainActivity.class)) {
+            scenario.onActivity(activity -> {
+                AlertDialog dlg = activity.showFleetAdminOtpDialog("Quản trị (OTP)", () -> {
+                    callbackCount.incrementAndGet();
+                    Prefs.beginGuardPause(activity);
+                });
+                dialogRef.set(dlg);
+                assertNotNull(dlg);
+                assertTrue("Admin OTP dialog must be shown", dlg.isShowing());
+                EditText input = dlg.findViewById(android.R.id.edit);
+                assertNotNull("Admin OTP dialog must contain EditText", input);
+
+                // 1) Wrong code -> callback must not fire, admin state unchanged
+                input.setText("000000");
+                dlg.getButton(DialogInterface.BUTTON_POSITIVE).performClick();
+                assertEquals(0, callbackCount.get());
+                assertFalse(Prefs.isGuardPaused(activity));
+                assertTrue(dlg.isShowing());
+
+                // 2) Cross-purpose EXIT_SESSION code -> callback must not fire
+                input.setText(RUST_EXIT_DK1_0001);
+                dlg.getButton(DialogInterface.BUTTON_POSITIVE).performClick();
+                assertEquals(0, callbackCount.get());
+                assertFalse(Prefs.isGuardPaused(activity));
+                assertTrue(dlg.isShowing());
+
+                // 3) Unscoped legacy REC4 code -> callback must not fire
+                input.setText(LEGACY_UNSCOPED_REC4_DK1_0001);
+                dlg.getButton(DialogInterface.BUTTON_POSITIVE).performClick();
+                assertEquals(0, callbackCount.get());
+                assertFalse(Prefs.isGuardPaused(activity));
+                assertTrue(dlg.isShowing());
+
+                // 4) Valid Rust ADMIN code -> callback fires exactly once, admin state changes
+                input.setText(RUST_ADMIN_DK1_0001);
+                dlg.getButton(DialogInterface.BUTTON_POSITIVE).performClick();
+                assertEquals("Callback must fire exactly once", 1, callbackCount.get());
+                assertTrue("Real admin state (guard pause) must change", Prefs.isGuardPaused(activity));
+                assertFalse("Dialog must dismiss on success", dlg.isShowing());
+
+                // 5) Reopen dialog and replay the same ADMIN code -> rejected, callback stays 1
+                AlertDialog dlg2 = activity.showFleetAdminOtpDialog("Quản trị (OTP)", callbackCount::incrementAndGet);
+                EditText input2 = dlg2.findViewById(android.R.id.edit);
+                input2.setText(RUST_ADMIN_DK1_0001);
+                dlg2.getButton(DialogInterface.BUTTON_POSITIVE).performClick();
+                assertEquals("Replayed ADMIN code must not invoke callback again", 1, callbackCount.get());
+                assertTrue(dlg2.isShowing());
+                dlg2.dismiss();
+            });
+        }
+
+        // Active MNV and TimedLock must remain intact
+        assertTrue("Active MNV must be preserved", OfflineSessionJournal.active(c));
+        assertEquals(loan.session, OfflineSessionJournal.current(c).session);
+        assertTrue("Active TimedLock must be preserved", TimedLock.active(c));
+        assertEquals(12L, TimedLock.revision(c));
+        Prefs.clearGuardPause(c);
     }
 
     @Test

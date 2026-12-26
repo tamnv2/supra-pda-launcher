@@ -1534,7 +1534,12 @@ public class MainActivity extends Activity {
     }
 
     private void showFleetAdminOtp(String title,Runnable onSuccess){
+        showFleetAdminOtpDialog(title,onSuccess);
+    }
+
+    AlertDialog showFleetAdminOtpDialog(String title,Runnable onSuccess){
         EditText input=new EditText(this);
+        input.setId(android.R.id.edit);
         input.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
         input.setSingleLine(true);input.setInputType(InputType.TYPE_CLASS_NUMBER|InputType.TYPE_NUMBER_VARIATION_PASSWORD);
         input.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(6)});
@@ -1591,6 +1596,7 @@ public class MainActivity extends Activity {
                 }catch(Exception e){input.setError("Không xác thực được mã");}
             });
         });dialog.show();
+        return dialog;
     }
 
     private final java.util.concurrent.atomic.AtomicBoolean policyQueued=new java.util.concurrent.atomic.AtomicBoolean();

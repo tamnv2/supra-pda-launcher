@@ -4,6 +4,7 @@
 //! - Bounds total stored files/size and throttles duplicate spam
 //! - Records only allowlisted fields and strips secrets/PII before write & export
 use serde_json::json;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -18,20 +19,40 @@ pub const MAX_TOTAL_BYTES: u64 = 20 * 1024 * 1024; // 20 MB cap
 const SPAM_WINDOW_MS: u64 = 5_000;
 const SPAM_MAX_PER_WINDOW: u32 = 10;
 
-struct LoggerState {
+#[derive(Default)]
+struct DirLoggerState {
     first_write_ms: Option<u64>,
     spam: HashMap<String, (u64, u32)>,
 }
 
-static STATE: OnceLock<Mutex<LoggerState>> = OnceLock::new();
+static STATE: OnceLock<Mutex<HashMap<PathBuf, DirLoggerState>>> = OnceLock::new();
 
-fn state() -> &'static Mutex<LoggerState> {
-    STATE.get_or_init(|| {
-        Mutex::new(LoggerState {
-            first_write_ms: None,
-            spam: HashMap::new(),
-        })
-    })
+fn state() -> &'static Mutex<HashMap<PathBuf, DirLoggerState>> {
+    STATE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+thread_local! {
+    static THREAD_LOG_DIR_OVERRIDE: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
+/// RAII guard that redirects `diagnostics::log_dir()` on the current thread only,
+/// without mutating process-wide environment variables or production release paths.
+pub struct ScopedLogDirOverride {
+    prev: Option<PathBuf>,
+}
+
+impl Drop for ScopedLogDirOverride {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        THREAD_LOG_DIR_OVERRIDE.with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
+    }
+}
+
+pub fn override_thread_log_dir(dir: PathBuf) -> ScopedLogDirOverride {
+    let prev = THREAD_LOG_DIR_OVERRIDE.with(|cell| cell.borrow_mut().replace(dir));
+    ScopedLogDirOverride { prev }
 }
 
 fn now_ms() -> u64 {
@@ -42,6 +63,9 @@ fn now_ms() -> u64 {
 }
 
 pub fn log_dir() -> PathBuf {
+    if let Some(overridden) = THREAD_LOG_DIR_OVERRIDE.with(|cell| cell.borrow().clone()) {
+        return overridden;
+    }
     std::env::var_os("LOCALAPPDATA")
         .or_else(|| std::env::var_os("APPDATA"))
         .map(PathBuf::from)
@@ -150,7 +174,8 @@ pub fn record_in(
     let safe_err = sanitize_field(error_code, 80);
     let safe_corr = sanitize_field(correlation_id, 96);
 
-    let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
+    let mut map_guard = state().lock().unwrap_or_else(|e| e.into_inner());
+    let guard = map_guard.entry(dir.to_path_buf()).or_default();
     let spam_key = format!("{safe_action}|{safe_result}|{safe_err}");
     let entry = guard.spam.entry(spam_key).or_insert((ts_ms, 0));
     if ts_ms.saturating_sub(entry.0) > SPAM_WINDOW_MS {

@@ -3352,8 +3352,6 @@ mod account_id_tests{
         use std::sync::{Arc,Mutex};
         use std::sync::atomic::{AtomicBool,Ordering};
 
-        static ENV_LOCK:Mutex<()>=Mutex::new(());
-
         #[derive(Clone,Default)]
         struct MockRelayState{
             fail_restore_500:bool,
@@ -3535,6 +3533,37 @@ mod account_id_tests{
         }
         impl Drop for LocalMockRelay{fn drop(&mut self){self.stop_now();}}
 
+        struct IsolatedTestProfile{
+            root:PathBuf,
+            localappdata:PathBuf,
+            db_path:PathBuf,
+            logs_dir:PathBuf,
+            cache_dir:PathBuf,
+            _log_guard:supra_pda_manager_core::diagnostics::ScopedLogDirOverride,
+        }
+        impl IsolatedTestProfile{
+            fn new(tag:&str)->Self{
+                let root=PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join("test-profiles").join(format!("supra-pda-test-{tag}-{}-{}",std::process::id(),uuid::Uuid::new_v4()));
+                let localappdata=root.join("localappdata");
+                let app_dir=localappdata.join("SUPRA-PDA-Manager");
+                let logs_dir=app_dir.join("logs");
+                let cache_dir=app_dir.join("cache");
+                std::fs::create_dir_all(&logs_dir).expect("create isolated logs dir");
+                std::fs::create_dir_all(&cache_dir).expect("create isolated cache dir");
+                let db_path=app_dir.join("manager.db");
+                let log_guard=supra_pda_manager_core::diagnostics::override_thread_log_dir(logs_dir.clone());
+                Self{root,localappdata,db_path,logs_dir,cache_dir,_log_guard:log_guard}
+            }
+            fn apply_child_env<'a>(&self,cmd:&'a mut std::process::Command)->&'a mut std::process::Command{
+                cmd.env("LOCALAPPDATA",&self.localappdata)
+                   .env("APPDATA",&self.localappdata)
+                   .env("SUPRA_PDA_TEST_CACHE_DIR",&self.cache_dir)
+            }
+        }
+        impl Drop for IsolatedTestProfile{
+            fn drop(&mut self){let _=std::fs::remove_dir_all(&self.root);}
+        }
+
         fn open_worker_at(db_path:&std::path::Path)->Worker{
             let fleet=Arc::new(std::sync::Mutex::new(None));
             let cache=Arc::new(FleetKeyCache::new(Dpapi));
@@ -3594,15 +3623,12 @@ mod account_id_tests{
         }
 
         #[test]fn pack5_3a_real_http_two_process_and_500_scenarios(){
-            let _guard=ENV_LOCK.lock().unwrap();
+            let profile=IsolatedTestProfile::new("3a");
             let dk="000000000000000000000000000000000000000000000000000000000000000b";
             let k_hex="488dbee59a593d2a3074e3a7b00b223dca221aa1052fa2bec5c801230e0a8800";
             let mut relay=LocalMockRelay::start(MockRelayState{advertise_per_target:true,..Default::default()},dk,"SN-V21-001",k_hex);
-            std::env::set_var("SUPRA_PDA_TEST_BASE_URL",&relay.url);
-
-            let tmp_dir=std::env::temp_dir().join(format!("supra-3a-{}",uuid::Uuid::new_v4()));
-            std::fs::create_dir_all(&tmp_dir).unwrap();
-            let db_path=tmp_dir.join("manager.db");
+            let _url_guard=supra_pda_manager_core::relay::override_thread_test_base_url(&relay.url);
+            let db_path=profile.db_path.clone();
 
             // === PROCESS A: real Login -> Sync -> online V21OtpIssue (caches RAM + real Windows DPAPI) ===
             {
@@ -3662,13 +3688,13 @@ mod account_id_tests{
 
             let exe=std::env::current_exe().unwrap();
             let run_child=|scenario:&str,url:&str|{
-                let st=std::process::Command::new(&exe)
-                    .args(["pack5_3a_process_b_child_helper","--nocapture"])
+                let mut cmd=std::process::Command::new(&exe);
+                cmd.args(["pack5_3a_process_b_child_helper","--nocapture"])
                     .env("SUPRA_PDA_TEST_BASE_URL",url)
                     .env("SUPRA_3A_CHILD_DB",&db_path)
-                    .env("SUPRA_3A_CHILD_SCENARIO",scenario)
-                    .status()
-                    .expect("spawn Process B");
+                    .env("SUPRA_3A_CHILD_SCENARIO",scenario);
+                profile.apply_child_env(&mut cmd);
+                let st=cmd.status().expect("spawn Process B");
                 assert!(st.success(),"Process B scenario {scenario} failed with {st}");
             };
 
@@ -3695,22 +3721,20 @@ mod account_id_tests{
 
             relay.stop_now();
             run_child("offline_from_start",&relay.url);
-
-            std::env::remove_var("SUPRA_PDA_TEST_BASE_URL");
-            let _=std::fs::remove_dir_all(&tmp_dir);
+            // Verify diagnostics were written ONLY to the isolated profile, never real %LOCALAPPDATA%
+            let iso_lines=supra_pda_manager_core::diagnostics::recent_lines_in(&profile.logs_dir,200);
+            assert!(iso_lines.iter().any(|l|l.contains("SYNC_500")||l.contains("FLEET_500")),"expected isolated diagnostics to capture 500s");
         }
 
         #[test]fn pack5_5a_unified_lock_unlock_per_target_and_legacy(){
-            let _guard=ENV_LOCK.lock().unwrap();
+            let profile=IsolatedTestProfile::new("5a");
             let a="a".repeat(64);
             let b="b".repeat(64);
             let k_hex="488dbee59a593d2a3074e3a7b00b223dca221aa1052fa2bec5c801230e0a8800";
             let relay=LocalMockRelay::start(MockRelayState{advertise_per_target:true,..Default::default()},&a,"SN-LOCK-A",k_hex);
-            std::env::set_var("SUPRA_PDA_TEST_BASE_URL",&relay.url);
+            let _url_guard=supra_pda_manager_core::relay::override_thread_test_base_url(&relay.url);
 
-            let tmp_dir=std::env::temp_dir().join(format!("supra-5a-{}",uuid::Uuid::new_v4()));
-            std::fs::create_dir_all(&tmp_dir).unwrap();
-            let mut w=open_worker_at(&tmp_dir.join("manager.db"));
+            let mut w=open_worker_at(&profile.db_path);
             let mut out=Update::blank();
             w.action(Cmd::Login("tamnv2".into(),Zeroizing::new("synthetic-proof".into())),&mut out).unwrap();
             assert_eq!(w.server_supports_per_target_timed_lock,ServerCapability::Supported);
@@ -3786,9 +3810,39 @@ mod account_id_tests{
             let leg_body=relay.state.lock().unwrap().last_timed_lock_body.clone().unwrap();
             assert!(leg_body.get("per_target_v1").is_none(),"legacy server must not receive per_target_v1");
             assert_eq!(relay.state.lock().unwrap().timed_lock_writes,5);
+        }
 
-            std::env::remove_var("SUPRA_PDA_TEST_BASE_URL");
-            let _=std::fs::remove_dir_all(&tmp_dir);
+        #[test]fn pack5_s1_parallel_isolated_profiles_do_not_mix_or_touch_real_appdata(){
+            let real_log_path=std::env::var_os("LOCALAPPDATA")
+                .map(PathBuf::from)
+                .map(|p|p.join("SUPRA-PDA-Manager").join("logs").join("manager-current.jsonl"));
+            let real_before=real_log_path.as_ref().and_then(|p|std::fs::metadata(p).ok().map(|m|(m.len(),m.modified().ok())));
+
+            let run_profile=|tag:&'static str,fail_sync:bool,fail_fleet:bool,dk:&'static str,serial:&'static str|{
+                std::thread::spawn(move||{
+                    let profile=IsolatedTestProfile::new(tag);
+                    let k_hex="488dbee59a593d2a3074e3a7b00b223dca221aa1052fa2bec5c801230e0a8800";
+                    let relay=LocalMockRelay::start(MockRelayState{fail_sync_500:fail_sync,fail_fleet_500:fail_fleet,..Default::default()},dk,serial,k_hex);
+                    let _url_guard=supra_pda_manager_core::relay::override_thread_test_base_url(&relay.url);
+                    let mut w=open_worker_at(&profile.db_path);
+                    let mut out=Update::blank();
+                    let _=w.action(Cmd::Login("tamnv2".into(),Zeroizing::new("synthetic-proof".into())),&mut out);
+                    let lines=supra_pda_manager_core::diagnostics::recent_lines_in(&profile.logs_dir,100);
+                    (lines,profile.logs_dir.clone())
+                })
+            };
+            let h1=run_profile("par-sync",true,false,"1111111111111111111111111111111111111111111111111111111111111111","SN-PAR-1");
+            let h2=run_profile("par-fleet",false,true,"2222222222222222222222222222222222222222222222222222222222222222","SN-PAR-2");
+            let (lines1,_)=h1.join().unwrap();
+            let (lines2,_)=h2.join().unwrap();
+
+            assert!(lines1.iter().any(|l|l.contains("SYNC_500")),"profile 1 must contain SYNC_500");
+            assert!(!lines1.iter().any(|l|l.contains("FLEET_500")),"profile 1 must NOT mix FLEET_500 from profile 2");
+            assert!(lines2.iter().any(|l|l.contains("FLEET_500")),"profile 2 must contain FLEET_500");
+            assert!(!lines2.iter().any(|l|l.contains("SYNC_500")),"profile 2 must NOT mix SYNC_500 from profile 1");
+
+            let real_after=real_log_path.as_ref().and_then(|p|std::fs::metadata(p).ok().map(|m|(m.len(),m.modified().ok())));
+            assert_eq!(real_before,real_after,"real %LOCALAPPDATA% manager-current.jsonl must remain untouched");
         }
     }
 }

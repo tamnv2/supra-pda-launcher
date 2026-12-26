@@ -7,8 +7,34 @@ use serde_json::{json,Value};
 use std::{cell::RefCell,io::Read,time::{Duration,Instant}};
 
 const BASE:&str="https://inventory.supra.cc.cd";
+#[cfg(feature="test-endpoint")]
+thread_local! {
+    static THREAD_TEST_BASE_URL_OVERRIDE: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+#[cfg(feature="test-endpoint")]
+pub struct ScopedTestBaseUrlOverride {
+    prev: Option<String>,
+}
+#[cfg(feature="test-endpoint")]
+impl Drop for ScopedTestBaseUrlOverride {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        THREAD_TEST_BASE_URL_OVERRIDE.with(|cell| { *cell.borrow_mut() = prev; });
+    }
+}
+#[cfg(feature="test-endpoint")]
+pub fn override_thread_test_base_url(url: &str) -> ScopedTestBaseUrlOverride {
+    assert!(valid_test_base_url(url), "invalid test base url: {url}");
+    let norm = url.trim_end_matches('/').to_owned();
+    let prev = THREAD_TEST_BASE_URL_OVERRIDE.with(|cell| cell.borrow_mut().replace(norm));
+    ScopedTestBaseUrlOverride { prev }
+}
 /// Base used by the event stream; production builds are pinned to HTTPS inventory.
 pub fn selected_base_url()->String{
+    #[cfg(feature="test-endpoint")]
+    if let Some(overridden)=THREAD_TEST_BASE_URL_OVERRIDE.with(|cell|cell.borrow().clone()){
+        if valid_test_base_url(&overridden){return overridden.trim_end_matches('/').to_owned();}
+    }
     #[cfg(feature="test-endpoint")]
     if let Ok(raw)=std::env::var("SUPRA_PDA_TEST_BASE_URL"){
         if valid_test_base_url(&raw){return raw.trim_end_matches('/').to_owned();}
@@ -808,7 +834,7 @@ mod session_tests{
         assert_eq!(sanitize_relay_error_code("timed_lock_offline_or_stale"),"TIMED_LOCK_OFFLINE_OR_STALE");
         assert_eq!(sanitize_relay_error_code("http-500!bad"),"HTTP500BAD");
         // Verify diagnostics::record_in into isolated temp dir preserves INTERNAL_ERROR + route + status + corr_id
-        let tmp=std::env::temp_dir().join(format!("supra-pack5-a5-diag-{}",uuid::Uuid::new_v4()));
+        let tmp=std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join("test-profiles").join(format!("supra-pack5-a5-diag-{}",uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&tmp).unwrap();
         let _=crate::diagnostics::record_in(&tmp,1_700_000_000_000,"relay_http:sync","error",&sanitize_relay_error_code("internal_error"),Some(500),42,"corr-p0-500");
         let lines=crate::diagnostics::recent_lines_in(&tmp,5);
