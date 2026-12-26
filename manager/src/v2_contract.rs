@@ -1419,6 +1419,18 @@ impl<'a, A: Api> V2Client<'a, A> {
             let hex = Zeroizing::new(hex_val.as_str().unwrap_or("").to_owned());
             let key = crate::offline_otp::decode_hex_32(&hex).map_err(|_| ApiError::Invalid("device_otp_key_hex"))?;
             let acked_at = reply.get("acked_at").and_then(Value::as_i64).unwrap_or(0);
+            if state == OtpKeyState::Revoked {
+                return Ok(OtpProvisionResult::Revoked { device_key, serial, server_now_ms });
+            }
+            if state != OtpKeyState::Active || acked_at <= 0 {
+                return Ok(OtpProvisionResult::Pending {
+                    device_key,
+                    serial,
+                    otp_key_version,
+                    state,
+                    server_now_ms,
+                });
+            }
             return Ok(OtpProvisionResult::ActiveKey(ProvisionedDeviceOtpKey {
                 device_key,
                 serial,

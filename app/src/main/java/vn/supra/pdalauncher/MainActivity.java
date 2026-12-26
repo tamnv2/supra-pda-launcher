@@ -919,7 +919,7 @@ public class MainActivity extends Activity {
             resetTimedLockInput();return;
         }
         try{
-            if(!AdminOtp.available(this))throw new IllegalStateException("OTP unavailable");
+            if(!AdminOtp.available(this)&&!DeviceOtpV21.available(this))throw new IllegalStateException("OTP unavailable");
             boolean untrusted=AdminOtp.clockUntrusted(this);
             String challenge=DeviceOtpV21.available(this)
                 ?DeviceOtpV21.recoveryChallengeForPurpose(this,DeviceOtpV21.Purpose.ADMIN)

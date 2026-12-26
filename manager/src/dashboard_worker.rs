@@ -488,6 +488,66 @@ struct Worker{
     cached_device_otp_keys:std::collections::HashMap<String,(String,u64,Zeroizing<[u8;32]>)>,
     forced_pending:Option<(String,String)>,
 }
+struct PerTargetTimedLockParsed{
+    accepted:Vec<(String,u64)>,
+    rejected:Vec<(String,String)>,
+}
+
+fn parse_per_target_timed_lock_reply(reply:&Value,sent_keys:&[String],minutes:u32)->Result<PerTargetTimedLockParsed,String>{
+    let expected:BTreeSet<&str>=sent_keys.iter().map(String::as_str).collect();
+    let results=reply.get("results").and_then(Value::as_array).ok_or_else(||"thiếu mảng results".to_owned())?;
+    if results.len()!=sent_keys.len(){
+        return Err(format!("số phần tử results ({}) khác số PDA gửi ({})",results.len(),sent_keys.len()));
+    }
+    let revisions_map=reply.get("revisions").and_then(Value::as_object);
+    let expected_ok_status=if minutes==0{"UNLOCK_QUEUED"}else{"PENDING_DELIVERY"};
+    let mut seen:BTreeSet<&str>=BTreeSet::new();
+    let mut accepted=Vec::new();
+    let mut rejected=Vec::new();
+    for item in results{
+        let dk=item.get("device_key").and_then(Value::as_str).ok_or_else(||"thiếu device_key".to_owned())?;
+        if !expected.contains(dk){
+            return Err("chứa device_key ngoài danh sách gửi".to_owned());
+        }
+        if !seen.insert(dk){
+            return Err("trùng device_key trong results".to_owned());
+        }
+        let ok=item.get("ok").and_then(Value::as_bool).ok_or_else(||"thiếu cờ ok".to_owned())?;
+        let status=item.get("status").and_then(Value::as_str).unwrap_or("");
+        if ok{
+            if status!=expected_ok_status{
+                return Err(format!("status không hợp lệ cho mục chấp nhận ({status})"));
+            }
+            let rev=item.get("revision").and_then(Value::as_u64).filter(|r|*r>=1).ok_or_else(||"revision không hợp lệ".to_owned())?;
+            if let Some(rmap)=revisions_map{
+                if rmap.get(dk).and_then(Value::as_u64)!=Some(rev){
+                    return Err("revisions map không khớp revision trong results".to_owned());
+                }
+            }
+            let until_ms=item.get("until_ms").and_then(Value::as_u64).ok_or_else(||"thiếu until_ms".to_owned())?;
+            if (minutes==0&&until_ms!=0)||(minutes>0&&until_ms==0){
+                return Err("until_ms không khớp chiều khóa/mở".to_owned());
+            }
+            accepted.push((dk.to_owned(),rev));
+        }else{
+            if status!="REJECTED"{
+                return Err(format!("status không hợp lệ cho mục từ chối ({status})"));
+            }
+            let ec=item.get("error_code").and_then(Value::as_str).filter(|s|!s.trim().is_empty()).ok_or_else(||"thiếu error_code".to_owned())?;
+            rejected.push((dk.to_owned(),ec.to_owned()));
+        }
+    }
+    if seen.len()!=expected.len(){
+        return Err("thiếu device_key trong results".to_owned());
+    }
+    let reply_acc=reply.get("accepted").and_then(Value::as_u64).ok_or_else(||"thiếu trường accepted".to_owned())? as usize;
+    let reply_rej=reply.get("rejected").and_then(Value::as_u64).ok_or_else(||"thiếu trường rejected".to_owned())? as usize;
+    if reply_acc!=accepted.len()||reply_rej!=rejected.len()||reply_acc+reply_rej!=sent_keys.len(){
+        return Err(format!("tổng accepted/rejected ({reply_acc}/{reply_rej}) không khớp results ({}/{})",accepted.len(),rejected.len()));
+    }
+    Ok(PerTargetTimedLockParsed{accepted,rejected})
+}
+
 impl Worker{
     fn open(path:PathBuf,fleet:FleetState,fleet_cache:Arc<FleetKeyCache<Dpapi>>,gate:Arc<SessionGate>,pairing_display:Arc<PairingDisplay>)->Result<Self,String>{
         let store=Store::open(path).map_err(|e|if e.to_string().to_ascii_lowercase().contains("busy"){"Kho dữ liệu local đang bị khóa bởi bản Manager khác"}else{"Không mở được kho dữ liệu local; kiểm tra quyền ghi thư mục dữ liệu"})?;
@@ -523,13 +583,36 @@ impl Worker{
         let key=string(d,"device_key");
         if key.len()!=64{return;}
         let deleted=d.get("deleted").and_then(Value::as_bool)==Some(true);
-        let otp_state=string(d,"otp_key_state");
+        let reapproval=d.get("reapproval_pending").and_then(Value::as_bool)==Some(true);
+        let otp_state=string(d,"otp_key_state").trim();
         let otp_ver=d.get("otp_key_version").and_then(Value::as_u64).unwrap_or(0);
+        let synced_serial=string(d,"serial").trim();
         let invalidated=deleted
+            ||reapproval
             ||otp_state.eq_ignore_ascii_case("REVOKED")
-            ||otp_state.eq_ignore_ascii_case("PENDING");
-        let version_changed=otp_ver>0&&self.cached_device_otp_keys.get(key).is_some_and(|(_,v,_)|*v!=otp_ver);
-        if invalidated||version_changed{
+            ||otp_state.eq_ignore_ascii_case("PENDING")
+            ||otp_state.eq_ignore_ascii_case("PROVISIONED")
+            ||otp_state.eq_ignore_ascii_case("NONE");
+        let ram_mismatch=self.cached_device_otp_keys.get(key).is_some_and(|(ser,v,_)|{
+            (otp_ver>0&&*v!=otp_ver)
+                ||(!synced_serial.is_empty()&&!ser.is_empty()&&!ser.eq_ignore_ascii_case(synced_serial))
+        });
+        let mut dpapi_mismatch=false;
+        if !invalidated&&!ram_mismatch&&!self.operator.is_empty()&&(otp_ver>0||!synced_serial.is_empty()){
+            let base=supra_pda_manager_core::relay::selected_base_url();
+            let exp_ser=if synced_serial.is_empty(){None}else{Some(synced_serial)};
+            let exp_ver=if otp_ver>0{Some(otp_ver)}else{None};
+            match device_secret::load_v21_otp_key(&self.store,&base,&self.operator,key,None,None){
+                Err(_)=>{dpapi_mismatch=true;}
+                Ok(Some(_))=>{
+                    if !matches!(device_secret::load_v21_otp_key(&self.store,&base,&self.operator,key,exp_ser,exp_ver),Ok(Some(_))){
+                        dpapi_mismatch=true;
+                    }
+                }
+                Ok(None)=>{}
+            }
+        }
+        if invalidated||ram_mismatch||dpapi_mismatch{
             self.cached_device_otp_keys.remove(key);
             if !self.operator.is_empty(){
                 let base=supra_pda_manager_core::relay::selected_base_url();
@@ -643,6 +726,116 @@ impl Worker{
             }
         }
         m
+    }
+    fn execute_timed_lock(&mut self,keys:Vec<String>,minutes:u32,out:&mut Update)->Result<String,String>{
+        let verb=if minutes==0{"mở khóa"}else{"khóa"};
+        if keys.is_empty()||keys.len()>1000||minutes>60||keys.iter().any(|k|!valid_device_key(k)){
+            return Err(format!("Lệnh {verb} không hợp lệ"));
+        }
+        let distinct:BTreeSet<&str>=keys.iter().map(String::as_str).collect();
+        if distinct.len()!=keys.len(){
+            return Err(format!("Danh sách PDA {verb} có thiết bị bị trùng"));
+        }
+        let started=Instant::now();
+        let mut known_rows=self.devices().unwrap_or_default();
+        let now_ms=now();
+        let needs_refresh=keys.iter().any(|k|{
+            match known_rows.iter().find(|r|string(r,"device_key")==k){
+                None=>true,
+                Some(r)=>{
+                    let supported=r.get("timed_lock_supported").and_then(Value::as_bool).unwrap_or(false);
+                    let last_sync=number(r,"last_sync_at");
+                    !supported||(minutes>0&&last_sync>0&&now_ms.saturating_sub(last_sync)>120_000)
+                }
+            }
+        });
+        if needs_refresh{
+            if self.sync().is_ok(){
+                if let Ok(refreshed)=self.devices(){known_rows=refreshed;}
+            }
+        }
+        let serial_for=|k:&str|->String{
+            known_rows.iter().find(|r|string(r,"device_key")==k)
+                .map(|r|string(r,"serial").to_owned())
+                .filter(|s|!s.is_empty())
+                .unwrap_or_else(||format!("PDA-{}…",&k[..6.min(k.len())]))
+        };
+        let reason_vi=|code:&str|->&'static str{match code{
+            "PDA_NOT_REGISTERED"=>"chưa đăng ký",
+            "MANUAL_ASSET_NOT_ENROLLED"=>"tài sản nhập tay chưa đăng ký",
+            "PDA_MAINTENANCE_ACTIVE"=>"đang bảo trì",
+            "PDA_REAPPROVAL_PENDING"=>"đang chờ duyệt lại",
+            "PDA_DELETE_PENDING"=>"đang chờ xóa",
+            "TIMED_LOCK_UNSUPPORTED"=>"Launcher cũ chưa hỗ trợ",
+            "TIMED_LOCK_OFFLINE_OR_STALE"=>"ngoại tuyến/quá hạn đồng bộ",
+            "TIMED_LOCK_UNSUPPORTED_OR_STALE"=>"không hỗ trợ hoặc quá hạn đồng bộ",
+            _=>"máy chủ từ chối",
+        }};
+        if self.server_supports_per_target_timed_lock==ServerCapability::Supported{
+            let reply=self.relay()?.timed_lock_per_target(&keys,minutes).map_err(|e|{
+                let m=err(e);
+                supra_pda_manager_core::diagnostics::record("timed_lock","error",&m,None,started.elapsed().as_millis() as u64,"");
+                m
+            })?;
+            let parsed=match parse_per_target_timed_lock_reply(&reply,&keys,minutes){
+                Ok(p)=>p,
+                Err(reason)=>{
+                    supra_pda_manager_core::diagnostics::record("timed_lock","error",&reason,Some(200),started.elapsed().as_millis() as u64,"");
+                    return Err(format!("Phản hồi {verb} từ máy chủ không khớp danh sách PDA đã gửi ({reason}) — chưa xác minh trạng thái, vui lòng đồng bộ lại để đối soát (không gửi lại lệnh)."));
+                }
+            };
+            let accepted=parsed.accepted.len();
+            let failed_msgs:Vec<String>=parsed.rejected.iter().map(|(dk,ec)|format!("{}: {}",serial_for(dk),reason_vi(ec))).collect();
+            let diag_res=if failed_msgs.is_empty(){"ok"}else if accepted>0{"partial"}else{"error"};
+            supra_pda_manager_core::diagnostics::record("timed_lock",diag_res,if failed_msgs.is_empty(){""}else{"PARTIAL_OR_REJECTED"},Some(200),started.elapsed().as_millis() as u64,"");
+            let sync_err=if accepted>0{
+                match self.sync(){
+                    Ok(_)=>{
+                        if let Ok(rows)=self.devices(){out.rows=Some(rows);}
+                        None
+                    }
+                    Err(e)=>Some(e),
+                }
+            }else{
+                None
+            };
+            if accepted==0{
+                return Err(format!("Không thể gửi lệnh {verb} cho {}/{} PDA: {}",failed_msgs.len(),keys.len(),failed_msgs.join("; ")));
+            }
+            let mut summary=if failed_msgs.is_empty(){
+                format!("Đã gửi lệnh {verb} cho {accepted}/{} PDA (chờ PDA xác nhận)",keys.len())
+            }else{
+                format!("Lệnh {verb}: đã gửi {accepted}/{} PDA (chờ PDA xác nhận) • Từ chối {}: {}",keys.len(),failed_msgs.len(),failed_msgs.join("; "))
+            };
+            if let Some(se)=sync_err{
+                summary.push_str(&format!(" • Đồng bộ đối soát sau ghi lỗi ({se}): trạng thái chưa xác minh, chỉ làm mới để đối soát (không gửi lại lệnh)"));
+            }
+            Ok(summary)
+        }else{
+            let reply=self.relay()?.timed_lock(&keys,minutes).map_err(|e|{
+                let m=err(e);
+                supra_pda_manager_core::diagnostics::record("timed_lock","error",&m,None,started.elapsed().as_millis() as u64,"");
+                m
+            })?;
+            if reply.get("accepted").and_then(Value::as_u64)!=Some(keys.len() as u64){
+                supra_pda_manager_core::diagnostics::record("timed_lock","error","MALFORMED_ATOMIC_COUNT",Some(200),started.elapsed().as_millis() as u64,"");
+                return Err(format!("Service chưa xác nhận đủ thiết bị cho lệnh {verb} — chưa xác minh trạng thái, vui lòng đồng bộ để đối soát (không gửi lại lệnh)."));
+            }
+            if let Some(revs)=reply.get("revisions").and_then(Value::as_object){
+                if !keys.iter().all(|k|revs.get(k).and_then(Value::as_u64).is_some_and(|r|r>=1)){
+                    supra_pda_manager_core::diagnostics::record("timed_lock","error","MALFORMED_ATOMIC_REVISIONS",Some(200),started.elapsed().as_millis() as u64,"");
+                    return Err(format!("Phản hồi {verb} thiếu revision hợp lệ cho đủ thiết bị — vui lòng đồng bộ để đối soát (không gửi lại lệnh)."));
+                }
+            }
+            supra_pda_manager_core::diagnostics::record("timed_lock","ok","",Some(200),started.elapsed().as_millis() as u64,"");
+            match self.sync(){
+                Ok(_)=>{
+                    if let Ok(rows)=self.devices(){out.rows=Some(rows);}
+                    Ok(format!("Đã gửi lệnh {verb} cho {} PDA (chờ PDA xác nhận)",keys.len()))
+                }
+                Err(se)=>Ok(format!("Đã gửi lệnh {verb} cho {} PDA (chờ PDA xác nhận) • Đồng bộ đối soát sau ghi lỗi ({se}): trạng thái chưa xác minh, chỉ làm mới để đối soát (không gửi lại lệnh)",keys.len())),
+            }
+        }
     }
     fn compute_legacy_otp_fallback(&self,device_key:&str,challenge_4:&str)->Result<String,String>{
         let fleet=self.fleet.lock().map_err(|_|"Không đọc được khóa mở khóa hiện tại".to_owned())?;
@@ -959,7 +1152,7 @@ impl Worker{
                 other
             }
         };
-        if !self.state_ready&&!matches!(&cmd,Cmd::History(..)|Cmd::Login(..)|Cmd::Resume|Cmd::ResumeOtp(..)|Cmd::RequestCode(..)|Cmd::ResendCode(..)|Cmd::Logout|Cmd::Sync|Cmd::RefreshState|Cmd::RealtimeWake|Cmd::WsConnected|Cmd::WsLost|Cmd::WsEvent(..)|Cmd::PresenceSweep|Cmd::V2PollCommands|Cmd::OfflineExitOtp{..}|Cmd::LauncherStatus(..)|Cmd::LauncherVerify(..)|Cmd::LauncherReset(..)|Cmd::Exit){return Err("Đã xác thực nhưng chưa xác minh trạng thái PDA; vui lòng đồng bộ".into());}
+        if !self.state_ready&&!matches!(&cmd,Cmd::History(..)|Cmd::Login(..)|Cmd::Resume|Cmd::ResumeOtp(..)|Cmd::RequestCode(..)|Cmd::ResendCode(..)|Cmd::Logout|Cmd::Sync|Cmd::RefreshState|Cmd::RealtimeWake|Cmd::WsConnected|Cmd::WsLost|Cmd::WsEvent(..)|Cmd::PresenceSweep|Cmd::V2PollCommands|Cmd::OfflineExitOtp{..}|Cmd::V21OtpIssue{..}|Cmd::LauncherStatus(..)|Cmd::LauncherVerify(..)|Cmd::LauncherReset(..)|Cmd::Exit){return Err("Đã xác thực nhưng chưa xác minh trạng thái PDA; vui lòng đồng bộ".into());}
         let is_totp=matches!(&cmd,Cmd::ResumeOtp(..));
         match cmd{
             Cmd::Tracked{..}|Cmd::Guarded(..)=>unreachable!(),
@@ -1009,12 +1202,7 @@ impl Worker{
                 Ok("Đã gửi lệnh Thu hồi MNV (RECALL_LOAN)".into())
             }
             Cmd::V2Unlock(keys)=>{
-                let relay=self.relay()?;
-                V2Client::new(relay).unlock(&keys).map_err(v2_err)?;
-                self.clear_device_commands(&keys);
-                out.live_commands=Some(self.snapshot_commands());
-                self.sync()?;out.rows=Some(self.devices()?);
-                Ok(format!("Đã gửi lệnh Mở khóa cho {} PDA",keys.len()))
+                self.execute_timed_lock(keys,0,out)
             }
             Cmd::V2ReassignRevokeLock{from,to,reason,from_rev,to_rev}=>{
                 let relay=self.relay()?;
@@ -1249,7 +1437,7 @@ impl Worker{
                     &&self.state_ready;
                 let effective_input_serial=if !serial.trim().is_empty(){serial.trim().to_owned()}else{synced_serial.clone().unwrap_or_default()};
                 let outcome:Result<V21OtpOutcome,String>=self.gate.run_if_unlocked(||{
-                    if !self.relay.as_ref().is_some_and(RelayClient::session_valid)&&operator.is_empty(){
+                    if !self.relay.as_ref().is_some_and(RelayClient::session_valid){
                         return Err("Cần phiên quản trị đã xác thực để cấp Offline OTP.".to_owned());
                     }
                     let online_attempt=self.relay().ok().map(|relay|{
@@ -1264,62 +1452,71 @@ impl Worker{
                         V2Client::new(relay).otp_provision(&req)
                     });
                     let use_offline_rec4p=|transient_note:&'static str|->Result<V21OtpOutcome,String>{
+                        if synced_row.as_ref().is_some_and(|r|r.get("reapproval_pending").and_then(Value::as_bool)==Some(true)){
+                            return Err("Thiết bị đang chờ duyệt lại — không thể cấp mã ngoại tuyến.".to_owned());
+                        }
                         if synced_otp_state=="REVOKED"{
                             return Err("Khóa OTP riêng của thiết bị đã bị thu hồi — không thể cấp mã ngoại tuyến.".to_owned());
                         }
-                        if synced_otp_state=="PENDING"{
+                        if synced_otp_state=="PENDING"||synced_otp_state=="PROVISIONED"{
                             return Err("Khóa OTP riêng của thiết bị chưa được PDA xác nhận — không thể cấp mã ngoại tuyến.".to_owned());
                         }
-                        if let Some((cached_serial,ver,key_bytes))=self.cached_device_otp_keys.get(&device_key){
-                            let version_ok=synced_otp_ver==0||*ver==synced_otp_ver;
-                            let eff_serial=if !cached_serial.is_empty(){cached_serial.as_str()}else{effective_input_serial.as_str()};
-                            if version_ok&&!eff_serial.is_empty(){
-                                let code=supra_pda_manager_core::offline_otp::v22_recovery_4to6_purpose(
-                                    key_bytes,
-                                    purpose,
-                                    &device_key,
-                                    eff_serial,
-                                    *ver,
-                                    &ch,
-                                ).map_err(|_|"Không tạo được mã OTP ngoại tuyến cho thiết bị này.".to_owned())?;
-                                return Ok(V21OtpOutcome{
-                                    device_key:device_key.clone(),
-                                    serial:eff_serial.to_owned(),
-                                    challenge_4:ch.clone(),
-                                    purpose:Some(purpose),
-                                    code:Some(Zeroizing::new(code)),
-                                    mode_label:purpose.label(),
-                                    state_label:transient_note,
-                                    key_version:Some(*ver),
-                                    used_legacy_fallback:false,
-                                    message:format!("Đã tạo mã OTP ngoại tuyến 6 số ({}) từ khóa riêng đã đồng bộ (#{ver}).",purpose.label()),
-                                });
+                        if synced_otp_state=="ACTIVE"&&synced_otp_ver>0{
+                            if let Some((cached_serial,ver,key_bytes))=self.cached_device_otp_keys.get(&device_key){
+                                let eff_serial=if !cached_serial.is_empty(){cached_serial.as_str()}else{effective_input_serial.as_str()};
+                                if *ver==synced_otp_ver&&!eff_serial.is_empty(){
+                                    let code=supra_pda_manager_core::offline_otp::v22_recovery_4to6_purpose(
+                                        key_bytes,
+                                        purpose,
+                                        &device_key,
+                                        eff_serial,
+                                        *ver,
+                                        &ch,
+                                    ).map_err(|_|"Không tạo được mã OTP ngoại tuyến cho thiết bị này.".to_owned())?;
+                                    return Ok(V21OtpOutcome{
+                                        device_key:device_key.clone(),
+                                        serial:eff_serial.to_owned(),
+                                        challenge_4:ch.clone(),
+                                        purpose:Some(purpose),
+                                        code:Some(Zeroizing::new(code)),
+                                        mode_label:purpose.label(),
+                                        state_label:transient_note,
+                                        key_version:Some(*ver),
+                                        used_legacy_fallback:false,
+                                        message:format!("Đã tạo mã OTP ngoại tuyến 6 số ({}) từ khóa riêng đã đồng bộ (#{ver}).",purpose.label()),
+                                    });
+                                }
                             }
-                        }
-                        if !operator.is_empty(){
-                            let exp_ver=if synced_otp_ver>0{Some(synced_otp_ver)}else{None};
-                            let exp_ser=if !effective_input_serial.is_empty(){Some(effective_input_serial.as_str())}else{None};
-                            if let Ok(Some(rec))=device_secret::load_v21_otp_key(&self.store,&base_url,&operator,&device_key,exp_ser,exp_ver){
-                                let code=supra_pda_manager_core::offline_otp::v22_recovery_4to6_purpose(
-                                    &rec.secret,
-                                    purpose,
-                                    &device_key,
-                                    &rec.serial,
-                                    rec.otp_key_version,
-                                    &ch,
-                                ).map_err(|_|"Không tạo được mã OTP ngoại tuyến từ khóa đã lưu.".to_owned())?;
-                                return Ok(V21OtpOutcome{
-                                    device_key:device_key.clone(),
-                                    serial:rec.serial,
-                                    challenge_4:ch.clone(),
-                                    purpose:Some(purpose),
-                                    code:Some(Zeroizing::new(code)),
-                                    mode_label:purpose.label(),
-                                    state_label:transient_note,
-                                    key_version:Some(rec.otp_key_version),
-                                    used_legacy_fallback:false,
-                                    message:format!("Đã tạo mã OTP ngoại tuyến 6 số ({}) từ khóa riêng DPAPI (#{}).",purpose.label(),rec.otp_key_version),
-                                });
+                            if !operator.is_empty(){
+                                let exp_ser=if !effective_input_serial.is_empty(){Some(effective_input_serial.as_str())}else{None};
+                                match device_secret::load_v21_otp_key(&self.store,&base_url,&operator,&device_key,exp_ser,Some(synced_otp_ver)){
+                                    Ok(Some(rec))=>{
+                                        let code=supra_pda_manager_core::offline_otp::v22_recovery_4to6_purpose(
+                                            &rec.secret,
+                                            purpose,
+                                            &device_key,
+                                            &rec.serial,
+                                            rec.otp_key_version,
+                                            &ch,
+                                        ).map_err(|_|"Không tạo được mã OTP ngoại tuyến từ khóa đã lưu.".to_owned())?;
+                                        return Ok(V21OtpOutcome{
+                                            device_key:device_key.clone(),
+                                            serial:rec.serial,
+                                            challenge_4:ch.clone(),
+                                            purpose:Some(purpose),
+                                            code:Some(Zeroizing::new(code)),
+                                            mode_label:purpose.label(),
+                                            state_label:transient_note,
+                                            key_version:Some(rec.otp_key_version),
+                                            used_legacy_fallback:false,
+                                            message:format!("Đã tạo mã OTP ngoại tuyến 6 số ({}) từ khóa riêng DPAPI (#{}).",purpose.label(),rec.otp_key_version),
+                                        });
+                                    }
+                                    Err(e)=>{
+                                        return Err(format!("Khóa REC4P cục bộ bị lỗi ({e}) — không tự hạ sang khóa chung."));
+                                    }
+                                    Ok(None)=>{}
+                                }
                             }
                         }
                         if purpose==supra_pda_manager_core::offline_otp::OtpPurpose::Admin&&confirmed_legacy_no_rec4p{
@@ -1337,7 +1534,7 @@ impl Worker{
                                 message:"Thiết bị đời cũ đã xác nhận chưa dùng khóa riêng REC4P — đã cấp mã khôi phục quản trị tương thích.".into(),
                             });
                         }
-                        Err("Không lấy được khóa OTP từ máy chủ và chưa có khóa REC4P hợp lệ đã lưu cục bộ cho thiết bị này. Không tự hạ sang khóa chung để tránh cấp mã sai.".to_owned())
+                        Err("Không lấy được khóa OTP từ máy chủ và chưa có khóa REC4P ACTIVE hợp lệ đã lưu cục bộ cho thiết bị này. Không tự hạ sang khóa chung để tránh cấp mã sai.".to_owned())
                     };
                     match online_attempt{
                         Some(Ok(v2_contract::OtpProvisionResult::ActiveKey(key)))=>{
@@ -1417,13 +1614,21 @@ impl Worker{
                         let _=device_secret::erase_v21_otp_key(&self.store,&base_url,&operator,&device_key);
                     }
                 }
+                let mut dpapi_save_failed=false;
                 if let Some((dk,ser,ver,kb))=fetched_to_cache{
                     if !operator.is_empty(){
-                        let _=device_secret::save_v21_otp_key(&self.store,&base_url,&operator,&dk,&ser,ver,&kb,now_u64());
+                        if device_secret::save_v21_otp_key(&self.store,&base_url,&operator,&dk,&ser,ver,&kb,now_u64()).is_err(){
+                            dpapi_save_failed=true;
+                        }
+                    }else{
+                        dpapi_save_failed=true;
                     }
                     self.cached_device_otp_keys.insert(dk,(ser,ver,kb));
                 }
-                let outcome=outcome?;
+                let mut outcome=outcome?;
+                if dpapi_save_failed{
+                    outcome.message.push_str(" (Cảnh báo: không lưu được khóa DPAPI cục bộ — chưa sẵn sàng cấp ngoại tuyến sau khi khởi động lại)");
+                }
                 // Never include the OTP digits or challenge in toast/status/log!
                 let msg=outcome.message.clone();
                 out.v21_otp_outcome=Some(outcome);
@@ -1640,25 +1845,44 @@ impl Worker{
                         forget_res?;
                         return Err("Phiên đã hết hạn; cần đăng nhập lại".into());
                     },
-                    Err(e)=>return Err(err(e)),
+                    Err(e)=>return Err(format!(
+                        "Không thể xác thực lại phiên quản trị vì không kết nối được máy chủ ({}). Theo chính sách xác thực hiện hành, cần kết nối mạng để xác minh danh tính trước khi cấp Offline OTP.",
+                        err(e)
+                    )),
                 };
                 // The restored session has no fresh password proof.
                 out.verifier_session=Some(None);
                 crate::lock::clear_admin_verifier(&self.store)?;
-                let fleet=match client.fleet_key(){
+                // Persist rotated session and activate authenticated state immediately after auth/restore succeeds,
+                // so a transient 500/transport error in fleet-key or sync never drops the valid session or cached device list.
+                crate::vault::remember_session(&self.store,&name,&client.saved_session())?;
+                self.operator=name.clone();
+                self.relay=Some(client);
+                out.apk_last_id=self.last_apk_job(&name);
+                out.operator=Some(name.clone());
+                out.rows=self.devices().ok();
+                let fleet=match self.relay.as_ref().unwrap().fleet_key(){
                     Ok(v)=>v,
                     Err(RelayError::Auth)=>{
+                        self.relay=None;self.operator.clear();
+                        out.operator=None;out.rows=Some(Vec::new());
                         crate::vault::forget_session(&self.store)?;
                         self.clear_fleet_cache();
                         return Err("Phiên đã bị thu hồi".into());
                     },
-                    Err(e)=>return Err(err(e)),
+                    Err(e)=>return Err(format!("Đã khôi phục phiên nhưng tải khóa fleet thất bại ({}) — vẫn có thể cấp Offline OTP từ khóa riêng DPAPI đã đồng bộ.",err(e))),
                 };
-                let clock=FleetClock::from_reply(&fleet,client.session_deadline())?;
+                let deadline=self.relay.as_ref().unwrap().session_deadline();
+                let clock=FleetClock::from_reply(&fleet,deadline)?;
                 self.install_fleet_clock(&name,clock)?;
-                crate::vault::remember_session(&self.store,&name,&client.saved_session())?;
-                self.operator=name.clone();
-                self.relay=Some(client);out.apk_last_id=self.last_apk_job(&name);out.operator=Some(name);out.sync_changed=self.sync()?;out.rows=Some(self.devices()?);Ok("Đã khôi phục phiên đăng nhập".into())
+                match self.sync(){
+                    Ok(changed)=>{
+                        out.sync_changed=changed;
+                        out.rows=Some(self.devices()?);
+                        Ok("Đã khôi phục phiên đăng nhập".into())
+                    }
+                    Err(e)=>Err(format!("Đã khôi phục phiên nhưng đồng bộ PDA thất bại ({e}) — vẫn có thể cấp Offline OTP từ khóa riêng DPAPI đã đồng bộ.")),
+                }
             }
             Cmd::Login(name,proof)|Cmd::ResumeOtp(name,proof)=>{
                 self.auth_pending=None;
@@ -2129,81 +2353,7 @@ impl Worker{
                 }
             }
             Cmd::TimedLock(keys,minutes)=>{
-                if keys.is_empty()||keys.len()>1000||minutes>60{return Err("Lệnh khóa không hợp lệ".into());}
-                let started=Instant::now();
-                let mut known_rows=self.devices().unwrap_or_default();
-                let now_ms=now();
-                let needs_refresh=keys.iter().any(|k|{
-                    match known_rows.iter().find(|r|string(r,"device_key")==k){
-                        None=>true,
-                        Some(r)=>{
-                            let supported=r.get("timed_lock_supported").and_then(Value::as_bool).unwrap_or(false);
-                            let last_sync=number(r,"last_sync_at");
-                            !supported||(minutes>0&&last_sync>0&&now_ms.saturating_sub(last_sync)>120_000)
-                        }
-                    }
-                });
-                if needs_refresh{
-                    if self.sync().is_ok(){
-                        if let Ok(refreshed)=self.devices(){known_rows=refreshed;}
-                    }
-                }
-                let serial_for=|k:&str|->String{
-                    known_rows.iter().find(|r|string(r,"device_key")==k)
-                        .map(|r|string(r,"serial").to_owned())
-                        .filter(|s|!s.is_empty())
-                        .unwrap_or_else(||k.chars().take(8).collect())
-                };
-                let reason_vi=|code:&str|->&'static str{match code{
-                    "PDA_NOT_REGISTERED"=>"chưa đăng ký",
-                    "PDA_MAINTENANCE_ACTIVE"=>"đang bảo trì",
-                    "PDA_REAPPROVAL_PENDING"=>"đang chờ duyệt lại",
-                    "PDA_DELETE_PENDING"=>"đang chờ xóa",
-                    "TIMED_LOCK_UNSUPPORTED"=>"Launcher cũ chưa hỗ trợ",
-                    "TIMED_LOCK_OFFLINE_OR_STALE"=>"ngoại tuyến/quá hạn đồng bộ",
-                    "TIMED_LOCK_UNSUPPORTED_OR_STALE"=>"không hỗ trợ hoặc quá hạn đồng bộ",
-                    _=>"máy chủ từ chối",
-                }};
-                if self.server_supports_per_target_timed_lock==ServerCapability::Supported{
-                    let reply=self.relay()?.timed_lock_per_target(&keys,minutes).map_err(|e|{
-                        let m=err(e);
-                        supra_pda_manager_core::diagnostics::record("timed_lock","error",&m,None,started.elapsed().as_millis() as u64,"");
-                        m
-                    })?;
-                    let accepted=reply.get("accepted").and_then(Value::as_u64).unwrap_or(0) as usize;
-                    let mut failed_msgs=Vec::new();
-                    if let Some(arr)=reply.get("results").and_then(Value::as_array){
-                        for item in arr{
-                            if item.get("ok").and_then(Value::as_bool)!=Some(true){
-                                let dk=string(item,"device_key");
-                                let ec=string(item,"error_code");
-                                failed_msgs.push(format!("{}: {}",serial_for(dk),reason_vi(ec)));
-                            }
-                        }
-                    }
-                    let diag_res=if failed_msgs.is_empty(){"ok"}else if accepted>0{"partial"}else{"error"};
-                    supra_pda_manager_core::diagnostics::record("timed_lock",diag_res,if failed_msgs.is_empty(){""}else{"PARTIAL_OR_REJECTED"},Some(200),started.elapsed().as_millis() as u64,"");
-                    let _=self.sync();
-                    if let Ok(rows)=self.devices(){out.rows=Some(rows);}
-                    let verb=if minutes==0{"mở khóa"}else{"khóa"};
-                    if failed_msgs.is_empty(){
-                        Ok(format!("Đã gửi lệnh {verb} cho {accepted}/{} PDA (chờ thiết bị xác nhận)",keys.len()))
-                    }else if accepted>0{
-                        Ok(format!("Lệnh {verb}: đã gửi {accepted}/{} PDA (chờ nhận) • Bỏ qua/lỗi {}: {}",keys.len(),failed_msgs.len(),failed_msgs.join("; ")))
-                    }else{
-                        Err(format!("Không thể gửi lệnh {verb}: {}",failed_msgs.join("; ")))
-                    }
-                }else{
-                    let reply=self.relay()?.timed_lock(&keys,minutes).map_err(|e|{
-                        let m=err(e);
-                        supra_pda_manager_core::diagnostics::record("timed_lock","error",&m,None,started.elapsed().as_millis() as u64,"");
-                        m
-                    })?;
-                    if reply.get("accepted").and_then(Value::as_u64)!=Some(keys.len() as u64){return Err("Service chưa xác nhận đủ thiết bị".into());}
-                    supra_pda_manager_core::diagnostics::record("timed_lock","ok","",Some(200),started.elapsed().as_millis() as u64,"");
-                    self.sync()?;out.rows=Some(self.devices()?);
-                    Ok(format!("Đã gửi lệnh {} cho {} PDA; chờ thiết bị xác nhận",if minutes==0{"mở khóa"}else{"khóa"},keys.len()))
-                }
+                self.execute_timed_lock(keys,minutes,out)
             }
             Cmd::Return(targets)=>{
                 if targets.is_empty()||targets.len()>1000||targets.iter().any(|(key,session,rev)|key.len()!=64||session.is_empty()||*rev<0){
@@ -3091,52 +3241,555 @@ mod account_id_tests{
         assert_eq!(id_admin.len(),6);
         assert_ne!(id_exit,id_admin);
 
-        // 2) Offline DPAPI recovery after simulated Manager restart (empty RAM cache, no relay)
+        // 2) Unauthenticated worker (even if operator string is set) MUST refuse Offline OTP
         let mut w=test_worker();
         w.operator="tamnv2".into();
         w.state_ready=true;
         let base_url=supra_pda_manager_core::relay::selected_base_url();
         device_secret::save_v21_otp_key(&w.store,&base_url,"tamnv2",dk1,"SN-V21-001",1,&k1,now_u64()).unwrap();
-        // Synced device reports ACTIVE v1
         w.ingest_wire_sync_pages(vec![serde_json::json!({
             "events":[],
             "devices":[{"device_key":dk1,"serial":"SN-V21-001","state_rev":1,"otp_key_version":1,"otp_key_state":"ACTIVE"}],
             "state_cursor":1,"policy_rev":0,"policy":[],"history_floor":0,"history_gap":false,"more":false
         })]).unwrap();
-        assert!(w.cached_device_otp_keys.is_empty(),"RAM cache empty simulates restart");
-
-        // Screen 1: EXIT_SESSION offline via DPAPI -> exact vector 856565
-        let mut out_exit=Update::blank();
-        w.action(Cmd::V21OtpIssue{
+        let mut out_unauth=Update::blank();
+        assert!(w.action(Cmd::V21OtpIssue{
             device_key:dk1.into(),serial:"SN-V21-001".into(),challenge_4:"0001".into(),purpose:OtpPurpose::ExitSession
-        },&mut out_exit).unwrap();
-        let o_exit=out_exit.v21_otp_outcome.unwrap();
-        assert_eq!(o_exit.code.as_ref().map(|z|z.as_str()),Some("856565"));
-        assert_eq!(o_exit.challenge_4,"0001");
-        assert!(!o_exit.used_legacy_fallback);
+        },&mut out_unauth).is_err(),"unauthenticated worker must never issue Offline OTP");
 
-        // Screen 2 & 3 (Quản trị & Mở khóa PDA): ADMIN offline via DPAPI -> exact vector 512536
-        let mut out_admin=Update::blank();
-        w.action(Cmd::V21OtpIssue{
-            device_key:dk1.into(),serial:"SN-V21-001".into(),challenge_4:"0001".into(),purpose:OtpPurpose::Admin
-        },&mut out_admin).unwrap();
-        let o_admin=out_admin.v21_otp_outcome.unwrap();
-        assert_eq!(o_admin.code.as_ref().map(|z|z.as_str()),Some("512536"));
-        assert!(!o_admin.used_legacy_fallback);
-
-        // 3) Sync with rotated key version (v2) or REVOKED MUST erase stale DPAPI + RAM cache and refuse fallback to fleet key!
+        // 3) RAM-empty reconciliation: version rotation (v1 -> v2), PROVISIONED, and REVOKED MUST erase stale DPAPI!
+        assert!(w.cached_device_otp_keys.is_empty(),"RAM cache empty simulates restart");
         w.ingest_wire_sync_pages(vec![serde_json::json!({
             "events":[],
-            "devices":[{"device_key":dk1,"serial":"SN-V21-001","state_rev":2,"otp_key_version":1,"otp_key_state":"REVOKED"}],
-            "state_cursor":2,"policy_rev":0,"history_floor":0,"history_gap":false,"more":false
+            "devices":[{"device_key":dk1,"serial":"SN-V21-001","state_rev":2,"otp_key_version":2,"otp_key_state":"ACTIVE"}],
+            "state_cursor":2,"policy_rev":0,"policy":[],"history_floor":0,"history_gap":false,"more":false
+        })]).unwrap();
+        assert!(device_secret::load_v21_otp_key(&w.store,&base_url,"tamnv2",dk1,None,None).unwrap().is_none(),"version rotation with empty RAM must erase stale v1 DPAPI key");
+
+        device_secret::save_v21_otp_key(&w.store,&base_url,"tamnv2",dk1,"SN-V21-001",2,&k1,now_u64()).unwrap();
+        w.ingest_wire_sync_pages(vec![serde_json::json!({
+            "events":[],
+            "devices":[{"device_key":dk1,"serial":"SN-V21-001","state_rev":3,"otp_key_version":2,"otp_key_state":"PROVISIONED"}],
+            "state_cursor":3,"policy_rev":0,"policy":[],"history_floor":0,"history_gap":false,"more":false
+        })]).unwrap();
+        assert!(device_secret::load_v21_otp_key(&w.store,&base_url,"tamnv2",dk1,None,None).unwrap().is_none(),"PROVISIONED un-ACKed state must erase DPAPI key");
+
+        device_secret::save_v21_otp_key(&w.store,&base_url,"tamnv2",dk1,"SN-V21-001",2,&k1,now_u64()).unwrap();
+        w.ingest_wire_sync_pages(vec![serde_json::json!({
+            "events":[],
+            "devices":[{"device_key":dk1,"serial":"SN-V21-001","state_rev":4,"otp_key_version":2,"otp_key_state":"REVOKED"}],
+            "state_cursor":4,"policy_rev":0,"policy":[],"history_floor":0,"history_gap":false,"more":false
         })]).unwrap();
         assert!(device_secret::load_v21_otp_key(&w.store,&base_url,"tamnv2",dk1,None,None).unwrap().is_none());
-        let mut out_rev=Update::blank();
-        let rev_err=w.action(Cmd::V21OtpIssue{
-            device_key:dk1.into(),serial:"SN-V21-001".into(),challenge_4:"0001".into(),purpose:OtpPurpose::Admin
-        },&mut out_rev).unwrap_err();
-        assert!(rev_err.contains("thu hồi"),"revoked key must refuse without fleet fallback, got: {rev_err}");
-        assert!(out_rev.v21_otp_outcome.is_none());
+    }
+
+    #[test]fn pack5_5a_per_target_reply_validation_rejects_malformed_payloads(){
+        let a="a".repeat(64);
+        let b="b".repeat(64);
+        let c="c".repeat(64);
+        let sent=vec![a.clone(),b.clone()];
+        let ok_unlock=serde_json::json!({
+            "accepted":1,"rejected":1,"until_ms":0,"revisions":{&a:5},
+            "results":[
+                {"device_key":&a,"ok":true,"revision":5,"until_ms":0,"status":"UNLOCK_QUEUED"},
+                {"device_key":&b,"ok":false,"status":"REJECTED","error_code":"PDA_MAINTENANCE_ACTIVE"}
+            ]
+        });
+        let parsed=parse_per_target_timed_lock_reply(&ok_unlock,&sent,0).unwrap();
+        assert_eq!(parsed.accepted,vec![(a.clone(),5)]);
+        assert_eq!(parsed.rejected,vec![(b.clone(),"PDA_MAINTENANCE_ACTIVE".to_owned())]);
+
+        let all_rej=serde_json::json!({
+            "accepted":0,"rejected":2,"until_ms":0,"revisions":{},
+            "results":[
+                {"device_key":&a,"ok":false,"status":"REJECTED","error_code":"PDA_DELETE_PENDING"},
+                {"device_key":&b,"ok":false,"status":"REJECTED","error_code":"MANUAL_ASSET_NOT_ENROLLED"}
+            ]
+        });
+        let p_rej=parse_per_target_timed_lock_reply(&all_rej,&sent,0).unwrap();
+        assert!(p_rej.accepted.is_empty());
+        assert_eq!(p_rej.rejected.len(),2);
+
+        let missing=serde_json::json!({"accepted":1,"rejected":0,"results":[{"device_key":&a,"ok":true,"revision":5,"until_ms":0,"status":"UNLOCK_QUEUED"}]});
+        assert!(parse_per_target_timed_lock_reply(&missing,&sent,0).is_err());
+
+        let dup=serde_json::json!({"accepted":2,"rejected":0,"results":[
+            {"device_key":&a,"ok":true,"revision":5,"until_ms":0,"status":"UNLOCK_QUEUED"},
+            {"device_key":&a,"ok":true,"revision":5,"until_ms":0,"status":"UNLOCK_QUEUED"}
+        ]});
+        assert!(parse_per_target_timed_lock_reply(&dup,&sent,0).is_err());
+
+        let foreign=serde_json::json!({"accepted":2,"rejected":0,"results":[
+            {"device_key":&a,"ok":true,"revision":5,"until_ms":0,"status":"UNLOCK_QUEUED"},
+            {"device_key":&c,"ok":true,"revision":6,"until_ms":0,"status":"UNLOCK_QUEUED"}
+        ]});
+        assert!(parse_per_target_timed_lock_reply(&foreign,&sent,0).is_err());
+
+        let bad_cnt=serde_json::json!({"accepted":2,"rejected":0,"results":[
+            {"device_key":&a,"ok":true,"revision":5,"until_ms":0,"status":"UNLOCK_QUEUED"},
+            {"device_key":&b,"ok":false,"status":"REJECTED","error_code":"PDA_MAINTENANCE_ACTIVE"}
+        ]});
+        assert!(parse_per_target_timed_lock_reply(&bad_cnt,&sent,0).is_err());
+
+        let bad_rev=serde_json::json!({"accepted":1,"rejected":1,"results":[
+            {"device_key":&a,"ok":true,"revision":0,"until_ms":0,"status":"UNLOCK_QUEUED"},
+            {"device_key":&b,"ok":false,"status":"REJECTED","error_code":"PDA_MAINTENANCE_ACTIVE"}
+        ]});
+        assert!(parse_per_target_timed_lock_reply(&bad_rev,&sent,0).is_err());
+
+        let bad_status=serde_json::json!({"accepted":1,"rejected":1,"results":[
+            {"device_key":&a,"ok":true,"revision":5,"until_ms":0,"status":"PENDING_DELIVERY"},
+            {"device_key":&b,"ok":false,"status":"REJECTED","error_code":"PDA_MAINTENANCE_ACTIVE"}
+        ]});
+        assert!(parse_per_target_timed_lock_reply(&bad_status,&sent,0).is_err());
+    }
+
+    #[cfg(feature="test-endpoint")]
+    mod pack5_real_http_tests{
+        use super::*;
+        use std::io::{Read,Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc,Mutex};
+        use std::sync::atomic::{AtomicBool,Ordering};
+
+        static ENV_LOCK:Mutex<()>=Mutex::new(());
+
+        #[derive(Clone,Default)]
+        struct MockRelayState{
+            fail_restore_500:bool,
+            fail_fleet_500:bool,
+            fail_sync_500:bool,
+            fail_otp_status:Option<(u16,String)>,
+            otp_response_override:Option<Value>,
+            timed_lock_writes:usize,
+            last_timed_lock_body:Option<Value>,
+            timed_lock_reply:Option<Value>,
+            advertise_per_target:bool,
+        }
+
+        struct LocalMockRelay{
+            url:String,
+            stop:Arc<AtomicBool>,
+            state:Arc<Mutex<MockRelayState>>,
+            handle:Option<std::thread::JoinHandle<()>>,
+        }
+        impl LocalMockRelay{
+            fn start(initial:MockRelayState,dk:&str,serial:&str,otp_key_hex:&str)->Self{
+                let listener=TcpListener::bind("127.0.0.1:0").expect("bind mock relay");
+                let port=listener.local_addr().unwrap().port();
+                listener.set_nonblocking(true).unwrap();
+                let stop=Arc::new(AtomicBool::new(false));
+                let state=Arc::new(Mutex::new(initial));
+                let stop_c=stop.clone();
+                let state_c=state.clone();
+                let dk=dk.to_owned();
+                let serial=serial.to_owned();
+                let otp_key_hex=otp_key_hex.to_owned();
+                let handle=std::thread::spawn(move||{
+                    while !stop_c.load(Ordering::Acquire){
+                        match listener.accept(){
+                            Ok((mut stream,_))=>{
+                                let _=stream.set_nonblocking(false);
+                                let _=stream.set_read_timeout(Some(Duration::from_secs(2)));
+                                let mut raw=Vec::new();
+                                let mut tmp=[0u8;4096];
+                                let mut header_end=None;
+                                let mut content_len=0usize;
+                                loop{
+                                    let n=stream.read(&mut tmp).unwrap_or(0);
+                                    if n==0{break;}
+                                    raw.extend_from_slice(&tmp[..n]);
+                                    if header_end.is_none(){
+                                        if let Some(pos)=raw.windows(4).position(|w|w==b"\r\n\r\n"){
+                                            header_end=Some(pos+4);
+                                            let hdr=String::from_utf8_lossy(&raw[..pos]);
+                                            for line in hdr.lines(){
+                                                if let Some((k,v))=line.split_once(':'){
+                                                    if k.trim().eq_ignore_ascii_case("content-length"){
+                                                        content_len=v.trim().parse().unwrap_or(0);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if let Some(he)=header_end{
+                                        if raw.len()>=he+content_len{break;}
+                                    }
+                                }
+                                if raw.is_empty(){continue;}
+                                let req=String::from_utf8_lossy(&raw);
+                                let first_line=req.lines().next().unwrap_or("");
+                                let path=first_line.split_whitespace().nth(1).unwrap_or("");
+                                let body_str=header_end.map(|he|String::from_utf8_lossy(&raw[he..raw.len().min(he+content_len)]).into_owned()).unwrap_or_else(||"{}".into());
+                                let body_val:Value=serde_json::from_str(&body_str).unwrap_or_else(|_|serde_json::json!({}));
+                                let mut st=state_c.lock().unwrap();
+                                let now_ms=now();
+                                let exp_ms=now_ms+3_600_000;
+                                let (code,resp_body):(u16,Value)=match path{
+                                    "/api/pda-manager/auth/login"=>{
+                                        (200,serde_json::json!({
+                                            "token":"a".repeat(64),
+                                            "expires_at":exp_ms,
+                                            "remember_token":"b".repeat(64),
+                                            "remember_expires_at":exp_ms+86_400_000
+                                        }))
+                                    }
+                                    "/api/pda-manager/auth/restore"=>{
+                                        if st.fail_restore_500{
+                                            (500,serde_json::json!({"error":"INTERNAL_ERROR"}))
+                                        }else{
+                                            (200,serde_json::json!({
+                                                "token":"c".repeat(64),
+                                                "expires_at":exp_ms,
+                                                "remember_token":"d".repeat(64),
+                                                "remember_expires_at":exp_ms+86_400_000
+                                            }))
+                                        }
+                                    }
+                                    "/api/agent/pda-manager/v1/fleet-key"=>{
+                                        if st.fail_fleet_500{
+                                            (500,serde_json::json!({"error":"FLEET_500"}))
+                                        }else{
+                                            (200,serde_json::json!({
+                                                "secret":"1".repeat(64),
+                                                "server_now_ms":now_ms
+                                            }))
+                                        }
+                                    }
+                                    "/api/agent/pda-manager/v1/register"=>{
+                                        (200,serde_json::json!({"ack_seq":0,"history_floor":0}))
+                                    }
+                                    "/api/agent/pda-manager/v1/sync"=>{
+                                        if st.fail_sync_500{
+                                            (500,serde_json::json!({"error":"SYNC_500"}))
+                                        }else{
+                                            let modes=if st.advertise_per_target{serde_json::json!(["atomic_v1","per_target_v1"])}else{serde_json::json!(["atomic_v1"])};
+                                            let cur=body_val.get("state_cursor").and_then(Value::as_i64).unwrap_or(0);
+                                            let devs=if cur>=1{
+                                                serde_json::json!([])
+                                            }else{
+                                                serde_json::json!([{
+                                                    "device_key":dk,"serial":serial,"state_rev":1,
+                                                    "otp_key_version":1,"otp_key_state":"ACTIVE",
+                                                    "timed_lock_supported":true,"last_sync_at":now_ms,"online":true
+                                                }])
+                                            };
+                                            (200,serde_json::json!({
+                                                "events":[],
+                                                "devices":devs,
+                                                "timed_lock_modes":modes,
+                                                "state_cursor":1,"policy_rev":0,"policy":[],"history_floor":0,"history_gap":false,"more":false
+                                            }))
+                                        }
+                                    }
+                                    "/api/agent/pda-manager/v1/pending-devices"=>{
+                                        (200,serde_json::json!({"pending":[]}))
+                                    }
+                                    "/api/agent/pda-manager/v1/otp/provision"=>{
+                                        if let Some((sc,ref ec))=st.fail_otp_status{
+                                            (sc,serde_json::json!({"error":ec,"error_code":ec}))
+                                        }else if let Some(ref ov)=st.otp_response_override{
+                                            (200,ov.clone())
+                                        }else{
+                                            (200,serde_json::json!({
+                                                "device_key":dk,"serial":serial,"otp_key_version":1,
+                                                "state":"ACTIVE","acked_at":now_ms-1000,"server_now_ms":now_ms,
+                                                "device_otp_key_hex":otp_key_hex
+                                            }))
+                                        }
+                                    }
+                                    "/api/agent/pda-manager/v1/timed-lock"=>{
+                                        st.timed_lock_writes+=1;
+                                        st.last_timed_lock_body=Some(body_val.clone());
+                                        if let Some(ref custom)=st.timed_lock_reply{
+                                            (200,custom.clone())
+                                        }else{
+                                            let keys=body_val.get("device_keys").and_then(Value::as_array).cloned().unwrap_or_default();
+                                            (200,serde_json::json!({"accepted":keys.len(),"until_ms":0,"server_now_ms":now_ms}))
+                                        }
+                                    }
+                                    _=>{(404,serde_json::json!({"error":"NOT_FOUND"}))}
+                                };
+                                drop(st);
+                                let payload=resp_body.to_string();
+                                let http=format!("HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",payload.len());
+                                let _=stream.write_all(http.as_bytes());
+                                let _=stream.flush();
+                                let _=stream.shutdown(std::net::Shutdown::Write);
+                                let mut drain=[0u8;64];
+                                let _=stream.read(&mut drain);
+                            }
+                            Err(ref e) if e.kind()==std::io::ErrorKind::WouldBlock=>{
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(_)=>break,
+                        }
+                    }
+                });
+                Self{url:format!("http://127.0.0.1:{port}"),stop,state,handle:Some(handle)}
+            }
+            fn stop_now(&mut self){
+                self.stop.store(true,Ordering::Release);
+                if let Some(h)=self.handle.take(){let _=h.join();}
+            }
+        }
+        impl Drop for LocalMockRelay{fn drop(&mut self){self.stop_now();}}
+
+        fn open_worker_at(db_path:&std::path::Path)->Worker{
+            let fleet=Arc::new(std::sync::Mutex::new(None));
+            let cache=Arc::new(FleetKeyCache::new(Dpapi));
+            let gate=Arc::new(SessionGate::new(supra_pda_manager_core::session_gate::IdlePolicy::MIN5,1_000));
+            let pair=Arc::new(PairingDisplay::default());
+            Worker::open(db_path.to_path_buf(),fleet,cache,gate,pair).expect("open worker")
+        }
+
+        #[test]fn pack5_3a_process_b_child_helper(){
+            let Ok(scenario)=std::env::var("SUPRA_3A_CHILD_SCENARIO") else{return;};
+            let db_path=PathBuf::from(std::env::var("SUPRA_3A_CHILD_DB").unwrap());
+            let dk="000000000000000000000000000000000000000000000000000000000000000b";
+            let mut w=open_worker_at(&db_path);
+            assert!(w.cached_device_otp_keys.is_empty(),"Process B must start with empty RAM");
+            assert!(w.relay.is_none(),"Process B must start unauthenticated");
+            assert!(w.operator.is_empty(),"Process B must start with empty operator");
+
+            let mut out_resume=Update::blank();
+            let res_resume=w.action(Cmd::Resume,&mut out_resume);
+            match scenario.as_str(){
+                "online_then_drop"=>{
+                    res_resume.expect("Resume online must succeed");
+                    assert!(w.relay.as_ref().is_some_and(RelayClient::session_valid));
+                    assert!(w.state_ready);
+                    let mut out_otp=Update::blank();
+                    w.action(Cmd::V21OtpIssue{
+                        device_key:dk.into(),serial:"SN-V21-001".into(),challenge_4:"0001".into(),
+                        purpose:supra_pda_manager_core::offline_otp::OtpPurpose::ExitSession,
+                    },&mut out_otp).expect("Process B must issue ExitSession OTP via DPAPI when otp/provision returns 500");
+                    assert_eq!(out_otp.v21_otp_outcome.unwrap().code.as_ref().map(|z|z.as_str()),Some("856565"));
+                }
+                "fleet_500"|"sync_500"=>{
+                    let err_msg=res_resume.expect_err("fleet/sync 500 should report degraded resume");
+                    assert!(err_msg.contains("DPAPI"),"expected clear DPAPI guidance, got: {err_msg}");
+                    assert!(w.relay.as_ref().is_some_and(RelayClient::session_valid),"auth/restore succeeded so session must stay authenticated");
+                    assert!(out_resume.rows.as_ref().is_some_and(|r|!r.is_empty()),"cached SQLite devices must be loaded");
+                    let mut out_otp=Update::blank();
+                    w.action(Cmd::V21OtpIssue{
+                        device_key:dk.into(),serial:"SN-V21-001".into(),challenge_4:"0001".into(),
+                        purpose:supra_pda_manager_core::offline_otp::OtpPurpose::Admin,
+                    },&mut out_otp).expect("Process B must issue Admin OTP via DPAPI even when fleet-key or sync returned 500");
+                    assert_eq!(out_otp.v21_otp_outcome.unwrap().code.as_ref().map(|z|z.as_str()),Some("512536"));
+                }
+                "offline_from_start"|"restore_500"=>{
+                    let err_msg=res_resume.expect_err("offline/restore-500 must fail closed");
+                    assert!(err_msg.contains("chính sách xác thực"),"must explain auth policy block, got: {err_msg}");
+                    assert!(w.relay.is_none(),"must remain unauthenticated (BLOCKED_AUTH_POLICY)");
+                    let mut out_otp=Update::blank();
+                    let otp_err=w.action(Cmd::V21OtpIssue{
+                        device_key:dk.into(),serial:"SN-V21-001".into(),challenge_4:"0001".into(),
+                        purpose:supra_pda_manager_core::offline_otp::OtpPurpose::ExitSession,
+                    },&mut out_otp).expect_err("cold offline Process B must refuse OTP issuance");
+                    assert!(otp_err.contains("xác thực")||otp_err.contains("đồng bộ"),"unexpected err: {otp_err}");
+                }
+                other=>panic!("unknown scenario {other}"),
+            }
+        }
+
+        #[test]fn pack5_3a_real_http_two_process_and_500_scenarios(){
+            let _guard=ENV_LOCK.lock().unwrap();
+            let dk="000000000000000000000000000000000000000000000000000000000000000b";
+            let k_hex="488dbee59a593d2a3074e3a7b00b223dca221aa1052fa2bec5c801230e0a8800";
+            let mut relay=LocalMockRelay::start(MockRelayState{advertise_per_target:true,..Default::default()},dk,"SN-V21-001",k_hex);
+            std::env::set_var("SUPRA_PDA_TEST_BASE_URL",&relay.url);
+
+            let tmp_dir=std::env::temp_dir().join(format!("supra-3a-{}",uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&tmp_dir).unwrap();
+            let db_path=tmp_dir.join("manager.db");
+
+            // === PROCESS A: real Login -> Sync -> online V21OtpIssue (caches RAM + real Windows DPAPI) ===
+            {
+                let mut w=open_worker_at(&db_path);
+                let mut out_login=Update::blank();
+                w.action(Cmd::Login("tamnv2".into(),Zeroizing::new("synthetic-proof".into())),&mut out_login).expect("Process A login");
+                assert!(w.relay.as_ref().is_some_and(RelayClient::session_valid));
+                assert!(w.state_ready);
+
+                let mut out_online=Update::blank();
+                w.action(Cmd::V21OtpIssue{
+                    device_key:dk.into(),serial:"SN-V21-001".into(),challenge_4:"0001".into(),
+                    purpose:supra_pda_manager_core::offline_otp::OtpPurpose::ExitSession,
+                },&mut out_online).expect("Process A online OTP issue");
+                assert_eq!(out_online.v21_otp_outcome.unwrap().code.as_ref().map(|z|z.as_str()),Some("856565"));
+
+                // Scenario 1a: Active session + HTTP 500 on otp/provision -> succeeds offline
+                relay.state.lock().unwrap().fail_otp_status=Some((500,"OTP_500".into()));
+                let mut out_500=Update::blank();
+                w.action(Cmd::V21OtpIssue{
+                    device_key:dk.into(),serial:"SN-V21-001".into(),challenge_4:"0001".into(),
+                    purpose:supra_pda_manager_core::offline_otp::OtpPurpose::Admin,
+                },&mut out_500).expect("Scenario 1: HTTP 500 fallback to cache");
+                assert_eq!(out_500.v21_otp_outcome.unwrap().code.as_ref().map(|z|z.as_str()),Some("512536"));
+
+                // Scenario 1b: 409 OTP_KEY_NOT_ACKED -> MUST reject without fallback
+                relay.state.lock().unwrap().fail_otp_status=Some((409,"OTP_KEY_NOT_ACKED".into()));
+                let mut out_409=Update::blank();
+                assert!(w.action(Cmd::V21OtpIssue{
+                    device_key:dk.into(),serial:"SN-V21-001".into(),challenge_4:"0001".into(),
+                    purpose:supra_pda_manager_core::offline_otp::OtpPurpose::Admin,
+                },&mut out_409).is_err(),"409 OTP_KEY_NOT_ACKED must reject");
+
+                // Scenario 1c: 401/403 Auth error -> MUST reject without fallback
+                relay.state.lock().unwrap().fail_otp_status=Some((401,"AUTH_DENIED".into()));
+                let mut out_401=Update::blank();
+                let r401=w.action(Cmd::V21OtpIssue{
+                    device_key:dk.into(),serial:"SN-V21-001".into(),challenge_4:"0001".into(),
+                    purpose:supra_pda_manager_core::offline_otp::OtpPurpose::Admin,
+                },&mut out_401);
+                assert!(r401.is_err(),"401 must reject, got: {r401:?}");
+
+                // Scenario 1d: PROVISIONED (un-ACKed) reply -> MUST reject without caching/issuing
+                relay.state.lock().unwrap().fail_otp_status=None;
+                relay.state.lock().unwrap().otp_response_override=Some(serde_json::json!({
+                    "device_key":dk,"serial":"SN-V21-001","otp_key_version":2,
+                    "state":"PROVISIONED","acked_at":0,"server_now_ms":now(),
+                    "device_otp_key_hex":k_hex
+                }));
+                let mut out_prov=Update::blank();
+                assert!(w.action(Cmd::V21OtpIssue{
+                    device_key:dk.into(),serial:"SN-V21-001".into(),challenge_4:"0001".into(),
+                    purpose:supra_pda_manager_core::offline_otp::OtpPurpose::Admin,
+                },&mut out_prov).is_err(),"PROVISIONED un-ACKed key must reject");
+                relay.state.lock().unwrap().otp_response_override=None;
+            }
+
+            let exe=std::env::current_exe().unwrap();
+            let run_child=|scenario:&str,url:&str|{
+                let st=std::process::Command::new(&exe)
+                    .args(["pack5_3a_process_b_child_helper","--nocapture"])
+                    .env("SUPRA_PDA_TEST_BASE_URL",url)
+                    .env("SUPRA_3A_CHILD_DB",&db_path)
+                    .env("SUPRA_3A_CHILD_SCENARIO",scenario)
+                    .status()
+                    .expect("spawn Process B");
+                assert!(st.success(),"Process B scenario {scenario} failed with {st}");
+            };
+
+            relay.state.lock().unwrap().fail_otp_status=Some((500,"OTP_500".into()));
+            run_child("online_then_drop",&relay.url);
+
+            {
+                let mut st=relay.state.lock().unwrap();
+                st.fail_fleet_500=true;st.fail_sync_500=false;st.fail_otp_status=Some((500,"OTP_500".into()));
+            }
+            run_child("fleet_500",&relay.url);
+
+            {
+                let mut st=relay.state.lock().unwrap();
+                st.fail_fleet_500=false;st.fail_sync_500=true;st.fail_otp_status=Some((500,"OTP_500".into()));
+            }
+            run_child("sync_500",&relay.url);
+
+            {
+                let mut st=relay.state.lock().unwrap();
+                st.fail_restore_500=true;st.fail_fleet_500=false;st.fail_sync_500=false;
+            }
+            run_child("restore_500",&relay.url);
+
+            relay.stop_now();
+            run_child("offline_from_start",&relay.url);
+
+            std::env::remove_var("SUPRA_PDA_TEST_BASE_URL");
+            let _=std::fs::remove_dir_all(&tmp_dir);
+        }
+
+        #[test]fn pack5_5a_unified_lock_unlock_per_target_and_legacy(){
+            let _guard=ENV_LOCK.lock().unwrap();
+            let a="a".repeat(64);
+            let b="b".repeat(64);
+            let k_hex="488dbee59a593d2a3074e3a7b00b223dca221aa1052fa2bec5c801230e0a8800";
+            let relay=LocalMockRelay::start(MockRelayState{advertise_per_target:true,..Default::default()},&a,"SN-LOCK-A",k_hex);
+            std::env::set_var("SUPRA_PDA_TEST_BASE_URL",&relay.url);
+
+            let tmp_dir=std::env::temp_dir().join(format!("supra-5a-{}",uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&tmp_dir).unwrap();
+            let mut w=open_worker_at(&tmp_dir.join("manager.db"));
+            let mut out=Update::blank();
+            w.action(Cmd::Login("tamnv2".into(),Zeroizing::new("synthetic-proof".into())),&mut out).unwrap();
+            assert_eq!(w.server_supports_per_target_timed_lock,ServerCapability::Supported);
+
+            w.track_command(CommandView{
+                command_id:"sec-1".into(),device_key:a.clone(),command_type:v2_contract::CommandType::SecurityLock,
+                state:v2_contract::CommandState::Sent,lock_level:None,error_code:String::new(),
+            });
+
+            // 1) Mixed per_target_v1 UNLOCK via Cmd::V2Unlock
+            relay.state.lock().unwrap().timed_lock_reply=Some(serde_json::json!({
+                "accepted":1,"rejected":1,"until_ms":0,"revisions":{&a:7},
+                "results":[
+                    {"device_key":&a,"ok":true,"revision":7,"until_ms":0,"status":"UNLOCK_QUEUED"},
+                    {"device_key":&b,"ok":false,"status":"REJECTED","error_code":"PDA_MAINTENANCE_ACTIVE"}
+                ]
+            }));
+            let mut out_u=Update::blank();
+            let msg=w.action(Cmd::V2Unlock(vec![a.clone(),b.clone()]),&mut out_u).expect("partial unlock returns summary");
+            assert!(msg.contains("1/2")&&msg.contains("chờ PDA xác nhận")&&msg.contains("đang bảo trì"),"got: {msg}");
+            assert_eq!(relay.state.lock().unwrap().timed_lock_writes,1,"exactly 1 write request");
+            let sent_body=relay.state.lock().unwrap().last_timed_lock_body.clone().unwrap();
+            assert_eq!(sent_body["per_target_v1"],serde_json::json!(true));
+            assert_eq!(sent_body["minutes"],serde_json::json!(0));
+            assert!(w.snapshot_commands().contains_key(&a),"V2Unlock must NEVER wipe SECURITY_LOCK");
+
+            // 2) HTTP 200 all-rejected -> MUST return Err
+            relay.state.lock().unwrap().timed_lock_reply=Some(serde_json::json!({
+                "accepted":0,"rejected":2,"until_ms":0,"revisions":{},
+                "results":[
+                    {"device_key":&a,"ok":false,"status":"REJECTED","error_code":"PDA_DELETE_PENDING"},
+                    {"device_key":&b,"ok":false,"status":"REJECTED","error_code":"MANUAL_ASSET_NOT_ENROLLED"}
+                ]
+            }));
+            let mut out_rej=Update::blank();
+            let err_rej=w.action(Cmd::V2Unlock(vec![a.clone(),b.clone()]),&mut out_rej).expect_err("all-rejected HTTP 200 must error");
+            assert!(err_rej.contains("Không thể gửi lệnh mở khóa"),"got: {err_rej}");
+            assert_eq!(relay.state.lock().unwrap().timed_lock_writes,2);
+
+            // 3) Malformed response (missing target) -> MUST return Err, NEVER resend
+            relay.state.lock().unwrap().timed_lock_reply=Some(serde_json::json!({
+                "accepted":1,"rejected":0,"until_ms":0,"revisions":{&a:8},
+                "results":[{"device_key":&a,"ok":true,"revision":8,"until_ms":0,"status":"UNLOCK_QUEUED"}]
+            }));
+            let mut out_mal=Update::blank();
+            let err_mal=w.action(Cmd::V2Unlock(vec![a.clone(),b.clone()]),&mut out_mal).expect_err("malformed reply must error");
+            assert!(err_mal.contains("không khớp")&&err_mal.contains("không gửi lại"),"got: {err_mal}");
+            assert_eq!(relay.state.lock().unwrap().timed_lock_writes,3);
+
+            // 4) Post-write sync fails with 500 -> honest unverified-state warning, NO second write
+            {
+                let mut st=relay.state.lock().unwrap();
+                st.fail_sync_500=true;
+                st.timed_lock_reply=Some(serde_json::json!({
+                    "accepted":1,"rejected":0,"until_ms":900_000,"revisions":{&a:9},
+                    "results":[{"device_key":&a,"ok":true,"revision":9,"until_ms":900_000,"status":"PENDING_DELIVERY"}]
+                }));
+            }
+            let mut out_ps=Update::blank();
+            let msg_ps=w.action(Cmd::TimedLock(vec![a.clone()],15),&mut out_ps).expect("accepted write with failed sync warns honestly");
+            assert!(msg_ps.contains("chưa xác minh")&&msg_ps.contains("không gửi lại"),"got: {msg_ps}");
+            assert_eq!(relay.state.lock().unwrap().timed_lock_writes,4);
+
+            // 5) Legacy server (Unsupported) -> uses atomic timed-lock without per_target_v1
+            w.server_supports_per_target_timed_lock=ServerCapability::Unsupported;
+            {
+                let mut st=relay.state.lock().unwrap();
+                st.fail_sync_500=false;
+                st.timed_lock_reply=Some(serde_json::json!({"accepted":1,"until_ms":0,"revisions":{&a:10}}));
+            }
+            let mut out_leg=Update::blank();
+            w.action(Cmd::V2Unlock(vec![a.clone()]),&mut out_leg).expect("legacy atomic unlock");
+            let leg_body=relay.state.lock().unwrap().last_timed_lock_body.clone().unwrap();
+            assert!(leg_body.get("per_target_v1").is_none(),"legacy server must not receive per_target_v1");
+            assert_eq!(relay.state.lock().unwrap().timed_lock_writes,5);
+
+            std::env::remove_var("SUPRA_PDA_TEST_BASE_URL");
+            let _=std::fs::remove_dir_all(&tmp_dir);
+        }
     }
 }
 
