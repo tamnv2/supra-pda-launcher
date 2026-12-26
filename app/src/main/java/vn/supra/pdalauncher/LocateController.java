@@ -285,6 +285,9 @@ final class LocateController {
     }
 
     private static void stopForegroundAlertService(Context c) {
+        if (!LocateAlarmService.isForegroundStarted()) {
+            return;
+        }
         try {
             c.stopService(new Intent(c, LocateAlarmService.class));
         } catch (RuntimeException ignored) {}

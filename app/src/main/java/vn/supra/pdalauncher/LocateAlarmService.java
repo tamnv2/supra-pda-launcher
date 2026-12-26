@@ -18,6 +18,11 @@ public class LocateAlarmService extends Service {
     static final String ACTION_STOP_LOCAL = "vn.supra.pdalauncher.ACTION_LOCATE_STOP_LOCAL";
     private static final String CHANNEL_ID = "supra_pda_locate_alarm";
     private static final int NOTIFICATION_ID = 4901;
+    private static volatile boolean foregroundStarted;
+
+    static boolean isForegroundStarted() {
+        return foregroundStarted;
+    }
 
     @Override
     public IBinder onBind(Intent intent) {
@@ -25,21 +30,37 @@ public class LocateAlarmService extends Service {
     }
 
     @Override
+    public void onCreate() {
+        super.onCreate();
+        ensureChannel();
+        startForeground(NOTIFICATION_ID, buildNotification());
+        foregroundStarted = true;
+    }
+
+    @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        ensureChannel();
+        startForeground(NOTIFICATION_ID, buildNotification());
+        foregroundStarted = true;
         String action = intent != null ? intent.getAction() : null;
         if (ACTION_STOP_LOCAL.equals(action)) {
             LocateController.stopLocal(getApplicationContext());
             ManagedSync.invalidate(getApplicationContext());
+            stopForeground(true);
             stopSelf();
             return START_NOT_STICKY;
         }
-        ensureChannel();
-        startForeground(NOTIFICATION_ID, buildNotification());
+        if (!LocateController.isRinging(getApplicationContext())) {
+            stopForeground(true);
+            stopSelf();
+            return START_NOT_STICKY;
+        }
         return START_NOT_STICKY;
     }
 
     @Override
     public void onDestroy() {
+        foregroundStarted = false;
         super.onDestroy();
         try {
             stopForeground(true);
