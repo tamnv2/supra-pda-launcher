@@ -251,20 +251,22 @@ pub fn is_rescue_eligible(
 }
 
 /// Enter restricted Offline OTP Rescue mode after OS-level Windows Hello verification.
-/// Never falls back to weaker methods on cancel/reject/unavailable; enforces lockout throttle.
-pub fn enter_rescue(
+/// Samples a fresh timestamp AFTER Windows Hello returns so expiry/revocation/profile-swap
+/// occurring while the OS prompt was open is always rejected safely.
+pub fn enter_rescue_with_clock<F: FnMut() -> i64>(
     store: &Store,
     host: &HostIdentity,
     base_url: &str,
     expected_manager_id: &str,
-    now_wall_ms: i64,
+    mut now_fn: F,
     idle_minutes_setting: u32,
     rescue_gen: u64,
     verifier: &dyn HelloVerifier,
 ) -> Result<ActiveRescue, String> {
-    let profile = load_verified_profile(store, host, base_url, expected_manager_id, now_wall_ms)?;
-    let devices = discover_rescue_devices(store, base_url, &profile.operator)?;
-    if devices.is_empty() {
+    let now_before = now_fn();
+    let profile = load_verified_profile(store, host, base_url, expected_manager_id, now_before)?;
+    let devices_before = discover_rescue_devices(store, base_url, &profile.operator)?;
+    if devices_before.is_empty() {
         return Err("Không có PDA nào có khóa REC4P ACTIVE đã lưu cục bộ cho tài khoản này".into());
     }
     match verifier.status() {
@@ -285,7 +287,7 @@ pub fn enter_rescue(
     );
     let attempt = crate::lock::attempt_unlock(
         store,
-        now_wall_ms,
+        now_before,
         crate::lock::UnlockMethod::WindowsHello,
         &profile.operator,
         || match verifier.verify(&prompt) {
@@ -311,8 +313,23 @@ pub fn enter_rescue(
         }
     }
 
-    // Re-check profile validity AFTER OS dialog returns (handles time/revocation while dialog was open)
-    let fresh = load_verified_profile(store, host, base_url, expected_manager_id, now_wall_ms)?;
+    // Sample a FRESH timestamp AFTER the OS dialog returns (never reuse stale pre-dialog timestamp).
+    let now_after = now_fn();
+    if now_after + CLOCK_ROLLBACK_TOLERANCE_MS < now_before {
+        return Err("Phát hiện đồng hồ hệ thống lùi thời gian trong lúc xác minh Windows Hello — khóa an toàn chế độ Cứu hộ".into());
+    }
+    let fresh = load_verified_profile(store, host, base_url, expected_manager_id, now_after)?;
+    if fresh.operator != profile.operator
+        || fresh.manager_id != profile.manager_id
+        || fresh.base_url != profile.base_url
+        || fresh.full_online_auth_server_ms != profile.full_online_auth_server_ms
+    {
+        return Err("Hồ sơ Cứu hộ Offline OTP đã thay đổi trong lúc xác minh Windows Hello — cần thử lại".into());
+    }
+    let devices = discover_rescue_devices(store, base_url, &fresh.operator)?;
+    if devices.is_empty() {
+        return Err("Không còn PDA nào có khóa REC4P ACTIVE hợp lệ sau xác minh Windows Hello".into());
+    }
     let tighter_idle = if idle_minutes_setting > 0 {
         i64::from(idle_minutes_setting).saturating_mul(60_000).min(MAX_RESCUE_IDLE_MS)
     } else {
@@ -324,11 +341,34 @@ pub fn enter_rescue(
         manager_id: fresh.manager_id,
         base_url: fresh.base_url,
         expires_at_ms: fresh.expires_at_server_ms,
-        last_activity_ms: now_wall_ms,
+        last_activity_ms: now_after,
         idle_limit_ms: tighter_idle,
         rescue_gen,
         devices,
     })
+}
+
+/// Convenience wrapper with a fixed wall-clock timestamp (for tests with deterministic clock).
+pub fn enter_rescue(
+    store: &Store,
+    host: &HostIdentity,
+    base_url: &str,
+    expected_manager_id: &str,
+    now_wall_ms: i64,
+    idle_minutes_setting: u32,
+    rescue_gen: u64,
+    verifier: &dyn HelloVerifier,
+) -> Result<ActiveRescue, String> {
+    enter_rescue_with_clock(
+        store,
+        host,
+        base_url,
+        expected_manager_id,
+        || now_wall_ms,
+        idle_minutes_setting,
+        rescue_gen,
+        verifier,
+    )
 }
 
 /// Issue a purpose-bound REC4P OTP inside active Rescue mode (zero network calls).

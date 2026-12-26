@@ -423,9 +423,192 @@ pub fn version_sort_key(v:&Value)->String{
     }
 }
 
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum TimedLockActiveKind{
+    None,
+    Timed{until_ms:i64,remaining_ms:i64},
+    Indefinite,
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum TimedLockCommandStatus{
+    Idle,
+    PendingDelivery,
+    Received,
+    Locked,
+    UnlockQueued,
+    Unlocked,
+    Rejected,
+    Expired,
+    Cancelled,
+    Unverified,
+}
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct TimedLockView{
+    pub active:TimedLockActiveKind,
+    pub command_status:TimedLockCommandStatus,
+    pub command_reason:String,
+    pub revision:i64,
+    pub received_revision:i64,
+    pub applied_revision:i64,
+}
+
+pub fn safe_lock_reason_vi(reason:&str)->&'static str{
+    match reason.trim(){
+        "NO_ACTIVE_RECOVERY_KEY"=>"chưa có mã khôi phục khả dụng",
+        "RECOVERY_CHALLENGE_UNAVAILABLE"=>"chưa tạo được mã thử thách khôi phục",
+        "PENDING_TTL_EXPIRED"=>"hết thời gian chờ (24 giờ)",
+        "MANAGER_UNLOCK"=>"quản trị đã hủy/mở khóa",
+        "LOCAL_OTP_UNLOCK"=>"đã mở khóa bằng OTP trên PDA",
+        "CREDENTIAL_ROTATED"=>"đã đổi phiên đăng ký",
+        ""=>"",
+        _=>"thiết bị từ chối",
+    }
+}
+
+impl TimedLockView{
+    pub fn is_active(&self)->bool{!matches!(self.active,TimedLockActiveKind::None)}
+    pub fn is_indefinite(&self)->bool{matches!(self.active,TimedLockActiveKind::Indefinite)}
+    pub fn is_pending_lock(&self)->bool{
+        matches!(self.command_status,TimedLockCommandStatus::PendingDelivery|TimedLockCommandStatus::Received)
+    }
+    pub fn is_unlock_pending(&self)->bool{self.command_status==TimedLockCommandStatus::UnlockQueued}
+    pub fn can_unlock_or_cancel(&self)->bool{self.is_active()||self.is_pending_lock()}
+    pub fn active_summary(&self)->Option<String>{
+        match self.active{
+            TimedLockActiveKind::None=>None,
+            TimedLockActiveKind::Indefinite=>Some("Đang khóa · vô thời hạn".into()),
+            TimedLockActiveKind::Timed{remaining_ms,..}=>{
+                let mins=((remaining_ms.saturating_add(59_999))/60_000).max(1);
+                Some(format!("Đang khóa · còn {mins} phút"))
+            }
+        }
+    }
+    pub fn command_summary(&self)->Option<String>{
+        let active=self.is_active();
+        let why=safe_lock_reason_vi(&self.command_reason);
+        match self.command_status{
+            TimedLockCommandStatus::Rejected=>{
+                let prefix=if active{"Lệnh mới bị từ chối"}else{"Bị từ chối"};
+                if why.is_empty(){Some(prefix.into())}else{Some(format!("{prefix} · {why}"))}
+            }
+            TimedLockCommandStatus::Expired=>{
+                Some(if active{"Lệnh mới hết thời gian chờ"}else{"Hết thời gian chờ"}.into())
+            }
+            TimedLockCommandStatus::Cancelled=>{
+                Some(if active{"Lệnh mới đã hủy"}else{"Đã hủy"}.into())
+            }
+            TimedLockCommandStatus::PendingDelivery=>{
+                Some(if active{"Đang chờ PDA nhận lệnh mới"}else{"Chờ PDA nhận"}.into())
+            }
+            TimedLockCommandStatus::Received=>{
+                Some(if active{"PDA đã nhận lệnh mới (chờ áp dụng)"}else{"Đã nhận · chờ áp dụng"}.into())
+            }
+            TimedLockCommandStatus::UnlockQueued=>Some("Chờ PDA xác nhận mở khóa".into()),
+            TimedLockCommandStatus::Unverified=>Some("Chưa xác minh trạng thái khóa".into()),
+            TimedLockCommandStatus::Idle|TimedLockCommandStatus::Locked|TimedLockCommandStatus::Unlocked=>None,
+        }
+    }
+    pub fn combined_summary(&self)->String{
+        match (self.active_summary(),self.command_summary()){
+            (Some(a),Some(c))=>format!("{a} • {c}"),
+            (Some(a),None)=>a,
+            (None,Some(c))=>c,
+            (None,None)=>"Không khóa".into(),
+        }
+    }
+}
+
+/// Single authoritative TimedLock classifier used across table rows, filters, KPI,
+/// action buttons, tooltips, detail modal, dialogs, and worker idle checks.
+/// Separates currently effective active lock from latest command outcome, evaluates
+/// terminal statuses BEFORE revision diffs, and preserves legacy #1070 fallback.
+pub fn classify_timed_lock(v:&Value,at_ms:i64)->TimedLockView{
+    let rev=v.get("lock_revision").and_then(Value::as_i64).unwrap_or(0);
+    let rec=v.get("lock_received_revision").and_then(Value::as_i64).unwrap_or(0);
+    let app=v.get("lock_applied_revision").and_then(Value::as_i64).unwrap_or(0);
+    let raw_cmd=v.get("lock_command_status").and_then(Value::as_str)
+        .or_else(||v.get("lock_status").and_then(Value::as_str))
+        .unwrap_or("")
+        .trim();
+    let raw_eff=v.get("lock_status").and_then(Value::as_str).unwrap_or("").trim();
+    let reason=v.get("lock_command_reason").and_then(Value::as_str)
+        .filter(|s|!s.is_empty())
+        .or_else(||v.get("lock_reason").and_then(Value::as_str))
+        .unwrap_or("")
+        .to_owned();
+
+    // 1. Determine currently effective active lock
+    let active=if let Some(explicit_active)=v.get("lock_active").and_then(Value::as_bool){
+        if !explicit_active{
+            TimedLockActiveKind::None
+        }else if v.get("lock_active_mode").and_then(Value::as_str)==Some("INDEFINITE")
+            ||v.get("lock_indefinite_active").and_then(Value::as_bool)==Some(true)
+        {
+            TimedLockActiveKind::Indefinite
+        }else{
+            let until=v.get("lock_active_until_ms").and_then(Value::as_i64)
+                .filter(|&u|u>0)
+                .or_else(||v.get("lock_until_ms").and_then(Value::as_i64))
+                .unwrap_or(0);
+            if until>at_ms{
+                TimedLockActiveKind::Timed{until_ms:until,remaining_ms:until.saturating_sub(at_ms)}
+            }else{
+                TimedLockActiveKind::None
+            }
+        }
+    }else{
+        // Legacy / pre-1A rows without explicit lock_active
+        let non_active_explicit=matches!(raw_eff,"PENDING_DELIVERY"|"UNLOCK_QUEUED"|"UNLOCKED"|"REJECTED"|"EXPIRED"|"CANCELLED");
+        if non_active_explicit{
+            TimedLockActiveKind::None
+        }else if v.get("lock_indefinite_active").and_then(Value::as_bool)==Some(true){
+            TimedLockActiveKind::Indefinite
+        }else{
+            let until=v.get("lock_until_ms").and_then(Value::as_i64).unwrap_or(0);
+            if until>at_ms{
+                TimedLockActiveKind::Timed{until_ms:until,remaining_ms:until.saturating_sub(at_ms)}
+            }else{
+                TimedLockActiveKind::None
+            }
+        }
+    };
+
+    // 2. Determine latest command status (explicit terminal states FIRST, then consistency, then legacy revisions)
+    let inconsistent=rev<0||rec<0||app<0||(rev>0&&(rec>rev||app>rev||app>rec));
+    let command_status=if inconsistent{
+        TimedLockCommandStatus::Unverified
+    }else if !raw_cmd.is_empty(){
+        match raw_cmd{
+            "REJECTED"=>TimedLockCommandStatus::Rejected,
+            "EXPIRED"=>TimedLockCommandStatus::Expired,
+            "CANCELLED"=>TimedLockCommandStatus::Cancelled,
+            "UNLOCK_QUEUED"=>TimedLockCommandStatus::UnlockQueued,
+            "UNLOCKED"=>TimedLockCommandStatus::Unlocked,
+            "PENDING_DELIVERY"=>TimedLockCommandStatus::PendingDelivery,
+            "RECEIVED"=>TimedLockCommandStatus::Received,
+            "LOCKED"=>if matches!(active,TimedLockActiveKind::None){TimedLockCommandStatus::Unlocked}else{TimedLockCommandStatus::Locked},
+            "IDLE"=>TimedLockCommandStatus::Idle,
+            _=>TimedLockCommandStatus::Unverified,
+        }
+    }else if rev==0{
+        TimedLockCommandStatus::Idle
+    }else if rec<rev{
+        TimedLockCommandStatus::PendingDelivery
+    }else if app<rev{
+        TimedLockCommandStatus::Received
+    }else if !matches!(active,TimedLockActiveKind::None){
+        TimedLockCommandStatus::Locked
+    }else{
+        TimedLockCommandStatus::Unlocked
+    };
+
+    TimedLockView{active,command_status,command_reason:reason,revision:rev,received_revision:rec,applied_revision:app}
+}
+
 pub fn row_timed_lock_active(v:&Value,at_ms:i64)->bool{
-    v.get("lock_indefinite_active").and_then(Value::as_bool)==Some(true)
-        ||v.get("lock_until_ms").and_then(Value::as_i64).unwrap_or(0)>at_ms
+    classify_timed_lock(v,at_ms).is_active()
 }
 pub fn row_locked_from_snapshot(v:&Value,at_ms:i64)->bool{
     if pending(v)||is_unenrolled_asset(v){return false;}
@@ -1536,5 +1719,103 @@ mod tests{
         let kpi_mgr=compute_kpi_12(&[r_owner_419,r_norm_v418],Some(&mgr_release_stats),&BTreeSet::new(),1_000_000);
         assert!(!kpi_mgr.ota_target_verified);
         assert_eq!(kpi_mgr.ota_outdated,0);
+    }
+
+    #[test]
+    fn pack5_2a_unified_timed_lock_classifier_handles_1a_rejection_pending_unlock_and_legacy(){
+        let at=1_700_000_000_000i64;
+        let t1=at+8*60_000;
+        let dk1="a".repeat(64);
+        let dk2="b".repeat(64);
+        let dk3="c".repeat(64);
+        let dk4="d".repeat(64);
+        let dk5="e".repeat(64);
+
+        // 1) Exact 1A payload: r1 TIMED active (~8m left), r2 INDEFINITE REJECTED (rev=2, rec=2, app=1)
+        let row_r1_active_r2_rejected=json!({
+            "device_key": dk1, "serial": "PDA-R1", "lifecycle": "LOCKED", "session": "",
+            "lock_revision": 2, "lock_received_revision": 2, "lock_applied_revision": 1,
+            "lock_status": "LOCKED", "lock_command_status": "REJECTED",
+            "lock_reason": "NO_ACTIVE_RECOVERY_KEY", "lock_command_reason": "NO_ACTIVE_RECOVERY_KEY",
+            "lock_active": true, "lock_active_revision": 1, "lock_active_mode": "TIMED",
+            "lock_active_until_ms": t1, "lock_until_ms": t1, "lock_indefinite_active": false
+        });
+        let lv1=classify_timed_lock(&row_r1_active_r2_rejected,at);
+        assert!(lv1.is_active());
+        assert!(!lv1.is_indefinite());
+        assert_eq!(lv1.command_status,TimedLockCommandStatus::Rejected);
+        assert!(lv1.can_unlock_or_cancel());
+        let sum1=lv1.combined_summary();
+        assert!(sum1.contains("Đang khóa · còn 8 phút"),"got: {sum1}");
+        assert!(sum1.contains("Lệnh mới bị từ chối · chưa có mã khôi phục khả dụng"),"got: {sum1}");
+        assert!(row_timed_lock_active(&row_r1_active_r2_rejected,at));
+
+        // 2) No r1 + r2 REJECTED (rev=2, rec=2, app=1): NEVER stuck on Chờ áp dụng, NOT locked!
+        let row_no_r1_rejected=json!({
+            "device_key": dk2, "serial": "PDA-R2", "lifecycle": "AVAILABLE", "session": "",
+            "lock_revision": 2, "lock_received_revision": 2, "lock_applied_revision": 1,
+            "lock_status": "REJECTED", "lock_command_status": "REJECTED",
+            "lock_reason": "NO_ACTIVE_RECOVERY_KEY", "lock_active": false, "lock_until_ms": 0
+        });
+        let lv2=classify_timed_lock(&row_no_r1_rejected,at);
+        assert!(!lv2.is_active());
+        assert_eq!(lv2.command_status,TimedLockCommandStatus::Rejected);
+        assert!(!row_timed_lock_active(&row_no_r1_rejected,at));
+        assert!(lv2.combined_summary().contains("Bị từ chối · chưa có mã khôi phục khả dụng"));
+
+        // 3) Pending lock (no r1): NOT counted as locked in KPI, but cancel/unlock IS available
+        let row_pending=json!({
+            "device_key": dk3, "serial": "PDA-P", "lifecycle": "AVAILABLE", "session": "",
+            "lock_revision": 1, "lock_received_revision": 0, "lock_applied_revision": 0,
+            "lock_status": "PENDING_DELIVERY", "lock_command_status": "PENDING_DELIVERY",
+            "lock_active": false, "lock_until_ms": 0
+        });
+        let lv3=classify_timed_lock(&row_pending,at);
+        assert!(!lv3.is_active());
+        assert!(lv3.is_pending_lock());
+        assert!(lv3.can_unlock_or_cancel());
+        assert!(!row_timed_lock_active(&row_pending,at));
+
+        // 4) UNLOCK_QUEUED: never reported as unlocked yet
+        let row_unlocking=json!({
+            "device_key": dk4, "serial": "PDA-U", "lifecycle": "AVAILABLE", "session": "",
+            "lock_revision": 3, "lock_received_revision": 1, "lock_applied_revision": 1,
+            "lock_status": "UNLOCK_QUEUED", "lock_command_status": "UNLOCK_QUEUED",
+            "lock_active": false, "lock_until_ms": 0
+        });
+        let lv4=classify_timed_lock(&row_unlocking,at);
+        assert!(!lv4.is_active());
+        assert!(lv4.is_unlock_pending());
+        assert_eq!(lv4.combined_summary(),"Chờ PDA xác nhận mở khóa");
+
+        // 5) Inconsistent metadata (received > revision) -> Unverified
+        let row_bad=json!({
+            "device_key": dk5, "serial": "PDA-BAD", "lifecycle": "AVAILABLE", "session": "",
+            "lock_revision": 1, "lock_received_revision": 3, "lock_applied_revision": 1,
+            "lock_active": false, "lock_until_ms": 0
+        });
+        let lv5=classify_timed_lock(&row_bad,at);
+        assert_eq!(lv5.command_status,TimedLockCommandStatus::Unverified);
+        assert_eq!(lv5.combined_summary(),"Chưa xác minh trạng thái khóa");
+
+        // KPI counts ONLY row 1 (r1 active), NOT row 2 (rejected), NOT row 3 (pending), NOT row 4 (unlocking)
+        let kpi=compute_v2_kpi(
+            &[row_r1_active_r2_rejected.clone(),row_no_r1_rejected,row_pending,row_unlocking,row_bad],
+            None,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            at,
+        );
+        assert_eq!(kpi.locked,1,"KPI must count exactly 1 locked PDA (r1 active, pending/rejected excluded)");
+
+        // Legacy Backend #1070 row without lock_status/lock_active still works seamlessly
+        let row_legacy=json!({
+            "device_key": dk1, "serial": "PDA-LEG",
+            "lock_revision": 2, "lock_received_revision": 2, "lock_applied_revision": 1,
+            "lock_until_ms": 0
+        });
+        let lv_leg=classify_timed_lock(&row_legacy,at);
+        assert!(!lv_leg.is_active());
+        assert_eq!(lv_leg.command_status,TimedLockCommandStatus::Received);
     }
 }

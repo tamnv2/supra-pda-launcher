@@ -160,7 +160,11 @@ fn night_fleet_idle(rows:&[Value],at:i64)->bool{
     !rows.is_empty()&&rows.iter().all(|r|{
         let lock=r.get("lock_revision").and_then(Value::as_i64);
         let sent=r.get("policy_sent_rev").and_then(Value::as_i64);
-        let lock_acked=matches!((lock,r.get("lock_received_revision").and_then(Value::as_i64),r.get("lock_applied_revision").and_then(Value::as_i64)),
+        let lock_cmd_terminal=matches!(
+            r.get("lock_command_status").and_then(Value::as_str).or_else(||r.get("lock_status").and_then(Value::as_str)),
+            Some("REJECTED"|"EXPIRED"|"CANCELLED"|"UNLOCKED"|"IDLE")
+        );
+        let lock_acked=lock_cmd_terminal||matches!((lock,r.get("lock_received_revision").and_then(Value::as_i64),r.get("lock_applied_revision").and_then(Value::as_i64)),
             (Some(rev),Some(received),Some(applied)) if rev>=0&&received>=rev&&applied>=rev);
         let policy_acked=matches!((sent,r.get("policy_received_rev").and_then(Value::as_i64),r.get("policy_applied_rev").and_then(Value::as_i64)),
             (Some(rev),Some(received),Some(applied)) if rev>=-1&&received>=rev&&applied>=rev);
@@ -171,7 +175,7 @@ fn night_fleet_idle(rows:&[Value],at:i64)->bool{
         &&r.get("reapproval_pending").and_then(Value::as_bool)==Some(false)
         &&r.get("delete_pending").and_then(Value::as_bool)==Some(false)
         &&!repair_blocks_availability(r)
-        &&r.get("lock_indefinite_active").and_then(Value::as_bool)!=Some(true)
+        &&!model::row_timed_lock_active(r,at)
         &&r.get("lock_until_ms").and_then(Value::as_i64).is_some_and(|until|until>=0&&until<=at)
         &&lock_acked&&policy_acked
     })
@@ -773,15 +777,27 @@ impl Worker{
         }
         m
     }
-    fn enter_rescue_with_verifier(&mut self,now_ms:i64,idle_minutes:u32,verifier:&dyn supra_pda_manager_core::session_gate::HelloVerifier,out:&mut Update)->Result<String,String>{
+    fn enter_rescue_with_clock<F:FnMut()->i64>(&mut self,mut now_fn:F,idle_minutes:u32,verifier:&dyn supra_pda_manager_core::session_gate::HelloVerifier,out:&mut Update)->Result<String,String>{
         if self.relay.is_some(){return Err("Phiên đang trực tuyến; dùng cấp Offline OTP trong phiên bình thường".into());}
         let host=crate::offline_rescue::HostIdentity::current();
         let base=supra_pda_manager_core::relay::selected_base_url();
         let saved_op=crate::vault::remembered_session(&self.store).ok().flatten()
             .map(|s|string(&s,"username").to_owned()).unwrap_or_default();
-        let expected_mid=if !saved_op.is_empty(){self.client_id_for(&saved_op).unwrap_or_default()}else{String::new()};
+        let expected_mid=if !saved_op.is_empty(){
+            self.client_id_for(&saved_op).unwrap_or_default()
+        }else{
+            // Even when remembered session is absent, bind against stored profile's operator Manager ID.
+            self.store.setting(crate::offline_rescue::RESCUE_PROFILE_KEY).ok().flatten()
+                .and_then(|b|crate::vault::unprotect_local(&b).ok())
+                .and_then(|p|serde_json::from_slice::<crate::offline_rescue::RescueProfile>(&p).ok())
+                .and_then(|p|self.client_id_for(&p.operator).ok())
+                .unwrap_or_default()
+        };
+        if expected_mid.is_empty(){
+            return Err("Không xác minh được Manager ID cục bộ để ràng buộc Cứu hộ Offline OTP".into());
+        }
         self.rescue_gen=self.rescue_gen.wrapping_add(1);
-        let active=crate::offline_rescue::enter_rescue(&self.store,&host,&base,&expected_mid,now_ms,idle_minutes,self.rescue_gen,verifier)?;
+        let active=crate::offline_rescue::enter_rescue_with_clock(&self.store,&host,&base,&expected_mid,&mut now_fn,idle_minutes,self.rescue_gen,verifier)?;
         let op=active.operator.clone();
         let devs=active.devices.clone();
         self.rescue_session=Some(active);
@@ -789,6 +805,9 @@ impl Worker{
         out.online=false;
         out.rescue_active=Some(Some((op,devs)));
         Ok("Đã mở Cứu hộ Offline OTP (chế độ hạn chế, tối đa 5 phút không hoạt động)".into())
+    }
+    fn enter_rescue_with_verifier(&mut self,now_ms:i64,idle_minutes:u32,verifier:&dyn supra_pda_manager_core::session_gate::HelloVerifier,out:&mut Update)->Result<String,String>{
+        self.enter_rescue_with_clock(||now_ms,idle_minutes,verifier,out)
     }
     fn close_rescue(&mut self,out:&mut Update){
         self.rescue_session=None;
@@ -1099,7 +1118,11 @@ impl Worker{
             let (more,next_state,rev,devices,stats)=match pull_res{
                 Ok(v)=>v,
                 Err(e)=>{
-                    if matches!(e,RelayError::Auth){self.clear_fleet_cache();self.clear_v21_otp_ram_cache();}
+                    if matches!(e,RelayError::Auth){
+                        self.clear_fleet_cache();
+                        self.clear_v21_otp_ram_cache();
+                        let _=crate::offline_rescue::disable_rescue(&self.store);
+                    }
                     return Err(err(e));
                 }
             };
@@ -2051,6 +2074,9 @@ impl Worker{
                     Err(RelayError::Auth)=>{
                         self.relay=None;self.operator.clear();
                         out.operator=None;out.rows=Some(Vec::new());
+                        let _=crate::offline_rescue::disable_rescue(&self.store);
+                        self.close_rescue(out);
+                        out.rescue_eligible=Some(false);
                         crate::vault::forget_session(&self.store)?;
                         self.clear_fleet_cache();
                         return Err("Phiên đã bị thu hồi".into());
@@ -2110,7 +2136,17 @@ impl Worker{
                     }
                 }else{None};
                 self.install_fleet_clock(&name,clock)?;
-                self.last_full_online_auth_server_ms=fleet.get("server_now_ms").and_then(Value::as_i64).unwrap_or_else(now);
+                // Never fall back to local PC clock when server_now_ms is missing/invalid.
+                self.last_full_online_auth_server_ms=fleet.get("server_now_ms").and_then(Value::as_i64).filter(|&ts|ts>0).unwrap_or(0);
+                // Switching operator on a shared Windows user must immediately purge any prior operator's rescue profile.
+                let prev_rescue_op=self.store.setting(crate::offline_rescue::RESCUE_PROFILE_KEY).ok().flatten()
+                    .and_then(|b|crate::vault::unprotect_local(&b).ok())
+                    .and_then(|p|serde_json::from_slice::<crate::offline_rescue::RescueProfile>(&p).ok())
+                    .map(|p|p.operator);
+                if prev_rescue_op.as_deref().is_some_and(|op|op!=name.trim().to_ascii_lowercase()){
+                    let _=crate::offline_rescue::disable_rescue(&self.store);
+                    out.rescue_eligible=Some(false);
+                }
                 self.close_rescue(out);
                 crate::vault::remember_session(&self.store,&name,&client.saved_session())?;
                 self.operator=name.clone();
@@ -2573,7 +2609,7 @@ impl Worker{
             }
             Cmd::RescueEnter{hwnd,idle_minutes}=>{
                 let verifier=supra_pda_manager_core::hello::WindowsHello::for_window(hwnd);
-                self.enter_rescue_with_verifier(now(),idle_minutes,&verifier,out)
+                self.enter_rescue_with_clock(now,idle_minutes,&verifier,out)
             }
             Cmd::RescueIssueOtp{device_key,challenge_4,purpose}=>{
                 let Some(ref mut active)=self.rescue_session else{
@@ -4311,6 +4347,102 @@ mod account_id_tests{
             // Explicit disable / Logout -> REJECTED
             crate::offline_rescue::disable_rescue(&store).unwrap();
             assert!(!crate::offline_rescue::is_rescue_eligible(&store,&host,base,"mgr-1",t0+1000));
+        }
+
+        #[test]fn pack5_4a_rescue_mid_hello_expiry_swap_restore_token_switch_and_strict_binding(){
+            use std::cell::Cell;
+            let profile=IsolatedTestProfile::new("4a_rescue");
+            let dk="000000000000000000000000000000000000000000000000000000000000000b";
+            let dk_pend="000000000000000000000000000000000000000000000000000000000000000c";
+            let k_hex="488dbee59a593d2a3074e3a7b00b223dca221aa1052fa2bec5c801230e0a8800";
+            let relay=LocalMockRelay::start(MockRelayState{advertise_per_target:true,..Default::default()},dk,"SN-V21-001",k_hex);
+            let _url_guard=supra_pda_manager_core::relay::override_thread_test_base_url(&relay.url);
+
+            // 1) Full online login -> provision DPAPI key -> enable rescue
+            let mut w=open_worker_at(&profile.db_path);
+            let mut out=Update::blank();
+            w.action(Cmd::Login("tamnv2".into(),Zeroizing::new("synthetic-proof".into())),&mut out).unwrap();
+            let mut out_otp=Update::blank();
+            w.action(Cmd::V21OtpIssue{device_key:dk.into(),serial:"SN-V21-001".into(),challenge_4:"0001".into(),purpose:supra_pda_manager_core::offline_otp::OtpPurpose::ExitSession},&mut out_otp).unwrap();
+            let mut out_en=Update::blank();
+            w.action(Cmd::RescueEnable,&mut out_en).unwrap();
+
+            // 2) Restore-token Cmd::Resume MUST NOT allow RescueEnable (last_full_online_auth_server_ms stays 0)
+            drop(w);
+            let mut w2=open_worker_at(&profile.db_path);
+            let mut out_res=Update::blank();
+            w2.action(Cmd::Resume,&mut out_res).unwrap();
+            assert_eq!(w2.last_full_online_auth_server_ms,0,"restore token must not set full online auth timestamp");
+            let mut out_en2=Update::blank();
+            assert!(w2.action(Cmd::RescueEnable,&mut out_en2).is_err(),"RescueEnable via restore token must fail");
+
+            // 3) Switching operator on the same Windows user purges prior operator's rescue profile
+            let mut out_sw=Update::blank();
+            w2.action(Cmd::Login("operator_b".into(),Zeroizing::new("synthetic-proof".into())),&mut out_sw).unwrap();
+            let host=crate::offline_rescue::HostIdentity::current();
+            assert!(!crate::offline_rescue::is_rescue_eligible(&w2.store,&host,&relay.url,"",now()),"switching operator must purge old rescue profile");
+
+            // 4) Direct store tests: missing server_now_ms rejected, expiry DURING Windows Hello rejected, profile swap DURING Hello rejected, tighter idle limit, PENDING device excluded
+            let mut store=Store::open(&profile.db_path).unwrap();
+            let t0=1_760_000_000_000i64;
+            assert!(crate::offline_rescue::enable_rescue(&store,&host,&relay.url,"mgr-1","tamnv2",0,t0).is_err(),"missing server_now_ms must be rejected");
+            assert!(crate::offline_rescue::enable_rescue(&store,&host,&relay.url,"mgr-1","tamnv2",-10,t0).is_err(),"negative server_now_ms must be rejected");
+
+            // Insert a PENDING (not ACTIVE) device row -> must NOT be discoverable for rescue
+            let cur_cursor=store.state_cursor().unwrap_or(0);
+            let pend_row=serde_json::json!({"device_key":dk_pend,"serial":"SN-PEND","model":"MT90","state_rev":cur_cursor+1,"otp_key_state":"PENDING","otp_key_version":1});
+            store.save_device_page(cur_cursor,cur_cursor+1,&[pend_row]).unwrap();
+
+            crate::offline_rescue::enable_rescue(&store,&host,&relay.url,"mgr-1","tamnv2",t0,t0).unwrap();
+            let devs=crate::offline_rescue::discover_rescue_devices(&store,&relay.url,"tamnv2").unwrap();
+            assert!(devs.iter().any(|d|d.device_key==dk));
+            assert!(!devs.iter().any(|d|d.device_key==dk_pend),"PENDING device must never be eligible for rescue");
+
+            // Expiry DURING Windows Hello dialog: opened at 24h - 5s, returns at 24h + 1s -> MUST REJECT!
+            struct AdvancingHello<'a>{clock:&'a Cell<i64>,advance_ms:i64,disable_store:Option<&'a Store>}
+            impl<'a> supra_pda_manager_core::session_gate::HelloVerifier for AdvancingHello<'a>{
+                fn status(&self)->supra_pda_manager_core::session_gate::HelloStatus{supra_pda_manager_core::session_gate::HelloStatus::Available}
+                fn verify(&self,_:&str)->Result<supra_pda_manager_core::session_gate::HelloOutcome,()>{
+                    self.clock.set(self.clock.get()+self.advance_ms);
+                    if let Some(st)=self.disable_store{let _=crate::offline_rescue::disable_rescue(st);}
+                    Ok(supra_pda_manager_core::session_gate::HelloOutcome::Verified)
+                }
+            }
+            let clock=Cell::new(t0+crate::offline_rescue::MAX_RESCUE_WINDOW_MS-5_000);
+            let h_expire=AdvancingHello{clock:&clock,advance_ms:6_000,disable_store:None};
+            let err_mid=crate::offline_rescue::enter_rescue_with_clock(&store,&host,&relay.url,"mgr-1",||clock.get(),5,1,&h_expire).expect_err("expiry during Hello dialog MUST be rejected");
+            assert!(err_mid.contains("hết hạn 24 giờ"),"got: {err_mid}");
+
+            // Profile disabled/revoked DURING Windows Hello dialog -> MUST REJECT!
+            crate::offline_rescue::enable_rescue(&store,&host,&relay.url,"mgr-1","tamnv2",t0,t0).unwrap();
+            let clock2=Cell::new(t0+10_000);
+            let h_revoke=AdvancingHello{clock:&clock2,advance_ms:1_000,disable_store:Some(&store)};
+            assert!(crate::offline_rescue::enter_rescue_with_clock(&store,&host,&relay.url,"mgr-1",||clock2.get(),5,2,&h_revoke).is_err(),"disable during Hello dialog MUST be rejected");
+
+            // Tighter idle limit (2m < 5m) and wrong device key rejected
+            crate::offline_rescue::enable_rescue(&store,&host,&relay.url,"mgr-1","tamnv2",t0,t0).unwrap();
+            let ok_h=FakeHello{st:supra_pda_manager_core::session_gate::HelloStatus::Available,out:Ok(supra_pda_manager_core::session_gate::HelloOutcome::Verified)};
+            let mut act=crate::offline_rescue::enter_rescue(&store,&host,&relay.url,"mgr-1",t0+10_000,2,3,&ok_h).unwrap();
+            assert_eq!(act.idle_limit_ms,2*60_000);
+            assert!(crate::offline_rescue::issue_rescue_otp(&store,&host,&mut act,dk_pend,"0001",supra_pda_manager_core::offline_otp::OtpPurpose::Admin,t0+20_000).is_err());
+            assert!(crate::offline_rescue::issue_rescue_otp(&store,&host,&mut act,dk,"0001",supra_pda_manager_core::offline_otp::OtpPurpose::Admin,t0+10_000+2*60_000).is_err(),"2m tighter idle must reject");
+
+            // 5) GUI clears sensitive Rescue OTP outcome when Manager locks
+            let mut d=Dashboard::fixture();
+            d.authenticated=false;d.rescue_active=true;d.rescue_selected_dk=dk.into();
+            d.rescue_purpose=supra_pda_manager_core::offline_otp::OtpPurpose::Admin;
+            d.rescue_challenge_4="0001".into();
+            d.v21_otp_outcome=Some(V21OtpOutcome{
+                device_key:dk.into(),serial:"SN-V21-001".into(),challenge_4:"0001".into(),
+                purpose:Some(supra_pda_manager_core::offline_otp::OtpPurpose::Admin),
+                code:Some(Zeroizing::new("512536".into())),
+                mode_label:"Cứu hộ",state_label:"ACTIVE",key_version:Some(1),used_legacy_fallback:false,message:"ok".into()
+            });
+            d.request_lock("manual");
+            assert!(d.locked);
+            assert!(!d.rescue_active,"locking Manager must close rescue UI");
+            assert!(d.v21_otp_outcome.is_none(),"locking Manager must wipe sensitive OTP outcome");
+            assert!(d.rescue_challenge_4.is_empty());
         }
     }
 }

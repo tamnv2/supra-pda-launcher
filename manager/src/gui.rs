@@ -105,27 +105,31 @@ fn device_status(r:&Value,at:i64)->(u8,&'static str,C){
     }
     if pending(r){
         if number(r,"delete_pending")==1{(3,"Chờ xóa",amber())}else if number(r,"reapproval")==1{(3,"Chờ duyệt",amber())}else if number(r,"recovery")==1{(6,"Chờ khôi phục",amber())}else{(3,"Chờ duyệt",amber())}
-    }else if number(r,"lock_received_revision")<number(r,"lock_revision"){(7,"Chờ PDA nhận",amber())}
-    else if number(r,"lock_applied_revision")<number(r,"lock_revision"){(8,"Chờ áp dụng",amber())}
-    else if model::row_timed_lock_active(r,at){(9,if r.get("lock_indefinite_active").and_then(Value::as_bool)==Some(true){"Khóa vô thời hạn"}else{"Đã khóa ứng dụng"},red())}
-    else if !string(r,"conflict_session").is_empty(){(4,"Xung đột",red())}
-    else if number(r,"return_pending")!=0{(5,"Chờ trả",amber())}
-    else if let Some(life)=model::lifecycle_text(r){
-        let blue=C::from_rgb(if is_light(){35}else{125},if is_light(){84}else{174},if is_light(){168}else{255});
-        match life{
-            "Khả dụng"=>(2,"Khả dụng",green()),
-            "Đang mượn"=>(1,"Đang mượn",blue),
-            "Chờ trả"=>(5,"Chờ trả",amber()),
-            "Chờ sửa"=>(10,"Hư hỏng / chờ hoặc đang sửa",amber()),
-            "Chờ duyệt"=>(3,"Chờ duyệt",amber()),
-            "Đã khóa ứng dụng"=>(9,"Đã khóa ứng dụng",red()),
-            "Đã ngừng sử dụng"=>(11,"Đã ngừng sử dụng",ui_muted()),
-            _=>(0,"Chưa xác nhận",ui_muted()),
+    }else{
+        let lv=model::classify_timed_lock(r,at);
+        if lv.is_active(){(9,if lv.is_indefinite(){"Khóa vô thời hạn"}else{"Đã khóa ứng dụng"},red())}
+        else if lv.command_status==model::TimedLockCommandStatus::PendingDelivery{(7,"Chờ PDA nhận",amber())}
+        else if lv.command_status==model::TimedLockCommandStatus::Received{(8,"Chờ áp dụng",amber())}
+        else if lv.command_status==model::TimedLockCommandStatus::UnlockQueued{(8,"Chờ mở khóa",amber())}
+        else if !string(r,"conflict_session").is_empty(){(4,"Xung đột",red())}
+        else if number(r,"return_pending")!=0{(5,"Chờ trả",amber())}
+        else if let Some(life)=model::lifecycle_text(r){
+            let blue=C::from_rgb(if is_light(){35}else{125},if is_light(){84}else{174},if is_light(){168}else{255});
+            match life{
+                "Khả dụng"=>(2,"Khả dụng",green()),
+                "Đang mượn"=>(1,"Đang mượn",blue),
+                "Chờ trả"=>(5,"Chờ trả",amber()),
+                "Chờ sửa"=>(10,"Hư hỏng / chờ hoặc đang sửa",amber()),
+                "Chờ duyệt"=>(3,"Chờ duyệt",amber()),
+                "Đã khóa ứng dụng"=>(9,"Đã khóa ứng dụng",red()),
+                "Đã ngừng sử dụng"=>(11,"Đã ngừng sử dụng",ui_muted()),
+                _=>(0,"Chưa xác nhận",ui_muted()),
+            }
         }
+        else if string(r,"session").is_empty()&&(model::damaged(r)||repair_blocks_availability(r)){(10,"Hư hỏng / chờ hoặc đang sửa",amber())}
+        else if string(r,"session").is_empty(){(2,"Khả dụng",green())}
+        else{(1,"Đang mượn",C::from_rgb(if is_light(){35}else{125},if is_light(){84}else{174},if is_light(){168}else{255}))}
     }
-    else if string(r,"session").is_empty()&&(model::damaged(r)||repair_blocks_availability(r)){(10,"Hư hỏng / chờ hoặc đang sửa",amber())}
-    else if string(r,"session").is_empty(){(2,"Khả dụng",green())}
-    else{(1,"Đang mượn",C::from_rgb(if is_light(){35}else{125},if is_light(){84}else{174},if is_light(){168}else{255}))}
 }
 // A recent authenticated HTTP sample is evidence of contact, not proof of a live socket.
 fn telemetry_contact(r:&Value,at:i64,manager_online:bool)->(&'static str,C,i64){
@@ -266,11 +270,21 @@ fn v2_lock_and_command_cell(r:&Value,at:i64,cmds:&BTreeMap<String,CommandView>)-
         let col=match level{LockLevel::FullDo=>red(),LockLevel::LimitedOverlay=>amber(),LockLevel::Failed=>red()};
         return (level.label().into(),col);
     }
-    if number(r,"lock_received_revision")<number(r,"lock_revision"){return ("Đã gửi".into(),amber());}
-    if number(r,"lock_applied_revision")<number(r,"lock_revision"){return ("Đã nhận".into(),amber());}
-    if r.get("lock_indefinite_active").and_then(Value::as_bool)==Some(true){return ("Khóa vô thời hạn".into(),red());}
-    if number(r,"lock_until_ms")>at{return ("Đang khóa".into(),red());}
-    ("Không khóa".into(),ui_muted())
+    let lv=model::classify_timed_lock(r,at);
+    let col=if lv.is_active(){
+        red()
+    }else{
+        match lv.command_status{
+            model::TimedLockCommandStatus::Rejected=>red(),
+            model::TimedLockCommandStatus::PendingDelivery
+            |model::TimedLockCommandStatus::Received
+            |model::TimedLockCommandStatus::UnlockQueued
+            |model::TimedLockCommandStatus::Expired
+            |model::TimedLockCommandStatus::Unverified=>amber(),
+            _=>ui_muted(),
+        }
+    };
+    (lv.combined_summary(),col)
 }
 fn row_is_locked(r:&Value,at:i64,cmds:&BTreeMap<String,CommandView>)->bool{
     let key=string(r,"device_key");
@@ -1537,6 +1551,12 @@ impl Dashboard{
         self.offline_otp_code.zeroize();
         self.v21_otp_challenge_4.zeroize();
         self.v21_otp_outcome=None;
+        self.rescue_active=false;
+        self.rescue_operator.clear();
+        self.rescue_devices.clear();
+        self.rescue_selected_dk.clear();
+        self.rescue_challenge_4.zeroize();
+        self.rescue_last_activity=None;
         self.asset_update_dialog=None;
         self.policy_batch_open=false;
         self.policy_batch_session=None;
@@ -1694,6 +1714,12 @@ impl Dashboard{
         self.offline_otp_code.zeroize();
         self.v21_otp_challenge_4.zeroize();
         self.v21_otp_outcome=None;
+        self.rescue_active=false;
+        self.rescue_operator.clear();
+        self.rescue_devices.clear();
+        self.rescue_selected_dk.clear();
+        self.rescue_challenge_4.zeroize();
+        self.rescue_last_activity=None;
         self.asset_update_dialog=None;
         self.policy_batch_open=false;
         self.policy_batch_session=None;
@@ -2289,10 +2315,14 @@ impl Dashboard{
             }
             if let Some(outcome)=u.v21_otp_outcome{
                 let session_matches=u.op_session_gen.is_none_or(|g|g==self.cmd_queue.session_gen());
-                let target_matches=self.offline_otp_open
+                let normal_target_matches=self.authenticated&&!self.logout_pending&&self.offline_otp_open
                     &&outcome.device_key==self.offline_otp_device
                     &&(outcome.purpose.is_none()||(outcome.purpose==self.offline_otp_purpose&&outcome.challenge_4==self.v21_otp_challenge_4));
-                if self.authenticated&&!self.logout_pending&&!self.locked&&!self.gate.is_locked()&&session_matches&&target_matches{
+                let rescue_target_matches=self.rescue_active&&!self.authenticated&&!self.logout_pending
+                    &&outcome.device_key==self.rescue_selected_dk
+                    &&outcome.purpose==Some(self.rescue_purpose)
+                    &&outcome.challenge_4==self.rescue_challenge_4;
+                if !self.locked&&!self.gate.is_locked()&&session_matches&&(normal_target_matches||rescue_target_matches){
                     self.v21_otp_outcome=Some(outcome);
                 }
             }
@@ -2394,7 +2424,7 @@ impl Dashboard{
             if dk.len()!=64{return false;}
             keys.push(dk.to_owned());
             if model::classify_row(r,at,lk.contains(dk),ota_t.as_ref()).is_some_and(|c|c.launcher_locked)
-                ||string(r,"lock_status")=="PENDING_DELIVERY"
+                ||model::classify_timed_lock(r,at).can_unlock_or_cancel()
             {
                 locked_count+=1;
             }
@@ -3424,7 +3454,7 @@ impl Dashboard{
             let caps=model::compute_selection_capabilities(&active_rows,self.online,self.authenticated,self.barrier_busy(),is_owner,at);
             let lk0=self.live_locked_keys();
             let ota_t0=model::extract_ota_target(self.stats.as_ref());
-            let lock_flags:Vec<bool>=active_rows.iter().filter(|r|!pending(r)&&!model::is_unenrolled_asset(r)).map(|r|{let dk=string(r,"device_key");model::classify_row(r,at,!dk.is_empty()&&lk0.contains(dk),ota_t0.as_ref()).is_some_and(|c|c.launcher_locked)}).collect();
+            let lock_flags:Vec<bool>=active_rows.iter().filter(|r|!pending(r)&&!model::is_unenrolled_asset(r)).map(|r|{let dk=string(r,"device_key");model::classify_row(r,at,!dk.is_empty()&&lk0.contains(dk),ota_t0.as_ref()).is_some_and(|c|c.launcher_locked)||model::classify_timed_lock(r,at).can_unlock_or_cancel()}).collect();
             let lock_label=ui_prefs::lock_button_label(lock_flags.len(),lock_flags.iter().filter(|b|**b).count());
             let single_row=if active_rows.len()==1{Some(active_rows[0].clone())}else{None};
             let reapprove_batch:Vec<_>=active_rows.iter().filter(|r|!pending(r)&&!model::is_unenrolled_asset(r)&&string(r,"session").is_empty()&&number(r,"return_pending")==0&&string(r,"conflict_session").is_empty()&&number(r,"lock_until_ms")<=at&&r.get("reapproval_supported").and_then(Value::as_bool)==Some(true)).map(|r|(string(r,"device_key").to_owned(),number(r,"state_rev"))).collect();
@@ -3659,11 +3689,15 @@ impl Dashboard{
                     // Col 6 & 7: Kết nối & Pin
                     let (connection,cc,_age)=v2_presence_cell(r,at,self.online,&self.live_presence,&self.live_screen);
                     let mut row_tip=v2_presence_tooltip(r,at,self.online,&self.live_presence,&self.live_screen);
+                    let lock_view=model::classify_timed_lock(r,at);
                     if row_manual{
                         row_tip.push_str("\nLauncher: Chưa cài");
                     }else{
                         row_tip.push_str(&format!("\nLauncher: {} • {}",launcher.mode_label,launcher.version_label));
-                        if launcher.locked{row_tip.push_str(" • Đang khóa Launcher");}
+                        if launcher.locked||lock_view.command_summary().is_some(){
+                            let summary=if launcher.locked&&!lock_view.is_active(){"Đang khóa Launcher".to_owned()}else{lock_view.combined_summary()};
+                            row_tip.push_str(&format!("\nKhóa nghiệp vụ: {summary}"));
+                        }
                     }
                     if let Some(et)=model::exterior_tooltip(r){
                         row_tip.push('\n');
@@ -3756,18 +3790,27 @@ impl Dashboard{
                         else if !need_online&&!(self.online||self.authenticated){"Cần đăng nhập quản trị"}
                         else{"Không đủ điều kiện"}
                     };
+                    let row_can_unlock=launcher.locked||lock_view.can_unlock_or_cancel();
                     let act_defs:[(RowActionId,&str,&str,bool,String,C);5]=[
                         (
                             RowActionId::LockUnlock,
                             "lock",
-                            if launcher.locked{"unlock"}else{"lock"},
+                            if row_can_unlock{"unlock"}else{"lock"},
                             single_caps.can_lock_unlock&&!dialog_open,
                             if single_caps.can_lock_unlock&&!dialog_open{
-                                if launcher.locked{format!("Mở khóa PDA ({serial_display})")}else{format!("Khóa PDA ({serial_display})")}
+                                if launcher.locked{
+                                    format!("Mở khóa PDA ({serial_display}) • {}",lock_view.combined_summary())
+                                }else if lock_view.is_pending_lock(){
+                                    format!("Hủy lệnh khóa đang chờ ({serial_display})")
+                                }else if let Some(cs)=lock_view.command_summary(){
+                                    format!("Khóa PDA ({serial_display}) • {cs}")
+                                }else{
+                                    format!("Khóa PDA ({serial_display})")
+                                }
                             }else{
                                 format!("Khóa / Mở khóa — {}",base_reason(true))
                             },
-                            if launcher.locked{red()}else{white()},
+                            if launcher.locked{red()}else if lock_view.is_pending_lock(){amber()}else{white()},
                         ),
                         (
                             RowActionId::Notice,
@@ -5531,6 +5574,8 @@ impl Dashboard{
                         ui.label(T::new("Tình trạng").color(ui_muted()));ui.label(cls.map_or("Chờ duyệt",|c|c.status.table_label()));ui.end_row();
                         ui.label(T::new("Ngoại quan").color(ui_muted()));ui.label(&ext_detail);ui.end_row();
                         ui.label(T::new("Launcher & Version").color(ui_muted()));ui.label(&launcher.label);ui.end_row();
+                        let detail_lock=model::classify_timed_lock(&r,at);
+                        ui.label(T::new("Trạng thái khóa").color(ui_muted()));ui.label(detail_lock.combined_summary());ui.end_row();
                         ui.label(T::new("Kết nối & Pin").color(ui_muted()));ui.label(format!("{conn} • {bat}"));ui.end_row();
                         ui.label(T::new("Nhân viên giữ máy").color(ui_muted()));ui.label(format!("{} • {} ({})",string(&r,"employee"),string(&r,"full_name"),string(&r,"contractor")));ui.end_row();
                     });
@@ -8946,5 +8991,71 @@ mod ui_refinement_tests{
         }
         assert!(rx_cmd.try_recv().is_err(),"disabled manual/pending icons must not send commands");
         assert!(!d.any_row_action_dialog_open());
+    }
+
+    #[test]
+    fn pack5_2a_gui_rejected_replacement_keeps_unlock_available_and_never_sticks_on_pending_apply(){
+        let at=now();
+        let t1=at+8*60_000;
+        let dk_r1="1".repeat(64);
+        let dk_rej="2".repeat(64);
+        let dk_pend="3".repeat(64);
+
+        let r1_active_r2_rej=serde_json::json!({
+            "device_key": dk_r1, "serial": "PDA-2A-1", "lifecycle": "LOCKED", "session": "",
+            "lock_revision": 2, "lock_received_revision": 2, "lock_applied_revision": 1,
+            "lock_status": "LOCKED", "lock_command_status": "REJECTED",
+            "lock_reason": "NO_ACTIVE_RECOVERY_KEY", "lock_command_reason": "NO_ACTIVE_RECOVERY_KEY",
+            "lock_active": true, "lock_active_revision": 1, "lock_active_mode": "TIMED",
+            "lock_active_until_ms": t1, "lock_until_ms": t1, "lock_indefinite_active": false,
+            "timed_lock_supported": true, "timed_lock_v2_supported": true
+        });
+        let no_r1_rej=serde_json::json!({
+            "device_key": dk_rej, "serial": "PDA-2A-2", "lifecycle": "AVAILABLE", "session": "",
+            "lock_revision": 2, "lock_received_revision": 2, "lock_applied_revision": 1,
+            "lock_status": "REJECTED", "lock_command_status": "REJECTED",
+            "lock_reason": "NO_ACTIVE_RECOVERY_KEY", "lock_active": false, "lock_until_ms": 0,
+            "timed_lock_supported": true, "timed_lock_v2_supported": true
+        });
+        let pending_lock=serde_json::json!({
+            "device_key": dk_pend, "serial": "PDA-2A-3", "lifecycle": "AVAILABLE", "session": "",
+            "lock_revision": 1, "lock_received_revision": 0, "lock_applied_revision": 0,
+            "lock_status": "PENDING_DELIVERY", "lock_command_status": "PENDING_DELIVERY",
+            "lock_active": false, "lock_until_ms": 0,
+            "timed_lock_supported": true, "timed_lock_v2_supported": true
+        });
+
+        let cmds=BTreeMap::new();
+        // 1) device_status and v2_lock_and_command_cell agree: NEVER stuck on "Chờ áp dụng"
+        assert_eq!(device_status(&r1_active_r2_rej,at).0,9);
+        assert_eq!(device_status(&r1_active_r2_rej,at).1,"Đã khóa ứng dụng");
+        let cell1=v2_lock_and_command_cell(&r1_active_r2_rej,at,&cmds).0;
+        assert!(cell1.contains("Đang khóa · còn 8 phút"),"got: {cell1}");
+        assert!(cell1.contains("Lệnh mới bị từ chối · chưa có mã khôi phục khả dụng"),"got: {cell1}");
+
+        assert_eq!(device_status(&no_r1_rej,at).0,2,"rejected without r1 must NOT stay on Chờ áp dụng (8)");
+        let cell2=v2_lock_and_command_cell(&no_r1_rej,at,&cmds).0;
+        assert!(cell2.contains("Bị từ chối · chưa có mã khôi phục khả dụng"),"got: {cell2}");
+
+        assert_eq!(device_status(&pending_lock,at).0,7);
+
+        // 2) Opening Lock/Unlock dialog for r1_active_r2_rej opens UNLOCK (failure never hides unlock!)
+        let mut d=Dashboard::fixture();
+        d.online=true;d.authenticated=true;d.busy=false;d.locked=false;
+        d.rows=vec![r1_active_r2_rej.clone(),no_r1_rej.clone(),pending_lock.clone()];
+        assert!(d.open_lock_unlock_for_rows(&[&r1_active_r2_rej],at));
+        assert_eq!(d.lock_dialog_kind,1,"r1 active + r2 rejected must still offer Unlock");
+        assert!(d.lock_unlock_dialog.as_ref().unwrap().1==LockUnlockChoice::UnlockLauncher);
+
+        // 3) Pending lock also allows cancel/unlock
+        d.lock_unlock_dialog=None;
+        assert!(d.open_lock_unlock_for_rows(&[&pending_lock],at));
+        assert_eq!(d.lock_dialog_kind,1,"pending lock must offer Cancel/Unlock");
+
+        // 4) Multi-row mixed selection (locked + unlocked) keeps explicit choice dialog & exact targets
+        d.lock_unlock_dialog=None;
+        assert!(d.open_lock_unlock_for_rows(&[&r1_active_r2_rej,&no_r1_rej],at));
+        assert_eq!(d.lock_dialog_kind,2);
+        assert_eq!(d.lock_unlock_dialog.as_ref().unwrap().0,vec![dk_r1,dk_rej]);
     }
 }
