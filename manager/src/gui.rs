@@ -2745,9 +2745,6 @@ impl Dashboard{
                 if !self.online&&!self.authenticated&&self.rescue_eligible&&!self.rescue_active&&button(ui,"Cứu hộ Offline OTP",!self.busy,false){
                     self.send(Cmd::RescueEnter{hwnd:self.window_hwnd,idle_minutes:self.idle_minutes});
                 }
-                if self.online&&self.authenticated&&!self.busy&&button(ui,"Bật Cứu hộ OTP",true,false){
-                    self.send(Cmd::RescueEnable);
-                }
                 if (self.online||self.authenticated)&&button(ui,"Đăng xuất",!self.logout_pending&&!self.adb_panel.busy()&&self.drafts.is_empty(),false){self.send(Cmd::Logout);}
             });
         });
@@ -3499,6 +3496,10 @@ impl Dashboard{
                     }
                     ui.separator();
                     // L9: Removed "Gỡ ứng dụng từ xa" from Nghiệp vụ menu; app toggles use policy.
+                    if self.online&&self.authenticated&&!self.busy&&ui.button("Bật Cứu hộ Offline OTP (24h)").clicked(){
+                        self.send(Cmd::RescueEnable);
+                        ui.close_menu();
+                    }
                     if ui.add_enabled(caps.can_reset_approval,egui::Button::new("Đặt lại phê duyệt")).clicked(){
                         self.reapproval_batch=reapprove_batch.clone();
                         ui.close_menu();
@@ -8761,7 +8762,8 @@ mod ui_refinement_tests{
                             assert!(col10_r.right()<=header_r.right()+1.0&&col10_r.width()>=80.0,"col10 width valid at {pw}x{ph}@{ppp} auto={auto_size}: {col10_r:?}");
                             let row_r=*d.test_rects.get("row:PDA-000812").expect("first row");
                             let mut prev_right=col10_r.left();
-                            for tag in ["lock","notice","exit","otp"]{
+                            // Pack5 S5 approved 5-icon order: Khóa/Mở khóa -> Thông báo -> Định vị -> Cấp Offline OTP -> Thoát MNV
+                            for tag in ["lock","notice","locate","otp","exit"]{
                                 let ir=*d.test_rects.get(&format!("row_act:PDA-000812:{tag}")).expect("row icon rect");
                                 assert!(ir.width()>=16.0&&ir.height()>=16.0,"icon {tag} hitbox >=16px");
                                 assert!(ir.left()>=prev_right-0.5,"icon {tag} order/no-overlap at {pw}x{ph}@{ppp}");
