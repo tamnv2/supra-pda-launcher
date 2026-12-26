@@ -80,12 +80,12 @@ public class OtpThreeScreensInstrumentedTest {
                 .put("server_now_ms", System.currentTimeMillis());
     }
 
-    private void enrollAndProvisionOtp(String dk, String serial, String keyHex, long ver) throws Exception {
+    private byte[] enrollAndProvisionOtp(String dk, String serial, String keyHex, long ver) throws Exception {
         Prefs.markRegistrySuccess(c, dk, "synthetic", 1, 1L);
         ManagedCredential.store(c, dk, "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd");
         byte[] pairingKey = new byte[32];
         Arrays.fill(pairingKey, (byte) 0x55);
-        OfflineSessionJournal.provisionVerified(c, dk, pairingKey, remote(dk, serial, "", 0, false, ver, "PROVISIONED"), new JSONArray());
+        OfflineSessionJournal.provisionVerified(c, dk, pairingKey.clone(), remote(dk, serial, "", 0, false, ver, "PROVISIONED"), new JSONArray());
 
         JSONObject syncReply = remote(dk, serial, "", 0, false, ver, "PROVISIONED");
         DeviceOtpV21.syncProvisioning(c, syncReply, (action, body) -> {
@@ -109,6 +109,12 @@ public class OtpThreeScreensInstrumentedTest {
         assertTrue("DeviceOtpV21 must be ACTIVE after zero-touch provision + ACK", DeviceOtpV21.available(c));
         assertEquals(ver, DeviceOtpV21.version(c));
         assertEquals(DeviceOtpV21.KeyState.ACTIVE, DeviceOtpV21.state(c));
+        return pairingKey;
+    }
+
+    private OfflineSessionState borrowOffline(byte[] pairingKey, String dk, String employee) throws Exception {
+        OfflineSessionState req = OfflineSessionJournal.request(c, employee);
+        return OfflineSessionJournal.verify(c, OfflineUnlockCode.response(pairingKey, dk, req.challenge, employee));
     }
 
     /**
@@ -131,10 +137,10 @@ public class OtpThreeScreensInstrumentedTest {
 
     @Test
     public void screen1_exitSession_realHandler_offlineJournal_reconnectIdempotency_andCrossPurposeReject() throws Exception {
-        enrollAndProvisionOtp(DK1, SERIAL1, KEY1_HEX, 1L);
+        byte[] pairingKey = enrollAndProvisionOtp(DK1, SERIAL1, KEY1_HEX, 1L);
 
         // Start active loan session 1 offline
-        OfflineSessionState loan1 = OfflineSessionJournal.borrowLocal(c, "NV001");
+        OfflineSessionState loan1 = borrowOffline(pairingKey, DK1, "NV001");
         assertTrue(loan1.active());
         assertTrue(OfflineSessionJournal.active(c));
 
@@ -175,7 +181,7 @@ public class OtpThreeScreensInstrumentedTest {
         assertTrue("v2_journal must record EXIT entry for loan1", foundExit);
 
         // Start a brand-new loan session 2; replaying loan1's OTP must fail and not clobber session 2
-        OfflineSessionState loan2 = OfflineSessionJournal.borrowLocal(c, "NV002");
+        OfflineSessionState loan2 = borrowOffline(pairingKey, DK1, "NV002");
         assertTrue(loan2.active());
         assertNotEquals(loan1.session, loan2.session);
         OfflineSessionJournal.exitChallenge(c);
@@ -187,9 +193,9 @@ public class OtpThreeScreensInstrumentedTest {
 
     @Test
     public void screen2_admin_realHandler_preservesLoanAndTimedLock_andRejectsExitCode() throws Exception {
-        enrollAndProvisionOtp(DK1, SERIAL1, KEY1_HEX, 1L);
+        byte[] pairingKey = enrollAndProvisionOtp(DK1, SERIAL1, KEY1_HEX, 1L);
 
-        OfflineSessionState loan = OfflineSessionJournal.borrowLocal(c, "NV001");
+        OfflineSessionState loan = borrowOffline(pairingKey, DK1, "NV001");
         assertTrue(loan.active());
         TimedLock.accept(c, new JSONObject().put("revision", 10).put("remaining_ms", 60_000));
         assertTrue(TimedLock.active(c));
@@ -221,9 +227,9 @@ public class OtpThreeScreensInstrumentedTest {
 
     @Test
     public void screen3_timedLockUnlock_realHandler_preservesLoan_preventsResurrection_andRespectsNewRevision() throws Exception {
-        enrollAndProvisionOtp(DK2, SERIAL2, KEY2_HEX, 2L);
+        byte[] pairingKey = enrollAndProvisionOtp(DK2, SERIAL2, KEY2_HEX, 2L);
 
-        OfflineSessionState loan = OfflineSessionJournal.borrowLocal(c, "NV001");
+        OfflineSessionState loan = borrowOffline(pairingKey, DK2, "NV001");
         assertTrue(loan.active());
         TimedLock.accept(c, new JSONObject().put("revision", 20).put("remaining_ms", 60_000));
         assertTrue(TimedLock.active(c));
