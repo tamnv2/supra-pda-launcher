@@ -918,6 +918,7 @@ struct Dashboard{
     pairing_open:bool,pairing_device:String,pairing_revoke:bool,pairing_display:Arc<PairingDisplay>,
     offline_otp_open:bool,offline_otp_tab:u8,offline_otp_device:String,offline_otp_serial:String,offline_otp_session_gen:u64,offline_otp_purpose:Option<supra_pda_manager_core::offline_otp::OtpPurpose>,offline_otp_employee:String,offline_otp_challenge:String,offline_otp_code:String,
     v21_otp_challenge_4:String,v21_otp_reason:String,v21_otp_outcome:Option<V21OtpOutcome>,
+    rescue_eligible:bool,rescue_active:bool,rescue_operator:String,rescue_devices:Vec<crate::offline_rescue::RescueDeviceSummary>,rescue_selected_dk:String,rescue_challenge_4:String,rescue_purpose:supra_pda_manager_core::offline_otp::OtpPurpose,rescue_last_activity:Option<Instant>,
     policy_batch_open:bool,policy_batch_scope:BatchPolicyScope,policy_batch_skip_unavailable:bool,policy_batch_allow_action:bool,policy_batch_selected_pkgs:Vec<String>,policy_batch_session:Option<v2_contract::PolicyBatchSession>,policy_batch_deny_add:Vec<String>,policy_batch_deny_remove:Vec<String>,policy_batch_pkg_input:String,policy_batch_search:String,policy_batch_reason:String,policy_batch_error:String,policy_batch_last_refresh:Option<Instant>,
     sec_lock_targets:Vec<String>,sec_lock_reason:String,
     recall_targets:Vec<(String,String,i64,i64)>,recall_preview_targets:Vec<model::ForceReturnTarget>,recall_session_gen:u64,recall_reason:String,recall_mode_immediate:bool,recall_immediate_confirm:bool,recall_batch_id:String,
@@ -985,6 +986,7 @@ impl Dashboard{
             pairing_open:false,pairing_device:String::new(),pairing_revoke:false,pairing_display,
             offline_otp_open:false,offline_otp_tab:0,offline_otp_device:String::new(),offline_otp_serial:String::new(),offline_otp_session_gen:0,offline_otp_purpose:None,offline_otp_employee:String::new(),offline_otp_challenge:String::new(),offline_otp_code:String::new(),
             v21_otp_challenge_4:String::new(),v21_otp_reason:String::new(),v21_otp_outcome:None,
+            rescue_eligible:false,rescue_active:false,rescue_operator:String::new(),rescue_devices:Vec::new(),rescue_selected_dk:String::new(),rescue_challenge_4:String::new(),rescue_purpose:supra_pda_manager_core::offline_otp::OtpPurpose::ExitSession,rescue_last_activity:None,
             policy_batch_open:false,policy_batch_scope:BatchPolicyScope::SelectedList,policy_batch_skip_unavailable:true,policy_batch_allow_action:false,policy_batch_selected_pkgs:Vec::new(),policy_batch_session:None,policy_batch_deny_add:Vec::new(),policy_batch_deny_remove:Vec::new(),policy_batch_pkg_input:String::new(),policy_batch_search:String::new(),policy_batch_reason:String::new(),policy_batch_error:String::new(),policy_batch_last_refresh:None,
             sec_lock_targets:Vec::new(),sec_lock_reason:String::new(),
             recall_targets:Vec::new(),recall_preview_targets:Vec::new(),recall_session_gen:0,recall_reason:String::new(),recall_mode_immediate:false,recall_immediate_confirm:false,recall_batch_id:String::new(),
@@ -2256,7 +2258,30 @@ impl Dashboard{
                 self.verifier_session=session;
                 self.hello_tracker.bump_generation();
             }
-            if !self.authenticated{self.close_otp_pairing();self.offline_otp_code.zeroize();self.v21_otp_challenge_4.zeroize();self.v21_otp_outcome=None;}
+            if let Some(elig)=u.rescue_eligible{self.rescue_eligible=elig;}
+            if let Some(ra)=u.rescue_active{
+                match ra{
+                    Some((op,devs))=>{
+                        self.rescue_active=true;
+                        self.rescue_operator=op;
+                        self.rescue_selected_dk=devs.first().map(|d|d.device_key.clone()).unwrap_or_default();
+                        self.rescue_devices=devs;
+                        self.rescue_challenge_4.zeroize();
+                        self.v21_otp_outcome=None;
+                        self.rescue_last_activity=Some(Instant::now());
+                    }
+                    None=>{
+                        self.rescue_active=false;
+                        self.rescue_operator.clear();
+                        self.rescue_devices.clear();
+                        self.rescue_selected_dk.clear();
+                        self.rescue_challenge_4.zeroize();
+                        self.v21_otp_outcome=None;
+                        self.rescue_last_activity=None;
+                    }
+                }
+            }
+            if !self.authenticated&&!self.rescue_active{self.close_otp_pairing();self.offline_otp_code.zeroize();self.v21_otp_challenge_4.zeroize();self.v21_otp_outcome=None;}
             if let Some(mut code)=u.offline_exit_code{
                 if self.authenticated&&!self.logout_pending&&!self.locked&&!self.gate.is_locked(){
                     self.offline_otp_code=code;
@@ -2717,6 +2742,12 @@ impl Dashboard{
             ui.horizontal_wrapped(|ui|{
                 if !self.online&&!self.authenticated&&button(ui,"Đăng nhập",!self.busy&&!self.user.trim().is_empty()&&!self.proof.is_empty(),true){self.login();}
                 if !self.online&&!self.authenticated&&button(ui,"OTP Auth",!self.busy&&!self.user.trim().is_empty()&&self.proof.len()==6,false){let proof=Zeroizing::new(std::mem::take(&mut self.proof));self.send(Cmd::ResumeOtp(self.user.trim().into(),proof));}
+                if !self.online&&!self.authenticated&&self.rescue_eligible&&!self.rescue_active&&button(ui,"Cứu hộ Offline OTP",!self.busy,false){
+                    self.send(Cmd::RescueEnter{hwnd:self.window_hwnd,idle_minutes:self.idle_minutes});
+                }
+                if self.online&&self.authenticated&&!self.busy&&button(ui,"Bật Cứu hộ OTP",true,false){
+                    self.send(Cmd::RescueEnable);
+                }
                 if (self.online||self.authenticated)&&button(ui,"Đăng xuất",!self.logout_pending&&!self.adb_panel.busy()&&self.drafts.is_empty(),false){self.send(Cmd::Logout);}
             });
         });
@@ -5092,6 +5123,70 @@ impl Dashboard{
                 });
             });
             if close{self.return_targets.clear();}
+        }
+        if self.rescue_active{
+            // Enforce 5-minute idle timeout (or tighter Manager idle setting) in UI as well as Worker
+            let limit_secs=if self.idle_minutes>0{(u64::from(self.idle_minutes)*60).min(300)}else{300};
+            if self.locked||self.rescue_last_activity.is_some_and(|t|t.elapsed().as_secs()>=limit_secs){
+                self.rescue_active=false;
+                self.rescue_challenge_4.zeroize();
+                self.v21_otp_outcome=None;
+                self.send(Cmd::RescueClose);
+            }else{
+                let mut close_rescue=false;
+                centered_window(ctx,"Cứu hộ Offline OTP (Chế độ hạn chế)",460.0).resizable(false).show(ctx,|ui|{
+                    ui.label(bold_text(format!("Tài khoản cứu hộ: {}",self.rescue_operator)).color(amber()));
+                    muted(ui,"Chế độ hạn chế chỉ cấp mã EXIT_SESSION / ADMIN từ khóa REC4P đã lưu cục bộ. Mọi thao tác quản trị đội máy bị khóa.");
+                    ui.add_space(6.0);
+                    egui::ComboBox::from_id_salt("rescue-pda-select")
+                        .selected_text(self.rescue_devices.iter().find(|d|d.device_key==self.rescue_selected_dk).map(|d|d.serial.as_str()).unwrap_or("Chọn PDA"))
+                        .show_ui(ui,|ui|{
+                            for dev in &self.rescue_devices{
+                                if ui.selectable_value(&mut self.rescue_selected_dk,dev.device_key.clone(),format!("{} (v{})",dev.serial,dev.otp_key_version)).clicked(){
+                                    self.rescue_last_activity=Some(Instant::now());
+                                    self.v21_otp_outcome=None;
+                                }
+                            }
+                        });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui|{
+                        if ui.selectable_value(&mut self.rescue_purpose,supra_pda_manager_core::offline_otp::OtpPurpose::ExitSession,"Thoát MNV (EXIT_SESSION)").clicked(){
+                            self.rescue_last_activity=Some(Instant::now());self.v21_otp_outcome=None;
+                        }
+                        if ui.selectable_value(&mut self.rescue_purpose,supra_pda_manager_core::offline_otp::OtpPurpose::Admin,"Quản trị / Mở khóa (ADMIN)").clicked(){
+                            self.rescue_last_activity=Some(Instant::now());self.v21_otp_outcome=None;
+                        }
+                    });
+                    ui.add_space(4.0);
+                    let r_ch=ui.add(egui::TextEdit::singleline(&mut self.rescue_challenge_4).char_limit(4).hint_text("Mã thử thách 4 số trên PDA"));
+                    if r_ch.changed(){self.rescue_last_activity=Some(Instant::now());self.v21_otp_outcome=None;}
+                    let ch_ok=self.rescue_challenge_4.len()==4&&self.rescue_challenge_4.bytes().all(|b|b.is_ascii_digit())&&!self.rescue_selected_dk.is_empty();
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui|{
+                        if button(ui,"Cấp mã OTP cứu hộ",ch_ok&&!self.busy,true){
+                            self.rescue_last_activity=Some(Instant::now());
+                            self.send(Cmd::RescueIssueOtp{
+                                device_key:self.rescue_selected_dk.clone(),
+                                challenge_4:self.rescue_challenge_4.clone(),
+                                purpose:self.rescue_purpose,
+                            });
+                        }
+                        if button(ui,"Đóng cứu hộ",true,false){close_rescue=true;}
+                    });
+                    if let Some(ref out)=self.v21_otp_outcome{
+                        if let Some(ref code)=out.code{
+                            ui.add_space(6.0);
+                            ui.label(bold_text(format!("Mã OTP ({}) : {}",out.serial,code.as_str())).size(18.0).color(green()));
+                        }
+                    }
+                });
+                if close_rescue{
+                    self.rescue_active=false;
+                    self.rescue_challenge_4.zeroize();
+                    self.v21_otp_outcome=None;
+                    self.send(Cmd::RescueClose);
+                }
+            }
         }
         if !self.lock_targets.is_empty(){
             let mut close=false;

@@ -8,6 +8,8 @@ mod device_secret;
 #[cfg(windows)]
 mod lock;
 #[cfg(windows)]
+mod offline_rescue;
+#[cfg(windows)]
 mod gui;
 #[cfg(windows)]
 mod desktop;
