@@ -116,21 +116,86 @@ impl ScreenPresenceTracker {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action { Idle, HttpSync, Sweep }
 
+const HINT_BACKOFF_BASE_MS: u64 = 5_000;
+const HINT_BACKOFF_MAX_MS: u64 = 60_000;
+
 #[derive(Debug)]
-pub struct SyncPlanner { ws_live: bool, next_http: u64, backoff: u64, hint_at: Option<u64>, next_sweep: u64, offline: bool }
+pub struct SyncPlanner {
+    ws_live: bool,
+    next_http: u64,
+    backoff: u64,
+    hint_at: Option<u64>,
+    hint_failures: u32,
+    hint_backoff_until: u64,
+    next_sweep: u64,
+    offline: bool,
+}
 impl SyncPlanner {
-    pub fn new(now: u64) -> Self { Self { ws_live: false, next_http: now, backoff: FALLBACK_BASE_MS, hint_at: None, next_sweep: now + SWEEP_INTERVAL_MS, offline: false } }
+    pub fn new(now: u64) -> Self {
+        Self {
+            ws_live: false,
+            next_http: now,
+            backoff: FALLBACK_BASE_MS,
+            hint_at: None,
+            hint_failures: 0,
+            hint_backoff_until: 0,
+            next_sweep: now + SWEEP_INTERVAL_MS,
+            offline: false,
+        }
+    }
     pub fn ws_live(&self) -> bool { self.ws_live }
     pub fn ws_connected(&mut self, now: u64) {
-        self.ws_live = true; self.backoff = FALLBACK_BASE_MS; self.offline = false;
+        self.ws_live = true;
+        self.backoff = FALLBACK_BASE_MS;
+        self.offline = false;
+        self.hint_failures = 0;
+        self.hint_backoff_until = 0;
         self.next_http = now; // one catch-up sync after (re)connecting, then only hints
         self.next_sweep = now + SWEEP_INTERVAL_MS;
     }
-    pub fn ws_lost(&mut self, now: u64) { self.ws_live = false; self.backoff = FALLBACK_BASE_MS; self.next_http = now + FALLBACK_BASE_MS; }
+    pub fn ws_lost(&mut self, now: u64) {
+        self.ws_live = false;
+        self.backoff = FALLBACK_BASE_MS;
+        self.hint_failures = 0;
+        self.hint_backoff_until = 0;
+        self.next_http = now + FALLBACK_BASE_MS;
+    }
     /// A one-way `{"type":"changed"}` hint: trigger a single debounced delta sync.
-    pub fn on_hint(&mut self, now: u64) { if self.hint_at.is_none() { self.hint_at = Some(now + HINT_DEBOUNCE_MS); } }
+    /// When recent HTTP syncs failed (e.g. HTTP 500), coalesce hints behind bounded backoff.
+    pub fn on_hint(&mut self, now: u64) {
+        let earliest = (now + HINT_DEBOUNCE_MS).max(self.hint_backoff_until);
+        match self.hint_at {
+            None => self.hint_at = Some(earliest),
+            Some(existing) if existing < self.hint_backoff_until => self.hint_at = Some(self.hint_backoff_until),
+            Some(_) => {}
+        }
+    }
+    fn jittered_hint_delay(failures: u32, now: u64) -> u64 {
+        let shift = failures.saturating_sub(1).min(4);
+        let base = HINT_BACKOFF_BASE_MS.saturating_mul(1u64 << shift).min(HINT_BACKOFF_MAX_MS);
+        // Bounded deterministic jitter (±20%) derived from current time + failure count so retries spread out.
+        let spread = base / 5;
+        let hash = now.wrapping_mul(6364136223846793005).wrapping_add(u64::from(failures).wrapping_mul(1442695040888963407));
+        let offset = if spread == 0 { 0 } else { hash % (spread * 2 + 1) };
+        base.saturating_sub(spread).saturating_add(offset).clamp(HINT_BACKOFF_BASE_MS / 2, HINT_BACKOFF_MAX_MS)
+    }
     pub fn http_result(&mut self, now: u64, ok: bool, changed: bool) {
         if self.ws_live {
+            if ok {
+                self.hint_failures = 0;
+                self.hint_backoff_until = 0;
+                self.offline = false;
+            } else {
+                self.offline = true;
+                self.hint_failures = self.hint_failures.saturating_add(1).min(10);
+                let delay = Self::jittered_hint_delay(self.hint_failures, now);
+                self.hint_backoff_until = self.hint_backoff_until.max(now.saturating_add(delay));
+                if let Some(t) = self.hint_at {
+                    if t < self.hint_backoff_until {
+                        self.hint_at = Some(self.hint_backoff_until);
+                    }
+                }
+            }
             self.next_http = now + WS_RECONCILE_MS;
             return;
         }
@@ -143,7 +208,12 @@ impl SyncPlanner {
     }
     pub fn next_action(&mut self, now: u64) -> Action {
         if self.ws_live && now >= self.next_sweep { self.next_sweep = now + SWEEP_INTERVAL_MS; return Action::Sweep; }
-        if let Some(t) = self.hint_at { if now >= t && self.ws_live { self.hint_at = None; return Action::HttpSync; } }
+        if let Some(t) = self.hint_at {
+            if now >= t && now >= self.hint_backoff_until && self.ws_live {
+                self.hint_at = None;
+                return Action::HttpSync;
+            }
+        }
         if now >= self.next_http { return Action::HttpSync; }
         Action::Idle
     }
@@ -285,5 +355,41 @@ mod tests {
         assert!(st.get("k1").unwrap().is_online_at(1_314_999), "299.999s after OFF must stay Online");
         assert!(!st.get("k1").unwrap().is_online_at(1_315_000), "300s after OFF must expire Offline locally");
         assert_eq!(st.get("k1").unwrap().local_expiry_ms(), Some(1_315_000));
+    }
+    #[test] fn pack5_a5_ws_hint_http_failure_backs_off_with_jitter_and_resets_on_ok() {
+        let mut p = SyncPlanner::new(0);
+        p.ws_connected(0);
+        assert_eq!(p.next_action(0), Action::HttpSync);
+        p.http_result(0, true, false);
+        // Healthy WS hint fires after exact 1s debounce (zero slowdown)
+        p.on_hint(10_000);
+        assert_eq!(p.next_action(10_999), Action::Idle);
+        assert_eq!(p.next_action(11_000), Action::HttpSync);
+        // Simulate HTTP 500 failure on hinted read sync -> bounded backoff (5s ±20% jitter -> >=4s) prevents hammering
+        p.http_result(11_000, false, false);
+        p.on_hint(11_100);
+        assert_eq!(p.next_action(14_999), Action::Idle, "must wait at least 4s (5s - 20% jitter) after 1st WS-hint HTTP failure");
+        let mut t = 15_000;
+        while t < 17_500 && p.next_action(t) != Action::HttpSync { t += 100; }
+        assert!(t >= 15_000 && t <= 17_100, "1st failure retry should fire in [4s, 6s] jitter window, got {}ms", t - 11_000);
+        // Subsequent failures grow exponentially and cap in [48s, 60s]
+        for _ in 0..6 {
+            p.http_result(t, false, false);
+            p.on_hint(t + 10);
+            t += 100;
+        }
+        assert!(p.hint_backoff_until >= t + 47_000 && p.hint_backoff_until <= t + 60_500);
+        // Recovery resets backoff immediately so healthy flow returns to 1s debounce
+        let retry_at = p.hint_at.unwrap_or(p.hint_backoff_until).max(p.hint_backoff_until);
+        let first = p.next_action(retry_at);
+        let sync_act = if first == Action::Sweep { p.next_action(retry_at) } else { first };
+        assert_eq!(sync_act, Action::HttpSync);
+        p.http_result(retry_at, true, true);
+        assert_eq!(p.hint_failures, 0);
+        let ok_at = retry_at + 1_000;
+        p.on_hint(ok_at);
+        let next = p.next_action(ok_at + 1_000);
+        let next_sync = if next == Action::Sweep { p.next_action(ok_at + 1_000) } else { next };
+        assert_eq!(next_sync, Action::HttpSync);
     }
 }

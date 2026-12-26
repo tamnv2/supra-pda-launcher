@@ -1165,6 +1165,10 @@ pub const REVISION_CONFLICT_PROMPT: &str = "Dữ liệu đã thay đổi trên h
 #[derive(Debug, PartialEq, Eq)]
 pub enum ApiError {
     Transport,
+    TransientServer(u16),
+    Auth,
+    NotSupported,
+    Malformed,
     Rejected(String),
     Invalid(&'static str),
     Locked,
@@ -1182,6 +1186,24 @@ pub trait Api {
 fn map_relay_error(e: crate::relay::RelayError) -> ApiError {
     match e {
         crate::relay::RelayError::Transport => ApiError::Transport,
+        crate::relay::RelayError::Auth
+        | crate::relay::RelayError::AuthDetail(
+            "AUTH_DENIED"
+            | "AUTH_REQUIRED"
+            | "PDA_MANAGER_AUTH_REQUIRED"
+            | "PDA_MANAGER_OPERATOR_REQUIRED"
+            | "OWNER_REQUIRED",
+            _,
+            _,
+        ) => ApiError::Auth,
+        crate::relay::RelayError::Http(status) if (500..=599).contains(&status) => {
+            ApiError::TransientServer(status)
+        }
+        crate::relay::RelayError::Http(404)
+        | crate::relay::RelayError::AuthDetail("UNSUPPORTED" | "NOT_FOUND", _, _) => {
+            ApiError::NotSupported
+        }
+        crate::relay::RelayError::Malformed => ApiError::Malformed,
         crate::relay::RelayError::AuthDetail("CAS_CONFLICT" | "PDA_STATE_CHANGED" | "POLICY_REVISION_CONFLICT", _, _) => {
             ApiError::RevisionConflict(REVISION_CONFLICT_PROMPT.into())
         }
@@ -1397,6 +1419,18 @@ impl<'a, A: Api> V2Client<'a, A> {
             let hex = Zeroizing::new(hex_val.as_str().unwrap_or("").to_owned());
             let key = crate::offline_otp::decode_hex_32(&hex).map_err(|_| ApiError::Invalid("device_otp_key_hex"))?;
             let acked_at = reply.get("acked_at").and_then(Value::as_i64).unwrap_or(0);
+            if state == OtpKeyState::Revoked {
+                return Ok(OtpProvisionResult::Revoked { device_key, serial, server_now_ms });
+            }
+            if state != OtpKeyState::Active || acked_at <= 0 {
+                return Ok(OtpProvisionResult::Pending {
+                    device_key,
+                    serial,
+                    otp_key_version,
+                    state,
+                    server_now_ms,
+                });
+            }
             return Ok(OtpProvisionResult::ActiveKey(ProvisionedDeviceOtpKey {
                 device_key,
                 serial,

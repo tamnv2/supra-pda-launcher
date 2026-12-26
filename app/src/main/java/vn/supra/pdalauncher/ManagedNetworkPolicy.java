@@ -185,13 +185,20 @@ final class ManagedNetworkPolicy {
             return ClockPolicy.TimeSampleResult.success(date, rtt, age);
         } catch (Exception e) {
             Throwable cursor = e;
-            for (int i = 0; cursor != null && i < 6; i++) {
-                if (cursor instanceof javax.net.ssl.SSLException
+            boolean sawTls = false;
+            boolean sawCertTime = false;
+            for (int i = 0; cursor != null && i < 8; i++) {
+                if (cursor instanceof java.security.cert.CertificateExpiredException
+                        || cursor instanceof java.security.cert.CertificateNotYetValidException) {
+                    sawTls = true;
+                    sawCertTime = true;
+                } else if (cursor instanceof javax.net.ssl.SSLException
                         || cursor instanceof java.security.cert.CertificateException) {
-                    return ClockPolicy.TimeSampleResult.tlsFailure();
+                    sawTls = true;
                 }
                 cursor = cursor.getCause();
             }
+            if (sawTls) return ClockPolicy.TimeSampleResult.tlsFailure(sawCertTime);
             return ClockPolicy.TimeSampleResult.networkFailure();
         } finally {
             if (conn != null) conn.disconnect();

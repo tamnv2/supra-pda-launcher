@@ -111,7 +111,8 @@ final class ManagedRelay {
         NoticeOverlayService.stop(c);
         ManagedEvents.stop();
         ManagedCredential.clearForDeletion(c);AdminOtp.clearForDeletion(c);DeviceOtpV21.clearForDeletion(c);
-        for(String name:new String[]{"managed_relay_sync","managed_timed_lock","managed_notice_v1","remote_apk_v1","managed_charge_v1","managed_device_condition","managed_operational_state_v1","managed_trusted_clock_v21"}){
+        LocateController.onLifecycleRevokedOrHandover(c);
+        for(String name:new String[]{"managed_relay_sync","managed_timed_lock","managed_locate_v1","managed_notice_v1","remote_apk_v1","managed_charge_v1","managed_device_condition","managed_operational_state_v1","managed_trusted_clock_v21"}){
             if(!c.getSharedPreferences(name,Context.MODE_PRIVATE).edit().clear().commit())throw new IllegalStateException("Deletion cache cleanup failed");
         }
         Prefs.resetRegistryForDeletion(c);
@@ -130,7 +131,8 @@ final class ManagedRelay {
         ManagedCredential.clearForDeletion(c);
         AdminOtp.clearForDeletion(c);
         DeviceOtpV21.clearForDeletion(c);
-        for(String name:new String[]{"managed_relay_sync","managed_timed_lock","managed_notice_v1","remote_apk_v1","managed_charge_v1","managed_device_condition","managed_operational_state_v1","managed_trusted_clock_v21"}){
+        LocateController.onLifecycleRevokedOrHandover(c);
+        for(String name:new String[]{"managed_relay_sync","managed_timed_lock","managed_locate_v1","managed_notice_v1","remote_apk_v1","managed_charge_v1","managed_device_condition","managed_operational_state_v1","managed_trusted_clock_v21"}){
             c.getSharedPreferences(name,Context.MODE_PRIVATE).edit().clear().apply();
         }
         Prefs.resetRegistryForDeletion(c);
@@ -156,7 +158,7 @@ final class ManagedRelay {
             .put("device_policy_revision",local.optLong("device_policy_revision",0L))
             .put("launcher_version",BuildConfig.VERSION_NAME).put("client_version",BuildConfig.VERSION_NAME)
             .put("reapproval_v1",true).put("delete_v1",true).put("delete_local_idle",deletionLocalIdle(c)).put("reapproval_local_idle",OfflineSessionJournal.reapprovalLocalIdle(c))
-            .put("employee_directory",refresh).put("fleet_version",AdminOtp.version(c)).put("notice_v1",true).put("timed_lock_v1",true).put("lock_received_revision",TimedLock.revision(c))
+            .put("employee_directory",refresh).put("fleet_version",AdminOtp.version(c)).put("notice_v1",true).put("timed_lock_v1",true).put("timed_lock_v2",true).put("lock_received_revision",TimedLock.revision(c))
             .put("department_loan_v1",true);
         boolean localIdleForDeptAck=!OfflineSessionJournal.current(c).active()
             &&!OfflineSessionJournal.offlineJournalPending(c)
@@ -168,8 +170,14 @@ final class ManagedRelay {
         if(!LockController.securityLocked(c)&&(OfflineSessionJournal.offlineJournalPending(c)||OfflineSessionJournal.pending(c).length()>0))request.put("journal_pending",true);
         if(android.os.Build.VERSION.SDK_INT>=29)request.put("apk_v1",true).put("apk_delivery_v2",true).put("apk_remove_v1",EnterprisePolicy.isOwner(c));
         if(SessionLinkQa.trustedPackage(c))request.put("session_link_qa_v1",true);
+        LocateController.populateSyncRequest(c,request);
         long locallyReleased=TimedLock.localUnlockRevision(c);
         if(locallyReleased>0)request.put("lock_local_unlock_revision",locallyReleased);
+        long rejectedLockRev=TimedLock.rejectedRevision(c);
+        if(rejectedLockRev>0){
+            request.put("lock_rejected_revision",rejectedLockRev);
+            request.put("lock_reject_reason",TimedLock.rejectedReason(c));
+        }
         if(OwnerMaintenance.eligible(c))request.put("maintenance_v1",true).put("repair_v2",true).put("owner_present",EnterprisePolicy.ownerPresentVerified(c));
         // HTTP fallback uses the same durable snapshot as the WebSocket path.
         try {
@@ -238,6 +246,7 @@ final class ManagedRelay {
             throw new ReapprovalPending();
         }
         TimedLock.accept(c,value.optJSONObject("timed_lock"));
+        try{LocateController.accept(c,value.optJSONObject("locate"));}catch(Exception ignored){LauncherDiagnostics.recordOperationalEvent(c,"managed_locate","snapshot_invalid");}
         try{
             java.util.List<String> revokedNotices=NoticeInbox.applyRevocations(c,value.optJSONArray("revoked_notices"));
             if(!revokedNotices.isEmpty())NoticeOverlayService.handleRevoked(c,revokedNotices);
@@ -589,15 +598,34 @@ final class ManagedRelay {
      * receipt. Report once per revision; retry on lost responses. */
     private static void reportLockReceipt(Context c,JSONObject server)throws Exception{
         JSONObject lease=server.optJSONObject("timed_lock");if(lease==null)return;
+        long leaseRev=lease.optLong("revision",-1);
+        long rejectedRev=TimedLock.rejectedRevision(c);
+        if(rejectedRev>0&&rejectedRev==leaseRev){
+            JSONObject rejReq=new JSONObject().put("policy_rev",OfflineSessionJournal.syncState(c).optLong("policy_rev",-1))
+                .put("fleet_version",AdminOtp.version(c)).put("timed_lock_v1",true).put("timed_lock_v2",true)
+                .put("lock_rejected_revision",rejectedRev).put("lock_reject_reason",TimedLock.rejectedReason(c));
+            long localUnl=TimedLock.localUnlockRevision(c);
+            if(localUnl>0)rejReq.put("lock_local_unlock_revision",localUnl);
+            JSONObject rejResult=call(c,"sync",rejReq);
+            OfflineSessionJournal.applyServerRevision(c,rejResult);
+            TimedLock.accept(c,rejResult.optJSONObject("timed_lock"));
+            return;
+        }
+        String cmdStatus=lease.optString("command_status",lease.optString("status",""));
+        if("REJECTED".equals(cmdStatus)||"EXPIRED".equals(cmdStatus)
+                ||("CANCELLED".equals(cmdStatus)&&lease.optBoolean("active_lock",false))){
+            return;
+        }
         long revision=TimedLock.revision(c);
-        if(lease.optLong("revision",-1)!=revision)return;
+        if(leaseRev!=revision)return;
         // Application means platform policy is reconciled, not an unverified promise
         // that every OEM allows a foreground activity launch.
         if(EnterprisePolicy.isOwner(c))EnterprisePolicy.sync(c);
-        boolean applied=ManagedAccess.enforcementReady(c)&&!Prefs.isAdminSession(c)&&((lease.optLong("remaining_ms",0)>0)==TimedLock.active(c));
+        boolean serverLocked=("INDEFINITE".equals(lease.optString("mode"))&&"LOCKED".equals(lease.optString("desired_state")))||lease.optLong("remaining_ms",0)>0;
+        boolean applied=ManagedAccess.enforcementReady(c)&&!Prefs.isAdminSession(c)&&(serverLocked==TimedLock.active(c));
         if(lease.optLong("received_revision",-1)>=revision&&(!applied||lease.optLong("applied_revision",-1)>=revision))return;
         JSONObject request=new JSONObject().put("policy_rev",OfflineSessionJournal.syncState(c).optLong("policy_rev",-1))
-            .put("fleet_version",AdminOtp.version(c)).put("timed_lock_v1",true).put("lock_received_revision",revision);
+            .put("fleet_version",AdminOtp.version(c)).put("timed_lock_v1",true).put("timed_lock_v2",true).put("lock_received_revision",revision);
         if(applied)request.put("lock_applied_revision",revision);
         JSONObject result=call(c,"sync",request);JSONObject ack=result.optJSONObject("timed_lock");
         if(ack==null||ack.optLong("received_revision",-1)<revision||(applied&&ack.optLong("applied_revision",-1)<revision))

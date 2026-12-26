@@ -10,10 +10,12 @@ public class BootReceiver extends BroadcastReceiver {
         try {
             MaintenanceLease.revokeOnBoot(context);
             Prefs.clearAdminSession(context);
+            LocateController.onBoot(context);
             LauncherDiagnostics.onSystemClockOrBoot(context);
             if(OfflineSessionJournal.revoked(context))return;
             ChargeEvents.initialize(context);
             if(OfflineSessionJournal.maintenanceLocked(context))return;
+            RingerPolicy.enforce(context,"boot");
             ManagedNetworkPolicy.triggerRecovery(context,"boot");
             if(EnterprisePolicy.isOwner(context)&&!EnterprisePolicy.isDefaultHome(context))
                 EnterprisePolicy.recoverHomeAfterUpdate(context);

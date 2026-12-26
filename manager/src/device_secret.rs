@@ -7,6 +7,167 @@ use supra_pda_manager_core::store::Store;
 use zeroize::Zeroizing;
 
 const DEVICE_SECRET_PREFIX: &str = "manager_device_offline_secret_v1:";
+/// Distinct DPAPI namespace for V2.1/V2.2 per-device REC4P OTP keys confirmed by the PDA.
+/// Strictly separate from the legacy physical-pairing secret (`DEVICE_SECRET_PREFIX`).
+const V21_OTP_KEY_PREFIX: &str = "manager_v21_otp_key_v1:";
+
+fn normalize_serial_key(raw: &str) -> String {
+    raw.trim()
+        .to_ascii_uppercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == ':')
+        .collect()
+}
+
+fn v21_otp_storage_key(base_url: &str, operator: &str, device_key: &str) -> Result<String, String> {
+    if !valid_device_key(device_key) {
+        return Err("Mã thiết bị PDA không hợp lệ".into());
+    }
+    let op = operator.trim().to_ascii_lowercase();
+    if op.is_empty() || op.len() > 64 {
+        return Err("Thiếu tài khoản vận hành hợp lệ".into());
+    }
+    let env_norm = base_url.trim().trim_end_matches('/').to_ascii_lowercase();
+    if env_norm.is_empty() {
+        return Err("Thiếu môi trường máy chủ hợp lệ".into());
+    }
+    let env_hash = crate::vault::hex(&Sha256::digest(env_norm.as_bytes()));
+    Ok(format!("{V21_OTP_KEY_PREFIX}{}:{op}:{device_key}", &env_hash[..16]))
+}
+
+pub struct V21OtpKeyRecord {
+    pub device_key: String,
+    pub serial: String,
+    pub otp_key_version: u64,
+    pub secret: Zeroizing<[u8; 32]>,
+    pub saved_at_ms: u64,
+}
+
+/// Persist an active PDA-confirmed V2.1/V2.2 per-device REC4P key using Windows DPAPI,
+/// scoped to (Windows user via DPAPI, environment/host, operator, device_key, serial, key_version).
+pub fn save_v21_otp_key(
+    store: &Store,
+    base_url: &str,
+    operator: &str,
+    device_key: &str,
+    serial: &str,
+    otp_key_version: u64,
+    secret: &[u8; 32],
+    saved_at_ms: u64,
+) -> Result<(), String> {
+    let storage_key = v21_otp_storage_key(base_url, operator, device_key)?;
+    let serial_trimmed = serial.trim();
+    if serial_trimmed.is_empty() || otp_key_version == 0 {
+        return Err("Thông tin khóa OTP thiết bị không hợp lệ".into());
+    }
+    let mut secret_hex = Zeroizing::new(String::with_capacity(64));
+    append_hex(&mut secret_hex, secret);
+    let payload = Zeroizing::new(
+        serde_json::json!({
+            "v": 1,
+            "env": base_url.trim().trim_end_matches('/').to_ascii_lowercase(),
+            "operator": operator.trim().to_ascii_lowercase(),
+            "device_key": device_key,
+            "serial": serial_trimmed,
+            "serial_norm": normalize_serial_key(serial_trimmed),
+            "otp_key_version": otp_key_version,
+            "secret_hex": secret_hex.as_str(),
+            "saved_at_ms": saved_at_ms,
+        })
+        .to_string()
+        .into_bytes(),
+    );
+    let blob = crate::vault::protect_local(&payload)
+        .map_err(|_| "Không bảo vệ được khóa REC4P cục bộ".to_owned())?;
+    store
+        .save_setting(&storage_key, &blob)
+        .map_err(|_| "Không lưu được khóa REC4P cục bộ".to_owned())
+}
+
+/// Load a persisted DPAPI REC4P key ONLY if environment, operator, device_key,
+/// normalized serial (when known), and key version (when known > 0) all match.
+pub fn load_v21_otp_key(
+    store: &Store,
+    base_url: &str,
+    operator: &str,
+    device_key: &str,
+    expected_serial: Option<&str>,
+    expected_key_version: Option<u64>,
+) -> Result<Option<V21OtpKeyRecord>, String> {
+    let storage_key = v21_otp_storage_key(base_url, operator, device_key)?;
+    let Some(blob) = store.setting(&storage_key).map_err(|_| "Lỗi SQLite")? else {
+        return Ok(None);
+    };
+    if blob.is_empty() {
+        return Ok(None);
+    }
+    let plain = Zeroizing::new(
+        crate::vault::unprotect_local(&blob)
+            .map_err(|_| "Không giải mã được khóa REC4P cục bộ".to_owned())?,
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&plain).map_err(|_| "Dữ liệu khóa REC4P cục bộ bị lỗi".to_owned())?;
+    let env_norm = base_url.trim().trim_end_matches('/').to_ascii_lowercase();
+    let op_norm = operator.trim().to_ascii_lowercase();
+    if parsed.get("v").and_then(serde_json::Value::as_u64) != Some(1)
+        || parsed.get("env").and_then(serde_json::Value::as_str) != Some(env_norm.as_str())
+        || parsed.get("operator").and_then(serde_json::Value::as_str) != Some(op_norm.as_str())
+        || parsed.get("device_key").and_then(serde_json::Value::as_str) != Some(device_key)
+    {
+        return Ok(None);
+    }
+    let serial = parsed
+        .get("serial")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let serial_norm = parsed
+        .get("serial_norm")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let version = parsed
+        .get("otp_key_version")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    if serial.is_empty() || version == 0 {
+        return Ok(None);
+    }
+    if let Some(exp_ser) = expected_serial.map(str::trim).filter(|s| !s.is_empty()) {
+        if normalize_serial_key(exp_ser) != serial_norm {
+            return Ok(None);
+        }
+    }
+    if let Some(exp_ver) = expected_key_version.filter(|v| *v > 0) {
+        if version != exp_ver {
+            return Ok(None);
+        }
+    }
+    let hex_str = parsed
+        .get("secret_hex")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("Thiếu khóa REC4P trong bản lưu cục bộ")?;
+    let secret = supra_pda_manager_core::offline_otp::decode_hex_32(hex_str)
+        .map_err(|_| "Khóa REC4P cục bộ không hợp lệ".to_owned())?;
+    let saved_at_ms = parsed
+        .get("saved_at_ms")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    Ok(Some(V21OtpKeyRecord {
+        device_key: device_key.to_owned(),
+        serial,
+        otp_key_version: version,
+        secret,
+        saved_at_ms,
+    }))
+}
+
+pub fn erase_v21_otp_key(store: &Store, base_url: &str, operator: &str, device_key: &str) -> Result<(), String> {
+    let storage_key = v21_otp_storage_key(base_url, operator, device_key)?;
+    store
+        .erase_setting(&storage_key)
+        .map_err(|_| "Không xóa được khóa REC4P cục bộ".to_owned())
+}
 
 fn valid_device_key(device_key: &str) -> bool {
     device_key.len() == 64 && device_key.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -133,5 +294,36 @@ mod tests {
         let dev = "b".repeat(64);
         store.save_setting(&device_secret_key(&dev), b"not-a-dpapi-blob").unwrap();
         assert!(load_device_secret(&store, &dev).is_err());
+    }
+    #[test] fn pack5_c_dpapi_v21_otp_key_isolated_scoped_and_erasable() {
+        let store = Store::open(":memory:").unwrap();
+        let dev = "c".repeat(64);
+        let legacy_secret: [u8; 32] = [0x11; 32];
+        let rec4p_secret: [u8; 32] = [0x42; 32];
+        save_device_secret(&store, &dev, &legacy_secret).unwrap();
+        save_v21_otp_key(&store, "https://inventory.supra.cc.cd", "tamnv2", &dev, "ID:DEADBEEF01", 3, &rec4p_secret, 1_700_000_000_000).unwrap();
+
+        // Raw DB blob is DPAPI-encrypted (never plaintext hex or raw bytes)
+        let storage_key = v21_otp_storage_key("https://inventory.supra.cc.cd", "tamnv2", &dev).unwrap();
+        let raw = store.setting(&storage_key).unwrap().unwrap();
+        assert!(!raw.windows(32).any(|w| w == rec4p_secret));
+        assert!(!String::from_utf8_lossy(&raw).contains("42424242"));
+
+        // Exact scope match succeeds (serial normalization handles case/hyphens/spaces)
+        let loaded = load_v21_otp_key(&store, "https://inventory.supra.cc.cd", "tamnv2", &dev, Some("id:deadbeef01"), Some(3)).unwrap().unwrap();
+        assert_eq!(loaded.secret.as_ref(), &rec4p_secret);
+        assert_eq!(loaded.otp_key_version, 3);
+        assert_eq!(loaded.serial, "ID:DEADBEEF01");
+
+        // Wrong operator, wrong env/base_url, wrong serial, or wrong key_version -> None
+        assert!(load_v21_otp_key(&store, "https://inventory.supra.cc.cd", "other_op", &dev, Some("ID:DEADBEEF01"), Some(3)).unwrap().is_none());
+        assert!(load_v21_otp_key(&store, "https://staging.supra.cc.cd", "tamnv2", &dev, Some("ID:DEADBEEF01"), Some(3)).unwrap().is_none());
+        assert!(load_v21_otp_key(&store, "https://inventory.supra.cc.cd", "tamnv2", &dev, Some("SN-OTHER"), Some(3)).unwrap().is_none());
+        assert!(load_v21_otp_key(&store, "https://inventory.supra.cc.cd", "tamnv2", &dev, Some("ID:DEADBEEF01"), Some(4)).unwrap().is_none());
+
+        // Erasing REC4P key does NOT touch legacy pairing secret
+        erase_v21_otp_key(&store, "https://inventory.supra.cc.cd", "tamnv2", &dev).unwrap();
+        assert!(load_v21_otp_key(&store, "https://inventory.supra.cc.cd", "tamnv2", &dev, None, None).unwrap().is_none());
+        assert_eq!(load_device_secret(&store, &dev).unwrap().unwrap().as_ref(), &legacy_secret);
     }
 }

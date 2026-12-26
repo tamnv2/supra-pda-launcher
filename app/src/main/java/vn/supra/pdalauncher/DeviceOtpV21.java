@@ -293,7 +293,15 @@ final class DeviceOtpV21 {
                     .remove("last_step")
                     .remove("challenge")
                     .remove("challenge_session")
-                    .remove("used_challenges");
+                    .remove("used_challenges")
+                    .remove("challenge_exit")
+                    .remove("challenge_session_exit")
+                    .remove("challenge_key_ver_exit")
+                    .remove("used_challenges_exit")
+                    .remove("challenge_admin")
+                    .remove("challenge_session_admin")
+                    .remove("challenge_key_ver_admin")
+                    .remove("used_challenges_admin");
             if (oldVersion > 0 && oldVersion != nextVersion) {
                 edit.putLong("retiring_version", oldVersion);
             }
@@ -323,6 +331,10 @@ final class DeviceOtpV21 {
     static synchronized void syncProvisioning(Context c, JSONObject serverSync, Transport transport) throws Exception {
         if (serverSync == null || transport == null || !OfflineSessionJournal.enrolled(c)) return;
         observeClock(c, serverSync);
+        String syncSerial = serverSync.optString("serial", "").trim();
+        if (!syncSerial.isEmpty()) {
+            prefs(c).edit().putString("server_serial", syncSerial).commit();
+        }
         String deviceKey = OfflineSessionJournal.current(c).deviceKey;
         SharedPreferences p = prefs(c);
         long localVersion = p.getLong("version", 0L);
@@ -359,6 +371,10 @@ final class DeviceOtpV21 {
         if (!deviceKey.equals(provResp.optString("device_key", ""))) {
             throw new IllegalStateException("OTP provision device mismatch");
         }
+        String provSerial = provResp.optString("serial", "").trim();
+        if (!provSerial.isEmpty()) {
+            p.edit().putString("server_serial", provSerial).commit();
+        }
         long nextVer = provResp.optLong("otp_key_version", 0L);
         if (nextVer < 1) return;
         KeyState respState = KeyState.parse(provResp.optString("state", "PROVISIONED"));
@@ -394,15 +410,26 @@ final class DeviceOtpV21 {
         }
     }
 
-    private static String deviceSerial(Context c) {
-        DeviceIdentifier.Result id = DeviceIdentifier.resolve(c);
-        if (id != null && id.serialNormalized != null && !id.serialNormalized.isEmpty()) {
-            return id.serialNormalized;
+    static String resolveCanonicalSerial(String serverSerial, DeviceIdentifier.Result id) {
+        if (serverSerial != null && !serverSerial.trim().isEmpty()) {
+            return serverSerial.trim();
         }
-        if (id != null && id.value != null && !id.value.isEmpty()) {
-            return id.value;
+        if (id != null && id.serialNormalized != null && !id.serialNormalized.trim().isEmpty()) {
+            return id.serialNormalized.trim();
+        }
+        if (id != null && id.value != null && !id.value.trim().isEmpty()) {
+            String raw = id.value.trim();
+            if ("ANDROID_ID".equalsIgnoreCase(id.source) && raw.matches("[A-Fa-f0-9]{4,32}")) {
+                return "ID:" + raw.toUpperCase(Locale.ROOT);
+            }
+            return raw;
         }
         return "";
+    }
+
+    private static String deviceSerial(Context c) {
+        String serverSerial = prefs(c).getString("server_serial", "");
+        return resolveCanonicalSerial(serverSerial, DeviceIdentifier.resolve(c));
     }
 
     /** Session-bound 4-digit recovery challenge; retained on reopen in same session, cleared on session change. */

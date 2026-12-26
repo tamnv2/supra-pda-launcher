@@ -42,6 +42,99 @@ final class UpdateManager {
     private static WeakReference<AlertDialog> activeRequiredDialog =
             new WeakReference<>(null);
     private static String activeRequiredVersion = "";
+    static final OtaRetryScheduler RETRY_SCHEDULER = new OtaRetryScheduler();
+
+    /**
+     * S6: Separates failed OTA attempts (DNS/timeout/5xx/TLS) from successful manifest checks.
+     * Uses monotonic elapsed time, bounded exponential backoff + jitter, and at most one
+     * pending check when offline so boot-time DNS failure never blocks OTA checks for an hour.
+     */
+    static final class OtaRetryScheduler {
+        private static final long[] BACKOFF_MS = {15_000L, 30_000L, 60_000L, 120_000L, 300_000L};
+        private boolean pendingOnNetwork;
+        private int consecutiveFailures;
+        private long nextRetryElapsed;
+
+        synchronized void reset() {
+            pendingOnNetwork = false;
+            consecutiveFailures = 0;
+            nextRetryElapsed = 0L;
+        }
+
+        synchronized void markPendingOffline() {
+            pendingOnNetwork = true;
+        }
+
+        synchronized boolean isPendingOnNetwork() {
+            return pendingOnNetwork;
+        }
+
+        synchronized int consecutiveFailures() {
+            return consecutiveFailures;
+        }
+
+        synchronized long nextRetryElapsed() {
+            return nextRetryElapsed;
+        }
+
+        synchronized boolean allowAutoAttempt(long elapsedMs) {
+            if (nextRetryElapsed <= 0L) return true;
+            // Handle monotonic reset defensively
+            if (elapsedMs < nextRetryElapsed && (nextRetryElapsed - elapsedMs) > 600_000L) {
+                nextRetryElapsed = 0L;
+                return true;
+            }
+            return elapsedMs >= nextRetryElapsed;
+        }
+
+        synchronized long onFailure(long elapsedMs, long jitterMs) {
+            pendingOnNetwork = true;
+            consecutiveFailures++;
+            int idx = Math.min(consecutiveFailures - 1, BACKOFF_MS.length - 1);
+            long base = BACKOFF_MS[idx];
+            long boundedJitter = Math.max(0L, Math.min(jitterMs, base / 5L));
+            long waitMs = base + boundedJitter;
+            nextRetryElapsed = elapsedMs + waitMs;
+            return waitMs;
+        }
+
+        synchronized void onSuccess() {
+            pendingOnNetwork = false;
+            consecutiveFailures = 0;
+            nextRetryElapsed = 0L;
+        }
+
+        synchronized boolean shouldTriggerOnNetworkRestored(long elapsedMs) {
+            if (!pendingOnNetwork) return false;
+            // Allow immediate single recovery check when network comes back after offline/DNS failure.
+            if (consecutiveFailures <= 1 || allowAutoAttempt(elapsedMs)) {
+                pendingOnNetwork = false;
+                return true;
+            }
+            return false;
+        }
+    }
+
+    private static boolean hasInternetForOta(android.content.Context c) {
+        try {
+            android.net.ConnectivityManager cm =
+                    (android.net.ConnectivityManager) c.getSystemService(android.content.Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return true;
+            android.net.Network active = cm.getActiveNetwork();
+            if (active == null) return false;
+            android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(active);
+            return caps != null && caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET);
+        } catch (RuntimeException ignored) {
+            return true;
+        }
+    }
+
+    static void onNetworkAvailable(final Activity activity) {
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
+        if (RETRY_SCHEDULER.shouldTriggerOnNetworkRestored(android.os.SystemClock.elapsedRealtime())) {
+            checkOnLaunch(activity);
+        }
+    }
 
     private UpdateManager() {}
 
@@ -63,6 +156,11 @@ final class UpdateManager {
         if (lastCheck > 0L && now - lastCheck >= 0L && now - lastCheck < interval) return;
 
         if (!required && NightSyncPolicy.pause(activity)) return;
+        if (!hasInternetForOta(activity)) {
+            RETRY_SCHEDULER.markPendingOffline();
+            return;
+        }
+        if (!RETRY_SCHEDULER.allowAutoAttempt(android.os.SystemClock.elapsedRealtime())) return;
         checkInternal(activity, false);
     }
 
@@ -241,7 +339,6 @@ final class UpdateManager {
                 activity,
                 showUpToDate ? "manual_check_started" : "auto_check_started",
                 BuildConfig.VERSION_NAME);
-        Prefs.markUpdateCheck(activity, System.currentTimeMillis());
 
         new Thread(() -> {
             HttpURLConnection connection = null;
@@ -280,6 +377,9 @@ final class UpdateManager {
                 CheckResult evaluated = evaluateManifest(
                         code, rawBody, BuildConfig.VERSION_CODE, BuildConfig.VERSION_NAME);
                 if (evaluated.status == CheckStatus.HTTP_ERROR || evaluated.status == CheckStatus.INVALID_MANIFEST) {
+                    RETRY_SCHEDULER.onFailure(
+                            android.os.SystemClock.elapsedRealtime(),
+                            java.util.concurrent.ThreadLocalRandom.current().nextLong(3000L));
                     LauncherDiagnostics.recordUpdateEvent(
                             activity, "update_check_failed", evaluated.diagnosticDetail);
                     if (showUpToDate) {
@@ -289,6 +389,9 @@ final class UpdateManager {
                     return;
                 }
 
+                // Mark successful OTA check ONLY after valid manifest response; never burn 1h interval on DNS/5xx/timeout.
+                RETRY_SCHEDULER.onSuccess();
+                Prefs.markUpdateCheck(activity, System.currentTimeMillis());
                 ManagedNetworkPolicy.observeManifest(activity, connection, startedElapsed);
 
                 if (evaluated.status == CheckStatus.UPDATE_AVAILABLE) {
@@ -339,6 +442,9 @@ final class UpdateManager {
                     });
                 }
             } catch (Exception e) {
+                RETRY_SCHEDULER.onFailure(
+                        android.os.SystemClock.elapsedRealtime(),
+                        java.util.concurrent.ThreadLocalRandom.current().nextLong(3000L));
                 CheckResult failed = classifyFailure(e, BuildConfig.VERSION_CODE);
                 LauncherDiagnostics.recordUpdateEvent(
                         activity, "update_check_failed", failed.diagnosticDetail);

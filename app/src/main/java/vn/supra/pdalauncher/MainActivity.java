@@ -93,11 +93,28 @@ public class MainActivity extends Activity {
     private TextView timedLockCountdown,timedLockHint;
     private EditText timedLockOtp;
     private Button timedLockRecovery;
+    private LinearLayout locateBanner;
+    private boolean ringerReceiverRegistered;
+    private final android.content.BroadcastReceiver ringerReceiver=new android.content.BroadcastReceiver(){
+        @Override public void onReceive(Context ctx,Intent intent){
+            if(!RingerPolicy.isSelfEnforcing()){
+                RingerPolicy.enforce(ctx,"audio_changed");
+            }
+        }
+    };
+    private void updateLocateBannerUi(){
+        if(locateBanner==null)return;
+        locateBanner.setVisibility(LocateController.isRinging(this)?View.VISIBLE:View.GONE);
+    }
     private TextView operationalStatusBanner;
     private long displayedLockRevision=-1;
     private boolean timedLockRecoveryMode;
     private final Runnable lockUiTick=new Runnable(){public void run(){
         if(!noticeForeground||timedLockPanel==null||timedLockPanel.getVisibility()!=View.VISIBLE)return;
+        if(TimedLock.isIndefinite(MainActivity.this)){
+            timedLockCountdown.setText("Khóa vô thời hạn");
+            return;
+        }
         long remaining=TimedLock.remaining(MainActivity.this);
         if(remaining<=0){TimedLock.reconcile(MainActivity.this);refreshManagedSession();loadAllowedApps();return;}
         renderLockCountdown(remaining);
@@ -241,6 +258,17 @@ public class MainActivity extends Activity {
             packageReceiverRegistered=true;
         }
         Prefs.clearAdminSession(this);
+        RingerPolicy.enforce(this,"resume");
+        LocateController.setListener(ringing->handler.post(this::updateLocateBannerUi));
+        updateLocateBannerUi();
+        if(!ringerReceiverRegistered){
+            android.content.IntentFilter rf=new android.content.IntentFilter();
+            rf.addAction(android.media.AudioManager.RINGER_MODE_CHANGED_ACTION);
+            rf.addAction("android.media.VOLUME_CHANGED_ACTION");
+            if(android.os.Build.VERSION.SDK_INT>=33)registerReceiver(ringerReceiver,rf,Context.RECEIVER_NOT_EXPORTED);
+            else registerReceiver(ringerReceiver,rf);
+            ringerReceiverRegistered=true;
+        }
         if(EnterprisePolicy.isOwner(this))MANAGED_IO.execute(()->{
             try{EnterprisePolicy.ensureOwnerDefaults(getApplicationContext());DeviceRegistryClient.syncIfNeeded(getApplicationContext());}
             catch(RuntimeException e){android.util.Log.w("SUPRA_SETUP","OWNER_DEFAULTS_"+e.getClass().getSimpleName());}
@@ -301,6 +329,8 @@ public class MainActivity extends Activity {
         stopWifiIndicator();
         OfflineSessionJournal.prefs(this).unregisterOnSharedPreferenceChangeListener(journalUiListener);handler.removeCallbacks(managedUiRefresh);
         if(packageReceiverRegistered){unregisterReceiver(packageReceiver);packageReceiverRegistered=false;}
+        if(ringerReceiverRegistered){try{unregisterReceiver(ringerReceiver);}catch(Exception ignored){}ringerReceiverRegistered=false;}
+        LocateController.setListener(null);
         handler.removeCallbacks(clockTick);handler.removeCallbacks(managedTick);handler.removeCallbacks(lockUiTick);ManagedEvents.clearDiscovery();
         if (timeReceiverRegistered) {
             try { unregisterReceiver(timeReceiver); } catch (Exception ignored) { }
@@ -420,6 +450,36 @@ public class MainActivity extends Activity {
         metaRow.addView(battery, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         root.addView(metaRow);
+
+        locateBanner=new LinearLayout(this);
+        locateBanner.setOrientation(LinearLayout.VERTICAL);
+        locateBanner.setPadding(dp(12),dp(10),dp(12),dp(10));
+        locateBanner.setBackground(roundRect(0xFFFEE2E2,12f,true));
+        locateBanner.setVisibility(View.GONE);
+        TextView locateTitle=new TextView(this);
+        locateTitle.setText("Đang phát chuông tìm PDA");
+        locateTitle.setTextColor(0xFFB91C1C);
+        locateTitle.setTypeface(Typeface.DEFAULT,Typeface.BOLD);
+        locateTitle.setTextSize(compact?14f:16f);
+        locateTitle.setGravity(Gravity.CENTER);
+        locateBanner.addView(locateTitle,new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,LinearLayout.LayoutParams.WRAP_CONTENT));
+        Button stopLocateBtn=new Button(this);
+        stopLocateBtn.setAllCaps(false);
+        stopLocateBtn.setText("Tắt chuông cảnh báo");
+        stopLocateBtn.setTextSize(compact?14f:16f);
+        stopLocateBtn.setTextColor(0xFFFFFFFF);
+        stopLocateBtn.setBackground(roundRect(0xFFDC2626,10f,false));
+        stopLocateBtn.setOnClickListener(v->{
+            LocateController.stopLocal(MainActivity.this);
+            updateLocateBannerUi();
+            ManagedSync.invalidate(MainActivity.this);
+        });
+        LinearLayout.LayoutParams stopLp=new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,dp(48));
+        stopLp.topMargin=dp(8);
+        locateBanner.addView(stopLocateBtn,stopLp);
+        LinearLayout.LayoutParams locBannerLp=new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,LinearLayout.LayoutParams.WRAP_CONTENT);
+        locBannerLp.setMargins(0,dp(4),0,dp(6));
+        root.addView(locateBanner,locBannerLp);
 
         managedEmployeeInput=new EditText(this);
         managedEmployeeInput.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
@@ -801,10 +861,16 @@ public class MainActivity extends Activity {
             managedEmployeeRow.setVisibility(View.GONE);setManagedInputVisible(false);
             long rev=TimedLock.revision(this);
             if(displayedLockRevision!=rev){displayedLockRevision=rev;resetTimedLockInput();}
-            long remaining=TimedLock.remaining(this);
-            renderLockCountdown(remaining);
-            timedLockPanel.setVisibility(View.VISIBLE);
-            if(noticeForeground)handler.postDelayed(lockUiTick,remaining>0?((remaining-1)%1000)+1:1);
+            handler.removeCallbacks(lockUiTick);
+            if(TimedLock.isIndefinite(this)){
+                timedLockCountdown.setText("Khóa vô thời hạn");
+                timedLockPanel.setVisibility(View.VISIBLE);
+            }else{
+                long remaining=TimedLock.remaining(this);
+                renderLockCountdown(remaining);
+                timedLockPanel.setVisibility(View.VISIBLE);
+                if(noticeForeground)handler.postDelayed(lockUiTick,remaining>0?((remaining-1)%1000)+1:1);
+            }
             return;
         }
         if(timedLockPanel.getVisibility()!=View.GONE){timedLockPanel.setVisibility(View.GONE);displayedLockRevision=-1;resetTimedLockInput();}
@@ -891,7 +957,9 @@ public class MainActivity extends Activity {
         boolean untrusted=AdminOtp.available(this)&&AdminOtp.clockUntrusted(this);
         if(untrusted){
             try{
-                String challenge=AdminOtp.recoveryChallenge(this);
+                String challenge=DeviceOtpV21.available(this)
+                    ?DeviceOtpV21.recoveryChallengeForPurpose(this,DeviceOtpV21.Purpose.ADMIN)
+                    :AdminOtp.recoveryChallenge(this);
                 timedLockRecoveryMode=true;
                 timedLockOtp.setHint("Mã khôi phục 6 số");
                 timedLockRecovery.setText("Dùng mã 6 số");
@@ -906,7 +974,9 @@ public class MainActivity extends Activity {
         if(timedLockRecoveryMode){
             if(AdminOtp.available(this)&&AdminOtp.clockUntrusted(this)){
                 try{
-                    String challenge=AdminOtp.recoveryChallenge(this);
+                    String challenge=DeviceOtpV21.available(this)
+                        ?DeviceOtpV21.recoveryChallengeForPurpose(this,DeviceOtpV21.Purpose.ADMIN)
+                        :AdminOtp.recoveryChallenge(this);
                     timedLockHint.setText(LauncherOperationalState.timedLockHintText(true,true,challenge));
                 }catch(Exception ignored){}
                 Toast.makeText(this,"Đồng hồ máy chưa đồng bộ, hãy dùng mã khôi phục 6 số.",Toast.LENGTH_SHORT).show();
@@ -915,9 +985,12 @@ public class MainActivity extends Activity {
             resetTimedLockInput();return;
         }
         try{
-            if(!AdminOtp.available(this))throw new IllegalStateException("OTP unavailable");
+            if(!AdminOtp.available(this)&&!DeviceOtpV21.available(this))throw new IllegalStateException("OTP unavailable");
             boolean untrusted=AdminOtp.clockUntrusted(this);
-            String challenge=AdminOtp.recoveryChallenge(this);timedLockRecoveryMode=true;timedLockOtp.setText("");
+            String challenge=DeviceOtpV21.available(this)
+                ?DeviceOtpV21.recoveryChallengeForPurpose(this,DeviceOtpV21.Purpose.ADMIN)
+                :AdminOtp.recoveryChallenge(this);
+            timedLockRecoveryMode=true;timedLockOtp.setText("");
             timedLockOtp.setHint("Mã khôi phục 6 số");timedLockRecovery.setText("Dùng mã 6 số");
             timedLockHint.setText(LauncherOperationalState.timedLockHintText(untrusted,true,challenge));
         }catch(Exception e){timedLockOtp.setError("Không tạo được mã thử thách");}
@@ -1446,7 +1519,7 @@ public class MainActivity extends Activity {
     private void showMaintenanceLockMenu(){
         LauncherOperationalState.Snapshot op=LauncherOperationalState.current(this);
         String lockState=LauncherOperationalState.lockLabel(LockController.level(this),false,op.launcherLocked);
-        String timed=TimedLock.active(this)?("Còn "+Math.max(1L,TimedLock.remaining(this)/1000L)+" giây"):"Không khóa";
+        String timed=TimedLock.isIndefinite(this)?"Khóa vô thời hạn":(TimedLock.active(this)?("Còn "+Math.max(1L,TimedLock.remaining(this)/1000L)+" giây"):"Không khóa");
         long leaseLeft=MaintenanceLease.remainingMs(this);
         String lease=leaseLeft>0L?("Đang mở bảo trì (còn "+MaintenanceLease.formatRemaining(leaseLeft)+")"):"Đang khóa bảo vệ";
         new AlertDialog.Builder(this).setTitle("Bảo trì / Gỡ khóa")
@@ -1527,7 +1600,12 @@ public class MainActivity extends Activity {
     }
 
     private void showFleetAdminOtp(String title,Runnable onSuccess){
+        showFleetAdminOtpDialog(title,onSuccess);
+    }
+
+    AlertDialog showFleetAdminOtpDialog(String title,Runnable onSuccess){
         EditText input=new EditText(this);
+        input.setId(android.R.id.edit);
         input.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
         input.setSingleLine(true);input.setInputType(InputType.TYPE_CLASS_NUMBER|InputType.TYPE_NUMBER_VARIATION_PASSWORD);
         input.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(6)});
@@ -1584,6 +1662,7 @@ public class MainActivity extends Activity {
                 }catch(Exception e){input.setError("Không xác thực được mã");}
             });
         });dialog.show();
+        return dialog;
     }
 
     private final java.util.concurrent.atomic.AtomicBoolean policyQueued=new java.util.concurrent.atomic.AtomicBoolean();
@@ -1710,7 +1789,12 @@ public class MainActivity extends Activity {
         ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
         if (cm == null) return;
         ConnectivityManager.NetworkCallback callback = new ConnectivityManager.NetworkCallback() {
-            @Override public void onAvailable(Network n) { handler.post(MainActivity.this::updateWifiIndicator); }
+            @Override public void onAvailable(Network n) {
+                handler.post(() -> {
+                    updateWifiIndicator();
+                    ManagedSync.onNetworkRestored(MainActivity.this);
+                });
+            }
             @Override public void onLost(Network n) {
                 lastWifiValidated = false;
                 ManagedNetworkPolicy.onNetworkLost();
@@ -1721,6 +1805,7 @@ public class MainActivity extends Activity {
                 if (validated && !lastWifiValidated) {
                     lastWifiValidated = true;
                     ManagedNetworkPolicy.triggerRecovery(MainActivity.this, "network_validated");
+                    handler.post(() -> UpdateManager.onNetworkAvailable(MainActivity.this));
                 } else if (!validated) {
                     if (lastWifiValidated) {
                         ManagedNetworkPolicy.onNetworkLost();

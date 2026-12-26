@@ -329,28 +329,34 @@ final class ClockPolicy {
     static final class TimeSampleResult {
         final boolean ok;
         final boolean tlsError;
+        final boolean certTimeError;
         final long serverEpochMs;
         final long rttMs;
         final int ageSeconds;
 
-        private TimeSampleResult(boolean ok, boolean tlsError, long serverEpochMs, long rttMs, int ageSeconds) {
+        private TimeSampleResult(boolean ok, boolean tlsError, boolean certTimeError, long serverEpochMs, long rttMs, int ageSeconds) {
             this.ok = ok;
             this.tlsError = tlsError;
+            this.certTimeError = certTimeError;
             this.serverEpochMs = serverEpochMs;
             this.rttMs = rttMs;
             this.ageSeconds = ageSeconds;
         }
 
         static TimeSampleResult success(long serverEpochMs, long rttMs, int ageSeconds) {
-            return new TimeSampleResult(true, false, serverEpochMs, rttMs, ageSeconds);
+            return new TimeSampleResult(true, false, false, serverEpochMs, rttMs, ageSeconds);
         }
 
         static TimeSampleResult tlsFailure() {
-            return new TimeSampleResult(false, true, 0L, 0L, 0);
+            return new TimeSampleResult(false, true, true, 0L, 0L, 0);
+        }
+
+        static TimeSampleResult tlsFailure(boolean certTimeError) {
+            return new TimeSampleResult(false, true, certTimeError, 0L, 0L, 0);
         }
 
         static TimeSampleResult networkFailure() {
-            return new TimeSampleResult(false, false, 0L, 0L, 0);
+            return new TimeSampleResult(false, false, false, 0L, 0L, 0);
         }
     }
 
@@ -380,6 +386,7 @@ final class ClockPolicy {
         boolean systemTimeVerified;
         boolean systemZoneFallbackApplied;
         boolean tlsSkewSuspected;
+        boolean tlsNonClockError;
         boolean policyRejected;
         long msToAppTrusted = -1L;
         long msToSystemVerified = -1L;
@@ -526,7 +533,14 @@ final class ClockPolicy {
                 }
             } else if (sample != null && sample.tlsError) {
                 // Never bypass TLS or trust unauthenticated time for OTP.
-                report.tlsSkewSuspected = true;
+                // Do not blame every TLS error on the device clock: only suspect clock skew
+                // when the local wall clock is implausible (e.g., 2021/2022) or the cert failed
+                // specifically on validity dates (expired / not-yet-valid).
+                if (sample.certTimeError || !TrustedServerClock.isValidEpochMs(env.wallTimeMs())) {
+                    report.tlsSkewSuspected = true;
+                } else {
+                    report.tlsNonClockError = true;
+                }
             }
         } else if (trustedNow != null) {
             report.appTrustedAcquired = true;
@@ -599,6 +613,8 @@ final class ClockPolicy {
 
         if (report.tlsSkewSuspected) {
             report.outcome = "tls_skew_suspected";
+        } else if (report.tlsNonClockError) {
+            report.outcome = "tls_error_non_clock";
         } else if (report.systemTimeCorrected && report.systemTimeVerified) {
             report.outcome = "corrected_verified";
         } else if (report.systemTimeVerified) {
