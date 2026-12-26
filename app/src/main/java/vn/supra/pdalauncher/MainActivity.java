@@ -1789,7 +1789,12 @@ public class MainActivity extends Activity {
         ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
         if (cm == null) return;
         ConnectivityManager.NetworkCallback callback = new ConnectivityManager.NetworkCallback() {
-            @Override public void onAvailable(Network n) { handler.post(MainActivity.this::updateWifiIndicator); }
+            @Override public void onAvailable(Network n) {
+                handler.post(() -> {
+                    updateWifiIndicator();
+                    ManagedSync.onNetworkRestored(MainActivity.this);
+                });
+            }
             @Override public void onLost(Network n) {
                 lastWifiValidated = false;
                 ManagedNetworkPolicy.onNetworkLost();
@@ -1800,6 +1805,7 @@ public class MainActivity extends Activity {
                 if (validated && !lastWifiValidated) {
                     lastWifiValidated = true;
                     ManagedNetworkPolicy.triggerRecovery(MainActivity.this, "network_validated");
+                    handler.post(() -> UpdateManager.onNetworkAvailable(MainActivity.this));
                 } else if (!validated) {
                     if (lastWifiValidated) {
                         ManagedNetworkPolicy.onNetworkLost();

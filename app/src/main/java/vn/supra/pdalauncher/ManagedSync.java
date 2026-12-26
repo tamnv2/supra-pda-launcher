@@ -44,6 +44,13 @@ final class ManagedSync {
         FLIGHT.resetDirty();
     }
     static void invalidate(Context c){if(OfflineSessionJournal.revoked(c))return;run(c,true,null);}
+    static void onNetworkRestored(Context c){
+        if(c==null||OfflineSessionJournal.revoked(c))return;
+        retryInterval=ACTIVE_INTERVAL_MS;
+        retryJitter=0L;
+        lastAttempt=-120000L;
+        run(c,false,null);
+    }
     static boolean networkAvailable(Context c){
         try{
             android.net.ConnectivityManager m=(android.net.ConnectivityManager)c.getSystemService(Context.CONNECTIVITY_SERVICE);
