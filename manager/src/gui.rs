@@ -2256,7 +2256,11 @@ impl Dashboard{
                 }else{code.zeroize();}
             }
             if let Some(outcome)=u.v21_otp_outcome{
-                if self.authenticated&&!self.logout_pending&&!self.locked&&!self.gate.is_locked(){
+                let session_matches=u.op_session_gen.is_none_or(|g|g==self.cmd_queue.session_gen());
+                let target_matches=self.offline_otp_open
+                    &&outcome.device_key==self.offline_otp_device
+                    &&(outcome.purpose.is_none()||(outcome.purpose==self.offline_otp_purpose&&outcome.challenge_4==self.v21_otp_challenge_4));
+                if self.authenticated&&!self.logout_pending&&!self.locked&&!self.gate.is_locked()&&session_matches&&target_matches{
                     self.v21_otp_outcome=Some(outcome);
                 }
             }
@@ -2327,7 +2331,7 @@ impl Dashboard{
                 self.hello_message.clear();
                 let _=unlock_with_fallback(&self.gate,now_u64(),||Ok(true));
             }
-            if !self.online{self.sync_degraded=false;self.history_incomplete=false;self.stats=None;self.policy_preview=None;self.manual_assets=None;self.manual_open=false;self.manual_error.clear();self.audit=None;self.audit_open=false;self.force_target=None;self.condition_review_target=None;self.asset_update_dialog=None;self.policy_batch_open=false;self.policy_batch_session=None;self.policy_batch_error.clear();self.v21_otp_outcome=None;self.maintenance_proof.zeroize();self.maintenance_results.clear();self.global_scope=false;self.confirm=None;self.selected.clear();self.app_selected.clear();self.focused_device=None;self.focused_app=None;self.row_action=None;self.reapproval_target=None;self.reapproval_batch.clear();self.delete_target=None;self.delete_proof.zeroize();self.maintenance_target=None;self.approval_target=None;self.return_targets.clear();self.lock_targets.clear();self.lock_unlock_dialog=None;self.recall_targets.clear();self.recall_preview_targets.clear();self.notice_targets.clear();self.notice_text.clear();self.notice_id.clear();self.notice_result=None;self.notice_open=false;self.notice_sent=false;self.notice_attempted=false;self.notice_list.clear();self.notice_list_state=NoticeListState::Unloaded;self.notice_list_req_id=self.notice_list_req_id.wrapping_add(1).max(1);self.notice_list_has_more=false;self.notice_list_loading_more=false;self.reset_notice_revoke_draft();self.idle_popup_open=false;self.drafts.clear();self.draft_rev=None;self.challenge.clear();self.recovery.clear();if !self.authenticated{self.history.clear();}self.last_sync=None;self.latency=None;}
+            if !self.online{self.sync_degraded=false;self.history_incomplete=false;self.stats=None;self.policy_preview=None;self.manual_assets=None;self.manual_open=false;self.manual_error.clear();self.audit=None;self.audit_open=false;self.force_target=None;self.condition_review_target=None;self.asset_update_dialog=None;self.policy_batch_open=false;self.policy_batch_session=None;self.policy_batch_error.clear();if !self.authenticated{self.v21_otp_outcome=None;}self.maintenance_proof.zeroize();self.maintenance_results.clear();self.global_scope=false;self.confirm=None;self.selected.clear();self.app_selected.clear();self.focused_device=None;self.focused_app=None;self.row_action=None;self.reapproval_target=None;self.reapproval_batch.clear();self.delete_target=None;self.delete_proof.zeroize();self.maintenance_target=None;self.approval_target=None;self.return_targets.clear();self.lock_targets.clear();self.lock_unlock_dialog=None;self.recall_targets.clear();self.recall_preview_targets.clear();self.notice_targets.clear();self.notice_text.clear();self.notice_id.clear();self.notice_result=None;self.notice_open=false;self.notice_sent=false;self.notice_attempted=false;self.notice_list.clear();self.notice_list_state=NoticeListState::Unloaded;self.notice_list_req_id=self.notice_list_req_id.wrapping_add(1).max(1);self.notice_list_has_more=false;self.notice_list_loading_more=false;self.reset_notice_revoke_draft();self.idle_popup_open=false;self.drafts.clear();self.draft_rev=None;self.challenge.clear();self.recovery.clear();if !self.authenticated{self.history.clear();}self.last_sync=None;self.latency=None;}
             self.rebuild_apps();
         }
     }
@@ -5078,10 +5082,10 @@ impl Dashboard{
                 });
                 ui.add_space(6.0);
 
-                // Invalidate stale outcome if it doesn't match captured device/purpose/key_version
+                // Invalidate stale outcome if it doesn't match captured device/purpose/challenge/key_version
                 if let Some(o)=&self.v21_otp_outcome{
                     if o.device_key!=self.offline_otp_device
-                        || (o.purpose.is_some()&&o.purpose!=self.offline_otp_purpose)
+                        || (o.purpose.is_some()&&(o.purpose!=self.offline_otp_purpose||o.challenge_4!=self.v21_otp_challenge_4))
                         || (dev_key_ver>0&&o.key_version.is_some_and(|v|v!=dev_key_ver as u64))
                     {
                         self.v21_otp_outcome=None;
@@ -6806,6 +6810,7 @@ mod telemetry_tests {
         let outcome=V21OtpOutcome{
             device_key:"a".repeat(64),
             serial:"SN-01".into(),
+            challenge_4:"0123".into(),
             purpose:None,
             code:Some(Zeroizing::new("048291".into())),
             mode_label:"Khóa tự động riêng theo thiết bị",
@@ -6816,6 +6821,7 @@ mod telemetry_tests {
         };
         let dbg=format!("{outcome:?}");
         assert!(!dbg.contains("048291"),"OTP code must be redacted in Debug");
+        assert!(!dbg.contains("0123"),"challenge_4 must be redacted in Debug");
         assert!(dbg.contains("[REDACTED]"));
 
         // Verify legacy 0.4.13 fallback path (both TOTP and 4->6 recovery)
@@ -7190,6 +7196,7 @@ mod ui_refinement_tests{
         d.v21_otp_outcome=Some(V21OtpOutcome{
             device_key:dk.clone(),
             serial:"SN-OTP-01".into(),
+            challenge_4:"0042".into(),
             purpose:Some(OtpPurpose::ExitSession),
             code:Some(Zeroizing::new("952950".into())),
             mode_label:"Thoát phiên nhân viên",
@@ -7209,6 +7216,59 @@ mod ui_refinement_tests{
         assert!(!d.offline_otp_open);
         assert!(d.v21_otp_challenge_4.is_empty());
         assert!(d.v21_otp_outcome.is_none());
+    }
+    #[test]fn pack5_c_late_v21_otp_outcome_rejected_on_challenge_or_session_change(){
+        use supra_pda_manager_core::offline_otp::OtpPurpose;
+        let mut d=Dashboard::empty();
+        let dk="a".repeat(64);
+        let (upd_tx,upd_rx)=std::sync::mpsc::channel::<Update>();
+        d.rx=Some(upd_rx);
+        d.authenticated=true;
+        d.offline_otp_open=true;
+        d.offline_otp_device=dk.clone();
+        d.offline_otp_serial="SN-01".into();
+        d.offline_otp_purpose=Some(OtpPurpose::Admin);
+        d.offline_otp_session_gen=d.cmd_queue.session_gen();
+        d.v21_otp_challenge_4="1234".into();
+
+        // Late outcome for old challenge "0001" while user already typed "1234" -> MUST be discarded
+        let mut stale_ch=Update::blank();
+        stale_ch.authenticated=true;
+        stale_ch.op_session_gen=Some(d.cmd_queue.session_gen());
+        stale_ch.v21_otp_outcome=Some(V21OtpOutcome{
+            device_key:dk.clone(),serial:"SN-01".into(),challenge_4:"0001".into(),
+            purpose:Some(OtpPurpose::Admin),code:Some(Zeroizing::new("111111".into())),
+            mode_label:"Quản trị",state_label:"ok",key_version:Some(1),used_legacy_fallback:false,message:"ok".into(),
+        });
+        upd_tx.send(stale_ch).unwrap();
+        d.updates();
+        assert!(d.v21_otp_outcome.is_none(),"stale challenge_4 outcome must be rejected");
+
+        // Late outcome for wrong session_gen -> MUST be discarded
+        let mut stale_gen=Update::blank();
+        stale_gen.authenticated=true;
+        stale_gen.op_session_gen=Some(d.cmd_queue.session_gen()+99);
+        stale_gen.v21_otp_outcome=Some(V21OtpOutcome{
+            device_key:dk.clone(),serial:"SN-01".into(),challenge_4:"1234".into(),
+            purpose:Some(OtpPurpose::Admin),code:Some(Zeroizing::new("222222".into())),
+            mode_label:"Quản trị",state_label:"ok",key_version:Some(1),used_legacy_fallback:false,message:"ok".into(),
+        });
+        upd_tx.send(stale_gen).unwrap();
+        d.updates();
+        assert!(d.v21_otp_outcome.is_none(),"stale session_gen outcome must be rejected");
+
+        // Matching device + purpose + challenge_4 + session_gen -> accepted!
+        let mut fresh=Update::blank();
+        fresh.authenticated=true;
+        fresh.op_session_gen=Some(d.cmd_queue.session_gen());
+        fresh.v21_otp_outcome=Some(V21OtpOutcome{
+            device_key:dk,serial:"SN-01".into(),challenge_4:"1234".into(),
+            purpose:Some(OtpPurpose::Admin),code:Some(Zeroizing::new("512536".into())),
+            mode_label:"Quản trị",state_label:"ok",key_version:Some(1),used_legacy_fallback:false,message:"ok".into(),
+        });
+        upd_tx.send(fresh).unwrap();
+        d.updates();
+        assert_eq!(d.v21_otp_outcome.as_ref().and_then(|o|o.code.as_ref()).map(|z|z.as_str()),Some("512536"));
     }
     #[test]fn pack3_r2_layout_centering_drag_version_and_toast_matrix(){
         let cases=[

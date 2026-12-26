@@ -891,7 +891,9 @@ public class MainActivity extends Activity {
         boolean untrusted=AdminOtp.available(this)&&AdminOtp.clockUntrusted(this);
         if(untrusted){
             try{
-                String challenge=AdminOtp.recoveryChallenge(this);
+                String challenge=DeviceOtpV21.available(this)
+                    ?DeviceOtpV21.recoveryChallengeForPurpose(this,DeviceOtpV21.Purpose.ADMIN)
+                    :AdminOtp.recoveryChallenge(this);
                 timedLockRecoveryMode=true;
                 timedLockOtp.setHint("Mã khôi phục 6 số");
                 timedLockRecovery.setText("Dùng mã 6 số");
@@ -906,7 +908,9 @@ public class MainActivity extends Activity {
         if(timedLockRecoveryMode){
             if(AdminOtp.available(this)&&AdminOtp.clockUntrusted(this)){
                 try{
-                    String challenge=AdminOtp.recoveryChallenge(this);
+                    String challenge=DeviceOtpV21.available(this)
+                        ?DeviceOtpV21.recoveryChallengeForPurpose(this,DeviceOtpV21.Purpose.ADMIN)
+                        :AdminOtp.recoveryChallenge(this);
                     timedLockHint.setText(LauncherOperationalState.timedLockHintText(true,true,challenge));
                 }catch(Exception ignored){}
                 Toast.makeText(this,"Đồng hồ máy chưa đồng bộ, hãy dùng mã khôi phục 6 số.",Toast.LENGTH_SHORT).show();
@@ -917,7 +921,10 @@ public class MainActivity extends Activity {
         try{
             if(!AdminOtp.available(this))throw new IllegalStateException("OTP unavailable");
             boolean untrusted=AdminOtp.clockUntrusted(this);
-            String challenge=AdminOtp.recoveryChallenge(this);timedLockRecoveryMode=true;timedLockOtp.setText("");
+            String challenge=DeviceOtpV21.available(this)
+                ?DeviceOtpV21.recoveryChallengeForPurpose(this,DeviceOtpV21.Purpose.ADMIN)
+                :AdminOtp.recoveryChallenge(this);
+            timedLockRecoveryMode=true;timedLockOtp.setText("");
             timedLockOtp.setHint("Mã khôi phục 6 số");timedLockRecovery.setText("Dùng mã 6 số");
             timedLockHint.setText(LauncherOperationalState.timedLockHintText(untrusted,true,challenge));
         }catch(Exception e){timedLockOtp.setError("Không tạo được mã thử thách");}

@@ -61,11 +61,19 @@ final class TimedLock {
             }
         }
     }
-    /** One-time admin proof clears this lease only. A newer revision remains effective. */
+    /** One-time admin proof clears this lease only. A newer revision remains effective.
+     *  When REC4P (DeviceOtpV21) is active, recovery mode strictly verifies purpose-bound ADMIN
+     *  (never unscoped REC4 or EXIT_SESSION, and never falls back to shared fleet key). */
     static boolean unlockWithOtp(Context c,long expectedRevision,String code,boolean recovery)throws Exception{
         synchronized(TimedLock.class){
             if(revision(c)!=expectedRevision||!active(c)||OfflineSessionJournal.maintenanceLocked(c))return false;
-            if(!AdminOtp.verify(c,code,recovery))return false;
+            boolean verified;
+            if(recovery&&DeviceOtpV21.available(c)){
+                verified=DeviceOtpV21.verifyPurposeRecovery(c,DeviceOtpV21.Purpose.ADMIN,code);
+            }else{
+                verified=AdminOtp.verify(c,code,recovery);
+            }
+            if(!verified)return false;
             if(!prefs(c).edit().putLong("duration",0).putLong("checkpoint_remaining",0).putLong("local_unlock_revision",expectedRevision)
                 .putLong("checkpoint_at",SystemClock.elapsedRealtime()).commit())
                 throw new IllegalStateException("Unlock persist failed");

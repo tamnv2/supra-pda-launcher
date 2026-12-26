@@ -222,4 +222,37 @@ public class OtpVectorsV21Test {
         assertTrue(DeviceOtpV21.shouldRequestProvision(1, DeviceOtpV21.KeyState.ACTIVE, 2, DeviceOtpV21.KeyState.PROVISIONED));
         assertFalse(DeviceOtpV21.shouldRequestProvision(2, DeviceOtpV21.KeyState.ACTIVE, 2, DeviceOtpV21.KeyState.ACTIVE));
     }
+
+    @Test
+    public void pack5C_canonicalSerialAndAllThreeScreensPurposeBinding() throws Exception {
+        // 1) Authoritative server serial takes precedence; ANDROID_ID fallback normalizes to "ID:<HEX>" matching Backend discoveryIdentity
+        DeviceIdentifier.Result hwSerial = new DeviceIdentifier.Result(
+                "SN", "SN-MT90-01", "", "BUILD_SERIAL", "SN-MT90-01", "SN-MT90-01", "SN-MT90-01", "SN-MT90-01", "", "abc123");
+        DeviceIdentifier.Result androidIdOnly = new DeviceIdentifier.Result(
+                "ID", "deadbeef01", "", "ANDROID_ID", "deadbeef01", "DEADBEEF01", "", "", "", "deadbeef01");
+        assertEquals("ID:DEADBEEF01", DeviceOtpV21.resolveCanonicalSerial("ID:DEADBEEF01", hwSerial));
+        assertEquals("SN-MT90-01", DeviceOtpV21.resolveCanonicalSerial("", hwSerial));
+        assertEquals("ID:DEADBEEF01", DeviceOtpV21.resolveCanonicalSerial("", androidIdOnly));
+        assertEquals("ID:DEADBEEF01", DeviceOtpV21.resolveCanonicalSerial("  ID:DEADBEEF01  ", androidIdOnly));
+
+        // 2) Cross-language parity with Rust pack5_c_v21_otp_dpapi_offline_reconcile_and_rust_java_vectors:
+        //    Screen 1 (Thoát MNV -> EXIT_SESSION), Screen 2 (Quản trị -> ADMIN), Screen 3 (Mở khóa PDA -> ADMIN, NEVER unscoped REC4)
+        byte[] key = ManagedApps.unhex("488dbee59a593d2a3074e3a7b00b223dca221aa1052fa2bec5c801230e0a8800");
+        String dk = "000000000000000000000000000000000000000000000000000000000000000b";
+        String exitCode = DeviceOtpV21.recoveryPurpose4To6(key, DeviceOtpV21.Purpose.EXIT_SESSION, dk, "SN-V21-001", 1, "0001");
+        String adminAndTimedUnlockCode = DeviceOtpV21.recoveryPurpose4To6(key, DeviceOtpV21.Purpose.ADMIN, dk, "SN-V21-001", 1, "0001");
+        String legacyUnscopedRec4 = DeviceOtpV21.recovery4To6(key, dk, "SN-V21-001", 1, "0001");
+
+        assertEquals("856565", exitCode);
+        assertEquals("512536", adminAndTimedUnlockCode);
+        assertNotEquals("TimedLock/Admin must NOT match legacy unscoped REC4", legacyUnscopedRec4, adminAndTimedUnlockCode);
+        assertNotEquals("EXIT_SESSION and ADMIN must stay strictly isolated", exitCode, adminAndTimedUnlockCode);
+
+        // 3) Canonical ID: serial produces distinct, deterministic 6-digit codes for EXIT_SESSION vs ADMIN
+        String idExit = DeviceOtpV21.recoveryPurpose4To6(key, DeviceOtpV21.Purpose.EXIT_SESSION, dk, "ID:DEADBEEF01", 1, "0420");
+        String idAdmin = DeviceOtpV21.recoveryPurpose4To6(key, DeviceOtpV21.Purpose.ADMIN, dk, "ID:DEADBEEF01", 1, "0420");
+        assertEquals(6, idExit.length());
+        assertEquals(6, idAdmin.length());
+        assertNotEquals(idExit, idAdmin);
+    }
 }
