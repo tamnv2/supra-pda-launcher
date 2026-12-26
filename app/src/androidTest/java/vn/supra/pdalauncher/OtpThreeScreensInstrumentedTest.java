@@ -7,6 +7,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
 import org.json.JSONArray;
 import org.json.JSONObject;
+import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -48,10 +49,20 @@ public class OtpThreeScreensInstrumentedTest {
     @Before
     public void resetState() throws Exception {
         c = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        cleanupAll();
+    }
+
+    @After
+    public void tearDown() throws Exception {
+        cleanupAll();
+    }
+
+    private void cleanupAll() throws Exception {
         DeviceOtpV21.clearForDeletion(c);
+        AdminOtp.clearForDeletion(c);
+        c.getSharedPreferences("managed_revocation_v1", Context.MODE_PRIVATE).edit().clear().commit();
+        OfflineSessionJournal.wipeForRevocation(c);
         c.getSharedPreferences("managed_timed_lock", Context.MODE_PRIVATE).edit().clear().commit();
-        c.getSharedPreferences("managed_offline_journal", Context.MODE_PRIVATE).edit().clear().commit();
-        c.getSharedPreferences("managed_admin_otp", Context.MODE_PRIVATE).edit().clear().commit();
     }
 
     private static JSONObject remote(String deviceKey, String serial, String session, long loanRev, boolean returning, long otpVer, String otpState) throws Exception {
