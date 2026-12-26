@@ -254,6 +254,12 @@ public class OtpThreeScreensInstrumentedTest {
                 dialogRef.set(dlg);
                 assertNotNull(dlg);
                 assertTrue("Admin OTP dialog must be shown", dlg.isShowing());
+            });
+            // Dialog.show() posts OnShowListener asynchronously to Main Looper; drain before clicking.
+            InstrumentationRegistry.getInstrumentation().waitForIdleSync();
+
+            scenario.onActivity(activity -> {
+                AlertDialog dlg = dialogRef.get();
                 EditText input = dlg.findViewById(android.R.id.edit);
                 assertNotNull("Admin OTP dialog must contain EditText", input);
 
@@ -278,8 +284,14 @@ public class OtpThreeScreensInstrumentedTest {
                 assertTrue("Real admin state (guard pause) must change", Prefs.isGuardPaused(activity));
                 assertFalse("Dialog must dismiss on success", dlg.isShowing());
 
-                // 4) Reopen dialog and replay the same ADMIN code -> rejected, callback stays 1
+                // 4) Reopen dialog to test replay rejection
                 AlertDialog dlg2 = activity.showFleetAdminOtpDialog("Quản trị (OTP)", callbackCount::incrementAndGet);
+                dialogRef.set(dlg2);
+            });
+            InstrumentationRegistry.getInstrumentation().waitForIdleSync();
+
+            scenario.onActivity(activity -> {
+                AlertDialog dlg2 = dialogRef.get();
                 EditText input2 = dlg2.findViewById(android.R.id.edit);
                 input2.setText(RUST_ADMIN_DK1_0001);
                 dlg2.getButton(DialogInterface.BUTTON_POSITIVE).performClick();
