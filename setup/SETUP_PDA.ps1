@@ -166,6 +166,38 @@ try {
     if($clockOk){Write-Setup 'DEVICE_CLOCK_WITHIN_PC_60S PASS'}
     else{Write-Setup 'DONG_HO_PDA_CHUA_DONG_BO; kiem tra mang va dong ho may tinh.'}
 
+    # S4: Shared ringer & alert max-volume policy (normal + Device Owner).
+    # Dynamically reads device max volume for RING (2) and ALARM (4) only; never touches CALL or MEDIA.
+    $zenMode=(Device-Adb -Arguments @('shell','settings','get','global','zen_mode') -Label 'RINGER_ZEN_CHECK').Text.Trim()
+    if($zenMode -and $zenMode -ne '0' -and $zenMode -ne 'null'){
+        Write-Setup "RINGER_POLICY CANH_BAO: DND dang bat (zen_mode=$zenMode); OEM/DND co the han che chuong."
+    }
+    $ringerCmd=Device-Adb -Arguments @('shell','cmd','audio','set-ringer-mode','NORMAL') -Label 'RINGER_MODE_NORMAL'
+    if($ringerCmd.Code -ne 0){
+        [void](Device-Adb -Arguments @('shell','settings','put','system','mode_ringer','2') -Label 'RINGER_MODE_FALLBACK')
+    }
+    [void](Device-Adb -Arguments @('shell','settings','put','system','vibrate_when_ringing','0') -Label 'RINGER_NO_VIBRATE')
+    [void](Device-Adb -Arguments @('shell','settings','put','system','apply_ramping_ringer','0') -Label 'RINGER_NO_RAMP')
+    $ringerPolicyOk=$true
+    foreach($streamPair in @(@{Name='RING';Id='2'},@{Name='ALARM';Id='4'})){
+        $sName=$streamPair.Name; $sId=$streamPair.Id
+        $q=Device-Adb -Arguments @('shell','cmd','media_session','volume','--stream',$sId,'--get') -Label "RINGER_GET_$sName"
+        if($q.Text -match 'range=\[\d+\.\.(\d+)\]'){
+            $maxVol=$Matches[1]
+            $setRes=Device-Adb -Arguments @('shell','cmd','media_session','volume','--stream',$sId,'--set',$maxVol) -Label "RINGER_SET_${sName}_MAX"
+            $chkRes=Device-Adb -Arguments @('shell','cmd','media_session','volume','--stream',$sId,'--get') -Label "RINGER_VERIFY_$sName"
+            if($setRes.Code -ne 0 -or $chkRes.Text -notmatch "volume is $maxVol\b"){
+                $ringerPolicyOk=$false
+                Write-Setup "RINGER_POLICY CANH_BAO ($sName): chua dat muc toi da $maxVol (co the bi DND/OEM/fixed volume han che)."
+            }
+        }else{
+            $ringerPolicyOk=$false
+            Write-Setup "RINGER_POLICY CANH_BAO ($sName): thiet bi khong ho tro doc muc am luong toi da qua media_session."
+        }
+    }
+    if($ringerPolicyOk){Write-Setup 'RINGER_POLICY PASS'}
+    else{Write-Setup 'RINGER_POLICY CHUA_XAC_NHAN; kiem tra quyen DND hoac gioi han OEM tren PDA.'}
+
     Write-Setup 'BUOC 4/5: DAT MAN HINH CHINH MAC DINH'
     [void](Device-Adb -Arguments @('shell','cmd','package','set-home-activity','--user','0',$component) -Label 'SET_DEFAULT_HOME' -RequireOk)
     $homeCheck=Device-Adb -Arguments @('shell','cmd','package','resolve-activity','--brief','-a','android.intent.action.MAIN','-c','android.intent.category.HOME') -Label 'VERIFY_DEFAULT_HOME' -RequireOk

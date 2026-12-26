@@ -111,7 +111,8 @@ final class ManagedRelay {
         NoticeOverlayService.stop(c);
         ManagedEvents.stop();
         ManagedCredential.clearForDeletion(c);AdminOtp.clearForDeletion(c);DeviceOtpV21.clearForDeletion(c);
-        for(String name:new String[]{"managed_relay_sync","managed_timed_lock","managed_notice_v1","remote_apk_v1","managed_charge_v1","managed_device_condition","managed_operational_state_v1","managed_trusted_clock_v21"}){
+        LocateController.onLifecycleRevokedOrHandover(c);
+        for(String name:new String[]{"managed_relay_sync","managed_timed_lock","managed_locate_v1","managed_notice_v1","remote_apk_v1","managed_charge_v1","managed_device_condition","managed_operational_state_v1","managed_trusted_clock_v21"}){
             if(!c.getSharedPreferences(name,Context.MODE_PRIVATE).edit().clear().commit())throw new IllegalStateException("Deletion cache cleanup failed");
         }
         Prefs.resetRegistryForDeletion(c);
@@ -130,7 +131,8 @@ final class ManagedRelay {
         ManagedCredential.clearForDeletion(c);
         AdminOtp.clearForDeletion(c);
         DeviceOtpV21.clearForDeletion(c);
-        for(String name:new String[]{"managed_relay_sync","managed_timed_lock","managed_notice_v1","remote_apk_v1","managed_charge_v1","managed_device_condition","managed_operational_state_v1","managed_trusted_clock_v21"}){
+        LocateController.onLifecycleRevokedOrHandover(c);
+        for(String name:new String[]{"managed_relay_sync","managed_timed_lock","managed_locate_v1","managed_notice_v1","remote_apk_v1","managed_charge_v1","managed_device_condition","managed_operational_state_v1","managed_trusted_clock_v21"}){
             c.getSharedPreferences(name,Context.MODE_PRIVATE).edit().clear().apply();
         }
         Prefs.resetRegistryForDeletion(c);
@@ -168,6 +170,7 @@ final class ManagedRelay {
         if(!LockController.securityLocked(c)&&(OfflineSessionJournal.offlineJournalPending(c)||OfflineSessionJournal.pending(c).length()>0))request.put("journal_pending",true);
         if(android.os.Build.VERSION.SDK_INT>=29)request.put("apk_v1",true).put("apk_delivery_v2",true).put("apk_remove_v1",EnterprisePolicy.isOwner(c));
         if(SessionLinkQa.trustedPackage(c))request.put("session_link_qa_v1",true);
+        LocateController.populateSyncRequest(c,request);
         long locallyReleased=TimedLock.localUnlockRevision(c);
         if(locallyReleased>0)request.put("lock_local_unlock_revision",locallyReleased);
         long rejectedLockRev=TimedLock.rejectedRevision(c);
@@ -243,6 +246,7 @@ final class ManagedRelay {
             throw new ReapprovalPending();
         }
         TimedLock.accept(c,value.optJSONObject("timed_lock"));
+        try{LocateController.accept(c,value.optJSONObject("locate"));}catch(Exception ignored){LauncherDiagnostics.recordOperationalEvent(c,"managed_locate","snapshot_invalid");}
         try{
             java.util.List<String> revokedNotices=NoticeInbox.applyRevocations(c,value.optJSONArray("revoked_notices"));
             if(!revokedNotices.isEmpty())NoticeOverlayService.handleRevoked(c,revokedNotices);

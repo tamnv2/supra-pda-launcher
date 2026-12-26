@@ -277,7 +277,7 @@ enum Cmd{
     BeginOtpPairing(String),ConfirmOtpPairing(String),RevokeOtpKey(String),
     OfflineExitOtp{device_key:String,challenge:String,employee:String},
     Login(String,Zeroizing<String>),Resume,ResumeOtp(String,Zeroizing<String>),BeginAuthenticator(bool,Zeroizing<String>),ConfirmAuthenticator(Zeroizing<String>),CancelAuthenticator,RequestCode(String),ResendCode(String),Logout,Sync,RefreshState,RealtimeWake,
-    Otp(String,String),TimedLock(Vec<String>,u32),TimedLockIndefinite(Vec<String>),Return(Vec<(String,String,i64)>),Save(Vec<Edit>,i64),History(u32),
+    Otp(String,String),TimedLock(Vec<String>,u32),TimedLockIndefinite(Vec<String>),LocateStart(Vec<String>),LocateStop(Vec<String>),Return(Vec<(String,String,i64)>),Save(Vec<Edit>,i64),History(u32),
     NoticeSend(String,Vec<String>,String,u32,u64),NoticeStatus(String),NoticeList(String,u32,u32,u64),NoticeRevoke(String,Option<Vec<String>>,String,String,String,u64),
     ApkRemove(String,String,String,u64,String,u32,Zeroizing<String>),
     ApkInspect(PathBuf,PathBuf,PathBuf,PathBuf,Arc<AtomicBool>),ApkSend(String,Vec<String>,u32,supra_pda_manager_core::remote_apk::Manifest,PathBuf,Zeroizing<String>),ApkStatus(String,bool,Zeroizing<String>),
@@ -291,7 +291,7 @@ impl Cmd{
             Cmd::Guarded(_,inner)=>inner.is_mutation(),
             Cmd::V2SecurityLock(..)|Cmd::V2LockDevice(..)|Cmd::V2RecallLoan(..)|Cmd::V2Unlock(..)|Cmd::V2ReassignRevokeLock{..}|Cmd::V2Batch{..}|Cmd::V2UpdateCondition{..}|Cmd::V2AssetUpdate(..)|Cmd::V2AssetUpdateBatch(..)|Cmd::V21OtpProvision{..}|Cmd::V21PolicyBatchApply(..)
             |Cmd::BeginOtpPairing(..)|Cmd::ConfirmOtpPairing(..)|Cmd::RevokeOtpKey(..)
-            |Cmd::TimedLock(..)|Cmd::TimedLockIndefinite(..)|Cmd::Return(..)|Cmd::Save(..)|Cmd::NoticeSend(..)|Cmd::NoticeRevoke(..)
+            |Cmd::TimedLock(..)|Cmd::TimedLockIndefinite(..)|Cmd::LocateStart(..)|Cmd::LocateStop(..)|Cmd::Return(..)|Cmd::Save(..)|Cmd::NoticeSend(..)|Cmd::NoticeRevoke(..)
             |Cmd::ApkRemove(..)|Cmd::ApkSend(..)|Cmd::Approve(..)|Cmd::Condition(..)
             |Cmd::ResetDeviceApproval(..)|Cmd::ResetDeviceApprovalBatch(..)|Cmd::DeleteDevice{..}|Cmd::DeleteDeviceBatch{..}
             |Cmd::ResolveConflict(..)|Cmd::MaintenanceRequest(..)|Cmd::MaintenanceCancel(..)
@@ -341,6 +341,8 @@ impl Cmd{
             Cmd::BeginOtpPairing(k)|Cmd::ConfirmOtpPairing(k)|Cmd::RevokeOtpKey(k)=>(OpKind::TargetMutation(single(k)),"Ghép nối Offline OTP".into()),
             Cmd::TimedLock(keys,_)=>(OpKind::TargetMutation(multi(keys)),"Khóa hẹn giờ".into()),
             Cmd::TimedLockIndefinite(keys)=>(OpKind::TargetMutation(multi(keys)),"Khóa vô thời hạn".into()),
+            Cmd::LocateStart(keys)=>(OpKind::TargetMutation(multi(keys)),"Định vị PDA".into()),
+            Cmd::LocateStop(keys)=>(OpKind::TargetMutation(multi(keys)),"Tắt cảnh báo Định vị".into()),
             Cmd::Return(items)=>(OpKind::TargetMutation(items.iter().map(|(k,_,_)|k.clone()).collect()),"Trả máy".into()),
             Cmd::NoticeSend(_,keys,..)=>(OpKind::TargetMutation(multi(keys)),"Gửi thông báo".into()),
             Cmd::NoticeRevoke(_,keys,..)=>(OpKind::TargetMutation(keys.as_deref().map(multi).unwrap_or_default()),"Thu hồi thông báo".into()),
@@ -758,6 +760,81 @@ impl Worker{
             }
         }
         m
+    }
+    fn execute_locate(&mut self,keys:Vec<String>,start:bool,out:&mut Update)->Result<String,String>{
+        let verb=if start{"Định vị"}else{"tắt cảnh báo Định vị"};
+        if keys.is_empty()||keys.len()>100||keys.iter().any(|k|!valid_device_key(k)){
+            return Err(format!("Lệnh {verb} không hợp lệ"));
+        }
+        let distinct:BTreeSet<&str>=keys.iter().map(String::as_str).collect();
+        if distinct.len()!=keys.len(){return Err(format!("Danh sách PDA {verb} có thiết bị bị trùng"));}
+        if self.server_supports_locate_v1!=ServerCapability::Supported{
+            return Err("Máy chủ chưa hỗ trợ Định vị (cần cập nhật backend)".into());
+        }
+        let started=Instant::now();
+        let req_id=uuid::Uuid::new_v4().to_string();
+        let action=if start{"START"}else{"STOP"};
+        let reply=self.relay()?.locate(&keys,action,&req_id).map_err(|e|{
+            let m=err(e);
+            supra_pda_manager_core::diagnostics::record("locate","error",&m,None,started.elapsed().as_millis() as u64,&req_id);
+            m
+        })?;
+        let results=reply.get("results").and_then(Value::as_array).ok_or_else(||"Phản hồi Định vị thiếu danh sách kết quả".to_owned())?;
+        if results.len()!=keys.len(){
+            return Err("Phản hồi Định vị không khớp số PDA đã gửi — vui lòng đồng bộ lại để đối soát (không gửi lại lệnh).".into());
+        }
+        let known_rows=self.devices().unwrap_or_default();
+        let serial_for=|k:&str|->String{
+            known_rows.iter().find(|r|string(r,"device_key")==k).map(|r|string(r,"serial").to_owned()).filter(|s|!s.is_empty()).unwrap_or_else(||format!("PDA-{}…",&k[..6.min(k.len())]))
+        };
+        let reason_vi=|code:&str|->&'static str{match code{
+            "LOCATE_UNSUPPORTED"=>"Launcher cũ chưa hỗ trợ Định vị (cần cập nhật)",
+            "MANUAL_ASSET_NOT_ENROLLED"=>"tài sản nhập tay chưa đăng ký",
+            "PDA_MAINTENANCE_ACTIVE"=>"đang bảo trì",
+            "PDA_REAPPROVAL_PENDING"=>"đang chờ duyệt lại",
+            "PDA_DELETE_PENDING"=>"đang chờ xóa",
+            "PDA_NOT_REGISTERED"=>"chưa đăng ký",
+            _=>"máy chủ từ chối",
+        }};
+        let mut accepted=0usize;
+        let mut failed_msgs=Vec::new();
+        let mut seen:BTreeSet<&str>=BTreeSet::new();
+        for item in results{
+            let dk=item.get("device_key").and_then(Value::as_str).ok_or("Phản hồi Định vị thiếu device_key")?;
+            if !distinct.contains(dk)||!seen.insert(dk){
+                return Err("Phản hồi Định vị chứa thiết bị không khớp hoặc trùng lặp — vui lòng đồng bộ để đối soát.".into());
+            }
+            if item.get("ok").and_then(Value::as_bool)==Some(true){
+                if item.get("revision").and_then(Value::as_u64).unwrap_or(0)==0{
+                    return Err("Phản hồi Định vị thiếu revision hợp lệ.".into());
+                }
+                accepted+=1;
+            }else{
+                let ec=item.get("error_code").and_then(Value::as_str).unwrap_or("REJECTED");
+                failed_msgs.push(format!("{}: {}",serial_for(dk),reason_vi(ec)));
+            }
+        }
+        let diag_res=if failed_msgs.is_empty(){"ok"}else if accepted>0{"partial"}else{"error"};
+        supra_pda_manager_core::diagnostics::record("locate",diag_res,if failed_msgs.is_empty(){""}else{"PARTIAL_OR_REJECTED"},Some(200),started.elapsed().as_millis() as u64,&req_id);
+        let sync_err=if accepted>0{
+            match self.sync(){
+                Ok(_)=>{if let Ok(rows)=self.devices(){out.rows=Some(rows);} None}
+                Err(e)=>Some(e),
+            }
+        }else{None};
+        if accepted==0{
+            return Err(format!("Không thể gửi lệnh {verb} cho {}/{} PDA: {}",failed_msgs.len(),keys.len(),failed_msgs.join("; ")));
+        }
+        let mut summary=if failed_msgs.is_empty(){
+            if start{format!("Đã gửi lệnh Định vị cho {accepted}/{} PDA (chờ PDA phát chuông)",keys.len())}
+            else{format!("Đã gửi lệnh tắt cảnh báo Định vị cho {accepted}/{} PDA",keys.len())}
+        }else{
+            format!("Lệnh {verb}: đã gửi {accepted}/{} PDA • Từ chối {}: {}",keys.len(),failed_msgs.len(),failed_msgs.join("; "))
+        };
+        if let Some(se)=sync_err{
+            summary.push_str(&format!(" • Đồng bộ đối soát sau ghi lỗi ({se}): chỉ làm mới để đối soát (không gửi lại lệnh)"));
+        }
+        Ok(summary)
     }
     fn execute_timed_lock(&mut self,keys:Vec<String>,minutes:u32,out:&mut Update)->Result<String,String>{
         self.execute_timed_lock_mode(keys,if minutes==0{"UNLOCK"}else{"TIMED"},minutes,out)
@@ -2416,6 +2493,12 @@ impl Worker{
             Cmd::TimedLockIndefinite(keys)=>{
                 self.execute_timed_lock_mode(keys,"INDEFINITE",0,out)
             }
+            Cmd::LocateStart(keys)=>{
+                self.execute_locate(keys,true,out)
+            }
+            Cmd::LocateStop(keys)=>{
+                self.execute_locate(keys,false,out)
+            }
             Cmd::Return(targets)=>{
                 if targets.is_empty()||targets.len()>1000||targets.iter().any(|(key,session,rev)|key.len()!=64||session.is_empty()||*rev<0){
                     return Err("Danh sách trả PDA không hợp lệ".into());
@@ -3571,6 +3654,21 @@ mod account_id_tests{
                                             (200,serde_json::json!({"accepted":keys.len(),"until_ms":0,"server_now_ms":now_ms}))
                                         }
                                     }
+                                    "/api/agent/pda-manager/v1/locate"=>{
+                                        let keys=body_val.get("device_keys").and_then(Value::as_array).cloned().unwrap_or_default();
+                                        let act=body_val.get("action").and_then(Value::as_str).unwrap_or("START");
+                                        let mut res=Vec::new();
+                                        for k in &keys{
+                                            let ks=k.as_str().unwrap_or("");
+                                            if ks==dk{
+                                                res.push(serde_json::json!({"device_key":ks,"ok":true,"revision":3,"desired_state":if act=="START"{"RINGING"}else{"IDLE"},"status":if act=="START"{"PENDING_DELIVERY"}else{"CANCELLED"}}));
+                                            }else{
+                                                res.push(serde_json::json!({"device_key":ks,"ok":false,"status":"REJECTED","error_code":"LOCATE_UNSUPPORTED"}));
+                                            }
+                                        }
+                                        let acc=res.iter().filter(|r|r["ok"]==serde_json::json!(true)).count();
+                                        (200,serde_json::json!({"accepted":acc,"rejected":res.len()-acc,"action":act,"results":res}))
+                                    }
                                     _=>{(404,serde_json::json!({"error":"NOT_FOUND"}))}
                                 };
                                 drop(st);
@@ -3954,6 +4052,35 @@ mod account_id_tests{
             let pending_row=serde_json::json!({"device_key":&a,"lock_indefinite_active":false,"lock_until_ms":0,"lock_status":"PENDING_DELIVERY"});
             assert!(!model::row_timed_lock_active(&pending_row,1_700_000_000_000));
             assert!(!model::row_locked_from_snapshot(&pending_row,1_700_000_000_000));
+        }
+
+        #[test]fn pack5_s4_locate_start_stop_capability_and_validation(){
+            let profile=IsolatedTestProfile::new("s4");
+            let a="a".repeat(64);
+            let b="b".repeat(64);
+            let k_hex="488dbee59a593d2a3074e3a7b00b223dca221aa1052fa2bec5c801230e0a8800";
+            let relay=LocalMockRelay::start(MockRelayState{advertise_per_target:true,advertise_locate_v1:false,..Default::default()},&a,"SN-S4-A",k_hex);
+            let _url_guard=supra_pda_manager_core::relay::override_thread_test_base_url(&relay.url);
+
+            let mut w=open_worker_at(&profile.db_path);
+            let mut out=Update::blank();
+            w.action(Cmd::Login("tamnv2".into(),Zeroizing::new("synthetic-proof".into())),&mut out).unwrap();
+
+            // 1) Server without locate_v1 -> blocked locally with clear upgrade error
+            assert_eq!(w.server_supports_locate_v1,ServerCapability::Unsupported);
+            let mut out_no=Update::blank();
+            let err_no=w.action(Cmd::LocateStart(vec![a.clone()]),&mut out_no).expect_err("locate must block when backend unsupported");
+            assert!(err_no.contains("Định vị")&&err_no.contains("cập nhật"),"got: {err_no}");
+
+            // 2) Server with locate_v1 -> mixed START (a ok, b LOCATE_UNSUPPORTED) and STOP
+            relay.state.lock().unwrap().advertise_locate_v1=true;
+            w.server_supports_locate_v1=ServerCapability::Supported;
+            let mut out_start=Update::blank();
+            let msg_start=w.action(Cmd::LocateStart(vec![a.clone(),b.clone()]),&mut out_start).expect("mixed locate start");
+            assert!(msg_start.contains("1/2")&&msg_start.contains("Launcher cũ"),"got: {msg_start}");
+            let mut out_stop=Update::blank();
+            let msg_stop=w.action(Cmd::LocateStop(vec![a.clone()]),&mut out_stop).expect("locate stop");
+            assert!(msg_stop.contains("tắt cảnh báo Định vị"),"got: {msg_stop}");
         }
     }
 }

@@ -93,6 +93,19 @@ public class MainActivity extends Activity {
     private TextView timedLockCountdown,timedLockHint;
     private EditText timedLockOtp;
     private Button timedLockRecovery;
+    private LinearLayout locateBanner;
+    private boolean ringerReceiverRegistered;
+    private final android.content.BroadcastReceiver ringerReceiver=new android.content.BroadcastReceiver(){
+        @Override public void onReceive(Context ctx,Intent intent){
+            if(!RingerPolicy.isSelfEnforcing()){
+                RingerPolicy.enforce(ctx,"audio_changed");
+            }
+        }
+    };
+    private void updateLocateBannerUi(){
+        if(locateBanner==null)return;
+        locateBanner.setVisibility(LocateController.isRinging(this)?View.VISIBLE:View.GONE);
+    }
     private TextView operationalStatusBanner;
     private long displayedLockRevision=-1;
     private boolean timedLockRecoveryMode;
@@ -245,6 +258,17 @@ public class MainActivity extends Activity {
             packageReceiverRegistered=true;
         }
         Prefs.clearAdminSession(this);
+        RingerPolicy.enforce(this,"resume");
+        LocateController.setListener(ringing->handler.post(this::updateLocateBannerUi));
+        updateLocateBannerUi();
+        if(!ringerReceiverRegistered){
+            android.content.IntentFilter rf=new android.content.IntentFilter();
+            rf.addAction(android.media.AudioManager.RINGER_MODE_CHANGED_ACTION);
+            rf.addAction("android.media.VOLUME_CHANGED_ACTION");
+            if(android.os.Build.VERSION.SDK_INT>=33)registerReceiver(ringerReceiver,rf,Context.RECEIVER_NOT_EXPORTED);
+            else registerReceiver(ringerReceiver,rf);
+            ringerReceiverRegistered=true;
+        }
         if(EnterprisePolicy.isOwner(this))MANAGED_IO.execute(()->{
             try{EnterprisePolicy.ensureOwnerDefaults(getApplicationContext());DeviceRegistryClient.syncIfNeeded(getApplicationContext());}
             catch(RuntimeException e){android.util.Log.w("SUPRA_SETUP","OWNER_DEFAULTS_"+e.getClass().getSimpleName());}
@@ -305,6 +329,8 @@ public class MainActivity extends Activity {
         stopWifiIndicator();
         OfflineSessionJournal.prefs(this).unregisterOnSharedPreferenceChangeListener(journalUiListener);handler.removeCallbacks(managedUiRefresh);
         if(packageReceiverRegistered){unregisterReceiver(packageReceiver);packageReceiverRegistered=false;}
+        if(ringerReceiverRegistered){try{unregisterReceiver(ringerReceiver);}catch(Exception ignored){}ringerReceiverRegistered=false;}
+        LocateController.setListener(null);
         handler.removeCallbacks(clockTick);handler.removeCallbacks(managedTick);handler.removeCallbacks(lockUiTick);ManagedEvents.clearDiscovery();
         if (timeReceiverRegistered) {
             try { unregisterReceiver(timeReceiver); } catch (Exception ignored) { }
@@ -424,6 +450,36 @@ public class MainActivity extends Activity {
         metaRow.addView(battery, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         root.addView(metaRow);
+
+        locateBanner=new LinearLayout(this);
+        locateBanner.setOrientation(LinearLayout.VERTICAL);
+        locateBanner.setPadding(dp(12),dp(10),dp(12),dp(10));
+        locateBanner.setBackground(roundRect(0xFFFEE2E2,12f,true));
+        locateBanner.setVisibility(View.GONE);
+        TextView locateTitle=new TextView(this);
+        locateTitle.setText("Đang phát chuông tìm PDA");
+        locateTitle.setTextColor(0xFFB91C1C);
+        locateTitle.setTypeface(Typeface.DEFAULT,Typeface.BOLD);
+        locateTitle.setTextSize(compact?14f:16f);
+        locateTitle.setGravity(Gravity.CENTER);
+        locateBanner.addView(locateTitle,new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,LinearLayout.LayoutParams.WRAP_CONTENT));
+        Button stopLocateBtn=new Button(this);
+        stopLocateBtn.setAllCaps(false);
+        stopLocateBtn.setText("Tắt chuông cảnh báo");
+        stopLocateBtn.setTextSize(compact?14f:16f);
+        stopLocateBtn.setTextColor(0xFFFFFFFF);
+        stopLocateBtn.setBackground(roundRect(0xFFDC2626,10f,false));
+        stopLocateBtn.setOnClickListener(v->{
+            LocateController.stopLocal(MainActivity.this);
+            updateLocateBannerUi();
+            ManagedSync.invalidate(MainActivity.this);
+        });
+        LinearLayout.LayoutParams stopLp=new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,dp(48));
+        stopLp.topMargin=dp(8);
+        locateBanner.addView(stopLocateBtn,stopLp);
+        LinearLayout.LayoutParams locBannerLp=new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,LinearLayout.LayoutParams.WRAP_CONTENT);
+        locBannerLp.setMargins(0,dp(4),0,dp(6));
+        root.addView(locateBanner,locBannerLp);
 
         managedEmployeeInput=new EditText(this);
         managedEmployeeInput.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
