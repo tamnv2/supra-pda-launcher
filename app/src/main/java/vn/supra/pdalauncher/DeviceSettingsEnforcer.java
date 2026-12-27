@@ -48,7 +48,12 @@ final class DeviceSettingsEnforcer {
     private static final String KEY_LEASE_EXPIRES = "lease_expires_elapsed";
     private static final String KEY_LEASE_BOOT = "lease_boot_count";
     private static final String KEY_LEASE_PROCESS = "lease_process_token";
+    private static final String KEY_LEASE_UID = "lease_uid";
     private static final long COALESCE_MS = 600L;
+    // Strict leaf locks: NEVER call MaintenanceLease or coordinator while holding these.
+    private static final Object EXCEPTIONS_LOCK = new Object();
+    private static final Object LEASE_STORE_LOCK = new Object();
+    private static final Object ENFORCE_IO_LOCK = new Object();
 
     private static volatile boolean selfEnforcing;
     private static long lastEnforceElapsed = -10_000L;
@@ -102,14 +107,16 @@ final class DeviceSettingsEnforcer {
         }
     }
 
-    static synchronized DeviceSettingsPolicy.Exceptions loadExceptions(Context c) {
-        ensureDeviceScope(c);
-        String raw = prefs(c).getString(KEY_EXCEPTIONS, "");
-        if (raw == null || raw.isEmpty()) return new DeviceSettingsPolicy.Exceptions();
-        try {
-            return DeviceSettingsPolicy.Exceptions.fromJson(new JSONObject(raw));
-        } catch (Exception ignored) {
-            return new DeviceSettingsPolicy.Exceptions();
+    static DeviceSettingsPolicy.Exceptions loadExceptions(Context c) {
+        synchronized (EXCEPTIONS_LOCK) {
+            ensureDeviceScope(c);
+            String raw = prefs(c).getString(KEY_EXCEPTIONS, "");
+            if (raw == null || raw.isEmpty()) return new DeviceSettingsPolicy.Exceptions();
+            try {
+                return DeviceSettingsPolicy.Exceptions.fromJson(new JSONObject(raw));
+            } catch (Exception ignored) {
+                return new DeviceSettingsPolicy.Exceptions();
+            }
         }
     }
 
@@ -122,12 +129,14 @@ final class DeviceSettingsEnforcer {
     }
 
     private static void saveExceptions(Context c, DeviceSettingsPolicy.Exceptions ex) {
-        try {
-            prefs(c).edit()
-                    .putString(KEY_DEVICE, deviceKey(c))
-                    .putString(KEY_EXCEPTIONS, ex.toJson().toString())
-                    .commit();
-        } catch (Exception ignored) { }
+        synchronized (EXCEPTIONS_LOCK) {
+            try {
+                prefs(c).edit()
+                        .putString(KEY_DEVICE, deviceKey(c))
+                        .putString(KEY_EXCEPTIONS, ex.toJson().toString())
+                        .commit();
+            } catch (Exception ignored) { }
+        }
     }
 
     private static void ensureTorchCallback(Context c) {
@@ -344,126 +353,129 @@ final class DeviceSettingsEnforcer {
     }
 
     /** Called immediately when an authenticated 5-minute guard pause lease starts. */
-    static synchronized void onLeaseStarted(Context c) {
+    static void onLeaseStarted(Context c) {
         onLeaseStarted(c, MaintenanceLease.snapshotState(c));
     }
 
-    static synchronized void onLeaseStarted(Context c, MaintenanceLease.State leaseState) {
+    static void onLeaseStarted(Context c, MaintenanceLease.State leaseState) {
         if (c == null || leaseState == null || lifecycleBlocked(c)) return;
-        ensureDeviceScope(c);
-        SharedPreferences p = prefs(c);
-        if (p.getBoolean(KEY_LEASE_ACTIVE, false)) return; // Already active: never overwrite baseline.
         DeviceSettingsPolicy.Snapshot baseline = captureSnapshot(c);
-        p.edit()
-                .putString(KEY_DEVICE, deviceKey(c))
-                .putBoolean(KEY_LEASE_ACTIVE, true)
-                .putLong(KEY_LEASE_ID, leaseState.startedAtElapsed)
-                .putLong(KEY_LEASE_START, leaseState.startedAtElapsed)
-                .putLong(KEY_LEASE_EXPIRES, leaseState.expiresAtElapsed)
-                .putInt(KEY_LEASE_BOOT, leaseState.bootCount)
-                .putString(KEY_LEASE_PROCESS, leaseState.processToken)
-                .putString(KEY_PRE_LEASE, snapshotToJson(baseline).toString())
-                .putString(KEY_CHANGED_TOGGLES, "{}")
-                .putString(KEY_CHANGED_VOLS, "{}")
-                .putBoolean(KEY_CHANGED_RINGER, false)
-                .putString(KEY_LAST_TOGGLES, "{}")
-                .putString(KEY_LAST_VOLS, "{}")
-                .putString(KEY_LAST_MAX_VOLS, "{}")
-                .remove(KEY_LAST_RINGER)
-                .putLong(KEY_LAST_ELAPSED, -1L)
-                .commit();
+        synchronized (LEASE_STORE_LOCK) {
+            ensureDeviceScope(c);
+            SharedPreferences p = prefs(c);
+            String existingUid = p.getString(KEY_LEASE_UID, "");
+            if (p.getBoolean(KEY_LEASE_ACTIVE, false) && existingUid.equals(leaseState.leaseId)) return;
+            p.edit()
+                    .putString(KEY_DEVICE, deviceKey(c))
+                    .putBoolean(KEY_LEASE_ACTIVE, true)
+                    .putString(KEY_LEASE_UID, leaseState.leaseId)
+                    .putLong(KEY_LEASE_ID, leaseState.startedAtElapsed)
+                    .putLong(KEY_LEASE_START, leaseState.startedAtElapsed)
+                    .putLong(KEY_LEASE_EXPIRES, leaseState.expiresAtElapsed)
+                    .putInt(KEY_LEASE_BOOT, leaseState.bootCount)
+                    .putString(KEY_LEASE_PROCESS, leaseState.processToken)
+                    .putString(KEY_PRE_LEASE, snapshotToJson(baseline).toString())
+                    .putString(KEY_CHANGED_TOGGLES, "{}")
+                    .putString(KEY_CHANGED_VOLS, "{}")
+                    .putBoolean(KEY_CHANGED_RINGER, false)
+                    .putString(KEY_LAST_TOGGLES, "{}")
+                    .putString(KEY_LAST_VOLS, "{}")
+                    .putString(KEY_LAST_MAX_VOLS, "{}")
+                    .remove(KEY_LAST_RINGER)
+                    .putLong(KEY_LAST_ELAPSED, -1L)
+                    .commit();
+        }
         // Temporarily lift narrow DPM restrictions so the admin can adjust during the 5-min window.
         clearAllManagedDpmRestrictions(c);
     }
 
     /**
-     * Single transition entry-point invoked BEFORE MaintenanceLease clears its persisted state.
-     * - expiredClean=true (natural expiry): NEVER captures live post-expiry state; commits ONLY
-     *   values already verified strictly inside [start, expires).
-     * - earlyStop=true (stopped while still ACTIVE): captures one final snapshot verified against
-     *   [start, expires) before committing.
-     * - both false (invalid/reboot/corrupt): discards WITHOUT committing any new exceptions.
+     * Deadlock-free transition handler executed strictly with {@link LeaseTransitionCoordinator}'s
+     * lock RELEASED. Guards the exception write via {@code applyIfCurrent(ticket, ...)} so a
+     * concurrent revoke/reboot/new lease can never be overwritten or committed twice.
      */
-    static synchronized void onLeaseTransition(
-            Context c,
-            MaintenanceLease.State state,
-            boolean expiredClean,
-            boolean earlyStop,
-            long nowElapsed,
-            int currentBoot) {
-        if (c == null) return;
-        ensureDeviceScope(c);
-        SharedPreferences p = prefs(c);
-        if (!p.getBoolean(KEY_LEASE_ACTIVE, false)) return;
-        if (lifecycleBlocked(c) || (!expiredClean && !earlyStop)) {
-            discardLeaseWithoutCommit(c);
+    static void handleClaimedTransition(Context c, LeaseTransitionCoordinator.TransitionTicket ticket) {
+        if (c == null || ticket == null || ticket.lease == null) return;
+        final String targetUid = ticket.lease.leaseId;
+        if (lifecycleBlocked(c) || !ticket.shouldCommitExceptions()) {
+            discardLeaseIfMatches(c, targetUid);
             return;
         }
-        DeviceSettingsPolicy.LeaseRecord rec = loadLeaseRecord(p);
-        if (state != null) {
-            if (rec.startedElapsed != state.startedAtElapsed || rec.expiresElapsed != state.expiresAtElapsed) {
-                // Stale or mismatched lease record: never let an old lease mutate current exceptions.
-                discardLeaseWithoutCommit(c);
+        final boolean earlyStop = (ticket.kind == LeaseTransitionCoordinator.OutcomeKind.EARLY_STOP);
+        final DeviceSettingsPolicy.LeaseRecord rec;
+        synchronized (LEASE_STORE_LOCK) {
+            ensureDeviceScope(c);
+            SharedPreferences p = prefs(c);
+            if (!p.getBoolean(KEY_LEASE_ACTIVE, false)) return;
+            String storedUid = p.getString(KEY_LEASE_UID, "");
+            if (!storedUid.isEmpty() && !targetUid.isEmpty() && !storedUid.equals(targetUid)) {
+                // Record now belongs to a newer lease; never touch it!
+                return;
+            }
+            rec = loadLeaseRecord(p);
+            if (rec.startedElapsed != ticket.lease.startedElapsed
+                    || rec.expiresElapsed != ticket.lease.expiresElapsed) {
                 return;
             }
         }
         DeviceSettingsPolicy.Snapshot earlySnap = null;
-        long startRead = nowElapsed;
-        long endRead = nowElapsed;
+        long startRead = ticket.observedNowElapsed;
+        long endRead = ticket.observedNowElapsed;
         boolean transientEvent = LocateController.isRinging(c);
         if (earlyStop) {
             startRead = SystemClock.elapsedRealtime();
             earlySnap = captureSnapshot(c);
             endRead = SystemClock.elapsedRealtime();
         }
-        DeviceSettingsPolicy.Exceptions ex = loadExceptions(c);
-        boolean committed = rec.commitAt(
-                earlyStop,
-                earlySnap,
-                startRead,
-                endRead,
-                currentBoot,
-                MaintenanceLease.processToken(),
-                deviceKey(c),
-                transientEvent,
-                ex);
-        if (committed) {
-            saveExceptions(c, ex);
-        }
-        discardLeaseWithoutCommit(c);
-        enforce(c, "lease_end", true);
+        final DeviceSettingsPolicy.Snapshot finalEarlySnap = earlySnap;
+        final long finalStartRead = startRead;
+        final long finalEndRead = endRead;
+        final boolean finalTransient = transientEvent;
+        final String currentDev = deviceKey(c);
+        final String currentProc = MaintenanceLease.processToken();
+
+        // Check ticket validity atomically RIGHT BEFORE writing exceptions.
+        MaintenanceLease.coordinator().applyIfCurrent(ticket, () -> {
+            DeviceSettingsPolicy.Exceptions ex = loadExceptions(c);
+            boolean committed = rec.commitAt(
+                    earlyStop,
+                    finalEarlySnap,
+                    finalStartRead,
+                    finalEndRead,
+                    ticket.observedBoot,
+                    currentProc,
+                    currentDev,
+                    finalTransient,
+                    ex);
+            if (committed) {
+                saveExceptions(c, ex);
+            }
+        });
+        discardLeaseIfMatches(c, targetUid);
+        // Mark transition complete BEFORE running one final enforcement pass (prevents recursion/re-commit).
+        MaintenanceLease.coordinator().finishTransition(ticket);
+        enforceInternal(c, "lease_end", true, false);
     }
 
-    /** Called when lease ends cleanly (early stop or monotonic expiry). Idempotent (commits once). */
-    static synchronized void onLeaseEndedCleanly(Context c) {
+    /** Clears stored lease metadata ONLY if it matches {@code targetLeaseId} (never wipes a new lease). */
+    private static void discardLeaseIfMatches(Context c, String targetLeaseId) {
         if (c == null) return;
-        SharedPreferences p = prefs(c);
-        if (!p.getBoolean(KEY_LEASE_ACTIVE, false)) return;
-        MaintenanceLease.State leaseState = MaintenanceLease.snapshotState(c);
-        long now = SystemClock.elapsedRealtime();
-        int boot = MaintenanceLease.currentBootCount(c);
-        if (leaseState == null) {
-            // MaintenanceLease was already cleared; evaluate strictly against our own persisted bounds
-            // WITHOUT capturing live post-expiry state.
-            DeviceSettingsPolicy.LeaseRecord rec = loadLeaseRecord(p);
-            MaintenanceLease.State fallback = new MaintenanceLease.State(
-                    rec.startedElapsed, rec.expiresElapsed, rec.bootCount, rec.processToken);
-            MaintenanceLease.LeaseStatus status = MaintenanceLease.classify(fallback, now, boot, MaintenanceLease.processToken());
-            onLeaseTransition(c, fallback, status == MaintenanceLease.LeaseStatus.EXPIRED_CLEAN, false, now, boot);
-            return;
+        synchronized (LEASE_STORE_LOCK) {
+            SharedPreferences p = prefs(c);
+            if (targetLeaseId != null && !targetLeaseId.isEmpty()) {
+                String storedUid = p.getString(KEY_LEASE_UID, "");
+                if (!storedUid.isEmpty() && !storedUid.equals(targetLeaseId)) {
+                    return;
+                }
+            }
+            clearLeasePrefsLocked(p);
         }
-        MaintenanceLease.LeaseStatus status = MaintenanceLease.classify(leaseState, now, boot, MaintenanceLease.processToken());
-        onLeaseTransition(c, leaseState,
-                status == MaintenanceLease.LeaseStatus.EXPIRED_CLEAN,
-                status == MaintenanceLease.LeaseStatus.ACTIVE,
-                now, boot);
     }
 
-    /** Called on boot, revoke, or maintenance reset: never commits new exceptions. */
-    static synchronized void discardLeaseWithoutCommit(Context c) {
-        if (c == null) return;
-        prefs(c).edit()
+    private static void clearLeasePrefsLocked(SharedPreferences p) {
+        p.edit()
                 .putBoolean(KEY_LEASE_ACTIVE, false)
+                .remove(KEY_LEASE_UID)
                 .remove(KEY_LEASE_ID)
                 .remove(KEY_LEASE_START)
                 .remove(KEY_LEASE_EXPIRES)
@@ -481,51 +493,59 @@ final class DeviceSettingsEnforcer {
                 .commit();
     }
 
+    /** Called on boot, revoke, or maintenance reset: never commits new exceptions. */
+    static void discardLeaseWithoutCommit(Context c) {
+        if (c == null) return;
+        synchronized (LEASE_STORE_LOCK) {
+            clearLeasePrefsLocked(prefs(c));
+        }
+    }
+
     /** Called from GuardService 5s tick and MainActivity ticks so expired leases commit in any app. */
-    static synchronized void tick(Context c) {
+    static void tick(Context c) {
         if (c == null) return;
         ensureTorchCallback(c);
         if (lifecycleBlocked(c)) {
-            discardLeaseWithoutCommit(c);
+            MaintenanceLease.revokeOnBoot(c);
             return;
         }
+        // Check lease status through single coordinator FIRST (never while holding any other lock!).
         boolean leaseActive = MaintenanceLease.isActive(c);
-        SharedPreferences p = prefs(c);
-        boolean recordedActive = p.getBoolean(KEY_LEASE_ACTIVE, false);
-        if (recordedActive && !leaseActive) {
-            onLeaseEndedCleanly(c);
+        if (MaintenanceLease.isTransitionInFlight()) return;
+        if (leaseActive) {
+            observeCurrentDuringLease(c);
             return;
         }
-        if (leaseActive && recordedActive) {
-            observeCurrentDuringLease(c, p);
-            return;
+        boolean staleActive;
+        synchronized (LEASE_STORE_LOCK) {
+            staleActive = prefs(c).getBoolean(KEY_LEASE_ACTIVE, false);
         }
-        if (!leaseActive) {
-            enforce(c, "tick", false);
+        if (staleActive) {
+            // MaintenanceLease was cleared externally; discard stale uncommitted metadata without reading live state.
+            discardLeaseWithoutCommit(c);
         }
+        enforceInternal(c, "tick", false, false);
     }
 
-    static synchronized void onSettingEvent(Context c, String reason) {
+    static void onSettingEvent(Context c, String reason) {
         if (c == null || selfEnforcing || lifecycleBlocked(c)) return;
-        SharedPreferences p = prefs(c);
         boolean leaseActive = MaintenanceLease.isActive(c);
-        if (p.getBoolean(KEY_LEASE_ACTIVE, false) && !leaseActive) {
-            onLeaseEndedCleanly(c);
-            return;
-        }
+        if (MaintenanceLease.isTransitionInFlight()) return;
         if (leaseActive) {
-            observeCurrentDuringLease(c, p);
+            observeCurrentDuringLease(c);
             return;
         }
-        enforce(c, reason, false);
+        enforceInternal(c, reason, false, false);
     }
 
     /** Direct in-Launcher button action to turn OFF a single exception and re-lock it. */
-    static synchronized void disableException(Context c, DeviceSettingsPolicy.Toggle toggle) {
+    static void disableException(Context c, DeviceSettingsPolicy.Toggle toggle) {
         if (c == null || toggle == null || lifecycleBlocked(c)) return;
-        DeviceSettingsPolicy.Exceptions ex = loadExceptions(c);
-        ex.setToggleAllowed(toggle, false);
-        saveExceptions(c, ex);
+        synchronized (EXCEPTIONS_LOCK) {
+            DeviceSettingsPolicy.Exceptions ex = loadExceptions(c);
+            ex.setToggleAllowed(toggle, false);
+            saveExceptions(c, ex);
+        }
         enforce(c, "manual_disable_exception", true);
     }
 
@@ -575,16 +595,23 @@ final class DeviceSettingsEnforcer {
         return rec;
     }
 
-    private static void observeCurrentDuringLease(Context c, SharedPreferences p) {
-        DeviceSettingsPolicy.LeaseRecord rec = loadLeaseRecord(p);
+    private static void observeCurrentDuringLease(Context c) {
+        final DeviceSettingsPolicy.LeaseRecord rec;
+        final String storedUid;
+        synchronized (LEASE_STORE_LOCK) {
+            SharedPreferences p = prefs(c);
+            if (!p.getBoolean(KEY_LEASE_ACTIVE, false)) return;
+            storedUid = p.getString(KEY_LEASE_UID, "");
+            rec = loadLeaseRecord(p);
+        }
         if (!rec.active || rec.preLease == null) return;
         long startRead = SystemClock.elapsedRealtime();
         int boot = MaintenanceLease.currentBootCount(c);
         String token = MaintenanceLease.processToken();
         String dev = deviceKey(c);
-        // Reject immediately if already past expiresElapsed before even reading hardware state.
+        // Reject immediately if already past expiresElapsed before reading hardware state.
         if (!rec.isTimestampInLease(startRead, startRead, boot, token, dev)) {
-            onLeaseEndedCleanly(c);
+            MaintenanceLease.isActive(c);
             return;
         }
         DeviceSettingsPolicy.Snapshot cur = captureSnapshot(c);
@@ -592,55 +619,67 @@ final class DeviceSettingsEnforcer {
         // Post-read check rejects callbacks whose read crossed expiresElapsed!
         boolean changed = rec.observeAt(cur, startRead, endRead, boot, token, dev, LocateController.isRinging(c));
         if (!changed) return; // Avoid redundant disk writes when state did not change.
-        try {
-            JSONObject togs = new JSONObject();
-            for (Map.Entry<DeviceSettingsPolicy.Toggle, Boolean> e : rec.toggleChangedInLease.entrySet()) {
-                if (Boolean.TRUE.equals(e.getValue())) togs.put(e.getKey().name(), true);
+        synchronized (LEASE_STORE_LOCK) {
+            SharedPreferences p = prefs(c);
+            if (!p.getBoolean(KEY_LEASE_ACTIVE, false)) return;
+            if (!storedUid.isEmpty() && !storedUid.equals(p.getString(KEY_LEASE_UID, ""))) {
+                return; // Lease changed while capturing snapshot; discard stale observation.
             }
-            JSONObject lastTogs = new JSONObject();
-            for (Map.Entry<DeviceSettingsPolicy.Toggle, Boolean> e : rec.lastValidToggles.entrySet()) {
-                if (e.getValue() != null) lastTogs.put(e.getKey().name(), e.getValue());
-            }
-            JSONObject vols = new JSONObject();
-            for (Map.Entry<DeviceSettingsPolicy.AudioStream, Boolean> e : rec.volumeChangedInLease.entrySet()) {
-                if (Boolean.TRUE.equals(e.getValue())) vols.put(e.getKey().name(), true);
-            }
-            JSONObject lastVols = new JSONObject();
-            JSONObject lastMaxs = new JSONObject();
-            for (Map.Entry<DeviceSettingsPolicy.AudioStream, Integer> e : rec.lastValidVolumes.entrySet()) {
-                if (e.getValue() != null) lastVols.put(e.getKey().name(), e.getValue());
-            }
-            for (Map.Entry<DeviceSettingsPolicy.AudioStream, Integer> e : rec.lastValidMaxVolumes.entrySet()) {
-                if (e.getValue() != null) lastMaxs.put(e.getKey().name(), e.getValue());
-            }
-            SharedPreferences.Editor ed = p.edit()
-                    .putString(KEY_CHANGED_TOGGLES, togs.toString())
-                    .putString(KEY_LAST_TOGGLES, lastTogs.toString())
-                    .putString(KEY_CHANGED_VOLS, vols.toString())
-                    .putString(KEY_LAST_VOLS, lastVols.toString())
-                    .putString(KEY_LAST_MAX_VOLS, lastMaxs.toString())
-                    .putBoolean(KEY_CHANGED_RINGER, rec.ringerChangedInLease)
-                    .putLong(KEY_LAST_ELAPSED, rec.lastValidObservedElapsed);
-            if (rec.lastValidRinger != null) ed.putString(KEY_LAST_RINGER, rec.lastValidRinger.name());
-            ed.commit();
-        } catch (Exception ignored) { }
+            try {
+                JSONObject togs = new JSONObject();
+                for (Map.Entry<DeviceSettingsPolicy.Toggle, Boolean> e : rec.toggleChangedInLease.entrySet()) {
+                    if (Boolean.TRUE.equals(e.getValue())) togs.put(e.getKey().name(), true);
+                }
+                JSONObject lastTogs = new JSONObject();
+                for (Map.Entry<DeviceSettingsPolicy.Toggle, Boolean> e : rec.lastValidToggles.entrySet()) {
+                    if (e.getValue() != null) lastTogs.put(e.getKey().name(), e.getValue());
+                }
+                JSONObject vols = new JSONObject();
+                for (Map.Entry<DeviceSettingsPolicy.AudioStream, Boolean> e : rec.volumeChangedInLease.entrySet()) {
+                    if (Boolean.TRUE.equals(e.getValue())) vols.put(e.getKey().name(), true);
+                }
+                JSONObject lastVols = new JSONObject();
+                JSONObject lastMaxs = new JSONObject();
+                for (Map.Entry<DeviceSettingsPolicy.AudioStream, Integer> e : rec.lastValidVolumes.entrySet()) {
+                    if (e.getValue() != null) lastVols.put(e.getKey().name(), e.getValue());
+                }
+                for (Map.Entry<DeviceSettingsPolicy.AudioStream, Integer> e : rec.lastValidMaxVolumes.entrySet()) {
+                    if (e.getValue() != null) lastMaxs.put(e.getKey().name(), e.getValue());
+                }
+                SharedPreferences.Editor ed = p.edit()
+                        .putString(KEY_CHANGED_TOGGLES, togs.toString())
+                        .putString(KEY_LAST_TOGGLES, lastTogs.toString())
+                        .putString(KEY_CHANGED_VOLS, vols.toString())
+                        .putString(KEY_LAST_VOLS, lastVols.toString())
+                        .putString(KEY_LAST_MAX_VOLS, lastMaxs.toString())
+                        .putBoolean(KEY_CHANGED_RINGER, rec.ringerChangedInLease)
+                        .putLong(KEY_LAST_ELAPSED, rec.lastValidObservedElapsed);
+                if (rec.lastValidRinger != null) ed.putString(KEY_LAST_RINGER, rec.lastValidRinger.name());
+                ed.commit();
+            } catch (Exception ignored) { }
+        }
     }
 
-    static synchronized void enforce(Context c, String reason, boolean force) {
+    static void enforce(Context c, String reason, boolean force) {
+        enforceInternal(c, reason, force, true);
+    }
+
+    private static void enforceInternal(Context c, String reason, boolean force, boolean checkLease) {
         if (c == null || lifecycleBlocked(c)) return;
-        if (MaintenanceLease.isActive(c)) return;
-        long now = SystemClock.elapsedRealtime();
-        if (!force && (selfEnforcing || (now - lastEnforceElapsed >= 0L && now - lastEnforceElapsed < COALESCE_MS))) {
-            return;
+        // Check lease & in-flight transition BEFORE acquiring ENFORCE_IO_LOCK (strict DAG).
+        if (checkLease) {
+            if (MaintenanceLease.isActive(c)) return;
+            if (MaintenanceLease.isTransitionInFlight()) return;
         }
-        // Commit any lingering lease before re-enforcing.
-        if (prefs(c).getBoolean(KEY_LEASE_ACTIVE, false)) {
-            onLeaseEndedCleanly(c);
-            return;
-        }
-        selfEnforcing = true;
-        lastEnforceElapsed = now;
-        try {
+        synchronized (ENFORCE_IO_LOCK) {
+            if (checkLease && MaintenanceLease.isTransitionInFlight()) return;
+            long now = SystemClock.elapsedRealtime();
+            if (!force && (selfEnforcing || (now - lastEnforceElapsed >= 0L && now - lastEnforceElapsed < COALESCE_MS))) {
+                return;
+            }
+            selfEnforcing = true;
+            lastEnforceElapsed = now;
+            try {
             boolean isOwner = EnterprisePolicy.isOwner(c);
             boolean locateRinging = LocateController.isRinging(c);
             DeviceSettingsPolicy.Exceptions ex = loadExceptions(c);
@@ -709,6 +748,7 @@ final class DeviceSettingsEnforcer {
             }
         } finally {
             selfEnforcing = false;
+        }
         }
     }
 

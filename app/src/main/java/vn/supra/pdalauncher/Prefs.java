@@ -184,8 +184,8 @@ final class Prefs {
     }
 
     static void beginGuardPause(Context c) {
-        if (MaintenanceLease.isActive(c)) return; // Never extend an active lease.
         MaintenanceLease.State state = MaintenanceLease.beginAndReturn(c, GUARD_PAUSE_MS);
+        if (state == null) return; // Already active or invalid: never extend.
         DeviceSettingsEnforcer.onLeaseStarted(c, state);
     }
 
@@ -194,20 +194,12 @@ final class Prefs {
     }
 
     static long guardPauseRemainingMs(Context c) {
-        // MaintenanceLease.remainingMs notifies DeviceSettingsEnforcer BEFORE clearing expired lease.
+        // Coordinator clears expired lease and claims transition outside lock before returning 0.
         return MaintenanceLease.remainingMs(c);
     }
 
     static void clearGuardPause(Context c) {
-        MaintenanceLease.State state = MaintenanceLease.snapshotState(c);
-        long now = SystemClock.elapsedRealtime();
-        int boot = MaintenanceLease.currentBootCount(c);
-        MaintenanceLease.LeaseStatus status = MaintenanceLease.classify(state, now, boot, MaintenanceLease.processToken());
-        DeviceSettingsEnforcer.onLeaseTransition(c, state,
-                status == MaintenanceLease.LeaseStatus.EXPIRED_CLEAN,
-                status == MaintenanceLease.LeaseStatus.ACTIVE,
-                now, boot);
-        MaintenanceLease.clear(c);
+        MaintenanceLease.stopAndCommit(c);
         c.getSharedPreferences(NAME, Context.MODE_PRIVATE).edit()
                 .remove(KEY_GUARD_PAUSE_UNTIL_WALL)
                 .remove(KEY_GUARD_PAUSE_UNTIL_ELAPSED)
@@ -216,8 +208,7 @@ final class Prefs {
 
     /** Revoke/reset/deletion cleanup: never commits new one-way exceptions. */
     static void clearGuardPauseForRevoke(Context c) {
-        MaintenanceLease.clear(c);
-        DeviceSettingsEnforcer.discardLeaseWithoutCommit(c);
+        MaintenanceLease.revokeOnBoot(c);
         clearPermissionFixSession();
         c.getSharedPreferences(NAME, Context.MODE_PRIVATE).edit()
                 .remove(KEY_GUARD_PAUSE_UNTIL_WALL)

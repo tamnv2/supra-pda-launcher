@@ -22,7 +22,9 @@ final class MaintenanceLease {
     private static final String KEY_EXPIRES = "expires_elapsed";
     private static final String KEY_BOOT = "boot_count";
     private static final String KEY_PROCESS = "process_token";
+    private static final String KEY_LEASE_ID = "lease_id";
     private static final String PROCESS_TOKEN = UUID.randomUUID().toString();
+    private static final LeaseTransitionCoordinator COORDINATOR = new LeaseTransitionCoordinator();
 
     enum LeaseStatus {
         ACTIVE,
@@ -31,16 +33,34 @@ final class MaintenanceLease {
     }
 
     static final class State {
+        final String leaseId;
         final long startedAtElapsed;
         final long expiresAtElapsed;
         final int bootCount;
         final String processToken;
 
         State(long startedAtElapsed, long expiresAtElapsed, int bootCount, String processToken) {
+            this("", startedAtElapsed, expiresAtElapsed, bootCount, processToken);
+        }
+
+        State(String leaseId, long startedAtElapsed, long expiresAtElapsed, int bootCount, String processToken) {
+            this.leaseId = (leaseId == null || leaseId.isEmpty())
+                    ? (startedAtElapsed + ":" + expiresAtElapsed + ":" + bootCount + ":" + (processToken == null ? "" : processToken))
+                    : leaseId;
             this.startedAtElapsed = startedAtElapsed;
             this.expiresAtElapsed = expiresAtElapsed;
             this.bootCount = bootCount;
             this.processToken = processToken == null ? "" : processToken;
+        }
+
+        LeaseTransitionCoordinator.LeaseInfo toInfo(String deviceKey) {
+            return new LeaseTransitionCoordinator.LeaseInfo(
+                    leaseId, deviceKey, startedAtElapsed, expiresAtElapsed, bootCount, processToken);
+        }
+
+        static State fromInfo(LeaseTransitionCoordinator.LeaseInfo info) {
+            if (info == null) return null;
+            return new State(info.leaseId, info.startedElapsed, info.expiresElapsed, info.bootCount, info.processToken);
         }
     }
 
@@ -116,58 +136,123 @@ final class MaintenanceLease {
         return bootCount(c);
     }
 
-    static synchronized State snapshotState(Context c) {
-        SharedPreferences p = prefs(c);
-        long expires = p.getLong(KEY_EXPIRES, 0L);
-        if (expires <= 0L) return null;
-        return new State(
-                p.getLong(KEY_STARTED, 0L),
-                expires,
-                p.getInt(KEY_BOOT, -1),
-                p.getString(KEY_PROCESS, ""));
+    static LeaseTransitionCoordinator coordinator() {
+        return COORDINATOR;
     }
 
-    static synchronized State beginAndReturn(Context c, long durationMs) {
-        State state = create(SystemClock.elapsedRealtime(), durationMs, bootCount(c), PROCESS_TOKEN);
-        prefs(c).edit()
-                .putLong(KEY_STARTED, state.startedAtElapsed)
-                .putLong(KEY_EXPIRES, state.expiresAtElapsed)
-                .putInt(KEY_BOOT, state.bootCount)
-                .putString(KEY_PROCESS, state.processToken)
-                .commit();
-        return state;
+    static LeaseTransitionCoordinator.Store storeFor(Context c) {
+        final Context app = c.getApplicationContext();
+        return new LeaseTransitionCoordinator.Store() {
+            @Override
+            public LeaseTransitionCoordinator.LeaseInfo readLease() {
+                SharedPreferences p = prefs(app);
+                long expires = p.getLong(KEY_EXPIRES, 0L);
+                if (expires <= 0L) return null;
+                long started = p.getLong(KEY_STARTED, 0L);
+                int boot = p.getInt(KEY_BOOT, -1);
+                String proc = p.getString(KEY_PROCESS, "");
+                String id = p.getString(KEY_LEASE_ID, "");
+                if (id == null || id.isEmpty()) {
+                    id = started + ":" + expires + ":" + boot + ":" + proc;
+                }
+                return new LeaseTransitionCoordinator.LeaseInfo(
+                        id, Prefs.getRegistryDeviceKey(app), started, expires, boot, proc);
+            }
+
+            @Override
+            public void writeLease(LeaseTransitionCoordinator.LeaseInfo info) {
+                if (info == null) return;
+                prefs(app).edit()
+                        .putString(KEY_LEASE_ID, info.leaseId)
+                        .putLong(KEY_STARTED, info.startedElapsed)
+                        .putLong(KEY_EXPIRES, info.expiresElapsed)
+                        .putInt(KEY_BOOT, info.bootCount)
+                        .putString(KEY_PROCESS, info.processToken)
+                        .commit();
+            }
+
+            @Override
+            public void clearLease() {
+                prefs(app).edit().clear().commit();
+            }
+        };
     }
 
-    static synchronized void begin(Context c, long durationMs) {
+    /** Single-monitor snapshot; never clears state or calls DeviceSettingsEnforcer under lock. */
+    static State snapshotState(Context c) {
+        if (c == null) return null;
+        return State.fromInfo(COORDINATOR.snapshot(storeFor(c)));
+    }
+
+    static State beginAndReturn(Context c, long durationMs) {
+        if (c == null) return null;
+        long safeDuration = clampDuration(durationMs);
+        LeaseTransitionCoordinator.LeaseInfo created = COORDINATOR.beginIfInactive(
+                storeFor(c),
+                Prefs.getRegistryDeviceKey(c),
+                SystemClock.elapsedRealtime(),
+                safeDuration,
+                MAX_DURATION_MS,
+                bootCount(c),
+                PROCESS_TOKEN);
+        return State.fromInfo(created);
+    }
+
+    static void begin(Context c, long durationMs) {
         beginAndReturn(c, durationMs);
     }
 
-    static synchronized long remainingMs(Context c) {
-        State state = snapshotState(c);
-        if (state == null) return 0L;
-        long now = SystemClock.elapsedRealtime();
-        int boot = bootCount(c);
-        LeaseStatus status = classify(state, now, boot, PROCESS_TOKEN);
-        if (status != LeaseStatus.ACTIVE) {
-            // Preserve strict timing semantics: notify settings enforcer BEFORE clearing lease state.
-            DeviceSettingsEnforcer.onLeaseTransition(c, state, status == LeaseStatus.EXPIRED_CLEAN, false, now, boot);
-            clear(c);
-            return 0L;
-        }
-        return remainingMs(state, now, boot, PROCESS_TOKEN);
+    /**
+     * Deadlock-free remaining check:
+     * releases coordinator lock BEFORE invoking DeviceSettingsEnforcer transition/enforce.
+     */
+    static long remainingMs(Context c) {
+        if (c == null) return 0L;
+        final Context app = c.getApplicationContext();
+        return COORDINATOR.checkRemaining(
+                storeFor(app),
+                SystemClock.elapsedRealtime(),
+                bootCount(app),
+                PROCESS_TOKEN,
+                Prefs.getRegistryDeviceKey(app),
+                MAX_DURATION_MS,
+                ticket -> DeviceSettingsEnforcer.handleClaimedTransition(app, ticket));
     }
 
     static boolean isActive(Context c) {
         return remainingMs(c) > 0L;
     }
 
-    static synchronized void clear(Context c) {
-        prefs(c).edit().clear().commit();
+    static boolean isTransitionInFlight() {
+        return COORDINATOR.isTransitionInFlight();
+    }
+
+    /** Early stop: claims transition atomically under coordinator lock, runs commit outside lock. */
+    static void stopAndCommit(Context c) {
+        if (c == null) return;
+        final Context app = c.getApplicationContext();
+        LeaseTransitionCoordinator.TransitionTicket ticket = COORDINATOR.claimEnd(
+                storeFor(app),
+                SystemClock.elapsedRealtime(),
+                bootCount(app),
+                PROCESS_TOKEN,
+                Prefs.getRegistryDeviceKey(app),
+                MAX_DURATION_MS);
+        if (ticket != null) {
+            COORDINATOR.runTransitionOutsideLock(ticket,
+                    t -> DeviceSettingsEnforcer.handleClaimedTransition(app, t));
+        }
+    }
+
+    static void clear(Context c) {
+        if (c == null) return;
+        COORDINATOR.revoke(storeFor(c));
     }
 
     /** Always revoke any active maintenance lease after device reboot without committing exceptions. */
-    static synchronized void revokeOnBoot(Context c) {
-        clear(c);
+    static void revokeOnBoot(Context c) {
+        if (c == null) return;
+        COORDINATOR.revoke(storeFor(c));
         DeviceSettingsEnforcer.discardLeaseWithoutCommit(c);
     }
 }
