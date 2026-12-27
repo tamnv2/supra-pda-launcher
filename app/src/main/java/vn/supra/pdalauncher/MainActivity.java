@@ -93,6 +93,13 @@ public class MainActivity extends Activity {
     private String lastAllowedKey;
     private Button managedSessionButton;
     private Button managedExitButton;
+    private LinearLayout managedExitRow;
+    private TextView managedShiftView;
+    private long borrowIntentGen;
+    private AlertDialog shiftSelectDialog;
+    private String pendingShiftPickerCode="";
+    private String pendingShiftPickerDate="";
+    private long pendingShiftPickerRev=-1L;
     private LinearLayout managedEmployeeInfo;
     private TextView managedEmployeeCode, managedEmployeeContractor, managedEmployeeName;
     private EditText managedEmployeeInput;
@@ -543,14 +550,39 @@ public class MainActivity extends Activity {
         managedEmployeeContractor=addEmployeeCell("NCC",compact,0.95f);
         managedEmployeeName=addEmployeeCell("Họ và tên",compact,1.3f);
         managedEmployeeRow.addView(managedEmployeeInfo,new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,LinearLayout.LayoutParams.WRAP_CONTENT));
+        managedExitRow = new LinearLayout(this);
+        managedExitRow.setOrientation(LinearLayout.HORIZONTAL);
+        managedExitRow.setGravity(Gravity.CENTER_VERTICAL);
+        managedExitRow.setVisibility(View.GONE);
         managedExitButton = new Button(this);
-        managedExitButton.setAllCaps(false);managedExitButton.setTextSize(compact?12.5f:14f);
-        managedExitButton.setText("Đăng xuất (gặp Chuyên viên để xử lí)");
-        managedExitButton.setVisibility(View.GONE);
+        managedExitButton.setAllCaps(false);managedExitButton.setTextSize(compact?11.5f:13f);
+        managedExitButton.setText("Thoát phiên MNV");
+        managedExitButton.setContentDescription("Đăng xuất phiên nhân viên (gặp Chuyên viên để xử lí)");
         managedExitButton.setOnClickListener(v -> showManagedExitDialog());
-        LinearLayout.LayoutParams exitLp=new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,dp(40));
-        exitLp.topMargin=dp(6);
-        managedEmployeeRow.addView(managedExitButton,exitLp);
+        LinearLayout.LayoutParams exitBtnLp=new LinearLayout.LayoutParams(0,dp(44),1f);
+        exitBtnLp.rightMargin=dp(4);
+        managedExitRow.addView(managedExitButton,exitBtnLp);
+        managedShiftView = new TextView(this);
+        managedShiftView.setGravity(Gravity.CENTER);
+        managedShiftView.setTextSize(compact?11.5f:13f);
+        managedShiftView.setTypeface(Typeface.DEFAULT,Typeface.BOLD);
+        managedShiftView.setTextColor(0xFF1E293B);
+        managedShiftView.setBackground(roundRect(0xFFF8FAFC,10f,true));
+        managedShiftView.setPadding(dp(8),dp(6),dp(8),dp(6));
+        managedShiftView.setMaxLines(2);
+        managedShiftView.setIncludeFontPadding(false);
+        managedShiftView.setMinimumHeight(dp(44));
+        managedShiftView.setText("Ca: —");
+        managedShiftView.setContentDescription("Ca làm việc: Chưa có dữ liệu");
+        managedShiftView.setClickable(true);
+        managedShiftView.setFocusable(false);
+        managedShiftView.setOnClickListener(v -> onManagedShiftBoxClicked());
+        LinearLayout.LayoutParams shiftLp=new LinearLayout.LayoutParams(0,LinearLayout.LayoutParams.WRAP_CONTENT,1f);
+        shiftLp.leftMargin=dp(4);
+        managedExitRow.addView(managedShiftView,shiftLp);
+        LinearLayout.LayoutParams exitRowLp=new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,LinearLayout.LayoutParams.WRAP_CONTENT);
+        exitRowLp.topMargin=dp(6);
+        managedEmployeeRow.addView(managedExitRow,exitRowLp);
         root.addView(managedEmployeeRow);
         timedLockPanel=new LinearLayout(this);timedLockPanel.setOrientation(LinearLayout.VERTICAL);
         timedLockPanel.setPadding(dp(10),dp(8),dp(10),dp(8));
@@ -882,6 +914,7 @@ public class MainActivity extends Activity {
         if(managedSessionButton==null)return;
         handler.removeCallbacks(lockUiTick);
         managedSessionButton.setVisibility(View.VISIBLE);managedEmployeeInfo.setVisibility(View.GONE);
+        if(managedExitRow!=null)managedExitRow.setVisibility(View.GONE);
         managedExitButton.setVisibility(View.GONE);
         if(LockController.gate(this)){
             managedEmployeeRow.setVisibility(View.VISIBLE);setManagedInputVisible(false);
@@ -940,7 +973,22 @@ public class MainActivity extends Activity {
             else if(state.active()){
                 managedEmployeeInput.setText("");managedSessionButton.setVisibility(View.GONE);
                 managedEmployeeInfo.setVisibility(View.VISIBLE);
-                managedExitButton.setVisibility(LockController.locked(this)?View.GONE:View.VISIBLE);
+                boolean hideExit=LockController.locked(this);
+                if(managedExitRow!=null)managedExitRow.setVisibility(hideExit?View.GONE:View.VISIBLE);
+                managedExitButton.setVisibility(hideExit?View.GONE:View.VISIBLE);
+                if(managedShiftView!=null){
+                    boolean shiftKnown=OfflineSessionJournal.shiftV1Known(this);
+                    boolean shiftOk=OfflineSessionJournal.shiftV1Supported(this);
+                    ShiftContract.ShiftState ss=OfflineSessionJournal.shiftState(this);
+                    String sLbl=ShiftContract.formatReadOnlyLabel(ss,state.session,shiftKnown,shiftOk);
+                    String sDesc=ShiftContract.accessibilityLabel(ss,state.session,shiftKnown,shiftOk);
+                    boolean canPick=ss.canSelectFirstTime(state.session,shiftOk)&&!managedBusy;
+                    managedShiftView.setText(sLbl);
+                    managedShiftView.setContentDescription(sDesc);
+                    managedShiftView.setFocusable(canPick);
+                    managedShiftView.setTextColor(canPick?0xFF0F4C81:0xFF1E293B);
+                    managedShiftView.setBackground(roundRect(canPick?0xFFEFF6FF:0xFFF8FAFC,10f,true));
+                }
                 String name=local.optString("employee_full_name",""),ncc=local.optString("employee_contractor","");
                 managedEmployeeCode.setText(state.employee);
                 managedEmployeeContractor.setText(ncc.isEmpty()?"—":ncc);
@@ -1055,8 +1103,12 @@ public class MainActivity extends Activity {
             if(LockController.locked(this)||LockController.securityLocked(this)||LockController.gate(this)
                     ||LockActivity.isActive()||LockOverlayService.isActive()){
                 NoticeInbox.setLastSurfaceReason("locked");
+                JSONObject pendingNotice=NoticeInbox.next(this);
+                if(pendingNotice!=null&&NoticeInbox.markDeferred(this,pendingNotice.optString("message_id",""),"locked","SUPPRESSED_LOCK_OR_MAINTENANCE"))ManagedSync.invalidate(this);
             }else if(OfflineSessionJournal.maintenanceLocked(this)){
                 NoticeInbox.setLastSurfaceReason("maintenance");
+                JSONObject pendingNotice=NoticeInbox.next(this);
+                if(pendingNotice!=null&&NoticeInbox.markDeferred(this,pendingNotice.optString("message_id",""),"maintenance","SUPPRESSED_LOCK_OR_MAINTENANCE"))ManagedSync.invalidate(this);
             }
             return;
         }
@@ -1092,7 +1144,7 @@ public class MainActivity extends Activity {
         dialog.setOnShowListener(d->{
             hideSoftKeyboardKeepingInput();
             NoticeInbox.setLastSurfaceReason("shown_in_app");
-            if(NoticeInbox.mark(this,id,1))ManagedSync.invalidate(this);
+            if(NoticeInbox.markDisplayed(this,id,"shown_in_app","IN_APP_DIALOG"))ManagedSync.invalidate(this);
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
                 NoticeOverlayService.cancelFallbackForId(this,id);
                 if(NoticeInbox.mark(this,id,2)){
@@ -1169,16 +1221,198 @@ public class MainActivity extends Activity {
         if(!ManagedAccess.enforcementReady(this)){
             Toast.makeText(this,"Cần bật Launcher mặc định và chế độ bảo vệ trước khi mở khóa.",Toast.LENGTH_LONG).show();return;
         }
-        // L1: Skip confirmation dialog; proceed directly to borrow flow while
-        // keeping validation, online/offline handling and duplicate-submit guard.
+        final String deviceKey=Prefs.getRegistryDeviceKey(this);
+        final long intentGen=++borrowIntentGen;
+        final ShiftContract.IntentGuard guard=new ShiftContract.IntentGuard(intentGen,deviceKey,code);
         managedBusy=true;refreshManagedSession();
-        confirmManagedBorrow(code);
+        android.net.ConnectivityManager cm=(android.net.ConnectivityManager)getSystemService(Context.CONNECTIVITY_SERVICE);
+        if(cm!=null&&cm.getActiveNetwork()==null){
+            confirmManagedBorrow(code,null,null,-1L,true);
+            return;
+        }
+        MANAGED_IO.execute(()->{
+            try{
+                Context app=getApplicationContext();
+                try{
+                    ManagedRelay.sync(app);
+                }catch(java.net.UnknownHostException|java.net.SocketTimeoutException|java.net.SocketException unavailable){
+                    runOnUiThread(()->{
+                        if(isFinishing()||isDestroyed()||!guard.matches(borrowIntentGen,Prefs.getRegistryDeviceKey(this),managedEmployeeInput.getText().toString())){
+                            managedBusy=false;refreshManagedSession();return;
+                        }
+                        confirmManagedBorrow(code,null,null,-1L,true);
+                    });
+                    return;
+                }
+                if(!OfflineSessionJournal.shiftV1Supported(app)){
+                    runOnUiThread(()->{
+                        if(isFinishing()||isDestroyed()||!guard.matches(borrowIntentGen,Prefs.getRegistryDeviceKey(this),managedEmployeeInput.getText().toString())){
+                            managedBusy=false;refreshManagedSession();return;
+                        }
+                        confirmManagedBorrow(code,null,null,-1L,false);
+                    });
+                    return;
+                }
+                final long expectedRev=OfflineSessionJournal.syncState(app).optLong("loan_rev",-1L);
+                final ShiftContract.ShiftPreview preview=ManagedRelay.employeePreviewWithShift(app,code,true);
+                runOnUiThread(()->{
+                    if(isFinishing()||isDestroyed()||OfflineSessionJournal.revoked(this)){
+                        managedBusy=false;return;
+                    }
+                    if(!guard.matches(borrowIntentGen,Prefs.getRegistryDeviceKey(this),managedEmployeeInput.getText().toString())){
+                        managedBusy=false;refreshManagedSession();return;
+                    }
+                    if(preview.requiresUserSelection()){
+                        showBorrowShiftPicker(code,preview.businessDate,expectedRev,preview.canonicalEmployeeCode,preview.displayName,guard);
+                    }else if(preview.isPendingVerification()){
+                        confirmManagedBorrow(code,null,null,expectedRev,false);
+                    }else if(preview.isAssigned()){
+                        confirmManagedBorrow(code,preview.businessDate,null,expectedRev,false);
+                    }else{
+                        confirmManagedBorrow(code,preview.businessDate.isEmpty()?null:preview.businessDate,null,expectedRev,false);
+                    }
+                });
+            }catch(ManagedRelay.Rejected e){
+                final String message=BorrowErrorMapper.userMessage(e.phase,e.status,e.code);
+                runOnUiThread(()->{
+                    managedBusy=false;if(isFinishing()||isDestroyed())return;
+                    if(OfflineSessionJournal.revoked(this)){showRevokedScreen();return;}
+                    refreshManagedSession();
+                    Toast.makeText(this,message,Toast.LENGTH_LONG).show();
+                });
+            }catch(IllegalArgumentException e){
+                runOnUiThread(()->{
+                    managedBusy=false;if(isFinishing()||isDestroyed())return;
+                    refreshManagedSession();
+                    Toast.makeText(this,"Mã nhân viên không hợp lệ hoặc không có trong dữ liệu.",Toast.LENGTH_LONG).show();
+                });
+            }catch(Exception e){
+                managedError();
+            }
+        });
     }
-    private void confirmManagedBorrow(final String code){
+    private void showBorrowShiftPicker(final String lookupCode,final String businessDate,final long expectedRev,
+                                       final String canonicalCode,final String displayName,final ShiftContract.IntentGuard guard){
+        if(shiftSelectDialog!=null&&shiftSelectDialog.isShowing()){
+            shiftSelectDialog.dismiss();
+            shiftSelectDialog=null;
+        }
+        final String[] labels={"Ca 1","Ca 2","Ca HC"};
+        final int[] picked=new int[]{-1};
+        String who=displayName.isEmpty()?canonicalCode:(canonicalCode+" — "+displayName);
+        pendingShiftPickerCode=lookupCode;
+        pendingShiftPickerDate=businessDate;
+        pendingShiftPickerRev=expectedRev;
+        LinearLayout box=new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20),dp(10),dp(20),dp(6));
+        TextView info=new TextView(this);
+        info.setTextSize(14f);
+        info.setTextColor(0xFF1E293B);
+        info.setText("Nhân viên: "+who+"\nNgày nghiệp vụ: "+businessDate+"\nChưa có Ca làm việc. Vui lòng chọn đúng Ca:");
+        box.addView(info);
+        android.widget.RadioGroup group=new android.widget.RadioGroup(this);
+        group.setPadding(0,dp(8),0,0);
+        for(int i=0;i<labels.length;i++){
+            final int idx=i;
+            android.widget.RadioButton rb=new android.widget.RadioButton(this);
+            rb.setId(View.generateViewId());
+            rb.setText(labels[i]);
+            rb.setTextSize(15f);
+            rb.setMinHeight(dp(44));
+            rb.setOnClickListener(v->picked[0]=idx);
+            group.addView(rb);
+        }
+        box.addView(group);
+        AlertDialog dialog=new AlertDialog.Builder(this)
+            .setTitle("Chọn Ca làm việc")
+            .setView(box)
+            .setPositiveButton("Xác nhận",null)
+            .setNegativeButton("Hủy",(d,w)->{
+                managedBusy=false;
+                pendingShiftPickerCode="";pendingShiftPickerDate="";pendingShiftPickerRev=-1L;
+                refreshManagedSession();
+            })
+            .setCancelable(true)
+            .create();
+        dialog.setOnCancelListener(d->{
+            managedBusy=false;
+            pendingShiftPickerCode="";pendingShiftPickerDate="";pendingShiftPickerRev=-1L;
+            refreshManagedSession();
+        });
+        dialog.setOnDismissListener(d->{if(shiftSelectDialog==dialog)shiftSelectDialog=null;});
+        dialog.setOnShowListener(d->dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
+            if(picked[0]<0||picked[0]>=ShiftContract.ALLOWED_SHIFTS.length){
+                Toast.makeText(this,"Vui lòng chọn Ca 1, Ca 2 hoặc Ca HC.",Toast.LENGTH_SHORT).show();
+                return;
+            }
+            if(!guard.matches(borrowIntentGen,Prefs.getRegistryDeviceKey(this),managedEmployeeInput.getText().toString())){
+                dialog.dismiss();
+                managedBusy=false;refreshManagedSession();
+                return;
+            }
+            String chosen=ShiftContract.ALLOWED_SHIFTS[picked[0]];
+            dialog.dismiss();
+            confirmManagedBorrow(pendingShiftPickerCode,pendingShiftPickerDate,chosen,pendingShiftPickerRev,false);
+        }));
+        shiftSelectDialog=dialog;
+        dialog.show();
+    }
+    private void onManagedShiftBoxClicked(){
+        if(managedBusy||OfflineSessionJournal.revoked(this))return;
+        if(!OfflineSessionJournal.shiftV1Supported(this))return;
+        try{
+            OfflineSessionState state=OfflineSessionJournal.current(this);
+            ShiftContract.ShiftState ss=OfflineSessionJournal.shiftState(this);
+            if(!ss.canSelectFirstTime(state.session,true))return;
+            final String session=state.session;
+            final String businessDate=ss.businessDate;
+            final String[] labels={"Ca 1","Ca 2","Ca HC"};
+            final int[] picked=new int[]{-1};
+            AlertDialog dialog=new AlertDialog.Builder(this)
+                .setTitle("Chọn Ca lần đầu ("+businessDate+")")
+                .setSingleChoiceItems(labels,-1,(d,which)->picked[0]=which)
+                .setPositiveButton("Xác nhận",null)
+                .setNegativeButton("Hủy",null)
+                .create();
+            dialog.setOnShowListener(d->dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
+                if(picked[0]<0||picked[0]>=ShiftContract.ALLOWED_SHIFTS.length){
+                    Toast.makeText(this,"Vui lòng chọn Ca 1, Ca 2 hoặc Ca HC.",Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                if(managedBusy)return;
+                String chosen=ShiftContract.ALLOWED_SHIFTS[picked[0]];
+                dialog.dismiss();
+                managedBusy=true;refreshManagedSession();
+                MANAGED_IO.execute(()->{
+                    try{
+                        ManagedRelay.shiftSelect(getApplicationContext(),session,chosen,businessDate);
+                        runOnUiThread(()->{
+                            managedBusy=false;if(isFinishing()||isDestroyed())return;
+                            refreshManagedSession();
+                            Toast.makeText(this,"Đã lưu Ca làm việc.",Toast.LENGTH_SHORT).show();
+                        });
+                    }catch(ManagedRelay.Rejected e){
+                        final String msg=BorrowErrorMapper.userMessage(e.phase,e.status,e.code);
+                        runOnUiThread(()->{
+                            managedBusy=false;if(isFinishing()||isDestroyed())return;
+                            refreshManagedSession();
+                            Toast.makeText(this,msg,Toast.LENGTH_LONG).show();
+                            if(BorrowErrorMapper.SHIFT_ALREADY_ASSIGNED.equals(e.code)||BorrowErrorMapper.SHIFT_BUSINESS_DATE_CHANGED.equals(e.code)){
+                                ManagedSync.invalidate(this);
+                            }
+                        });
+                    }catch(Exception e){managedError();}
+                });
+            }));
+            dialog.show();
+        }catch(Exception ignored){}
+    }
+    private void confirmManagedBorrow(final String code,final String previewBusinessDate,final String shiftCode,final long expectedRev,final boolean runPreSync){
         if(LockController.gate(this)){managedBusy=false;refreshManagedSession();return;}
         MANAGED_IO.execute(()->{
             try{
-                boolean offline=ManagedRelay.borrow(getApplicationContext(),code);
+                boolean offline=ManagedRelay.borrow(getApplicationContext(),code,previewBusinessDate,shiftCode,expectedRev,runPreSync);
                 try{EnterprisePolicy.sync(getApplicationContext());}catch(RuntimeException ignored){}
                 runOnUiThread(()->{
                     managedBusy=false;if(isFinishing()||isDestroyed())return;
@@ -1190,6 +1424,22 @@ public class MainActivity extends Activity {
                 runOnUiThread(()->{managedBusy=false;if(isFinishing()||isDestroyed())return;
                     if(OfflineSessionJournal.revoked(this)){showRevokedScreen();return;}
                     refreshManagedSession();
+                    if(BorrowErrorMapper.SHIFT_REQUIRED.equals(e.code)){
+                        try{
+                            org.json.JSONObject body=new org.json.JSONObject(e.rawBody);
+                            String serverDate=body.optString("business_date","");
+                            if(ShiftContract.isValidIsoDate(serverDate)){
+                                String dev=Prefs.getRegistryDeviceKey(this);
+                                ShiftContract.IntentGuard g=new ShiftContract.IntentGuard(++borrowIntentGen,dev,code);
+                                managedBusy=true;refreshManagedSession();
+                                showBorrowShiftPicker(code,serverDate,-1L,code,"",g);
+                                return;
+                            }
+                        }catch(Exception ignored){}
+                    }
+                    if(BorrowErrorMapper.SHIFT_ALREADY_ASSIGNED.equals(e.code)||BorrowErrorMapper.SHIFT_BUSINESS_DATE_CHANGED.equals(e.code)){
+                        ManagedSync.invalidate(this);
+                    }
                     Toast.makeText(this,message,Toast.LENGTH_LONG).show();});
             }catch(IllegalArgumentException e){
                 runOnUiThread(()->{managedBusy=false;if(isFinishing()||isDestroyed())return;

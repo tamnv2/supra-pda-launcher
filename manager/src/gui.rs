@@ -453,6 +453,15 @@ fn draw_icon(p:&egui::Painter,c:egui::Pos2,kind:&str,color:C){
             line((-7.0,4.5),(7.0,4.5));
             p.circle_filled(c+egui::vec2(0.0,7.0),1.4,color);
         },
+        "shift"=>{
+            // Clock face + curved swap arrow (distinguishable from history/reapprove at 22px)
+            p.circle_stroke(c+egui::vec2(-0.5,0.5),6.6,Stroke::new(1.5,color));
+            line((-0.5,-3.2),(-0.5,0.8));
+            line((-0.5,0.8),(2.8,2.2));
+            line((3.5,-6.8),(8.0,-6.8));
+            line((8.0,-6.8),(8.0,-2.3));
+            line((4.2,-2.9),(8.0,-6.8));
+        },
         "warn"=>{
             let pts=vec![c+egui::vec2(0.0,-6.0),c+egui::vec2(6.5,5.5),c+egui::vec2(-6.5,5.5)];
             p.add(egui::Shape::closed_line(pts,Stroke::new(1.5,color)));
@@ -935,7 +944,27 @@ struct LocateConfirmState{
     expected_locate_status:String,
     opened_this_frame:bool,
 }
-const ROW_ACTION_COUNT:usize=5;
+#[derive(Clone,Debug)]
+struct ShiftChangeDialogState{
+    session_gen:u64,
+    req_id:u64,
+    selected_keys:Vec<String>,
+    resolve_keys_selected:BTreeSet<String>,
+    resolve_date_input:String,
+    loading:bool,
+    submitting:bool,
+    preview:Option<Value>,
+    preview_error:String,
+    target_shift:String,
+    reason:String,
+    last_intent_sig:String,
+    idempotency_key:String,
+    pending_retry_payload:Option<(String,Vec<Value>,String,String)>,
+    submit_error:String,
+    submit_uncertain:bool,
+    result:Option<Value>,
+}
+const ROW_ACTION_COUNT:usize=6;
 const ROW_ACTION_BTN:f32=22.0;
 const ROW_ACTION_GAP:f32=12.0;
 const ROW_ACTION_PAD_X:f32=6.0;
@@ -952,7 +981,7 @@ struct Dashboard{
     challenge:String,recovery:String,confirm:Option<(String,String)>,global_scope:bool,review:bool,maintenance_proof:String,maintenance_results:BTreeMap<String,Value>,
     apk_panel:RemotePanel,
     ota_rx:Option<mpsc::Receiver<OtaEvent>>,ota_candidate:Option<supra_pda_manager_core::manager_ota::Candidate>,ota_staged:Option<PathBuf>,ota_status:String,ota_checked:Option<Instant>,
-    lock_targets:Vec<String>,lock_minutes:u32,lock_unlock_dialog:Option<(Vec<String>,LockUnlockChoice,String)>,lock_dialog_session_gen:u64,locate_confirm:Option<LocateConfirmState>,reapproval_target:Option<(String,i64)>,reapproval_batch:Vec<(String,i64)>,delete_target:Option<(String,String,i64)>,delete_batch_targets:Vec<(String,String,i64)>,pending_delete_batch:Option<supra_pda_manager_core::store::DurableDeleteBatch>,delete_proof:String,delete_reason:String,delete_emergency_ack:bool,delete_idem_key:String,maintenance_target:Option<String>,row_action:Option<String>,detail_target:Option<String>,approval_target:Option<(String,String)>,return_targets:Vec<(String,String,i64)>,panel_fraction:f32,pda_cols:Vec<f32>,app_cols:Vec<f32>,auto_size_pda:bool,layout_saved:ui_prefs::Layout,diag_log_open:bool,diag_log_lines:Vec<String>,diag_log_msg:String,otp_copied:Option<Instant>,lock_dialog_kind:u8,lock_dur:u8,lock_custom:String,manual_add_open:bool,manual_model:String,manual_state:v2_contract::AssetState,adb_panel:adb_panel::Panel,notice_targets:Vec<String>,notice_session_gen:u64,notice_text:String,notice_id:String,notice_ttl:u32,notice_result:Option<Value>,notice_open:bool,notice_sent:bool,notice_attempted:bool,
+    lock_targets:Vec<String>,lock_minutes:u32,lock_unlock_dialog:Option<(Vec<String>,LockUnlockChoice,String)>,lock_dialog_session_gen:u64,locate_confirm:Option<LocateConfirmState>,shift_change_dialog:Option<ShiftChangeDialogState>,shift_req_seq:u64,reapproval_target:Option<(String,i64)>,reapproval_batch:Vec<(String,i64)>,delete_target:Option<(String,String,i64)>,delete_batch_targets:Vec<(String,String,i64)>,pending_delete_batch:Option<supra_pda_manager_core::store::DurableDeleteBatch>,delete_proof:String,delete_reason:String,delete_emergency_ack:bool,delete_idem_key:String,maintenance_target:Option<String>,row_action:Option<String>,detail_target:Option<String>,approval_target:Option<(String,String)>,return_targets:Vec<(String,String,i64)>,panel_fraction:f32,pda_cols:Vec<f32>,app_cols:Vec<f32>,auto_size_pda:bool,layout_saved:ui_prefs::Layout,diag_log_open:bool,diag_log_lines:Vec<String>,diag_log_msg:String,otp_copied:Option<Instant>,lock_dialog_kind:u8,lock_dur:u8,lock_custom:String,manual_add_open:bool,manual_model:String,manual_state:v2_contract::AssetState,adb_panel:adb_panel::Panel,notice_targets:Vec<String>,notice_session_gen:u64,notice_text:String,notice_id:String,notice_ttl:u32,notice_result:Option<Value>,notice_open:bool,notice_sent:bool,notice_attempted:bool,
     notice_tab:u8,notice_list:Vec<Value>,notice_list_state:NoticeListState,notice_list_scope:String,notice_list_req_id:u64,notice_list_has_more:bool,notice_list_loading_more:bool,notice_history_window_days:u64,notice_revoke_id:String,notice_revoke_targets:BTreeSet<String>,notice_revoke_all:bool,notice_revoke_reason:String,notice_revoke_confirm:Option<NoticeRevokeBinding>,notice_revoke_intent:Option<(NoticeRevokeBinding,String)>,
     pairing_open:bool,pairing_device:String,pairing_revoke:bool,pairing_display:Arc<PairingDisplay>,
     offline_otp_open:bool,offline_otp_tab:u8,offline_otp_device:String,offline_otp_serial:String,offline_otp_session_gen:u64,offline_otp_purpose:Option<supra_pda_manager_core::offline_otp::OtpPurpose>,offline_otp_employee:String,offline_otp_challenge:String,offline_otp_code:String,
@@ -1033,7 +1062,7 @@ impl Dashboard{
             reassign_from:None,reassign_to:String::new(),reassign_reason:String::new(),
             v2_cond_target:None,v2_cond_state:Condition::Intact,v2_cond_code:String::new(),
             asset_update_dialog:None,
-            apk_panel:RemotePanel::default(),ota_rx:None,ota_candidate:None,ota_staged:None,ota_status:String::new(),ota_checked:None,tx:None,rx:None,fleet,rows:Vec::new(),stats:None,auth_delivery:None,auth_cooldown_until:None,manual_open:false,manual_serial:String::new(),manual_condition:"INTACT".into(),manual_note:String::new(),manual_assets:None,manual_error:String::new(),policy_preview:None,audit_open:false,audit:None,force_target:None,condition_review_target:None,condition_review_state:"INTACT".into(),condition_review_required:false,condition_review_reason:String::new(),history:Vec::new(),history_offset:0,history_query:String::new(),history_from:String::new(),history_to:String::new(),history_condition:0,history_sort:(4,false),condition_target:None,condition_broken:false,condition_damaged:false,condition_proof:String::new(),approval_broken:false,approval_damaged:false,selected:BTreeSet::new(),app_selected:BTreeSet::new(),focused_device:None,focused_app:None,device_sort:(0,true),app_sort:(0,true),apps:Vec::new(),drafts:BTreeMap::new(),draft_rev:None,revision:-1,online:false,authenticated:false,busy:false,sync_degraded:false,service_unreachable:false,history_incomplete:false,common_only:true,active_only:false,filter_status:0,kpi_filter:KpiFilter::All,page:Page::Pda,user:String::new(),proof:String::new(),search:String::new(),app_search:String::new(),status:"Chưa đăng nhập".into(),latency:None,last_sync:None,challenge:String::new(),recovery:String::new(),confirm:None,global_scope:false,review:false,maintenance_proof:String::new(),maintenance_results:BTreeMap::new(),lock_targets:Vec::new(),lock_minutes:15,lock_unlock_dialog:None,lock_dialog_session_gen:0,locate_confirm:None,reapproval_target:None,reapproval_batch:Vec::new(),delete_target:None,delete_batch_targets:Vec::new(),pending_delete_batch:None,delete_proof:String::new(),delete_reason:String::new(),delete_emergency_ack:false,delete_idem_key:String::new(),maintenance_target:None,row_action:None,detail_target:None,approval_target:None,return_targets:Vec::new(),panel_fraction:ui_prefs::DEFAULT_FRACTION,pda_cols:ui_prefs::DEFAULT_PDA.to_vec(),app_cols:ui_prefs::DEFAULT_APP.to_vec(),auto_size_pda:false,layout_saved:ui_prefs::Layout::default(),diag_log_open:false,diag_log_lines:Vec::new(),diag_log_msg:String::new(),otp_copied:None,lock_dialog_kind:2,lock_dur:2,lock_custom:String::new(),manual_add_open:false,manual_model:String::new(),manual_state:v2_contract::AssetState::Available,adb_panel:adb_panel::Panel::default(),notice_targets:Vec::new(),notice_session_gen:0,notice_text:String::new(),notice_id:String::new(),notice_ttl:60,notice_result:None,notice_open:false,notice_sent:false,notice_attempted:false,notice_tab:0,notice_list:Vec::new(),notice_list_state:NoticeListState::Unloaded,notice_list_scope:"active".into(),notice_list_req_id:0,notice_list_has_more:false,notice_list_loading_more:false,notice_history_window_days:7,notice_revoke_id:String::new(),notice_revoke_targets:BTreeSet::new(),notice_revoke_all:true,notice_revoke_reason:String::new(),notice_revoke_confirm:None,notice_revoke_intent:None,tray:None,window_hwnd:0,hidden:false,initial_hide:false,exiting:false,startup:false,ui_mode:UiMode::Light,ota_open:false,capture:None,capture_requested:false,capture_start:Instant::now(),lifecycle_marker:None,lifecycle_frames:0,#[cfg(test)] approval_bounds:None,#[cfg(test)] test_rects:BTreeMap::new(),
+            apk_panel:RemotePanel::default(),ota_rx:None,ota_candidate:None,ota_staged:None,ota_status:String::new(),ota_checked:None,tx:None,rx:None,fleet,rows:Vec::new(),stats:None,auth_delivery:None,auth_cooldown_until:None,manual_open:false,manual_serial:String::new(),manual_condition:"INTACT".into(),manual_note:String::new(),manual_assets:None,manual_error:String::new(),policy_preview:None,audit_open:false,audit:None,force_target:None,condition_review_target:None,condition_review_state:"INTACT".into(),condition_review_required:false,condition_review_reason:String::new(),history:Vec::new(),history_offset:0,history_query:String::new(),history_from:String::new(),history_to:String::new(),history_condition:0,history_sort:(4,false),condition_target:None,condition_broken:false,condition_damaged:false,condition_proof:String::new(),approval_broken:false,approval_damaged:false,selected:BTreeSet::new(),app_selected:BTreeSet::new(),focused_device:None,focused_app:None,device_sort:(0,true),app_sort:(0,true),apps:Vec::new(),drafts:BTreeMap::new(),draft_rev:None,revision:-1,online:false,authenticated:false,busy:false,sync_degraded:false,service_unreachable:false,history_incomplete:false,common_only:true,active_only:false,filter_status:0,kpi_filter:KpiFilter::All,page:Page::Pda,user:String::new(),proof:String::new(),search:String::new(),app_search:String::new(),status:"Chưa đăng nhập".into(),latency:None,last_sync:None,challenge:String::new(),recovery:String::new(),confirm:None,global_scope:false,review:false,maintenance_proof:String::new(),maintenance_results:BTreeMap::new(),lock_targets:Vec::new(),lock_minutes:15,lock_unlock_dialog:None,lock_dialog_session_gen:0,locate_confirm:None,shift_change_dialog:None,shift_req_seq:0,reapproval_target:None,reapproval_batch:Vec::new(),delete_target:None,delete_batch_targets:Vec::new(),pending_delete_batch:None,delete_proof:String::new(),delete_reason:String::new(),delete_emergency_ack:false,delete_idem_key:String::new(),maintenance_target:None,row_action:None,detail_target:None,approval_target:None,return_targets:Vec::new(),panel_fraction:ui_prefs::DEFAULT_FRACTION,pda_cols:ui_prefs::DEFAULT_PDA.to_vec(),app_cols:ui_prefs::DEFAULT_APP.to_vec(),auto_size_pda:false,layout_saved:ui_prefs::Layout::default(),diag_log_open:false,diag_log_lines:Vec::new(),diag_log_msg:String::new(),otp_copied:None,lock_dialog_kind:2,lock_dur:2,lock_custom:String::new(),manual_add_open:false,manual_model:String::new(),manual_state:v2_contract::AssetState::Available,adb_panel:adb_panel::Panel::default(),notice_targets:Vec::new(),notice_session_gen:0,notice_text:String::new(),notice_id:String::new(),notice_ttl:60,notice_result:None,notice_open:false,notice_sent:false,notice_attempted:false,notice_tab:0,notice_list:Vec::new(),notice_list_state:NoticeListState::Unloaded,notice_list_scope:"active".into(),notice_list_req_id:0,notice_list_has_more:false,notice_list_loading_more:false,notice_history_window_days:7,notice_revoke_id:String::new(),notice_revoke_targets:BTreeSet::new(),notice_revoke_all:true,notice_revoke_reason:String::new(),notice_revoke_confirm:None,notice_revoke_intent:None,tray:None,window_hwnd:0,hidden:false,initial_hide:false,exiting:false,startup:false,ui_mode:UiMode::Light,ota_open:false,capture:None,capture_requested:false,capture_start:Instant::now(),lifecycle_marker:None,lifecycle_frames:0,#[cfg(test)] approval_bounds:None,#[cfg(test)] test_rects:BTreeMap::new(),
         }
     }
     fn production(ctx:&egui::Context,path:PathBuf)->Self{
@@ -2428,6 +2457,12 @@ impl Dashboard{
             if let Some(list_upd)=u.notice_list_update{
                 self.apply_notice_list_update(list_upd,u.op_session_gen);
             }
+            if let Some(sp_upd)=u.shift_preview_update{
+                self.apply_shift_preview_update(sp_upd,u.op_session_gen);
+            }
+            if let Some(sc_upd)=u.shift_change_update{
+                self.apply_shift_change_update(sc_upd,u.op_session_gen);
+            }
             for k in u.saved{self.drafts.remove(&k);}
             if self.drafts.is_empty(){self.draft_rev=None;}else if u.saved_rev==Some(self.revision){self.draft_rev=Some(self.revision);}
             if self.online||self.authenticated{self.auth_delivery=None;self.auth_cooldown_until=None;}
@@ -2439,7 +2474,7 @@ impl Dashboard{
                 self.hello_message.clear();
                 let _=unlock_with_fallback(&self.gate,now_u64(),||Ok(true));
             }
-            if !self.online{self.sync_degraded=false;self.service_unreachable=false;self.locate_confirm=None;self.history_incomplete=false;self.stats=None;self.policy_preview=None;self.manual_assets=None;self.manual_open=false;self.manual_error.clear();self.audit=None;self.audit_open=false;self.force_target=None;self.condition_review_target=None;self.asset_update_dialog=None;self.policy_batch_open=false;self.policy_batch_session=None;self.policy_batch_error.clear();if !self.authenticated{self.v21_otp_outcome=None;}self.maintenance_proof.zeroize();self.maintenance_results.clear();self.global_scope=false;self.confirm=None;self.selected.clear();self.app_selected.clear();self.focused_device=None;self.focused_app=None;self.row_action=None;self.reapproval_target=None;self.reapproval_batch.clear();self.delete_target=None;self.delete_proof.zeroize();self.maintenance_target=None;self.approval_target=None;self.return_targets.clear();self.lock_targets.clear();self.lock_unlock_dialog=None;self.recall_targets.clear();self.recall_preview_targets.clear();self.notice_targets.clear();self.notice_text.clear();self.notice_id.clear();self.notice_result=None;self.notice_open=false;self.notice_sent=false;self.notice_attempted=false;self.notice_list.clear();self.notice_list_state=NoticeListState::Unloaded;self.notice_list_req_id=self.notice_list_req_id.wrapping_add(1).max(1);self.notice_list_has_more=false;self.notice_list_loading_more=false;self.reset_notice_revoke_draft();self.idle_popup_open=false;self.drafts.clear();self.draft_rev=None;self.challenge.clear();self.recovery.clear();if !self.authenticated{self.history.clear();}self.last_sync=None;self.latency=None;}
+            if !self.online{self.sync_degraded=false;self.service_unreachable=false;self.locate_confirm=None;self.shift_change_dialog=None;self.history_incomplete=false;self.stats=None;self.policy_preview=None;self.manual_assets=None;self.manual_open=false;self.manual_error.clear();self.audit=None;self.audit_open=false;self.force_target=None;self.condition_review_target=None;self.asset_update_dialog=None;self.policy_batch_open=false;self.policy_batch_session=None;self.policy_batch_error.clear();if !self.authenticated{self.v21_otp_outcome=None;}self.maintenance_proof.zeroize();self.maintenance_results.clear();self.global_scope=false;self.confirm=None;self.selected.clear();self.app_selected.clear();self.focused_device=None;self.focused_app=None;self.row_action=None;self.reapproval_target=None;self.reapproval_batch.clear();self.delete_target=None;self.delete_proof.zeroize();self.maintenance_target=None;self.approval_target=None;self.return_targets.clear();self.lock_targets.clear();self.lock_unlock_dialog=None;self.recall_targets.clear();self.recall_preview_targets.clear();self.notice_targets.clear();self.notice_text.clear();self.notice_id.clear();self.notice_result=None;self.notice_open=false;self.notice_sent=false;self.notice_attempted=false;self.notice_list.clear();self.notice_list_state=NoticeListState::Unloaded;self.notice_list_req_id=self.notice_list_req_id.wrapping_add(1).max(1);self.notice_list_has_more=false;self.notice_list_loading_more=false;self.reset_notice_revoke_draft();self.idle_popup_open=false;self.drafts.clear();self.draft_rev=None;self.challenge.clear();self.recovery.clear();if !self.authenticated{self.history.clear();}self.last_sync=None;self.latency=None;}
             self.rebuild_apps();
         }
     }
@@ -2454,10 +2489,109 @@ impl Dashboard{
     fn any_row_action_dialog_open(&self)->bool{
         self.lock_unlock_dialog.is_some()
             ||self.locate_confirm.is_some()
+            ||self.shift_change_dialog.is_some()
             ||self.notice_open
             ||!self.recall_preview_targets.is_empty()
             ||!self.recall_targets.is_empty()
             ||self.offline_otp_open
+    }
+    fn server_shift_v1(&self)->bool{
+        self.stats.as_ref().and_then(|s|s.get("shift_v1")).and_then(Value::as_bool)==Some(true)
+    }
+    fn open_shift_change_for_rows(&mut self,targets:&[&Value])->bool{
+        if self.any_row_action_dialog_open()||!self.service_ready()||self.barrier_busy(){return false;}
+        if !self.server_shift_v1(){
+            self.status="Máy chủ chưa hỗ trợ đổi Ca làm việc (shift_v1).".into();
+            return false;
+        }
+        let mut keys:Vec<String>=Vec::new();
+        for r in targets{
+            if pending(r)||model::is_unenrolled_asset(r){continue;}
+            let dk=string(r,"device_key");
+            if dk.len()==64&&!keys.iter().any(|k|k==dk){keys.push(dk.to_owned());}
+        }
+        keys.sort();
+        if keys.is_empty()||keys.len()>200{return false;}
+        self.shift_req_seq=self.shift_req_seq.wrapping_add(1).max(1);
+        let req_id=self.shift_req_seq;
+        let session_gen=self.cmd_queue.session_gen();
+        self.shift_change_dialog=Some(ShiftChangeDialogState{
+            session_gen,
+            req_id,
+            selected_keys:keys.clone(),
+            resolve_keys_selected:BTreeSet::new(),
+            resolve_date_input:String::new(),
+            loading:true,
+            submitting:false,
+            preview:None,
+            preview_error:String::new(),
+            target_shift:String::new(),
+            reason:String::new(),
+            last_intent_sig:String::new(),
+            idempotency_key:String::new(),
+            pending_retry_payload:None,
+            submit_error:String::new(),
+            submit_uncertain:false,
+            result:None,
+        });
+        if self.send(Cmd::ShiftPreview{req_id,device_keys:keys,resolve_business_date:None}).is_none(){
+            if let Some(d)=self.shift_change_dialog.as_mut(){
+                d.loading=false;
+                d.preview_error="Không gửi được yêu cầu xem trước đổi Ca.".into();
+            }
+            return false;
+        }
+        true
+    }
+    fn apply_shift_preview_update(&mut self,upd:ShiftPreviewUpdate,session_gen:Option<u64>)->bool{
+        if !self.online||!self.authenticated||self.locked||self.logout_pending{return false;}
+        if session_gen.is_some_and(|g|g!=self.cmd_queue.session_gen()){return false;}
+        let Some(dlg)=self.shift_change_dialog.as_mut() else {return false;};
+        if dlg.session_gen!=self.cmd_queue.session_gen()||dlg.req_id!=upd.req_id{return false;}
+        dlg.loading=false;
+        match upd.result{
+            Ok(val)=>{
+                dlg.preview_error.clear();
+                dlg.result=None;
+                dlg.submit_error.clear();
+                dlg.submit_uncertain=false;
+                dlg.pending_retry_payload=None;
+                dlg.last_intent_sig.clear();
+                dlg.idempotency_key.clear();
+                dlg.resolve_keys_selected.clear();
+                dlg.preview=Some(val);
+            }
+            Err(msg)=>{
+                dlg.preview_error=msg;
+            }
+        }
+        true
+    }
+    fn apply_shift_change_update(&mut self,upd:ShiftChangeUpdate,session_gen:Option<u64>)->bool{
+        if !self.online||!self.authenticated||self.locked||self.logout_pending{return false;}
+        if session_gen.is_some_and(|g|g!=self.cmd_queue.session_gen()){return false;}
+        let Some(dlg)=self.shift_change_dialog.as_mut() else {return false;};
+        if dlg.session_gen!=self.cmd_queue.session_gen()||dlg.req_id!=upd.req_id||dlg.idempotency_key!=upd.idempotency_key{return false;}
+        dlg.submitting=false;
+        match upd.result{
+            Ok(val)=>{
+                dlg.submit_error.clear();
+                dlg.submit_uncertain=false;
+                dlg.pending_retry_payload=None;
+                dlg.result=Some(val);
+            }
+            Err(msg)=>{
+                dlg.submit_error=msg;
+                dlg.submit_uncertain=upd.uncertain;
+                if !upd.uncertain{
+                    // Definite server rejection -> mint new key on next attempt
+                    dlg.last_intent_sig.clear();
+                    dlg.idempotency_key.clear();
+                    dlg.pending_retry_payload=None;
+                }
+            }
+        }
+        true
     }
     fn open_lock_unlock_for_rows(&mut self,targets:&[&Value],at:i64)->bool{
         if self.any_row_action_dialog_open()||!self.service_ready()||self.barrier_busy(){return false;}
@@ -3492,9 +3626,10 @@ impl Dashboard{
             4=>model::version_sort_key(r),
             5=>v2_presence_cell(r,at,self.online,&self.live_presence,&self.live_screen).0.to_lowercase(),
             6=>format!("{:03}",v2_battery_cell(r,true,&self.live_batteries).0.trim_start_matches("Sạc ").trim_end_matches('%').parse::<u32>().unwrap_or(999)),
-            7=>string(r,"employee").to_lowercase(),
-            8=>string(r,"contractor").to_lowercase(),
-            9=>string(r,"full_name").to_lowercase(),
+            7=>model::shift_column_display(r,self.server_shift_v1()).sort_key,
+            8=>string(r,"employee").to_lowercase(),
+            9=>string(r,"contractor").to_lowercase(),
+            10=>string(r,"full_name").to_lowercase(),
             _=>device_status(r,at).1.to_lowercase(),
         };
         // M11: Always pin pending-approval devices on top of the filtered result set,
@@ -3593,8 +3728,9 @@ impl Dashboard{
                 +icon_text_button_w(ui,"Gửi thông báo")
                 +icon_text_button_w(ui,"Thoát MNV")
                 +icon_text_button_w(ui,"Cấp Offline OTP")
+                +icon_text_button_w(ui,"Đổi ca")
                 +menu_w
-                +item_gap*5.0;
+                +item_gap*6.0;
             if let Some(plbl)=pending_single_lbl{right_w+=icon_text_button_w(ui,plbl)+item_gap;}
             let avail_tb_w=ui.available_width();
             let wrap_toolbar=left_w+right_w+10.0>avail_tb_w;
@@ -3619,6 +3755,7 @@ impl Dashboard{
             let mut do_notice=false;
             let mut do_exit=false;
             let mut do_otp=false;
+            let mut do_shift=false;
             let mut do_approve:Option<String>=None;
             let mut do_menu_add=false;
             let mut do_menu_upd=false;
@@ -3630,6 +3767,7 @@ impl Dashboard{
             let mut do_menu_manual=false;
             let mut do_menu_audit=false;
             let dlg_open=self.any_row_action_dialog_open();
+            let srv_shift=self.server_shift_v1();
             let tip_for=|en:bool,base:&str,need_svc:bool|->String{
                 if en{base.into()}else if need_svc&&!svc_ok{format!("{base} — {svc_reason}")}else if dlg_open{format!("{base} — Đang mở hộp thoại khác")}else{format!("{base} — Không đủ điều kiện")}
             };
@@ -3657,6 +3795,16 @@ impl Dashboard{
                 let r_otp=icon_text_button_resp(ui,"otp","Cấp Offline OTP",otp_en,false).on_hover_text(tip_for(otp_en,"Cấp Offline OTP",false));
                 #[cfg(test)] {test_rects.insert("tb:otp".into(),r_otp.rect);}
                 if r_otp.clicked()&&otp_en{do_otp=true;}
+
+                let shift_en=caps.can_shift_change&&srv_shift&&!dlg_open;
+                let shift_tip=if shift_en{"Đổi Ca làm việc (xem trước trước khi ghi)".into()}
+                    else if !srv_shift{"Đổi ca — Máy chủ chưa hỗ trợ Ca làm việc (shift_v1)".into()}
+                    else if !svc_ok{format!("Đổi ca — {svc_reason}")}
+                    else if dlg_open{"Đổi ca — Đang mở hộp thoại khác".into()}
+                    else{"Đổi ca — Chọn PDA đã đăng ký đang có phiên mượn".into()};
+                let r_shift=icon_text_button_resp(ui,"shift","Đổi ca",shift_en,false).on_hover_text(shift_tip);
+                #[cfg(test)] {test_rects.insert("tb:shift".into(),r_shift.rect);}
+                if r_shift.clicked()&&shift_en{do_shift=true;}
 
                 if let (Some(r),Some(plbl))=(single_row.as_ref().filter(|r|pending(r)&&number(r,"delete_pending")!=1),pending_single_lbl){
                     let pid=asset_selection_id(r);
@@ -3755,6 +3903,10 @@ impl Dashboard{
             if do_otp{
                 if let Some(r)=&single_row{self.open_offline_otp_for_row(r);}
             }
+            if do_shift{
+                let refs:Vec<&Value>=asset_update_rows.iter().collect();
+                self.open_shift_change_for_rows(&refs);
+            }
             if let Some(pid)=do_approve{self.open_approval(&pid);}
             if do_menu_add{
                 if self.manual_condition=="DAMAGED"{self.manual_condition="INTACT".into();}
@@ -3786,45 +3938,45 @@ impl Dashboard{
             if do_menu_manual{self.manual_open=true;self.manual_error.clear();self.send(Cmd::ManualAssets);}
             if do_menu_audit{self.audit_open=true;self.send(Cmd::AuditList);}
             ui.add_space(2.0);
-            // 1A + 2A + 3A: 11 columns (Checkbox + 10 data columns + non-sortable "Nghiệp vụ" icon column)
-            let names=["Serial / ID","Tài sản","Ngoại quan","Tình trạng","Version","Kết nối","Pin","Mã nhân viên","NCC","Họ và tên","Nghiệp vụ"];
-            let labels:Vec<_>=names.iter().enumerate().map(|(i,v)|if i==10{(*v).to_owned()}else{sort_label(v,i,self.device_sort)}).collect();
+            // Pack 6 G4: 12 columns (Checkbox + 11 data columns incl. Ca + non-sortable 6-icon "Nghiệp vụ" column)
+            let names=["Serial / ID","Tài sản","Ngoại quan","Tình trạng","Version","Kết nối","Pin","Ca","Mã nhân viên","NCC","Họ và tên","Nghiệp vụ"];
+            let labels:Vec<_>=names.iter().enumerate().map(|(i,v)|if i==11{(*v).to_owned()}else{sort_label(v,i,self.device_sort)}).collect();
             let mut auto_need_w=0.0_f32;
             let mut widths=if self.auto_size_pda{
-                // Content-balanced column fractions when Auto size is active (compact Version/Pin/NCC + 5-icon Nghiệp vụ).
-                let mut mins:[f32;ui_prefs::PDA_COLS]=[100.0,90.0,88.0,88.0,68.0,58.0,40.0,82.0,48.0,96.0,ROW_ACTION_MIN_COL_W];
+                // Content-balanced column fractions when Auto size is active (compact Version/Pin/Ca/NCC + 6-icon Nghiệp vụ).
+                let mut mins:[f32;ui_prefs::PDA_COLS]=[98.0,88.0,86.0,86.0,64.0,56.0,38.0,76.0,80.0,46.0,92.0,ROW_ACTION_MIN_COL_W];
                 for &idx in visible.iter().take(80){
                     let r=&self.rows[idx];
                     mins[0]=mins[0].max((string(r,"serial").len() as f32*7.2+22.0).min(190.0));
-                    mins[7]=mins[7].max((string(r,"employee").len() as f32*7.2+16.0).min(120.0));
-                    mins[8]=mins[8].max((string(r,"contractor").len() as f32*7.2+16.0).min(112.0));
-                    mins[9]=mins[9].max((string(r,"full_name").len() as f32*6.8+16.0).min(190.0));
+                    mins[8]=mins[8].max((string(r,"employee").len() as f32*7.2+16.0).min(120.0));
+                    mins[9]=mins[9].max((string(r,"contractor").len() as f32*7.2+16.0).min(112.0));
+                    mins[10]=mins[10].max((string(r,"full_name").len() as f32*6.8+16.0).min(190.0));
                 }
                 let sum:f32=mins.iter().sum();
-                auto_need_w=if sum+36.0>ui.available_width(){(sum+36.0).min(1220.0)}else{0.0};
+                auto_need_w=if sum+36.0>ui.available_width(){(sum+36.0).min(1340.0)}else{0.0};
                 mins.iter().map(|m|m/sum).collect::<Vec<_>>()
             }else{
                 self.pda_cols.clone()
             };
             let panel_w=ui.available_width();
-            // Ensure column 10 ("Nghiệp vụ") fits 5 full-size 22px icons + 12px gaps + padding (170px)
+            // Ensure column 11 ("Nghiệp vụ") fits 6 full-size 22px icons + 12px gaps + padding (204px)
             // while preserving saved user widths on disk (no layout reset, no icon shrinking).
             let avail_for_cols=(panel_w-36.0).max(1.0);
-            let min_col10_frac=(ROW_ACTION_MIN_COL_W/avail_for_cols).min(0.32);
-            if !self.auto_size_pda&&widths.len()==ui_prefs::PDA_COLS&&widths[10]<min_col10_frac{
-                let rest_old:f32=widths[..10].iter().sum();
-                let rest_new=(1.0-min_col10_frac).max(0.1);
+            let min_col11_frac=(ROW_ACTION_MIN_COL_W/avail_for_cols).min(0.36);
+            if !self.auto_size_pda&&widths.len()==ui_prefs::PDA_COLS&&widths[11]<min_col11_frac{
+                let rest_old:f32=widths[..11].iter().sum();
+                let rest_new=(1.0-min_col11_frac).max(0.1);
                 if rest_old>0.0{
-                    for w in &mut widths[..10]{*w=*w/rest_old*rest_new;}
+                    for w in &mut widths[..11]{*w=*w/rest_old*rest_new;}
                 }
-                widths[10]=min_col10_frac;
+                widths[11]=min_col11_frac;
             }
-            let narrow_fallback=!self.auto_size_pda&&(panel_w<860.0||widths.get(10).copied().unwrap_or(0.0)*avail_for_cols<ROW_ACTION_MIN_COL_W);
+            let narrow_fallback=!self.auto_size_pda&&(panel_w<960.0||widths.get(11).copied().unwrap_or(0.0)*avail_for_cols<ROW_ACTION_MIN_COL_W);
             let min_table_w=if self.auto_size_pda{
                 auto_need_w
             }else if narrow_fallback{
-                let need_for_col10=(ROW_ACTION_MIN_COL_W/widths.get(10).copied().unwrap_or(0.142).max(0.05))+36.0;
-                860.0_f32.max(need_for_col10.min(1220.0))
+                let need_for_col11=(ROW_ACTION_MIN_COL_W/widths.get(11).copied().unwrap_or(0.160).max(0.05))+36.0;
+                960.0_f32.max(need_for_col11.min(1340.0))
             }else{0.0_f32};
             let cols:Vec<_>=widths.iter().zip(&labels).map(|(w,l)|(*w,l.as_str(),ui_muted())).collect();
             ui.spacing_mut().item_spacing.y=0.0;
@@ -3832,7 +3984,7 @@ impl Dashboard{
             let all=!visible.is_empty()&&count==visible.len();
             let scroll_h=(ui.available_height()-2.0).max(72.0).min(h+64.0);
             #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-            enum RowActionId{LockUnlock,Notice,Locate,OfflineOtp,ExitMnv}
+            enum RowActionId{LockUnlock,Notice,Locate,OfflineOtp,ExitMnv,ShiftChange}
             let mut deferred_row_action:Option<(RowActionId,String,u64,Value)>=None;
             egui::ScrollArea::horizontal().id_salt("devices-hscroll").enable_scrolling(self.auto_size_pda||narrow_fallback).show(ui,|ui|{
             if min_table_w>ui.available_width(){ui.set_min_width(min_table_w);}
@@ -3840,7 +3992,8 @@ impl Dashboard{
             #[cfg(test)] {
                 self.test_rects.insert("pda:header".into(),header.rect);
                 let avail_h=(header.rect.width()-36.0).max(1.0);
-                let act_l=header.rect.left()+36.0+avail_h*widths[..10].iter().sum::<f32>();
+                let act_l=header.rect.left()+36.0+avail_h*widths[..11].iter().sum::<f32>();
+                self.test_rects.insert("pda:col11".into(),egui::Rect::from_min_max(egui::pos2(act_l,header.rect.top()),egui::pos2(header.rect.right(),header.rect.bottom())));
                 self.test_rects.insert("pda:col10".into(),egui::Rect::from_min_max(egui::pos2(act_l,header.rect.top()),egui::pos2(header.rect.right(),header.rect.bottom())));
             }
             if !self.auto_size_pda&&resize_cols(ui,&header,&mut widths,"pda-col",&ui_prefs::DEFAULT_PDA){self.pda_cols=widths.clone();}
@@ -3849,7 +4002,7 @@ impl Dashboard{
                 self.focused_device=None;self.app_selected.clear();self.rebuild_apps();
             }else if header.clicked(){
                 if let Some(col)=header_column(&header,&widths){
-                    if col<10{
+                    if col<11{
                         self.device_sort=(col,if self.device_sort.0==col{!self.device_sort.1}else{true});
                     }
                 }
@@ -3956,6 +4109,16 @@ impl Dashboard{
                         row_tip.push_str(&format!("\nHọ và tên: {full_name}"));
                     }
 
+                    let shift_info=model::shift_column_display(r,self.server_shift_v1());
+                    let shift_col=match shift_info.tone{
+                        model::ShiftTone::Assigned=>accent(),
+                        model::ShiftTone::PendingVerification|model::ShiftTone::PendingSelection=>amber(),
+                        _=>ui_muted(),
+                    };
+                    if shift_info.tone!=model::ShiftTone::Empty{
+                        row_tip.push('\n');
+                        row_tip.push_str(&shift_info.tooltip);
+                    }
                     let cols=[
                         (widths[0],serial_display.as_str(),white()),
                         (widths[1],asset_lbl,asset_col),
@@ -3964,10 +4127,11 @@ impl Dashboard{
                         (widths[4],launcher_text.as_str(),launcher_col),
                         (widths[5],conn_txt,cc),
                         (widths[6],pin_txt.as_str(),bc),
-                        (widths[7],emp_disp,white()),
-                        (widths[8],ncc_disp,ui_muted()),
-                        (widths[9],name_disp,white()),
-                        (widths[10],"",ui_muted()),
+                        (widths[7],shift_info.label.as_str(),shift_col),
+                        (widths[8],emp_disp,white()),
+                        (widths[9],ncc_disp,ui_muted()),
+                        (widths[10],name_disp,white()),
+                        (widths[11],"",ui_muted()),
                     ];
                     let is_focused=self.selected.is_empty()&&self.focused_device.as_ref()==Some(&id);
                     let response=table_line(ui,&cols,is_focused,false,Some(checked),Some(status_col));
@@ -3975,7 +4139,7 @@ impl Dashboard{
                     let avail=(response.rect.width()-36.0).max(1.0);
                     let left=|n:usize|response.rect.left()+36.0+avail*widths[..n].iter().sum::<f32>();
                     let cy=response.rect.center().y;
-                    let action_col_left=left(10);
+                    let action_col_left=left(11);
                     let action_col_w=(response.rect.right()-action_col_left).max(1.0);
                     // Biểu tượng vẽ bằng Painter: cảnh báo đối soát ngoại quan, chấm OTA, khóa, tia sét khi sạc.
                     {
@@ -4013,7 +4177,9 @@ impl Dashboard{
                         else{"Không đủ điều kiện"}
                     };
                     let row_can_unlock=launcher.locked||lock_view.can_unlock_or_cancel();
-                    let act_defs:[(RowActionId,&str,&str,bool,String,C);5]=[
+                    let srv_shift_row=self.server_shift_v1();
+                    let can_row_shift=single_caps.can_shift_change&&srv_shift_row&&!dialog_open;
+                    let act_defs:[(RowActionId,&str,&str,bool,String,C);6]=[
                         (
                             RowActionId::LockUnlock,
                             "lock",
@@ -4089,6 +4255,22 @@ impl Dashboard{
                                 format!("Thoát MNV — {}",base_reason(true))
                             },
                             white(),
+                        ),
+                        (
+                            RowActionId::ShiftChange,
+                            "shift",
+                            "shift",
+                            can_row_shift,
+                            if can_row_shift{
+                                format!("Đổi ca ({serial_display})")
+                            }else if !row_pending&&!row_manual&&row_svc_ok&&!busy_now&&!dialog_open&&!srv_shift_row{
+                                "Đổi ca — Máy chủ chưa hỗ trợ (shift_v1)".into()
+                            }else if !row_pending&&!row_manual&&row_svc_ok&&!busy_now&&!dialog_open&&single_caps.server_loan_count==0{
+                                "Đổi ca — PDA không có phiên mượn".into()
+                            }else{
+                                format!("Đổi ca — {}",base_reason(true))
+                            },
+                            if shift_info.tone==model::ShiftTone::PendingVerification{amber()}else{white()},
                         ),
                     ];
                     let btn_gap=ROW_ACTION_GAP;
@@ -4177,6 +4359,7 @@ impl Dashboard{
                                     RowActionId::Notice=>{self.open_notice_for_rows(&[&row]);}
                                     RowActionId::OfflineOtp=>{self.open_offline_otp_for_row(&row);}
                                     RowActionId::ExitMnv=>{self.open_exit_mnv_for_rows(&[&row],at);}
+                                    RowActionId::ShiftChange=>{self.open_shift_change_for_rows(&[&row]);}
                                     RowActionId::Locate=>unreachable!(),
                                 }
                             }
@@ -5293,14 +5476,25 @@ impl Dashboard{
                                         let text=string(item,"text");
                                         let preview:String=text.chars().take(60).collect();
                                         let ttl=number(item,"ttl_minutes");
-                                        let sum=item.get("summary");
+                                        let sum=item.get("display_summary").or_else(||item.get("summary"));
+                                        let has_disp=item.get("display_summary").is_some();
                                         let tot=sum.and_then(|s|s.get("total")).and_then(Value::as_u64).unwrap_or(0);
                                         let rd=sum.and_then(|s|s.get("read")).and_then(Value::as_u64).unwrap_or(0);
-                                        let unrd=sum.and_then(|s|s.get("unread")).and_then(Value::as_u64).unwrap_or(0);
                                         let rp=sum.and_then(|s|s.get("revoke_pending")).and_then(Value::as_u64).unwrap_or(0);
                                         let rc=sum.and_then(|s|s.get("revoke_confirmed")).and_then(Value::as_u64).unwrap_or(0);
+                                        let summary_str=if has_disp{
+                                            let d_disp=sum.and_then(|s|s.get("displayed")).and_then(Value::as_u64).unwrap_or(0);
+                                            let d_def=sum.and_then(|s|s.get("deferred_blocked")).and_then(Value::as_u64).unwrap_or(0);
+                                            let d_unrep=sum.and_then(|s|s.get("delivered_unreported")).and_then(Value::as_u64).unwrap_or(0);
+                                            let d_q=sum.and_then(|s|s.get("queued_unsent")).and_then(Value::as_u64).unwrap_or(0);
+                                            let d_exp=sum.and_then(|s|s.get("expired")).and_then(Value::as_u64).unwrap_or(0);
+                                            format!("{tot} PDA (Hiện:{d_disp} Chặn:{d_def} Chờ báo:{d_unrep} Chờ gửi:{d_q} Đọc:{rd} Chờ thu hồi:{rp} Đóng:{rc} Hết hạn:{d_exp})")
+                                        }else{
+                                            let unrd=sum.and_then(|s|s.get("unread")).and_then(Value::as_u64).unwrap_or(0);
+                                            format!("{tot} PDA (Đọc:{rd} Chưa:{unrd} Chờ thu hồi:{rp} Đã đóng:{rc})")
+                                        };
                                         let selected=self.notice_revoke_id==mid;
-                                        if ui.selectable_label(selected,format!("[{actor} • {ttl}p] {preview} — {tot} PDA (Đọc:{rd} Chưa:{unrd} Chờ thu hồi:{rp} Đã đóng:{rc})")).clicked()&&!selected{
+                                        if ui.selectable_label(selected,format!("[{actor} • {ttl}p] {preview} — {summary_str}")).clicked()&&!selected{
                                             picked_notice=Some(mid.to_owned());
                                         }
                                     }
@@ -5341,25 +5535,35 @@ impl Dashboard{
                                             let ver=string(t,"launcher_version");
                                             let conn=string(t,"connectivity");
                                             let st=string(t,"status");
+                                            let disp_st=string(t,"display_status");
+                                            let disp_rsn=string(t,"display_reason");
+                                            let disp_surf=string(t,"display_surface");
                                             let supported=t.get("revoke_supported").and_then(Value::as_bool).unwrap_or(true);
                                             let actionable=!matches!(st,"dismissed"|"revoked_confirmed"|"revoked_pending");
                                             if actionable&&!dk.is_empty(){actionable_keys.push(dk.clone());}
-                                            let st_txt=match st{
-                                                "dismissed"=>"Đã đọc (ACK)",
-                                                "revoked_confirmed"=>"PDA đã xác nhận đóng",
-                                                "revoked_pending"=>"Đã thu hồi trên server — chờ PDA kết nối",
-                                                "displayed"=>"Đang hiển thị trên PDA",
-                                                "fallback_notified"=>"Thông báo dự phòng",
-                                                "sent"=>"Đã gửi",
-                                                "expired"=>"Hết hạn",
-                                                _=>"Chờ gửi",
+                                            let st_txt=if !disp_st.is_empty(){
+                                                model::notice_display_status_label(disp_st)
+                                            }else{
+                                                match st{
+                                                    "dismissed"=>"Đã đọc (ACK)",
+                                                    "revoked_confirmed"=>"PDA đã xác nhận đóng",
+                                                    "revoked_pending"=>"Đã thu hồi trên server — chờ PDA kết nối",
+                                                    "displayed"=>"Đang hiển thị trên PDA",
+                                                    "fallback_notified"=>"Thông báo dự phòng",
+                                                    "sent"=>"Đã chuyển tới PDA — chưa báo hiển thị",
+                                                    "expired"=>"Hết hạn",
+                                                    _=>"Chờ gửi",
+                                                }
                                             };
+                                            let meta_txt=if !disp_rsn.is_empty()||!disp_surf.is_empty(){
+                                                format!(" [{}]",[disp_surf,disp_rsn].into_iter().filter(|x|!x.is_empty()).collect::<Vec<_>>().join(" • "))
+                                            }else{String::new()};
                                             let suffix=if !supported{format!(" [Launcher {ver} bản cũ — giới hạn hỗ trợ]")}else if conn!="ONLINE"{" [Ngoại tuyến]".into()}else{String::new()};
                                             if self.notice_revoke_all{
-                                                ui.label(format!("{serial}: {st_txt}{suffix}"));
+                                                ui.label(format!("{serial}: {st_txt}{meta_txt}{suffix}"));
                                             }else{
                                                 let mut checked=actionable&&self.notice_revoke_targets.contains(&dk);
-                                                if ui.add_enabled(actionable,egui::Checkbox::new(&mut checked,format!("{serial}: {st_txt}{suffix}"))).changed(){
+                                                if ui.add_enabled(actionable,egui::Checkbox::new(&mut checked,format!("{serial}: {st_txt}{meta_txt}{suffix}"))).changed(){
                                                     if checked{self.notice_revoke_targets.insert(dk);}else{self.notice_revoke_targets.remove(&dk);}
                                                     self.notice_revoke_confirm=None;
                                                 }
@@ -5881,6 +6085,229 @@ impl Dashboard{
                 self.locate_confirm=Some(st);
             }
         }
+        // ---- Dialog: Đổi Ca làm việc (2 bước shift-preview -> shift-change, đơn & hàng loạt) ----
+        if self.shift_change_dialog.as_ref().is_some_and(|st|self.locked||!self.online||st.session_gen!=self.cmd_queue.session_gen()){
+            self.shift_change_dialog=None;
+        }
+        if let Some(mut dlg)=self.shift_change_dialog.clone(){
+            let svc_ok=self.service_ready();
+            let svc_reason=self.service_block_reason();
+            let srv_shift=self.server_shift_v1();
+            let mut open=true;
+            let mut close=false;
+            let mut send_preview:Option<(Vec<String>,Option<String>)>=None;
+            let mut send_change:Option<(String,Vec<Value>,String,String)>=None;
+            let mut retry_change:Option<(String,Vec<Value>,String,String)>=None;
+            let key_to_serial=|dk:&str|->String{
+                self.rows.iter().find(|r|string(r,"device_key")==dk).map(|r|string(r,"serial").to_owned()).filter(|s|!s.is_empty()).unwrap_or_else(||dk.chars().take(10).collect())
+            };
+            let title_text=if dlg.selected_keys.len()==1{
+                format!("Đổi Ca làm việc • {}",key_to_serial(&dlg.selected_keys[0]))
+            }else{
+                format!("Đổi Ca làm việc ({} PDA)",dlg.selected_keys.len())
+            };
+            centered_window(ctx,&title_text,640.0).id(egui::Id::new("pack6-shift-change-modal")).open(&mut open).resizable(false).show(ctx,|ui|{
+                if !svc_ok{
+                    egui::Frame::new().fill(status_background(red())).stroke(Stroke::new(1.0,red())).corner_radius(6).inner_margin(egui::Margin::symmetric(8,6)).show(ui,|ui|{
+                        ui.label(bold_text(format!("Mất dịch vụ: {svc_reason} — tạm khóa thao tác mạng.")).color(red()));
+                    });
+                    ui.add_space(4.0);
+                }else if !srv_shift{
+                    ui.label(bold_text("Máy chủ chưa hỗ trợ Ca làm việc (shift_v1).").color(amber()));
+                    ui.add_space(4.0);
+                }
+                let offline_selected=dlg.selected_keys.iter().filter(|k|{
+                    self.rows.iter().find(|r|string(r,"device_key")==k.as_str()).is_some_and(|r|v2_presence_cell(r,now(),self.online,&self.live_presence,&self.live_screen).0=="Ngoại tuyến")
+                }).count();
+                if offline_selected>0{
+                    muted(ui,format!("Lưu ý: {offline_selected} PDA đang ngoại tuyến — vẫn đổi được Ca khi Backend đủ điều kiện, máy sẽ nhận Ca mới khi kết nối lại."));
+                }
+                if dlg.loading{
+                    ui.horizontal(|ui|{ui.spinner();ui.label("Đang tải xem trước phạm vi đổi Ca…");});
+                }
+                if !dlg.preview_error.is_empty(){
+                    ui.label(bold_text(format!("Lỗi xem trước: {}",dlg.preview_error)).color(red()));
+                    if button(ui,"Xem trước lại",svc_ok&&srv_shift&&!dlg.loading&&!dlg.submitting,false){
+                        send_preview=Some((dlg.selected_keys.clone(),None));
+                    }
+                }
+                if let Some(res)=dlg.result.clone(){
+                    let upd=res.get("updated_groups").and_then(Value::as_array).cloned().unwrap_or_default();
+                    let noop=res.get("noop_groups").and_then(Value::as_array).cloned().unwrap_or_default();
+                    let skip=res.get("skipped_groups").and_then(Value::as_array).cloned().unwrap_or_default();
+                    let replay=res.get("idempotent_replay").and_then(Value::as_bool).unwrap_or(false);
+                    ui.label(bold_text(format!("Kết quả đổi Ca{}: {} cập nhật • {} không đổi • {} bỏ qua",if replay{" (đối soát lại)"}else{""},upd.len(),noop.len(),skip.len())).color(if skip.is_empty(){green()}else{amber()}));
+                    egui::ScrollArea::vertical().id_salt("shift-res-scroll").max_height(220.0).show(ui,|ui|{
+                        for g in &upd{
+                            let rev_unch=g.get("shift_revision_unchanged").and_then(Value::as_bool)==Some(true);
+                            let note=if rev_unch{" (gắn ngày, Ca trùng — revision giữ nguyên)"}else{""};
+                            ui.label(T::new(format!("✓ {} • {}: {} → {}{note}",string(g,"employee_code"),string(g,"business_date"),string(g,"previous_shift_code"),string(g,"new_shift_label"))).color(green()));
+                        }
+                        for g in &noop{
+                            ui.label(T::new(format!("• {} • {}: giữ nguyên {}",string(g,"employee_code"),string(g,"business_date"),string(g,"shift_label"))).color(ui_muted()));
+                        }
+                        for g in &skip{
+                            ui.label(T::new(format!("⚠ {} • {}: bỏ qua ({})",string(g,"employee_code"),string(g,"business_date"),string(g,"reason"))).color(amber()));
+                        }
+                    });
+                    if !skip.is_empty(){
+                        let mut retry_keys=Vec::new();
+                        if let Some(prev)=dlg.preview.as_ref(){
+                            if let Some(pgs)=prev.get("groups").and_then(Value::as_array){
+                                for sg in &skip{
+                                    let se=string(sg,"employee_code");
+                                    let sb=string(sg,"business_date");
+                                    if let Some(pg)=pgs.iter().find(|p|string(p,"employee_code")==se&&string(p,"business_date")==sb){
+                                        if let Some(skeys)=pg.get("selected_device_keys").and_then(Value::as_array){
+                                            for k in skeys{if let Some(s)=k.as_str(){retry_keys.push(s.to_owned());}}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        retry_keys.sort();retry_keys.dedup();
+                        if !retry_keys.is_empty()&&button(ui,"Xem trước lại nhóm bị bỏ qua",svc_ok&&srv_shift&&!dlg.loading,false){
+                            send_preview=Some((retry_keys,None));
+                        }
+                    }
+                }else if let Some(prev)=dlg.preview.clone(){
+                    let sum=prev.get("summary");
+                    let emp_n=sum.and_then(|s|s.get("affected_employee_count")).and_then(Value::as_u64).unwrap_or(0);
+                    let tot_n=sum.and_then(|s|s.get("total_affected_device_count")).and_then(Value::as_u64).unwrap_or(0);
+                    let extra_n=sum.and_then(|s|s.get("extra_affected_device_count")).and_then(Value::as_u64).unwrap_or(0);
+                    let unres_n=sum.and_then(|s|s.get("unresolved_time_count")).and_then(Value::as_u64).unwrap_or(0);
+                    let skip_n=sum.and_then(|s|s.get("skipped_count")).and_then(Value::as_u64).unwrap_or(0);
+                    ui.label(bold_text(format!("Phạm vi: {emp_n} người • {tot_n} máy bị ảnh hưởng ({extra_n} ngoài lựa chọn) • {unres_n} chờ xác minh ngày • {skip_n} bỏ qua")));
+                    let groups=prev.get("groups").and_then(Value::as_array).cloned().unwrap_or_default();
+                    let unres=prev.get("unresolved_time_devices").and_then(Value::as_array).cloned().unwrap_or_default();
+                    let skipped=prev.get("skipped").and_then(Value::as_array).cloned().unwrap_or_default();
+                    egui::ScrollArea::vertical().id_salt("shift-prev-scroll").max_height(210.0).show(ui,|ui|{
+                        for g in &groups{
+                            let emp=string(g,"employee_code");
+                            let name=string(g,"full_name");
+                            let bd=string(g,"business_date");
+                            let cur=if string(g,"current_shift_label").is_empty(){"Chưa có Ca"}else{string(g,"current_shift_label")};
+                            let rev=number(g,"current_shift_revision");
+                            let all_n=g.get("all_device_keys").and_then(Value::as_array).map_or(0,Vec::len);
+                            let extra_keys=g.get("extra_device_keys").and_then(Value::as_array).cloned().unwrap_or_default();
+                            let unres_keys=g.get("unresolved_device_keys").and_then(Value::as_array).cloned().unwrap_or_default();
+                            let extra_txt=if extra_keys.is_empty(){String::new()}else{
+                                let ss:Vec<_>=extra_keys.iter().filter_map(Value::as_str).map(key_to_serial).collect();
+                                format!(" • Ngoài lựa chọn: {}",ss.join(", "))
+                            };
+                            let unres_txt=if unres_keys.is_empty(){String::new()}else{
+                                format!(" • Gắn ngày cho {} máy chờ xác minh",unres_keys.len())
+                            };
+                            ui.label(format!("{emp} ({name}) • Ngày {bd} • Hiện tại: {cur} (r{rev}) • {all_n} máy{extra_txt}{unres_txt}"));
+                        }
+                        if !unres.is_empty(){
+                            ui.separator();
+                            ui.label(bold_text("Máy chờ xác minh ngày nghiệp vụ (chọn ngày rõ ràng, không tự điền):").color(amber()));
+                            for u in &unres{
+                                let dk=string(u,"device_key").to_owned();
+                                let ser=string(u,"serial");
+                                let emp=string(u,"employee_code");
+                                let mut chk=dlg.resolve_keys_selected.contains(&dk);
+                                if ui.checkbox(&mut chk,format!("{ser} • {emp} ({})",string(u,"shift_status_label"))).changed(){
+                                    if chk{dlg.resolve_keys_selected.insert(dk);}else{dlg.resolve_keys_selected.remove(&dk);}
+                                }
+                            }
+                            ui.horizontal(|ui|{
+                                ui.label("Ngày xác nhận (YYYY-MM-DD):");
+                                ui.add(egui::TextEdit::singleline(&mut dlg.resolve_date_input).desired_width(110.0).hint_text("YYYY-MM-DD"));
+                                let date_ok=model::is_iso_business_date(&dlg.resolve_date_input);
+                                let chosen_unres:Vec<String>=if dlg.resolve_keys_selected.is_empty(){
+                                    dlg.selected_keys.clone()
+                                }else{
+                                    let mut v:Vec<String>=dlg.resolve_keys_selected.iter().cloned().collect();
+                                    for g in &groups{
+                                        if let Some(arr)=g.get("selected_device_keys").and_then(Value::as_array){
+                                            for k in arr{if let Some(s)=k.as_str(){if !v.iter().any(|x|x==s){v.push(s.to_owned());}}}
+                                        }
+                                    }
+                                    v.sort();v.dedup();v
+                                };
+                                let btn_lbl=if dlg.resolve_keys_selected.is_empty(){"Xem trước với ngày này"}else{"Xem trước nhóm đã chọn"};
+                                if button(ui,btn_lbl,svc_ok&&srv_shift&&date_ok&&!dlg.loading&&!dlg.submitting,false){
+                                    send_preview=Some((chosen_unres,Some(dlg.resolve_date_input.trim().to_owned())));
+                                }
+                            });
+                        }
+                        if !skipped.is_empty(){
+                            ui.separator();
+                            ui.label(bold_text("Bỏ qua:").color(ui_muted()));
+                            for sk in &skipped{
+                                let ser=if string(sk,"serial").is_empty(){key_to_serial(string(sk,"device_key"))}else{string(sk,"serial").to_owned()};
+                                muted(ui,format!("• {ser}: {}",string(sk,"reason")));
+                            }
+                        }
+                    });
+                    ui.separator();
+                    ui.horizontal(|ui|{
+                        ui.label(bold_text("Ca đích:"));
+                        for (code,lbl) in [("CA_1","Ca 1"),("CA_2","Ca 2"),("CA_HC","Ca HC")]{
+                            let sel=dlg.target_shift==code;
+                            if ui.add_enabled(!dlg.submitting,egui::SelectableLabel::new(sel,lbl)).clicked(){
+                                dlg.target_shift=code.to_owned();
+                            }
+                        }
+                    });
+                    ui.add_enabled(!dlg.submitting,egui::TextEdit::singleline(&mut dlg.reason).char_limit(300).hint_text("Lý do đổi Ca (tùy chọn)").desired_width(f32::INFINITY));
+                    if !dlg.submit_error.is_empty(){
+                        ui.label(bold_text(&dlg.submit_error).color(red()));
+                    }
+                    if dlg.submit_uncertain{
+                        if let Some((sc,gr,rs,ik))=dlg.pending_retry_payload.clone(){
+                            ui.label(T::new("Kết quả mạng chưa rõ — giữ nguyên khóa chống lặp để thử lại an toàn.").color(amber()));
+                            if button(ui,"Thử lại cùng yêu cầu",svc_ok&&srv_shift&&!dlg.submitting,true){
+                                retry_change=Some((sc,gr,rs,ik));
+                            }
+                        }
+                    }else{
+                        let built_groups=model::build_shift_change_groups(&groups);
+                        let can_apply=svc_ok&&srv_shift&&!dlg.loading&&!dlg.submitting&&!dlg.target_shift.is_empty()&&built_groups.is_ok();
+                        if button(ui,if dlg.submitting{"Đang áp dụng…"}else{"Áp dụng đổi Ca"},can_apply,true){
+                            if let Ok(gr)=built_groups{
+                                let reason_trim=dlg.reason.trim().to_owned();
+                                let sig=format!("{}|{}|{}",dlg.target_shift,reason_trim,Value::Array(gr.clone()));
+                                let idem=if dlg.last_intent_sig==sig&&!dlg.idempotency_key.is_empty(){
+                                    dlg.idempotency_key.clone()
+                                }else{
+                                    format!("shift-{}",uuid::Uuid::new_v4())
+                                };
+                                send_change=Some((dlg.target_shift.clone(),gr,reason_trim,idem));
+                            }
+                        }
+                    }
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui|{
+                    if button(ui,"Đóng",true,false){close=true;}
+                });
+            });
+            if !open||close{
+                self.shift_change_dialog=None;
+            }else if let Some((keys,res_date))=send_preview{
+                self.shift_req_seq=self.shift_req_seq.wrapping_add(1).max(1);
+                dlg.req_id=self.shift_req_seq;
+                dlg.loading=true;
+                dlg.preview_error.clear();
+                let req_id=dlg.req_id;
+                self.shift_change_dialog=Some(dlg);
+                self.send(Cmd::ShiftPreview{req_id,device_keys:keys,resolve_business_date:res_date});
+            }else if let Some((sc,gr,rs,ik))=send_change.or(retry_change){
+                dlg.last_intent_sig=format!("{}|{}|{}",sc,rs,Value::Array(gr.clone()));
+                dlg.idempotency_key=ik.clone();
+                dlg.pending_retry_payload=Some((sc.clone(),gr.clone(),rs.clone(),ik.clone()));
+                dlg.submitting=true;
+                dlg.submit_error.clear();
+                let req_id=dlg.req_id;
+                self.shift_change_dialog=Some(dlg);
+                self.send(Cmd::ShiftChange{req_id,shift_code:sc,groups:gr,reason:rs,idempotency_key:ik});
+            }else{
+                self.shift_change_dialog=Some(dlg);
+            }
+        }
         // ---- Dialog: Xem chi tiết & Nhật ký thiết bị (hỗ trợ cả PDA đã enroll và tài sản nhập tay) ----
         if let Some(target_id)=self.detail_target.clone(){
             let mut open=true;let mut close=false;
@@ -5908,9 +6335,28 @@ impl Dashboard{
                         ui.label(T::new("Launcher & Version").color(ui_muted()));ui.label(&launcher.label);ui.end_row();
                         let detail_lock=model::classify_timed_lock(&r,at);
                         ui.label(T::new("Trạng thái khóa").color(ui_muted()));ui.label(detail_lock.combined_summary());ui.end_row();
+                        let detail_shift=model::shift_column_display(&r,self.server_shift_v1());
+                        ui.label(T::new("Ca làm việc").color(ui_muted()));ui.label(detail_shift.tooltip.replace('\n'," • "));ui.end_row();
                         ui.label(T::new("Kết nối & Pin").color(ui_muted()));ui.label(format!("{conn} • {bat}"));ui.end_row();
                         ui.label(T::new("Nhân viên giữ máy").color(ui_muted()));ui.label(format!("{} • {} ({})",string(&r,"employee"),string(&r,"full_name"),string(&r,"contractor")));ui.end_row();
                     });
+                    let perm=model::permission_report_summary(&r);
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.label(bold_text("Báo cáo quyền & Ngoại lệ (chỉ để xem)"));
+                    ui.label(T::new(&perm.headline).color(if !perm.reported{ui_muted()}else if perm.missing_badge_count>0{amber()}else{green()}));
+                    if perm.reported{
+                        if !perm.grantable_missing.is_empty(){
+                            muted(ui,format!("Thiếu quyền cấp được: {}",perm.grantable_missing.join(", ")));
+                        }
+                        if !perm.os_or_hw_limits.is_empty(){
+                            muted(ui,format!("Giới hạn OS/ROM/phần cứng: {}",perm.os_or_hw_limits.join(", ")));
+                        }
+                        if !perm.policy_items.is_empty(){
+                            muted(ui,format!("Quản lý theo chính sách: {}",perm.policy_items.join(", ")));
+                        }
+                        muted(ui,format!("Ngoại lệ hiện hành: {}",perm.exceptions_summary));
+                    }
                     ui.add_space(6.0);
                     ui.horizontal(|ui|{
                         if button(ui,"Mở nhật ký quản trị",self.service_ready()&&!self.barrier_busy(),false){self.audit_open=true;self.send(Cmd::AuditList);close=true;}
@@ -9158,12 +9604,12 @@ mod ui_refinement_tests{
                             assert!(col10_r.right()<=header_r.right()+1.0&&col10_r.width()>=80.0,"col10 width valid at {pw}x{ph}@{ppp} auto={auto_size}: {col10_r:?}");
                             let row_r=*d.test_rects.get("row:PDA-000812").expect("first row");
                             let mut prev_right=col10_r.left();
-                            // Pack5 S5 approved 5-icon order: Khóa/Mở khóa -> Thông báo -> Định vị -> Cấp Offline OTP -> Thoát MNV
-                            for tag in ["lock","notice","locate","otp","exit"]{
+                            // Pack 6 G4 6-icon order: Khóa/Mở khóa -> Thông báo -> Định vị -> Cấp Offline OTP -> Thoát MNV -> Đổi ca
+                            for tag in ["lock","notice","locate","otp","exit","shift"]{
                                 let ir=*d.test_rects.get(&format!("row_act:PDA-000812:{tag}")).expect("row icon rect");
                                 assert!(ir.width()>=16.0&&ir.height()>=16.0,"icon {tag} hitbox >=16px");
                                 assert!(ir.left()>=prev_right-0.5,"icon {tag} order/no-overlap at {pw}x{ph}@{ppp}");
-                                assert!(ir.right()<=col10_r.right()+1.0,"icon {tag} inside col10 at {pw}x{ph}@{ppp}");
+                                assert!(ir.right()<=col10_r.right()+1.0,"icon {tag} inside col11 at {pw}x{ph}@{ppp}");
                                 assert!((ir.center().y-row_r.center().y).abs()<=1.5,"icon {tag} centered in row");
                                 prev_right=ir.right();
                             }
@@ -9289,7 +9735,8 @@ mod ui_refinement_tests{
             let r_locate=*d.test_rects.get("row_act:PDA-A:locate").expect("locate rect");
             let r_otp=*d.test_rects.get("row_act:PDA-A:otp").expect("otp rect");
             let r_exit=*d.test_rects.get("row_act:PDA-A:exit").expect("exit rect");
-            let rects=[r_lock,r_notice,r_locate,r_otp,r_exit];
+            let r_shift=*d.test_rects.get("row_act:PDA-A:shift").expect("shift rect");
+            let rects=[r_lock,r_notice,r_locate,r_otp,r_exit,r_shift];
             for w in rects.windows(2){
                 assert!(w[0].right()<w[1].left(),"icons must be strictly ordered left-to-right without overlap (ppp={ppp}, auto={auto_sz})");
                 let gap=w[1].left()-w[0].right();
@@ -9845,5 +10292,103 @@ mod ui_refinement_tests{
         click_rect(&mut d,"asset:single_reload");
         assert!(matches!(rx_cmd.try_recv(),Ok(Cmd::Tracked{cmd,..}) if matches!(*cmd,Cmd::RefreshState)),"enrolled conflict reload uses RefreshState recovery");
         assert!(d.asset_update_dialog.as_ref().is_some_and(|x|x.awaiting_reload));
+    }
+
+    #[test]
+    fn pack6_g4_shift_column_groups_retry_stale_modal_permission_and_notice_display(){
+        let dk1=format!("{:064x}",11);
+        let dk2=format!("{:064x}",12);
+        let dk_extra=format!("{:064x}",13);
+
+        // 1. Shift column distinguishes assigned, pending verification, pending selection, idle, unsupported
+        let row_assigned=serde_json::json!({"device_key":dk1,"serial":"S1","session":"sess-1","shift_status":"ASSIGNED","shift_code":"CA_1","shift_label":"Ca 1","shift_business_date":"2026-12-28","shift_revision":2,"shift_time_verified":true});
+        let row_verify=serde_json::json!({"device_key":dk2,"serial":"S2","session":"offline:99","shift_status":"PENDING_SHIFT_VERIFICATION","shift_status_label":"Chờ xác minh Ca","shift_business_date":serde_json::Value::Null,"shift_time_verified":false});
+        let row_sel=serde_json::json!({"device_key":dk_extra,"serial":"S3","session":"sess-3","shift_status":"PENDING_SELECTION","shift_business_date":"2026-12-28","shift_can_select":true});
+        let row_idle=serde_json::json!({"device_key":format!("{:064x}",14),"serial":"S4","session":""});
+        assert_eq!(model::shift_column_display(&row_assigned,true).label,"Ca 1");
+        assert_eq!(model::shift_column_display(&row_assigned,false).tone,model::ShiftTone::Unsupported);
+        assert_eq!(model::shift_column_display(&row_verify,true).label,"Chờ xác minh");
+        assert_eq!(model::shift_column_display(&row_sel,true).label,"Chờ chọn");
+        assert_eq!(model::shift_column_display(&row_idle,true).label,"—");
+
+        // 2. Strict preview-pinned groups[] builder preserves extra_device_keys, expected_shift_revision=0, resolve_device_keys
+        let preview_groups=vec![serde_json::json!({
+            "employee_code":"00123",
+            "business_date":"2026-12-28",
+            "current_shift_revision":0,
+            "all_device_keys":[dk1,dk2,dk_extra],
+            "all_sessions":{
+                dk1.clone():"sess-1",
+                dk2.clone():"offline:99",
+                dk_extra.clone():"sess-extra"
+            },
+            "unresolved_device_keys":[dk2]
+        })];
+        let built=model::build_shift_change_groups(&preview_groups).expect("valid shift groups");
+        assert_eq!(built.len(),1);
+        assert_eq!(built[0]["employee_code"],"00123");
+        assert_eq!(built[0]["expected_shift_revision"],0);
+        assert_eq!(built[0]["expected_device_keys"].as_array().unwrap().len(),3);
+        assert_eq!(built[0]["expected_sessions"].as_object().unwrap().len(),3);
+        assert_eq!(built[0]["resolve_device_keys"],serde_json::json!([dk2]));
+        assert!(model::build_shift_change_groups(&[serde_json::json!({"employee_code":"00123","business_date":"bad","current_shift_revision":0})]).is_err());
+
+        // 3. Stale preview callback NEVER reopens cancelled modal; uncertain error keeps retry idempotency key
+        let mut d=Dashboard::empty();
+        let (tx,rx)=mpsc::channel();
+        d.tx=Some(tx);
+        d.online=true;d.authenticated=true;d.user="admin".into();
+        d.stats=Some(serde_json::json!({"shift_v1":true}));
+        d.rows=vec![row_assigned.clone(),row_verify.clone()];
+        assert!(d.open_shift_change_for_rows(&[&row_assigned]));
+        let req_id=d.shift_change_dialog.as_ref().unwrap().req_id;
+        let sess_gen=d.cmd_queue.session_gen();
+        assert!(matches!(rx.try_recv(),Ok(Cmd::Tracked{cmd,..}) if matches!(*cmd,Cmd::ShiftPreview{..})));
+        // Close modal and deliver late callback -> must stay closed
+        d.shift_change_dialog=None;
+        assert!(!d.apply_shift_preview_update(ShiftPreviewUpdate{req_id,resolve_business_date:None,result:Ok(serde_json::json!({"groups":[]}))},Some(sess_gen)));
+        assert!(d.shift_change_dialog.is_none());
+
+        // Reopen and simulate uncertain submit error -> keeps idempotency_key
+        assert!(d.open_shift_change_for_rows(&[&row_assigned]));
+        let dlg=d.shift_change_dialog.as_mut().unwrap();
+        let r2=dlg.req_id;
+        dlg.idempotency_key="idem-keep-1".into();
+        dlg.submitting=true;
+        assert!(d.apply_shift_change_update(ShiftChangeUpdate{req_id:r2,idempotency_key:"idem-keep-1".into(),result:Err("timeout".into()),uncertain:true},Some(sess_gen)));
+        let dlg_after=d.shift_change_dialog.as_ref().unwrap();
+        assert!(dlg_after.submit_uncertain);
+        assert_eq!(dlg_after.idempotency_key,"idem-keep-1");
+
+        // Manager offline disables shift change capability
+        let offline_caps=model::compute_selection_capabilities(&[&row_assigned],false,true,false,false,0);
+        assert!(!offline_caps.can_shift_change);
+        let online_caps=model::compute_selection_capabilities(&[&row_assigned],true,true,false,false,0);
+        assert!(online_caps.can_shift_change);
+
+        // 4. Permission report distinguishes unreported vs missing grantable vs OS/HW
+        let unrep=serde_json::json!({"permission_report":{"reported":false}});
+        assert!(!model::permission_report_summary(&unrep).reported);
+        assert!(model::permission_report_summary(&unrep).headline.contains("Chưa báo cáo"));
+        let rep=serde_json::json!({"permission_report":{
+            "reported":true,"mode":"DEVICE_OWNER","missing_badge_count":1,
+            "items":[
+                {"key":"overlay","category":"SPECIAL_ACCESS","granted":false,"badge":true,"reason":"overlay_permission_missing"},
+                {"key":"battery_saver","category":"OS_OR_ROM_LIMITED","granted":true,"badge":false,"reason":"os_restricted_write_secure_settings"}
+            ],
+            "exceptions":{"ringer":"VIBRATE","volumes":{"RING":5},"toggles":{"BLUETOOTH":true}}
+        }});
+        let ps=model::permission_report_summary(&rep);
+        assert!(ps.reported);
+        assert_eq!(ps.mode_label,"Device Owner");
+        assert_eq!(ps.grantable_missing.len(),1);
+        assert_eq!(ps.os_or_hw_limits.len(),1);
+        assert!(ps.exceptions_summary.contains("VIBRATE"));
+        assert!(ps.exceptions_summary.contains("BLUETOOTH=BẬT"));
+
+        // 5. All 9 G3C notice display_status enums map cleanly
+        for st in ["QUEUED_UNSENT","DELIVERED_UNREPORTED","DEFERRED_BLOCKED","FALLBACK_NOTIFIED","DISPLAYED","DISMISSED","REVOKED_PENDING","REVOKED_CONFIRMED","EXPIRED"]{
+            assert_ne!(model::notice_display_status_label(st),"Chưa rõ trạng thái","unmapped status {st}");
+        }
     }
 }

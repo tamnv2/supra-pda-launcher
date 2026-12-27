@@ -167,6 +167,12 @@ final class OfflineSessionJournal {
     }
     private static void save(Context c,JSONObject j,OfflineSessionState s) throws Exception {
         if(!s.active()||!s.session.equals(j.optString("employee_meta_session",""))){j.remove("employee_full_name");j.remove("employee_contractor");j.remove("employee_meta_session");}
+        if(!s.active()){
+            j.remove("shift_state");
+        }else{
+            JSONObject ss=j.optJSONObject("shift_state");
+            if(ss!=null&&!s.session.equals(ss.optString("session",""))){j.remove("shift_state");}
+        }
         j.put("device",s.deviceKey).put("employee",s.employee).put("challenge",s.challenge)
             .put("session",s.session).put("failures",s.failures)
             .put("blocked",s.blockedUntil).put("elapsed",s.lastElapsed);
@@ -324,6 +330,7 @@ final class OfflineSessionJournal {
         // Chain A -> B -> C even while previous EXIT/borrow events are not yet
         // acknowledged: one monotonic queue keeps EXIT/BORROW order for the relay.
         appendBorrow(c,j,after.session,canonical,expected);
+        j.put("shift_state",ShiftContract.ShiftState.pendingOffline(after.session).toJson());
         save(c,j,after);
         return after;
     }
@@ -541,6 +548,62 @@ final class OfflineSessionJournal {
         save(c,j,before);
         return true;
     }
+    static synchronized void applyServerCapabilities(Context c,JSONObject remote)throws Exception{
+        if(remote==null||!enrolled(c))return;
+        boolean shiftV1=remote.optBoolean("shift_v1",false);
+        boolean permV1=remote.optBoolean("permission_report_v1",false);
+        boolean noticeDispV1=remote.optBoolean("notice_display_v1",false);
+        JSONObject j=read(c);
+        boolean changed=j.optBoolean("cap_known",false)!=true
+            ||j.optBoolean("cap_shift_v1",false)!=shiftV1
+            ||j.optBoolean("cap_permission_report_v1",false)!=permV1
+            ||j.optBoolean("cap_notice_display_v1",false)!=noticeDispV1;
+        if(!changed)return;
+        j.put("cap_known",true)
+            .put("cap_shift_v1",shiftV1)
+            .put("cap_permission_report_v1",permV1)
+            .put("cap_notice_display_v1",noticeDispV1);
+        save(c,j,state(j));
+    }
+    static boolean shiftV1Known(Context c){
+        if(!enrolled(c))return false;
+        try{return read(c).optBoolean("cap_known",false);}catch(Exception e){return false;}
+    }
+    static boolean shiftV1Supported(Context c){
+        if(!enrolled(c))return false;
+        try{return read(c).optBoolean("cap_shift_v1",false);}catch(Exception e){return false;}
+    }
+    static boolean permissionReportV1Supported(Context c){
+        if(!enrolled(c))return false;
+        try{return read(c).optBoolean("cap_permission_report_v1",false);}catch(Exception e){return false;}
+    }
+    static boolean noticeDisplayV1Supported(Context c){
+        if(!enrolled(c))return false;
+        try{return read(c).optBoolean("cap_notice_display_v1",false);}catch(Exception e){return false;}
+    }
+    static synchronized ShiftContract.ShiftState shiftState(Context c){
+        if(!enrolled(c))return ShiftContract.ShiftState.empty();
+        try{
+            JSONObject j=read(c);
+            OfflineSessionState s=state(j);
+            if(!s.active())return ShiftContract.ShiftState.empty();
+            ShiftContract.ShiftState st=ShiftContract.ShiftState.fromJson(j.optJSONObject("shift_state"));
+            return s.session.equals(st.session)?st:ShiftContract.ShiftState.empty();
+        }catch(Exception e){
+            return ShiftContract.ShiftState.empty();
+        }
+    }
+    static synchronized void applyShiftSnapshot(Context c,String expectedSession,JSONObject remote)throws Exception{
+        if(remote==null||expectedSession==null||expectedSession.isEmpty()||!ShiftContract.ShiftState.hasShiftFields(remote))return;
+        JSONObject j=read(c);
+        OfflineSessionState s=state(j);
+        if(!s.active()||!expectedSession.equals(s.session))return;
+        ShiftContract.ShiftState prev=ShiftContract.ShiftState.fromJson(j.optJSONObject("shift_state"));
+        ShiftContract.ShiftState next=ShiftContract.ShiftState.fromServer(expectedSession,remote);
+        if(prev.sameSnapshot(next))return;
+        j.put("shift_state",next.toJson());
+        save(c,j,s);
+    }
     static synchronized void applyServerSession(Context c,JSONObject remote)throws Exception{
         applyServerRevision(c,remote);
         JSONObject j=read(c);OfflineSessionState before=state(j);
@@ -579,9 +642,15 @@ final class OfflineSessionJournal {
             throw new IllegalStateException("Invalid server employee");
         String name=session.isEmpty()?"":remote.optString("full_name",session.equals(before.session)?j.optString("employee_full_name",""):"");
         String ncc=session.isEmpty()?"":remote.optString("contractor",session.equals(before.session)?j.optString("employee_contractor",""):"");
+        boolean hasShift=ShiftContract.ShiftState.hasShiftFields(remote);
+        ShiftContract.ShiftState prevShift=ShiftContract.ShiftState.fromJson(j.optJSONObject("shift_state"));
+        ShiftContract.ShiftState nextShift=(!session.isEmpty()&&hasShift)?ShiftContract.ShiftState.fromServer(session,remote):prevShift;
+        boolean shiftChanged=!session.isEmpty()&&hasShift&&!prevShift.sameSnapshot(nextShift);
         boolean sameMeta=name.equals(j.optString("employee_full_name",""))&&ncc.equals(j.optString("employee_contractor",""));
-        if(sameMeta&&!discardedWait&&!j.optBoolean("conflict")&&revision==j.optLong("loan_rev",0)&&session.equals(before.session)&&(session.isEmpty()||employee.equals(before.employee)))return;
+        if(sameMeta&&!shiftChanged&&!discardedWait&&!j.optBoolean("conflict")&&revision==j.optLong("loan_rev",0)&&session.equals(before.session)&&(session.isEmpty()||employee.equals(before.employee)))return;
         j.put("employee_full_name",name).put("employee_contractor",ncc).put("employee_meta_session",session);
+        if(session.isEmpty())j.remove("shift_state");
+        else if(hasShift)j.put("shift_state",nextShift.toJson());
         j.put("loan_rev",revision).put("conflict",false);
         OfflineSessionState next=session.isEmpty()?before:new OfflineSessionState(before.deviceKey,employee,"",session,0,0,SystemClock.elapsedRealtime());
         save(c,j,next);

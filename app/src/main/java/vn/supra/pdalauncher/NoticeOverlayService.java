@@ -105,17 +105,26 @@ public class NoticeOverlayService extends Service {
         Context c=context.getApplicationContext();
         cleanupLegacyFallbacks(c);
         if(OfflineSessionJournal.revoked(c)){recordBlockedReason(c,"revoked");return;}
-        if(OfflineSessionJournal.maintenanceLocked(c)){recordBlockedReason(c,"maintenance");return;}
+        if(OfflineSessionJournal.maintenanceLocked(c)){
+            recordBlockedReason(c,"maintenance");
+            JSONObject pending=NoticeInbox.next(c);
+            if(pending!=null&&NoticeInbox.markDeferred(c,pending.optString("message_id",""),"maintenance","SUPPRESSED_LOCK_OR_MAINTENANCE"))ManagedSync.invalidate(c);
+            return;
+        }
         if(LockController.gate(c)||LockController.locked(c)||LockController.securityLocked(c)
                 ||LockActivity.isActive()||LockOverlayService.isActive()){
             recordBlockedReason(c,"locked");
+            JSONObject pending=NoticeInbox.next(c);
+            if(pending!=null&&NoticeInbox.markDeferred(c,pending.optString("message_id",""),"locked","SUPPRESSED_LOCK_OR_MAINTENANCE"))ManagedSync.invalidate(c);
             return;
         }
         if(launcherForeground)return;
-        if(NoticeInbox.next(c)==null){NoticeInbox.setLastSurfaceReason("idle");return;}
+        JSONObject pending=NoticeInbox.next(c);
+        if(pending==null){NoticeInbox.setLastSurfaceReason("idle");return;}
         if(Build.VERSION.SDK_INT>=23&&!Settings.canDrawOverlays(c)){
             // No overlay permission: keep notice pending in inbox; NEVER post status notification or spin service.
             recordBlockedReason(c,"overlay_permission_missing");
+            if(NoticeInbox.markDeferred(c,pending.optString("message_id",""),"overlay_permission_missing","DEFERRED_NO_PERMISSION"))ManagedSync.invalidate(c);
             return;
         }
         try{
@@ -123,6 +132,7 @@ public class NoticeOverlayService extends Service {
             if(Build.VERSION.SDK_INT>=26)c.startForegroundService(intent);else c.startService(intent);
         }catch(RuntimeException ignored){
             recordBlockedReason(c,"fgs_start_blocked");
+            if(NoticeInbox.markDeferred(c,pending.optString("message_id",""),"fgs_start_blocked","DEFERRED_NO_PERMISSION"))ManagedSync.invalidate(c);
         }
     }
     static void stop(Context context){
@@ -196,9 +206,13 @@ public class NoticeOverlayService extends Service {
             false
         );
         if(decision==NoticeInbox.SurfaceDecision.SUPPRESSED_LOCK_OR_MAINTENANCE){
-            if(locked)recordBlockedReason(NoticeOverlayService.this,"locked");
-            else if(OfflineSessionJournal.maintenanceLocked(NoticeOverlayService.this))recordBlockedReason(NoticeOverlayService.this,"maintenance");
-            else NoticeInbox.setLastSurfaceReason("idle");
+            if(locked){
+                recordBlockedReason(NoticeOverlayService.this,"locked");
+                if(next!=null&&NoticeInbox.markDeferred(NoticeOverlayService.this,next.optString("message_id",""),"locked","SUPPRESSED_LOCK_OR_MAINTENANCE"))ManagedSync.invalidate(NoticeOverlayService.this);
+            }else if(OfflineSessionJournal.maintenanceLocked(NoticeOverlayService.this)){
+                recordBlockedReason(NoticeOverlayService.this,"maintenance");
+                if(next!=null&&NoticeInbox.markDeferred(NoticeOverlayService.this,next.optString("message_id",""),"maintenance","SUPPRESSED_LOCK_OR_MAINTENANCE"))ManagedSync.invalidate(NoticeOverlayService.this);
+            }else NoticeInbox.setLastSurfaceReason("idle");
             shutdown();return;
         }
         if(decision==NoticeInbox.SurfaceDecision.IN_APP_DIALOG){
@@ -215,16 +229,18 @@ public class NoticeOverlayService extends Service {
                 if(REASON_LOG_LIMIT.allow("overlay_shown",android.os.SystemClock.elapsedRealtime())){
                     LauncherDiagnostics.recordOperationalEvent(NoticeOverlayService.this,"notice_surface","overlay_shown");
                 }
-                if(NoticeInbox.mark(NoticeOverlayService.this,id,1))ManagedSync.invalidate(NoticeOverlayService.this);
+                if(NoticeInbox.markDisplayed(NoticeOverlayService.this,id,"shown_overlay","OVERLAY"))ManagedSync.invalidate(NoticeOverlayService.this);
                 handler.postDelayed(this,POLL_MS);
             }else{
                 // addView failed: keep notice pending, log filtered reason, stop cleanly (no fallback, no tight retry loop).
                 recordBlockedReason(NoticeOverlayService.this,"add_view_failed");
+                if(NoticeInbox.markDeferred(NoticeOverlayService.this,id,"add_view_failed","DEFERRED_NO_PERMISSION"))ManagedSync.invalidate(NoticeOverlayService.this);
                 shutdown();
             }
         }else{
             // No overlay permission: keep notice pending, never claim displayed/read/fallback_notified, stop cleanly.
             recordBlockedReason(NoticeOverlayService.this,"overlay_permission_missing");
+            if(NoticeInbox.markDeferred(NoticeOverlayService.this,id,"overlay_permission_missing","DEFERRED_NO_PERMISSION"))ManagedSync.invalidate(NoticeOverlayService.this);
             shutdown();
         }
     }};

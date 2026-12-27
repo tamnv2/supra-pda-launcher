@@ -144,15 +144,35 @@ final class NoticeInbox {
             boolean fallbackSent=old!=null&&old.optBoolean("fallback_sent",false);
             boolean fallbackAck=old!=null&&old.optBoolean("fallback_ack",false);
             boolean displayedSeen=old!=null&&old.optBoolean("displayed_seen",old.optInt("stage",0)==1);
+            boolean deferredSent=old!=null&&old.optBoolean("deferred_sent",false);
+            boolean deferredAck=old!=null&&old.optBoolean("deferred_ack",false);
+            String deferredReason=old==null?"":old.optString("deferred_reason","");
+            String deferredSurface=old==null?"":old.optString("deferred_surface","");
+            String deferredAckedReason=old==null?"":old.optString("deferred_acked_reason","");
+            String deferredAckedSurface=old==null?"":old.optString("deferred_acked_surface","");
+            String displayedReason=old==null?"":old.optString("displayed_reason","");
+            String displayedSurface=old==null?"":old.optString("displayed_surface","");
+            boolean serverExpired=old!=null&&old.optBoolean("server_expired",false);
+            boolean dismissedBlocked=old!=null&&old.optBoolean("dismissed_blocked",false);
             if(existing!=null){
                 stage=Math.max(stage,existing.optInt("stage",0));
                 ack=Math.max(ack,existing.optInt("ack",0));
                 fallbackSent=fallbackSent||existing.optBoolean("fallback_sent",false);
                 fallbackAck=fallbackAck||existing.optBoolean("fallback_ack",false);
                 displayedSeen=displayedSeen||existing.optBoolean("displayed_seen",existing.optInt("stage",0)==1);
+                deferredSent=deferredSent||existing.optBoolean("deferred_sent",false);
+                deferredAck=deferredAck||existing.optBoolean("deferred_ack",false);
+                if(deferredReason.isEmpty())deferredReason=existing.optString("deferred_reason","");
+                if(deferredSurface.isEmpty())deferredSurface=existing.optString("deferred_surface","");
+                if(deferredAckedReason.isEmpty())deferredAckedReason=existing.optString("deferred_acked_reason","");
+                if(deferredAckedSurface.isEmpty())deferredAckedSurface=existing.optString("deferred_acked_surface","");
+                if(displayedReason.isEmpty())displayedReason=existing.optString("displayed_reason","");
+                if(displayedSurface.isEmpty())displayedSurface=existing.optString("displayed_surface","");
+                serverExpired=serverExpired||existing.optBoolean("server_expired",false);
+                dismissedBlocked=dismissedBlocked||existing.optBoolean("dismissed_blocked",false);
             }
             if(row.optBoolean("fallback_notified",false)){fallbackSent=true;fallbackAck=true;}
-            if(row.optBoolean("displayed",false)){stage=Math.max(stage,1);ack=Math.max(ack,1);displayedSeen=true;}
+            if(row.optBoolean("displayed",false)){stage=Math.max(stage,1);ack=Math.max(ack,1);displayedSeen=true;dismissedBlocked=false;}
             if(dismissed.contains(id)||stage>=2){
                 stage=2;
                 dismissed.add(id);
@@ -160,7 +180,12 @@ final class NoticeInbox {
             merged.put(id,new JSONObject().put("message_id",id).put("text",text).put("deadline",deadline).put("boot",boot)
                 .put("stage",stage).put("ack",ack)
                 .put("fallback_sent",fallbackSent).put("fallback_ack",fallbackAck)
-                .put("displayed_seen",displayedSeen));
+                .put("displayed_seen",displayedSeen)
+                .put("deferred_sent",deferredSent).put("deferred_ack",deferredAck)
+                .put("deferred_reason",deferredReason).put("deferred_surface",deferredSurface)
+                .put("deferred_acked_reason",deferredAckedReason).put("deferred_acked_surface",deferredAckedSurface)
+                .put("displayed_reason",displayedReason).put("displayed_surface",displayedSurface)
+                .put("server_expired",serverExpired).put("dismissed_blocked",dismissedBlocked));
         }
         while(dismissed.size()>MAX_DISMISSED_IDS){
             String first=dismissed.iterator().next();
@@ -261,6 +286,45 @@ final class NoticeInbox {
         if(r.optBoolean("fallback_sent",false)||r.optBoolean("displayed_seen",r.optInt("stage")==1))return false;
         try{r.put("fallback_sent",true);save(c,key,rows,dismissed);return true;}catch(Exception e){return false;}
     }
+    static synchronized boolean markDeferred(Context c,String id,String reason,String surface){return markDeferredForDevice(c,device(c),id,reason,surface);}
+    static synchronized boolean markDeferredForDevice(Context c,String key,String id,String reason,String surface){
+        String canonical=canonicalMessageId(id);
+        if(key.isEmpty()||!validId(canonical))return false;
+        String rsn=ShiftContract.sanitizeReason(reason);
+        String surf=ShiftContract.sanitizeSurface(surface);
+        if(!"DEFERRED_NO_PERMISSION".equals(surf)&&!"SUPPRESSED_LOCK_OR_MAINTENANCE".equals(surf))return false;
+        JSONArray rows=read(c,key);Set<String> dismissed=readDismissed(c,key);Set<String> revoked=readRevoked(c,key);
+        if(dismissed.contains(canonical)||revoked.contains(canonical))return false;
+        JSONObject r=find(rows,canonical);
+        if(r==null||!live(c,r)||r.optBoolean("server_expired",false)||r.optInt("stage",0)>=1||r.optBoolean("displayed_seen",false))return false;
+        String prevRsn=r.optString("deferred_reason","");
+        String prevSurf=r.optString("deferred_surface","");
+        if(r.optBoolean("deferred_sent",false)&&prevRsn.equals(rsn)&&prevSurf.equals(surf))return false;
+        try{
+            r.put("deferred_sent",true)
+                .put("deferred_reason",rsn)
+                .put("deferred_surface",surf)
+                .put("deferred_ack",false);
+            save(c,key,rows,dismissed);
+            return true;
+        }catch(Exception e){return false;}
+    }
+    static synchronized boolean markDisplayed(Context c,String id,String reason,String surface){return markDisplayedForDevice(c,device(c),id,reason,surface);}
+    static synchronized boolean markDisplayedForDevice(Context c,String key,String id,String reason,String surface){
+        String canonical=canonicalMessageId(id);
+        if(key.isEmpty()||!validId(canonical))return false;
+        String rsn=ShiftContract.sanitizeReason(reason);
+        String surf=ShiftContract.sanitizeSurface(surface);
+        JSONArray rows=read(c,key);Set<String> dismissed=readDismissed(c,key);
+        JSONObject r=find(rows,canonical);
+        if(r==null||!live(c,r))return false;
+        try{
+            r.put("displayed_seen",true).put("displayed_reason",rsn).put("displayed_surface",surf).put("dismissed_blocked",false);
+            if(r.optInt("stage",0)<1)r.put("stage",1);
+            save(c,key,rows,dismissed);
+            return true;
+        }catch(Exception e){return false;}
+    }
     static synchronized boolean mark(Context c,String id,int stage){return markForDevice(c,device(c),id,stage);}
     static synchronized boolean markForDevice(Context c,String key,String id,int stage){
         String canonical=canonicalMessageId(id);
@@ -268,7 +332,7 @@ final class NoticeInbox {
         JSONArray rows=read(c,key);Set<String> dismissed=readDismissed(c,key);
         JSONObject r=find(rows,canonical);
         if(r==null||!live(c,r))return false;
-        if(stage==1){try{r.put("displayed_seen",true);}catch(Exception ignored){}}
+        if(stage==1){try{r.put("displayed_seen",true).put("dismissed_blocked",false);}catch(Exception ignored){}}
         if(stage==2)dismissed.add(canonical);
         if(r.optInt("stage")>=stage){
             if(stage==1||stage==2){try{save(c,key,rows,dismissed);}catch(Exception ignored){}}
@@ -300,18 +364,50 @@ final class NoticeInbox {
         if(canDrawOverlays)return SurfaceDecision.OVERLAY;
         return SurfaceDecision.DEFERRED_NO_PERMISSION;
     }
-    private static synchronized List<JSONObject> pending(Context c,String key){
+    private static synchronized List<JSONObject> pending(Context c,String key,boolean noticeDisplayV1Supported){
         List<JSONObject> out=new ArrayList<>();JSONArray rows=read(c,key);
         for(int i=0;i<rows.length();i++){
             JSONObject r=rows.optJSONObject(i);
-            if(r==null)continue;
+            if(r==null||r.optBoolean("server_expired",false))continue;
             boolean isLive=live(c,r);
-            boolean needDismissed=r.optInt("stage")>=2&&r.optInt("ack")<2;
+            boolean needDeferred=noticeDisplayV1Supported&&isLive
+                &&r.optBoolean("deferred_sent",false)
+                &&!r.optBoolean("displayed_seen",r.optInt("stage",0)==1)
+                &&r.optInt("stage",0)<2&&r.optInt("ack",0)<1
+                &&(!r.optBoolean("deferred_ack",false)
+                    ||!r.optString("deferred_reason","").equals(r.optString("deferred_acked_reason",""))
+                    ||!r.optString("deferred_surface","").equals(r.optString("deferred_acked_surface","")));
+            boolean needDismissed=r.optInt("stage")>=2&&r.optInt("ack")<2&&!r.optBoolean("dismissed_blocked",false);
             boolean needFallback=isLive&&r.optBoolean("fallback_sent",false)&&!r.optBoolean("fallback_ack",false)&&r.optInt("ack")<1;
             boolean needDisplayed=isLive&&r.optBoolean("displayed_seen",r.optInt("stage")==1)&&r.optInt("ack")<1;
-            if(needFallback||needDisplayed||needDismissed)out.add(r);
+            if(needDeferred||needFallback||needDisplayed||needDismissed)out.add(r);
         }
         return out;
+    }
+    private static synchronized void confirmDeferred(Context c,String key,String id,String reason,String surface,int ackStage,boolean markRevoked)throws Exception{
+        if(!key.equals(device(c)))return;
+        JSONArray rows=read(c,key);Set<String> dismissed=readDismissed(c,key);Set<String> revoked=readRevoked(c,key);Set<String> pendingRevAcks=readPendingRevokeAcks(c,key);
+        String canonical=canonicalMessageId(id);
+        JSONObject r=find(rows,canonical);if(r==null)return;
+        r.put("deferred_ack",true).put("deferred_acked_reason",reason).put("deferred_acked_surface",surface);
+        if(ackStage>=1){r.put("displayed_seen",true).put("ack",Math.max(ackStage,r.optInt("ack",0)));}
+        if(ackStage>=2){r.put("stage",2);dismissed.add(canonical);}
+        if(markRevoked){revoked.add(canonical);pendingRevAcks.add(canonical);}
+        saveAll(c,key,rows,dismissed,revoked,pendingRevAcks);
+    }
+    private static synchronized void markServerExpired(Context c,String key,String id)throws Exception{
+        if(!key.equals(device(c)))return;
+        JSONArray rows=read(c,key);Set<String> dismissed=readDismissed(c,key);
+        JSONObject r=find(rows,canonicalMessageId(id));if(r==null)return;
+        r.put("server_expired",true);
+        save(c,key,rows,dismissed);
+    }
+    private static synchronized void markDismissedBlocked(Context c,String key,String id)throws Exception{
+        if(!key.equals(device(c)))return;
+        JSONArray rows=read(c,key);Set<String> dismissed=readDismissed(c,key);
+        JSONObject r=find(rows,canonicalMessageId(id));if(r==null)return;
+        r.put("dismissed_blocked",true);
+        save(c,key,rows,dismissed);
     }
     private static synchronized void confirm(Context c,String key,String id,int stage,boolean fallbackAcked)throws Exception{
         if(!key.equals(device(c)))return;
@@ -330,8 +426,9 @@ final class NoticeInbox {
             saveAll(c,key,read(c,key),readDismissed(c,key),readRevoked(c,key),pendingAcks);
         }
     }
-    static boolean hasPendingReceipts(Context c){String key=device(c);return !key.isEmpty()&&(!pending(c,key).isEmpty()||!readPendingRevokeAcks(c,key).isEmpty());}
-    static void flush(Context c,Transport transport)throws Exception{
+    static boolean hasPendingReceipts(Context c){String key=device(c);return !key.isEmpty()&&(!pending(c,key,OfflineSessionJournal.noticeDisplayV1Supported(c)).isEmpty()||!readPendingRevokeAcks(c,key).isEmpty());}
+    static void flush(Context c,Transport transport)throws Exception{flush(c,transport,false);}
+    static void flush(Context c,Transport transport,boolean noticeDisplayV1Supported)throws Exception{
         String key=device(c);if(key.isEmpty())return;
         for(String revId:new ArrayList<>(readPendingRevokeAcks(c,key))){
             try{
@@ -349,37 +446,81 @@ final class NoticeInbox {
                 }
             }
         }
-        for(JSONObject r:pending(c,key)){
+        for(JSONObject r:pending(c,key,noticeDisplayV1Supported)){
             String id=canonicalMessageId(r.getString("message_id"));
             int ack=r.optInt("ack",0);
+            if(noticeDisplayV1Supported&&r.optBoolean("deferred_sent",false)
+                    &&!r.optBoolean("displayed_seen",r.optInt("stage",0)==1)
+                    &&r.optInt("stage",0)<2&&ack<1
+                    &&(!r.optBoolean("deferred_ack",false)
+                        ||!r.optString("deferred_reason","").equals(r.optString("deferred_acked_reason",""))
+                        ||!r.optString("deferred_surface","").equals(r.optString("deferred_acked_surface","")))){
+                String dReason=r.optString("deferred_reason","");
+                String dSurface=r.optString("deferred_surface","");
+                try{
+                    JSONObject answer=transport.call("notice-ack",ShiftContract.buildNoticeAckPayload(id,"deferred",true,dReason,dSurface));
+                    String status=answer.optString("status");
+                    if(!id.equals(canonicalMessageId(answer.optString("message_id","")))
+                            ||!("deferred".equals(status)||"displayed".equals(status)||"dismissed".equals(status)||"revoked".equals(status)))
+                        throw new IllegalStateException("Notice receipt mismatch");
+                    if("revoked".equals(status)){confirmDeferred(c,key,id,dReason,dSurface,0,true);continue;}
+                    int confirmed="dismissed".equals(status)?2:"displayed".equals(status)?1:0;
+                    confirmDeferred(c,key,id,dReason,dSurface,confirmed,false);
+                    ack=Math.max(ack,confirmed);
+                    if("dismissed".equals(status))continue;
+                }catch(ManagedRelay.Rejected rejected){
+                    if(rejected.status==409&&"NOTICE_EXPIRED".equals(rejected.code)){markServerExpired(c,key,id);continue;}
+                    throw rejected;
+                }
+            }
             if(r.optBoolean("fallback_sent",false)&&!r.optBoolean("fallback_ack",false)&&ack<1){
-                JSONObject answer=transport.call("notice-ack",new JSONObject().put("message_id",id).put("stage","fallback_notified"));
-                String status=answer.optString("status");
-                if(!id.equals(canonicalMessageId(answer.optString("message_id","")))
-                        ||!("fallback_notified".equals(status)||"displayed".equals(status)||"dismissed".equals(status)))
-                    throw new IllegalStateException("Notice receipt mismatch");
-                int confirmed="dismissed".equals(status)?2:"displayed".equals(status)?1:0;
-                confirm(c,key,id,confirmed,true);
-                ack=Math.max(ack,confirmed);
-                if("dismissed".equals(status))continue;
+                try{
+                    JSONObject answer=transport.call("notice-ack",new JSONObject().put("message_id",id).put("stage","fallback_notified"));
+                    String status=answer.optString("status");
+                    if(!id.equals(canonicalMessageId(answer.optString("message_id","")))
+                            ||!("fallback_notified".equals(status)||"displayed".equals(status)||"dismissed".equals(status)||"revoked".equals(status)))
+                        throw new IllegalStateException("Notice receipt mismatch");
+                    if("revoked".equals(status)){confirm(c,key,id,0,true);continue;}
+                    int confirmed="dismissed".equals(status)?2:"displayed".equals(status)?1:0;
+                    confirm(c,key,id,confirmed,true);
+                    ack=Math.max(ack,confirmed);
+                    if("dismissed".equals(status))continue;
+                }catch(ManagedRelay.Rejected rejected){
+                    if(rejected.status==409&&"NOTICE_EXPIRED".equals(rejected.code)){markServerExpired(c,key,id);continue;}
+                    throw rejected;
+                }
             }
             if(r.optBoolean("displayed_seen",r.optInt("stage")==1)&&ack<1){
-                JSONObject answer=transport.call("notice-ack",new JSONObject().put("message_id",id).put("stage","displayed"));
-                String status=answer.optString("status");
-                if(!id.equals(canonicalMessageId(answer.optString("message_id","")))
-                        ||!("displayed".equals(status)||"dismissed".equals(status)))
-                    throw new IllegalStateException("Notice receipt mismatch");
-                int confirmed="dismissed".equals(status)?2:1;
-                confirm(c,key,id,confirmed,false);
-                ack=Math.max(ack,confirmed);
-                if("dismissed".equals(status))continue;
+                try{
+                    JSONObject answer=transport.call("notice-ack",ShiftContract.buildNoticeAckPayload(
+                        id,"displayed",noticeDisplayV1Supported,
+                        r.optString("displayed_reason",""),r.optString("displayed_surface","")));
+                    String status=answer.optString("status");
+                    if(!id.equals(canonicalMessageId(answer.optString("message_id","")))
+                            ||!("displayed".equals(status)||"dismissed".equals(status)||"revoked".equals(status)))
+                        throw new IllegalStateException("Notice receipt mismatch");
+                    if("revoked".equals(status)){confirm(c,key,id,1,false);continue;}
+                    int confirmed="dismissed".equals(status)?2:1;
+                    confirm(c,key,id,confirmed,false);
+                    ack=Math.max(ack,confirmed);
+                    if("dismissed".equals(status))continue;
+                }catch(ManagedRelay.Rejected rejected){
+                    if(rejected.status==409&&"NOTICE_EXPIRED".equals(rejected.code)){markServerExpired(c,key,id);continue;}
+                    throw rejected;
+                }
             }
             if(r.optInt("stage")>=2&&ack<2){
-                JSONObject answer=transport.call("notice-ack",new JSONObject().put("message_id",id).put("stage","dismissed"));
-                String status=answer.optString("status");
-                if(!id.equals(canonicalMessageId(answer.optString("message_id","")))||!"dismissed".equals(status))
-                    throw new IllegalStateException("Notice receipt mismatch");
-                confirm(c,key,id,2,false);
+                try{
+                    JSONObject answer=transport.call("notice-ack",new JSONObject().put("message_id",id).put("stage","dismissed"));
+                    String status=answer.optString("status");
+                    if(!id.equals(canonicalMessageId(answer.optString("message_id","")))||!("dismissed".equals(status)||"revoked".equals(status)))
+                        throw new IllegalStateException("Notice receipt mismatch");
+                    confirm(c,key,id,2,false);
+                }catch(ManagedRelay.Rejected rejected){
+                    if(rejected.status==409&&"NOTICE_EXPIRED".equals(rejected.code)){markServerExpired(c,key,id);continue;}
+                    if(rejected.status==409&&"NOTICE_NOT_DISPLAYED".equals(rejected.code)){markDismissedBlocked(c,key,id);continue;}
+                    throw rejected;
+                }
             }
         }
     }

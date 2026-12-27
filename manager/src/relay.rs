@@ -239,6 +239,10 @@ struct SyncPage {#[serde(default)] archive:Option<Vec<Value>>,events:Vec<WireEve
     #[serde(default)] locate_v1:Option<bool>,
     #[serde(default)] locate_modes:Option<Vec<String>>,
     #[serde(default)] notice_revoke_v1:Option<bool>,
+    #[serde(default)] shift_v1:Option<bool>,
+    #[serde(default)] shift_codes:Option<Vec<String>>,
+    #[serde(default)] permission_report_v1:Option<bool>,
+    #[serde(default)] notice_display_v1:Option<bool>,
     #[serde(default)] ota_target:Option<Value>}
 const KPI_KEYS:[&str;8]=["available","borrowed","broken","damaged","locked","pending_approval","pending_repair","total"];
 /// The KPI snapshot is a readback assertion: only trust it when it describes
@@ -455,6 +459,24 @@ impl RelayClient{
         let mut body=json!({"message_id":id,"reason":reason,"idempotency_key":idempotency_key});
         if let Some(k)=keys{body["device_keys"]=json!(k);}
         self.call("notice-revoke",body)
+    }
+    pub fn shift_preview(&self,device_keys:&[String],resolve_business_date:Option<&str>)->Result<Value,RelayError>{
+        let mut body=json!({"client_id":self.client_id,"device_keys":device_keys});
+        if let Some(bd)=resolve_business_date.map(str::trim).filter(|s|!s.is_empty()){
+            body["resolve_business_date"]=Value::String(bd.to_owned());
+        }
+        self.call("shift-preview",body)
+    }
+    pub fn shift_change(&self,shift_code:&str,groups:&[Value],reason:&str,idempotency_key:&str)->Result<Value,RelayError>{
+        let mut body=json!({
+            "client_id":self.client_id,
+            "shift_code":shift_code,
+            "groups":groups,
+            "idempotency_key":idempotency_key,
+        });
+        let r=reason.trim();
+        if !r.is_empty(){body["reason"]=Value::String(r.to_owned());}
+        self.call("shift-change",body)
     }
     pub fn apk_create(&self,manifest:Value)->Result<Value,RelayError>{self.call("apk-create",manifest)}
     pub fn apk_upload(&self,id:&str,index:usize,data:&str)->Result<Value,RelayError>{self.call("apk-upload",json!({"job_id":id,"chunk_index":index,"data":data}))}
@@ -673,14 +695,19 @@ impl RelayClient{
             ||page.policy_exceptions.is_some()||page.manual_assets.is_some()||page.global_policy_revision.is_some()||page.global_package_deny.is_some()
             ||page.delete_modes.is_some()||page.force_return_modes.is_some()||page.asset_update_modes.is_some()||page.timed_lock_modes.is_some()
             ||page.timed_lock_v2.is_some()||page.locate_v1.is_some()||page.locate_modes.is_some()
-            ||page.notice_revoke_v1.is_some()||resolved_ota_target.is_some(){
+            ||page.notice_revoke_v1.is_some()||page.shift_v1.is_some()||page.shift_codes.is_some()
+            ||page.permission_report_v1.is_some()||page.notice_display_v1.is_some()||resolved_ota_target.is_some(){
             Some(json!({"stats":page.stats,"pending_repair":page.pending_repair,"kpi_snapshot":kpi,"kpi_v2":page.kpi_v2,"kpi_v21":page.kpi_v21,
                 "connectivity":connectivity,"policy_exceptions":page.policy_exceptions,"manual_assets":page.manual_assets,
                 "global_policy_revision":page.global_policy_revision,"global_package_deny":page.global_package_deny,
                 "delete_modes":page.delete_modes,"force_return_modes":page.force_return_modes,
                 "asset_update_modes":page.asset_update_modes,"timed_lock_modes":page.timed_lock_modes,
                 "timed_lock_v2":page.timed_lock_v2,"locate_v1":page.locate_v1,"locate_modes":page.locate_modes,
-                "notice_revoke_v1":page.notice_revoke_v1,"ota_target":resolved_ota_target}))
+                "notice_revoke_v1":page.notice_revoke_v1,
+                "shift_v1":page.shift_v1,"shift_codes":page.shift_codes,
+                "permission_report_v1":page.permission_report_v1,
+                "notice_display_v1":page.notice_display_v1,
+                "ota_target":resolved_ota_target}))
         }else{None};
         if let Some(archive)=&page.archive{if archive.len()>100{return Err(RelayError::Malformed);}store.apply_archive(archive).map_err(|_|RelayError::LocalStorage)?;}
         if let Some(rules)=&page.policy{

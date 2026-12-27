@@ -4,10 +4,11 @@ use serde_json::{json,Value};
 use std::path::{Path,PathBuf};
 
 pub const SCHEMA_VERSION:u32=1;
-pub const PDA_COLS:usize=11;
+pub const PDA_COLS:usize=12;
 pub const APP_COLS:usize=3;
 pub const DEFAULT_FRACTION:f32=0.71;
-pub const DEFAULT_PDA:[f32;PDA_COLS]=[0.130,0.102,0.096,0.096,0.070,0.072,0.048,0.088,0.052,0.104,0.142];
+// Col order: Serial | Tài sản | Ngoại quan | Tình trạng | Version | Kết nối | Pin | Ca | Mã NV | NCC | Họ và tên | Nghiệp vụ (6 icons)
+pub const DEFAULT_PDA:[f32;PDA_COLS]=[0.118,0.090,0.086,0.086,0.062,0.066,0.044,0.064,0.078,0.048,0.098,0.160];
 pub const DEFAULT_APP:[f32;APP_COLS]=[0.33,0.41,0.26];
 const MIN_COL:f32=0.04;
 /// Biên độ phút của `timed-lock` mà worker chấp nhận (0 = mở khóa, nên khóa từ 1).
@@ -31,7 +32,15 @@ pub fn normalize(cols:&[f32],default:&[f32])->Vec<f32>{
 impl Layout{
     pub fn sanitized(mut self)->Self{
         self.panel_fraction=if self.panel_fraction.is_finite(){self.panel_fraction.clamp(0.3,0.85)}else{DEFAULT_FRACTION};
-        self.pda_cols=normalize(&self.pda_cols,&DEFAULT_PDA);
+        if self.pda_cols.len()==11 && self.pda_cols.iter().all(|v|v.is_finite()&&*v>0.0){
+            let mut migrated=Vec::with_capacity(PDA_COLS);
+            migrated.extend_from_slice(&self.pda_cols[..7]);
+            migrated.push(DEFAULT_PDA[7]); // insert Ca between Pin (6) and Mã nhân viên (old 7 -> new 8)
+            migrated.extend_from_slice(&self.pda_cols[7..]);
+            self.pda_cols=normalize(&migrated,&DEFAULT_PDA);
+        }else{
+            self.pda_cols=normalize(&self.pda_cols,&DEFAULT_PDA);
+        }
         self.app_cols=normalize(&self.app_cols,&DEFAULT_APP);
         self
     }
@@ -147,7 +156,7 @@ mod tests{
         assert!(c[1]>=MIN_COL-1e-6&&(c.iter().sum::<f32>()-1.0).abs()<1e-5);
         assert_eq!(normalize(&[0.5,0.5],&DEFAULT_APP),DEFAULT_APP.to_vec());
     }
-    #[test]fn legacy_10_col_layout_migrates_safely_to_11_cols(){
+    #[test]fn legacy_10_col_layout_migrates_safely_to_12_cols(){
         let legacy=r#"{"schema_version":1,"panel_fraction":0.68,"pda_cols":[0.135,0.085,0.085,0.105,0.115,0.095,0.075,0.080,0.070,0.155],"app_cols":[0.33,0.41,0.26],"auto_size_pda":true}"#;
         let loaded=Layout::from_json(legacy);
         assert!((loaded.panel_fraction-0.68).abs()<1e-6);
@@ -155,5 +164,15 @@ mod tests{
         assert_eq!(loaded.pda_cols.len(),PDA_COLS);
         assert_eq!(loaded.pda_cols,DEFAULT_PDA.to_vec());
         assert!((loaded.pda_cols.iter().sum::<f32>()-1.0).abs()<1e-5);
+    }
+    #[test]fn legacy_11_col_layout_inserts_shift_col_without_shifting_other_cols(){
+        let legacy=r#"{"schema_version":1,"panel_fraction":0.70,"pda_cols":[0.130,0.102,0.096,0.096,0.070,0.072,0.048,0.088,0.052,0.104,0.142],"app_cols":[0.33,0.41,0.26],"auto_size_pda":false}"#;
+        let loaded=Layout::from_json(legacy);
+        assert_eq!(loaded.pda_cols.len(),PDA_COLS);
+        assert!((loaded.pda_cols.iter().sum::<f32>()-1.0).abs()<1e-5);
+        // Pin stays smaller than Serial; employee stays at index 8 (> index 6 Pin)
+        assert!(loaded.pda_cols[6]<loaded.pda_cols[0]);
+        assert!(loaded.pda_cols[8]>loaded.pda_cols[6]);
+        assert!(loaded.pda_cols[11]>loaded.pda_cols[10]);
     }
 }

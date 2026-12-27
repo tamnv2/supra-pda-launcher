@@ -284,6 +284,8 @@ enum Cmd{
     Otp(String,String),TimedLock(Vec<String>,u32),TimedLockIndefinite(Vec<String>),LocateStart(Vec<String>),LocateStop(Vec<String>),Return(Vec<(String,String,i64)>),Save(Vec<Edit>,i64),History(u32),
     RescueEnable,RescueDisable,RescueEnter{hwnd:usize,idle_minutes:u32},RescueIssueOtp{device_key:String,challenge_4:String,purpose:supra_pda_manager_core::offline_otp::OtpPurpose},RescueClose,
     NoticeSend(String,Vec<String>,String,u32,u64),NoticeStatus(String),NoticeList(String,u32,u32,u64),NoticeRevoke(String,Option<Vec<String>>,String,String,String,u64),
+    ShiftPreview{req_id:u64,device_keys:Vec<String>,resolve_business_date:Option<String>},
+    ShiftChange{req_id:u64,shift_code:String,groups:Vec<Value>,reason:String,idempotency_key:String},
     ApkRemove(String,String,String,u64,String,u32,Zeroizing<String>),
     ApkInspect(PathBuf,PathBuf,PathBuf,PathBuf,Arc<AtomicBool>),ApkSend(String,Vec<String>,u32,supra_pda_manager_core::remote_apk::Manifest,PathBuf,Zeroizing<String>),ApkStatus(String,bool,Zeroizing<String>),
     Approve(String,String,bool,i64,bool,bool),Condition(String,String,i64,bool,bool,Zeroizing<String>),ResetDeviceApproval(String,i64),ResetDeviceApprovalBatch(Vec<(String,i64)>),DeleteDevice{device:String,serial:String,revision:i64,mode:String,reason:String,idempotency_key:String,proof:Zeroizing<String>},DeleteDeviceBatch{batch_id:String,targets:Vec<DeleteBatchItem>,proof:Zeroizing<String>},ClearPendingDeleteBatch,ResolveConflict(String,String,i64),MaintenanceRequest(String,String,String,Zeroizing<String>),MaintenanceCancel(String,String,Zeroizing<String>),MaintenanceStatus(String),Exit,
@@ -296,7 +298,7 @@ impl Cmd{
             Cmd::Guarded(_,inner)=>inner.is_mutation(),
             Cmd::V2SecurityLock(..)|Cmd::V2LockDevice(..)|Cmd::V2RecallLoan(..)|Cmd::V2Unlock(..)|Cmd::V2ReassignRevokeLock{..}|Cmd::V2Batch{..}|Cmd::V2UpdateCondition{..}|Cmd::V2AssetUpdate(..)|Cmd::V2AssetUpdateBatch(..)|Cmd::V21OtpProvision{..}|Cmd::V21PolicyBatchApply(..)
             |Cmd::BeginOtpPairing(..)|Cmd::ConfirmOtpPairing(..)|Cmd::RevokeOtpKey(..)
-            |Cmd::TimedLock(..)|Cmd::TimedLockIndefinite(..)|Cmd::LocateStart(..)|Cmd::LocateStop(..)|Cmd::Return(..)|Cmd::Save(..)|Cmd::NoticeSend(..)|Cmd::NoticeRevoke(..)
+            |Cmd::TimedLock(..)|Cmd::TimedLockIndefinite(..)|Cmd::LocateStart(..)|Cmd::LocateStop(..)|Cmd::Return(..)|Cmd::Save(..)|Cmd::NoticeSend(..)|Cmd::NoticeRevoke(..)|Cmd::ShiftChange{..}
             |Cmd::ApkRemove(..)|Cmd::ApkSend(..)|Cmd::Approve(..)|Cmd::Condition(..)
             |Cmd::ResetDeviceApproval(..)|Cmd::ResetDeviceApprovalBatch(..)|Cmd::DeleteDevice{..}|Cmd::DeleteDeviceBatch{..}
             |Cmd::ResolveConflict(..)|Cmd::MaintenanceRequest(..)|Cmd::MaintenanceCancel(..)
@@ -338,6 +340,7 @@ impl Cmd{
             |Cmd::TimedLock(..)|Cmd::TimedLockIndefinite(..)|Cmd::LocateStart(..)|Cmd::LocateStop(..)
             |Cmd::Return(..)|Cmd::Save(..)|Cmd::RescueEnable
             |Cmd::NoticeSend(..)|Cmd::NoticeStatus(..)|Cmd::NoticeList(..)|Cmd::NoticeRevoke(..)
+            |Cmd::ShiftPreview{..}|Cmd::ShiftChange{..}
             |Cmd::ApkRemove(..)|Cmd::ApkSend(..)|Cmd::ApkStatus(..)
             |Cmd::Approve(..)|Cmd::Condition(..)|Cmd::ResetDeviceApproval(..)|Cmd::ResetDeviceApprovalBatch(..)
             |Cmd::DeleteDevice{..}|Cmd::DeleteDeviceBatch{..}|Cmd::ResolveConflict(..)
@@ -390,6 +393,18 @@ impl Cmd{
             Cmd::Return(items)=>(OpKind::TargetMutation(items.iter().map(|(k,_,_)|k.clone()).collect()),"Trả máy".into()),
             Cmd::NoticeSend(_,keys,..)=>(OpKind::TargetMutation(multi(keys)),"Gửi thông báo".into()),
             Cmd::NoticeRevoke(_,keys,..)=>(OpKind::TargetMutation(keys.as_deref().map(multi).unwrap_or_default()),"Thu hồi thông báo".into()),
+            Cmd::ShiftPreview{..}=>(OpKind::ReadOnly,"Xem trước đổi Ca".into()),
+            Cmd::ShiftChange{groups,..}=>{
+                let mut keys=BTreeSet::new();
+                for g in groups{
+                    if let Some(arr)=g.get("expected_device_keys").and_then(Value::as_array){
+                        for k in arr{
+                            if let Some(s)=k.as_str().filter(|s|!s.is_empty()){keys.insert(s.to_owned());}
+                        }
+                    }
+                }
+                (OpKind::TargetMutation(keys),"Đổi Ca làm việc".into())
+            }
             Cmd::ApkRemove(k,..)=>(OpKind::TargetMutation(single(k)),"Gỡ ứng dụng".into()),
             Cmd::ApkSend(_,keys,..)=>(OpKind::TargetMutation(multi(keys)),"Cài đặt APK".into()),
             Cmd::Approve(k,..)=>(OpKind::TargetMutation(single(k)),"Duyệt PDA".into()),
@@ -429,6 +444,19 @@ struct NoticeListUpdate{
     offset:u32,
     result:Result<Value,String>,
 }
+#[derive(Clone,Debug)]
+struct ShiftPreviewUpdate{
+    req_id:u64,
+    resolve_business_date:Option<String>,
+    result:Result<Value,String>,
+}
+#[derive(Clone,Debug)]
+struct ShiftChangeUpdate{
+    req_id:u64,
+    idempotency_key:String,
+    result:Result<Value,String>,
+    uncertain:bool,
+}
 struct Update{
     authenticator:Option<(bool,Zeroizing<[u8;32]>)>,
     operator:Option<String>,verifier_session:Option<Option<uuid::Uuid>>,status:String, rows:Option<Vec<Value>>,
@@ -447,6 +475,8 @@ struct Update{
     server_supports_immediate_force_return:Option<bool>,
     notice_list_update:Option<NoticeListUpdate>,
     notice_revoke_done:Option<(String,String)>,
+    shift_preview_update:Option<ShiftPreviewUpdate>,
+    shift_change_update:Option<ShiftChangeUpdate>,
     completed_op_id:Option<u64>,
     op_session_gen:Option<u64>,
     op_ok:bool,
@@ -461,7 +491,7 @@ struct Update{
 }
 impl Update{
     fn blank()->Self{
-        Self{authenticator:None,operator:None,verifier_session:None,status:String::new(),rows:None,stats:None,auth_delivery:None,policy_preview:None,manual_assets:None,audit:None,launcher_password:None,output:None,offline_exit_code:None,online:false,ws_live:false,authenticated:false,sync_changed:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None,notice:None,apk:None,apk_manifest:None,apk_last_id:None,live_batteries:None,live_presence:None,live_screen:None,live_commands:None,asset_update_result:None,asset_batch_report:None,v21_otp_outcome:None,policy_batch_update:None,pending_delete_batch:None,pending_force_return_batch:None,server_supports_immediate_force_return:None,notice_list_update:None,notice_revoke_done:None,completed_op_id:None,op_session_gen:None,op_ok:true,op_refresh_failed:false,op_outcome:None,sync_ok:None,service_unreachable:None,history_incomplete:None,rescue_eligible:None,rescue_active:None,snapshot_seq:0}
+        Self{authenticator:None,operator:None,verifier_session:None,status:String::new(),rows:None,stats:None,auth_delivery:None,policy_preview:None,manual_assets:None,audit:None,launcher_password:None,output:None,offline_exit_code:None,online:false,ws_live:false,authenticated:false,sync_changed:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None,notice:None,apk:None,apk_manifest:None,apk_last_id:None,live_batteries:None,live_presence:None,live_screen:None,live_commands:None,asset_update_result:None,asset_batch_report:None,v21_otp_outcome:None,policy_batch_update:None,pending_delete_batch:None,pending_force_return_batch:None,server_supports_immediate_force_return:None,notice_list_update:None,notice_revoke_done:None,shift_preview_update:None,shift_change_update:None,completed_op_id:None,op_session_gen:None,op_ok:true,op_refresh_failed:false,op_outcome:None,sync_ok:None,service_unreachable:None,history_incomplete:None,rescue_eligible:None,rescue_active:None,snapshot_seq:0}
     }
 }
 type RuleKey=(String,String,String);
@@ -538,6 +568,9 @@ struct Worker{
     server_supports_per_target_timed_lock:ServerCapability,
     server_supports_timed_lock_v2:ServerCapability,
     server_supports_locate_v1:ServerCapability,
+    server_supports_shift_v1:ServerCapability,
+    server_supports_permission_report_v1:ServerCapability,
+    server_supports_notice_display_v1:ServerCapability,
     cached_device_otp_keys:std::collections::HashMap<String,(String,u64,Zeroizing<[u8;32]>)>,
     forced_pending:Option<(String,String)>,
     rescue_session:Option<crate::offline_rescue::ActiveRescue>,
@@ -628,6 +661,9 @@ impl Worker{
             server_supports_per_target_timed_lock:ServerCapability::Unverified,
             server_supports_timed_lock_v2:ServerCapability::Unverified,
             server_supports_locate_v1:ServerCapability::Unverified,
+            server_supports_shift_v1:ServerCapability::Unverified,
+            server_supports_permission_report_v1:ServerCapability::Unverified,
+            server_supports_notice_display_v1:ServerCapability::Unverified,
             cached_device_otp_keys:std::collections::HashMap::new(),forced_pending:None,
             rescue_session:None,rescue_gen:0,last_full_online_auth_server_ms:0,
             service_unreachable:false,last_action_fault:None,
@@ -657,6 +693,9 @@ impl Worker{
         self.server_supports_per_target_timed_lock=ServerCapability::Unverified;
         self.server_supports_timed_lock_v2=ServerCapability::Unverified;
         self.server_supports_locate_v1=ServerCapability::Unverified;
+        self.server_supports_shift_v1=ServerCapability::Unverified;
+        self.server_supports_permission_report_v1=ServerCapability::Unverified;
+        self.server_supports_notice_display_v1=ServerCapability::Unverified;
     }
     fn clear_v21_otp_ram_cache(&mut self){
         self.cached_device_otp_keys.clear();
@@ -726,6 +765,32 @@ impl Worker{
             self.server_supports_locate_v1=ServerCapability::Unsupported;
         }
     }
+    fn apply_pack6_g4_capabilities(&mut self,saw_any_stats:bool,st_opt:Option<&Value>){
+        if let Some(st)=st_opt{
+            self.server_supports_shift_v1=match st.get("shift_v1").and_then(Value::as_bool){
+                Some(true)=>ServerCapability::Supported,
+                Some(false)=>ServerCapability::Unsupported,
+                None if saw_any_stats=>ServerCapability::Unsupported,
+                None=>self.server_supports_shift_v1,
+            };
+            self.server_supports_permission_report_v1=match st.get("permission_report_v1").and_then(Value::as_bool){
+                Some(true)=>ServerCapability::Supported,
+                Some(false)=>ServerCapability::Unsupported,
+                None if saw_any_stats=>ServerCapability::Unsupported,
+                None=>self.server_supports_permission_report_v1,
+            };
+            self.server_supports_notice_display_v1=match st.get("notice_display_v1").and_then(Value::as_bool){
+                Some(true)=>ServerCapability::Supported,
+                Some(false)=>ServerCapability::Unsupported,
+                None if saw_any_stats=>ServerCapability::Unsupported,
+                None=>self.server_supports_notice_display_v1,
+            };
+        }else if saw_any_stats{
+            self.server_supports_shift_v1=ServerCapability::Unsupported;
+            self.server_supports_permission_report_v1=ServerCapability::Unsupported;
+            self.server_supports_notice_display_v1=ServerCapability::Unsupported;
+        }
+    }
     #[cfg(test)]
     fn ingest_wire_sync_pages(&mut self,pages:Vec<Value>)->Result<bool,String>{
         self.stats=None;
@@ -791,6 +856,8 @@ impl Worker{
             }
             if !more{
                 self.apply_sync_capabilities(saw_any_stats,saw_asset_modes,next_safe,next_dept,saw_timed_lock_modes,next_per_target_lock,saw_timed_lock_v2,next_timed_lock_v2,saw_locate_v1,next_locate_v1);
+                let stats_snap=self.stats.clone();
+                self.apply_pack6_g4_capabilities(saw_any_stats,stats_snap.as_ref());
                 self.state_ready=true;
                 return Ok(changed);
             }
@@ -1254,6 +1321,8 @@ impl Worker{
                     Err(e)=>return Err(err(e))
                 }
                 self.apply_sync_capabilities(saw_any_stats,saw_asset_modes,next_safe,next_dept,saw_timed_lock_modes,next_per_target_lock,saw_timed_lock_v2,next_timed_lock_v2,saw_locate_v1,next_locate_v1);
+                let stats_snap=self.stats.clone();
+                self.apply_pack6_g4_capabilities(saw_any_stats,stats_snap.as_ref());
                 self.state_ready=true;
                 return Ok(changed);
             }
@@ -2637,6 +2706,55 @@ impl Worker{
                     Ok(format!("Đã thu hồi trên server ({rev_n} mới, {pending_n} chờ PDA xác nhận đóng)"))
                 }
             }
+            Cmd::ShiftPreview{req_id,device_keys,resolve_business_date}=>{
+                if self.server_supports_shift_v1!=ServerCapability::Supported{
+                    let msg="Máy chủ chưa hỗ trợ Ca làm việc (shift_v1).".to_owned();
+                    out.shift_preview_update=Some(ShiftPreviewUpdate{req_id,resolve_business_date,result:Err(msg.clone())});
+                    return Err(msg);
+                }
+                match self.relay()?.shift_preview(&device_keys,resolve_business_date.as_deref()){
+                    Ok(reply)=>{
+                        out.shift_preview_update=Some(ShiftPreviewUpdate{req_id,resolve_business_date,result:Ok(reply)});
+                        Ok("Đã tải xem trước đổi Ca".into())
+                    }
+                    Err(e)=>{
+                        let msg=err(e);
+                        out.shift_preview_update=Some(ShiftPreviewUpdate{req_id,resolve_business_date,result:Err(msg.clone())});
+                        Err(msg)
+                    }
+                }
+            }
+            Cmd::ShiftChange{req_id,shift_code,groups,reason,idempotency_key}=>{
+                if self.server_supports_shift_v1!=ServerCapability::Supported{
+                    let msg="Máy chủ chưa hỗ trợ đổi Ca làm việc (shift_v1).".to_owned();
+                    out.shift_change_update=Some(ShiftChangeUpdate{req_id,idempotency_key,result:Err(msg.clone()),uncertain:false});
+                    return Err(msg);
+                }
+                match self.relay()?.shift_change(&shift_code,&groups,&reason,&idempotency_key){
+                    Ok(reply)=>{
+                        let upd_n=reply.get("updated_groups").and_then(Value::as_array).map_or(0,Vec::len);
+                        let noop_n=reply.get("noop_groups").and_then(Value::as_array).map_or(0,Vec::len);
+                        let skip_n=reply.get("skipped_groups").and_then(Value::as_array).map_or(0,Vec::len);
+                        let replay=reply.get("idempotent_replay").and_then(Value::as_bool).unwrap_or(false);
+                        // Reconcile rows via sync immediately even if shift_revision was unchanged or loan_rev did not move.
+                        if let Err(_sync_err)=self.sync(){
+                            out.op_refresh_failed=true;
+                        }
+                        out.shift_change_update=Some(ShiftChangeUpdate{req_id,idempotency_key,result:Ok(reply),uncertain:false});
+                        if replay{
+                            Ok(format!("Đã đối soát lại kết quả đổi Ca cũ ({upd_n} cập nhật, {noop_n} không đổi, {skip_n} bỏ qua)"))
+                        }else{
+                            Ok(format!("Đã xử lý đổi Ca: {upd_n} cập nhật, {noop_n} không đổi, {skip_n} bỏ qua"))
+                        }
+                    }
+                    Err(e)=>{
+                        let uncertain=matches!(e,RelayError::Transport);
+                        let msg=err(e);
+                        out.shift_change_update=Some(ShiftChangeUpdate{req_id,idempotency_key,result:Err(msg.clone()),uncertain});
+                        Err(msg)
+                    }
+                }
+            }
             Cmd::TimedLock(keys,minutes)=>{
                 self.execute_timed_lock(keys,minutes,out)
             }
@@ -3119,7 +3237,7 @@ mod account_id_tests{
         let store=Store::open(":memory:").unwrap();
         let gate=Arc::new(SessionGate::new(supra_pda_manager_core::session_gate::IdlePolicy::MIN5,0));
         let fleet_cache=Arc::new(FleetKeyCache::new(Dpapi));
-        Worker{auth_pending:None,store,legacy_client_id:uuid::Uuid::new_v4().to_string(),relay:None,state_ready:false,policy_rev:0,fleet:Arc::new(Mutex::new(None)),fleet_cache,gate,operator:String::new(),projection:Projection::default(),battery_tracker:BatteryTracker::default(),presence_tracker:PresenceTracker::default(),screen_tracker:ScreenPresenceTracker::default(),command_tracker:CommandTracker::default(),exit_issuer:ExitCodeIssuer::default(),pairing_display:Arc::new(PairingDisplay::default()),tracked_keys:BTreeSet::new(),tracked_command_ids:Vec::new(),pending:Vec::new(),discovery_available:false,maintenance_session:None,apk_session:None,stats:None,server_supports_emergency_delete:true,server_supports_immediate_force_return:true,server_supports_safe_asset_update:ServerCapability::Supported,server_supports_department_loan:ServerCapability::Supported,server_supports_per_target_timed_lock:ServerCapability::Supported,server_supports_timed_lock_v2:ServerCapability::Supported,server_supports_locate_v1:ServerCapability::Supported,cached_device_otp_keys:std::collections::HashMap::new(),forced_pending:None,rescue_session:None,rescue_gen:0,last_full_online_auth_server_ms:0,service_unreachable:false,last_action_fault:None}
+        Worker{auth_pending:None,store,legacy_client_id:uuid::Uuid::new_v4().to_string(),relay:None,state_ready:false,policy_rev:0,fleet:Arc::new(Mutex::new(None)),fleet_cache,gate,operator:String::new(),projection:Projection::default(),battery_tracker:BatteryTracker::default(),presence_tracker:PresenceTracker::default(),screen_tracker:ScreenPresenceTracker::default(),command_tracker:CommandTracker::default(),exit_issuer:ExitCodeIssuer::default(),pairing_display:Arc::new(PairingDisplay::default()),tracked_keys:BTreeSet::new(),tracked_command_ids:Vec::new(),pending:Vec::new(),discovery_available:false,maintenance_session:None,apk_session:None,stats:None,server_supports_emergency_delete:true,server_supports_immediate_force_return:true,server_supports_safe_asset_update:ServerCapability::Supported,server_supports_department_loan:ServerCapability::Supported,server_supports_per_target_timed_lock:ServerCapability::Supported,server_supports_timed_lock_v2:ServerCapability::Supported,server_supports_locate_v1:ServerCapability::Supported,server_supports_shift_v1:ServerCapability::Supported,server_supports_permission_report_v1:ServerCapability::Supported,server_supports_notice_display_v1:ServerCapability::Supported,cached_device_otp_keys:std::collections::HashMap::new(),forced_pending:None,rescue_session:None,rescue_gen:0,last_full_online_auth_server_ms:0,service_unreachable:false,last_action_fault:None}
     }
     fn authenticate_offline_otp_test_worker(worker:&mut Worker){
         // No remember token, so the synthetic session is constructed locally.
@@ -4341,6 +4459,9 @@ mod account_id_tests{
                 server_supports_per_target_timed_lock:ServerCapability::Supported,
                 server_supports_timed_lock_v2:ServerCapability::Supported,
                 server_supports_locate_v1:ServerCapability::Supported,
+                server_supports_shift_v1:ServerCapability::Supported,
+                server_supports_permission_report_v1:ServerCapability::Supported,
+                server_supports_notice_display_v1:ServerCapability::Supported,
                 cached_device_otp_keys:std::collections::HashMap::new(),forced_pending:None,
                 rescue_session:None,rescue_gen:0,last_full_online_auth_server_ms:0,
                 service_unreachable:false,last_action_fault:None,
@@ -4706,6 +4827,9 @@ mod pack6_g1_offline_worker_tests{
             server_supports_per_target_timed_lock:ServerCapability::Supported,
             server_supports_timed_lock_v2:ServerCapability::Supported,
             server_supports_locate_v1:ServerCapability::Supported,
+            server_supports_shift_v1:ServerCapability::Supported,
+            server_supports_permission_report_v1:ServerCapability::Supported,
+            server_supports_notice_display_v1:ServerCapability::Supported,
             cached_device_otp_keys:std::collections::HashMap::new(),forced_pending:None,
             rescue_session:None,rescue_gen:0,last_full_online_auth_server_ms:0,
             service_unreachable:false,last_action_fault:None,
