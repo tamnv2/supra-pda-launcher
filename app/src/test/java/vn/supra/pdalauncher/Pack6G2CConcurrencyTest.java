@@ -328,4 +328,170 @@ public class Pack6G2CConcurrencyTest {
             }
         }
     }
+
+    @Test(timeout = 10_000L)
+    public void staleLeaseCallback_blocksFinalEnforcementInBothGaps_andAllowsNormalSinglePass() throws Exception {
+        // Phase 1: A expired, paused BEFORE applyIfCurrent. B opens, then A resumes -> 0 enforcements, B intact.
+        {
+            LeaseTransitionCoordinator coord = new LeaseTransitionCoordinator();
+            InMemoryLeaseStore store = new InMemoryLeaseStore();
+            DeviceSettingsPolicy.Exceptions ex = new DeviceSettingsPolicy.Exceptions();
+            DeviceSettingsPolicy.Snapshot pre = new DeviceSettingsPolicy.Snapshot(
+                    DeviceSettingsPolicy.RingerKind.NORMAL, true, false);
+            pre.toggles.put(DeviceSettingsPolicy.Toggle.BLUETOOTH, false);
+
+            LeaseTransitionCoordinator.LeaseInfo leaseA = coord.beginIfInactive(
+                    store, DEVICE_A, 0L, 300_000L, MAX_DURATION_MS, BOOT_7, PROC_1);
+            assertNotNull(leaseA);
+            DeviceSettingsPolicy.LeaseRecord recA = new DeviceSettingsPolicy.LeaseRecord();
+            recA.start(1L, DEVICE_A, leaseA.startedElapsed, leaseA.expiresElapsed, BOOT_7, PROC_1, pre);
+
+            CountDownLatch aPausedBeforeApply = new CountDownLatch(1);
+            CountDownLatch bStarted = new CountDownLatch(1);
+            AtomicInteger aEnforceCalls = new AtomicInteger(0);
+            AtomicReference<LeaseTransitionCoordinator.LeaseInfo> leaseBRef = new AtomicReference<>();
+
+            ExecutorService pool = newDaemonPool("g2d-p1");
+            try {
+                Future<Void> threadA = pool.submit(() -> {
+                    coord.checkRemaining(store, 301_000L, BOOT_7, PROC_1, DEVICE_A, MAX_DURATION_MS, ticket -> {
+                        aPausedBeforeApply.countDown();
+                        try {
+                            if (!bStarted.await(5, TimeUnit.SECONDS)) {
+                                throw new RuntimeException("Timed out waiting for B");
+                            }
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            throw new RuntimeException(ie);
+                        }
+                        boolean applied = coord.applyIfCurrent(ticket, () ->
+                                recA.commitAt(false, null, 301_000L, 301_001L, BOOT_7, PROC_1, DEVICE_A, false, ex));
+                        assertFalse("Stale A must not apply after B opened", applied);
+                        boolean enforced = coord.runFinalEnforceIfCurrent(ticket, store, aEnforceCalls::incrementAndGet);
+                        assertFalse("Stale A must not run final enforce after B opened", enforced);
+                    });
+                    return null;
+                });
+
+                awaitOrFail(aPausedBeforeApply, 5, "aPausedBeforeApply", pool);
+                LeaseTransitionCoordinator.LeaseInfo leaseB = coord.beginIfInactive(
+                        store, DEVICE_A, 302_000L, 300_000L, MAX_DURATION_MS, BOOT_7, PROC_1);
+                assertNotNull(leaseB);
+                leaseBRef.set(leaseB);
+                bStarted.countDown();
+                threadA.get(5, TimeUnit.SECONDS);
+
+                assertEquals("Phase 1: stale A enforce count must be 0", 0, aEnforceCalls.get());
+                assertNotNull(store.readLease());
+                assertEquals(leaseBRef.get().leaseId, store.readLease().leaseId);
+                assertEquals(leaseBRef.get().expiresElapsed, store.readLease().expiresElapsed);
+            } finally {
+                pool.shutdownNow();
+            }
+        }
+
+        // Phase 2: Independent fixture. A ALREADY applied exceptions successfully, pauses in the gap
+        // BEFORE final enforcement. B opens (changing epoch), then A resumes -> 0 enforcements, B intact.
+        {
+            LeaseTransitionCoordinator coord = new LeaseTransitionCoordinator();
+            InMemoryLeaseStore store = new InMemoryLeaseStore();
+            DeviceSettingsPolicy.Exceptions ex = new DeviceSettingsPolicy.Exceptions();
+            DeviceSettingsPolicy.Snapshot pre = new DeviceSettingsPolicy.Snapshot(
+                    DeviceSettingsPolicy.RingerKind.NORMAL, true, false);
+            pre.toggles.put(DeviceSettingsPolicy.Toggle.BLUETOOTH, false);
+
+            LeaseTransitionCoordinator.LeaseInfo leaseA = coord.beginIfInactive(
+                    store, DEVICE_A, 0L, 300_000L, MAX_DURATION_MS, BOOT_7, PROC_1);
+            assertNotNull(leaseA);
+            DeviceSettingsPolicy.LeaseRecord recA = new DeviceSettingsPolicy.LeaseRecord();
+            recA.start(2L, DEVICE_A, leaseA.startedElapsed, leaseA.expiresElapsed, BOOT_7, PROC_1, pre);
+            DeviceSettingsPolicy.Snapshot btOn = pre.copy();
+            btOn.toggles.put(DeviceSettingsPolicy.Toggle.BLUETOOTH, true);
+            assertTrue(recA.observeAt(btOn, 10_000L, 10_010L, BOOT_7, PROC_1, DEVICE_A, false));
+
+            CountDownLatch aApplied = new CountDownLatch(1);
+            CountDownLatch bStarted = new CountDownLatch(1);
+            AtomicInteger aEnforceCalls = new AtomicInteger(0);
+            AtomicReference<LeaseTransitionCoordinator.LeaseInfo> leaseBRef = new AtomicReference<>();
+
+            ExecutorService pool = newDaemonPool("g2d-p2");
+            try {
+                Future<Void> threadA = pool.submit(() -> {
+                    coord.checkRemaining(store, 301_000L, BOOT_7, PROC_1, DEVICE_A, MAX_DURATION_MS, ticket -> {
+                        boolean applied = coord.applyIfCurrent(ticket, () ->
+                                recA.commitAt(false, null, 301_000L, 301_001L, BOOT_7, PROC_1, DEVICE_A, false, ex));
+                        assertTrue("A legitimately committed before B started", applied);
+                        aApplied.countDown();
+                        try {
+                            if (!bStarted.await(5, TimeUnit.SECONDS)) {
+                                throw new RuntimeException("Timed out waiting for B in phase 2");
+                            }
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            throw new RuntimeException(ie);
+                        }
+                        boolean enforced = coord.runFinalEnforceIfCurrent(ticket, store, aEnforceCalls::incrementAndGet);
+                        assertFalse("Stale A MUST NOT enforce after B started in the gap!", enforced);
+                    });
+                    return null;
+                });
+
+                awaitOrFail(aApplied, 5, "aApplied", pool);
+                LeaseTransitionCoordinator.LeaseInfo leaseB = coord.beginIfInactive(
+                        store, DEVICE_A, 302_000L, 300_000L, MAX_DURATION_MS, BOOT_7, PROC_1);
+                assertNotNull(leaseB);
+                leaseBRef.set(leaseB);
+                bStarted.countDown();
+                threadA.get(5, TimeUnit.SECONDS);
+
+                assertEquals("Phase 2: stale A enforce count must be 0", 0, aEnforceCalls.get());
+                assertTrue("A's legitimate pre-B exception remains preserved", ex.isToggleAllowed(DeviceSettingsPolicy.Toggle.BLUETOOTH));
+                assertNotNull("B must remain intact", store.readLease());
+                assertEquals(leaseBRef.get().leaseId, store.readLease().leaseId);
+                assertEquals(leaseBRef.get().expiresElapsed, store.readLease().expiresElapsed);
+            } finally {
+                pool.shutdownNow();
+            }
+        }
+
+        // Phase 3 (control): Current valid lease ends normally -> enforces EXACTLY 1 time;
+        // replaying stale ticket does NOT increment count. Also verifies B cannot start while A is in final enforce.
+        {
+            LeaseTransitionCoordinator coord = new LeaseTransitionCoordinator();
+            InMemoryLeaseStore store = new InMemoryLeaseStore();
+            DeviceSettingsPolicy.Exceptions ex = new DeviceSettingsPolicy.Exceptions();
+            LeaseTransitionCoordinator.LeaseInfo leaseA = coord.beginIfInactive(
+                    store, DEVICE_A, 0L, 300_000L, MAX_DURATION_MS, BOOT_7, PROC_1);
+            assertNotNull(leaseA);
+
+            AtomicInteger enforceCalls = new AtomicInteger(0);
+            AtomicReference<LeaseTransitionCoordinator.TransitionTicket> ticketRef = new AtomicReference<>();
+            AtomicReference<LeaseTransitionCoordinator.LeaseInfo> blockedBRef = new AtomicReference<>();
+
+            coord.checkRemaining(store, 301_000L, BOOT_7, PROC_1, DEVICE_A, MAX_DURATION_MS, ticket -> {
+                ticketRef.set(ticket);
+                assertTrue(coord.applyIfCurrent(ticket, () -> ex.setToggleAllowed(DeviceSettingsPolicy.Toggle.AUTO_ROTATE, true)));
+                boolean ran = coord.runFinalEnforceIfCurrent(ticket, store, () -> {
+                    enforceCalls.incrementAndGet();
+                    // While A is inside its final enforcement pass, B MUST NOT be published active!
+                    blockedBRef.set(coord.beginIfInactive(
+                            store, DEVICE_A, 301_500L, 300_000L, MAX_DURATION_MS, BOOT_7, PROC_1));
+                });
+                assertTrue("Current valid lease must execute final enforce once", ran);
+            });
+
+            assertEquals("Phase 3: valid A enforce count must be exactly 1", 1, enforceCalls.get());
+            assertNull("B must not be published while A holds final-enforce slot", blockedBRef.get());
+            assertFalse("finalEnforceActive must clear after completion", coord.isTransitionInFlight());
+
+            // Replay stale ticket A -> must be rejected (count stays 1)
+            assertFalse(coord.runFinalEnforceIfCurrent(ticketRef.get(), store, enforceCalls::incrementAndGet));
+            assertEquals("Replayed ticket must not increase enforce count", 1, enforceCalls.get());
+
+            // Now that A finished, B can start cleanly!
+            LeaseTransitionCoordinator.LeaseInfo leaseB = coord.beginIfInactive(
+                    store, DEVICE_A, 302_000L, 300_000L, MAX_DURATION_MS, BOOT_7, PROC_1);
+            assertNotNull("B must start cleanly after A finishes final enforce", leaseB);
+        }
+    }
 }

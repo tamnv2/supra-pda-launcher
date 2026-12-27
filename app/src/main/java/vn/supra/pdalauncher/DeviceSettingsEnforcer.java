@@ -435,7 +435,7 @@ final class DeviceSettingsEnforcer {
         final String currentProc = MaintenanceLease.processToken();
 
         // Check ticket validity atomically RIGHT BEFORE writing exceptions.
-        MaintenanceLease.coordinator().applyIfCurrent(ticket, () -> {
+        boolean applied = MaintenanceLease.coordinator().applyIfCurrent(ticket, () -> {
             DeviceSettingsPolicy.Exceptions ex = loadExceptions(c);
             boolean committed = rec.commitAt(
                     earlyStop,
@@ -452,9 +452,15 @@ final class DeviceSettingsEnforcer {
             }
         });
         discardLeaseIfMatches(c, targetUid);
-        // Mark transition complete BEFORE running one final enforcement pass (prevents recursion/re-commit).
-        MaintenanceLease.coordinator().finishTransition(ticket);
-        enforceInternal(c, "lease_end", true, false);
+        if (!applied) {
+            return;
+        }
+        // Re-verify epoch/identity/absence of new lease atomically at the exact enforcement gate;
+        // run final enforcement strictly outside coordinator.lock (zero stale writes, zero gap).
+        MaintenanceLease.coordinator().runFinalEnforceIfCurrent(
+                ticket,
+                MaintenanceLease.storeFor(c),
+                () -> enforceInternal(c, "lease_end", true, false));
     }
 
     /** Clears stored lease metadata ONLY if it matches {@code targetLeaseId} (never wipes a new lease). */

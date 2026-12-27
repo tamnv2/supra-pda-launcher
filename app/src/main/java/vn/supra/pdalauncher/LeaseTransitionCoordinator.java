@@ -97,8 +97,11 @@ final class LeaseTransitionCoordinator {
     private long epoch = 0L;
     private String activeTransitionLeaseId = null;
     private long activeTransitionEpoch = -1L;
+    private boolean finalEnforceActive = false;
+    private long finalEnforceEpoch = -1L;
     private final Set<String> settledLeaseIds = new LinkedHashSet<>();
     private final Set<String> revokedLeaseIds = new LinkedHashSet<>();
+    private final Set<String> finalizedLeaseIds = new LinkedHashSet<>();
 
     static String newLeaseId() {
         return UUID.randomUUID().toString();
@@ -138,10 +141,10 @@ final class LeaseTransitionCoordinator {
         return rem > 0L ? OutcomeKind.ACTIVE : OutcomeKind.EXPIRED_CLEAN;
     }
 
-    /** Returns true while a transition commit is in-flight so other threads do not enforce prematurely. */
+    /** Returns true while a transition commit or its final enforcement pass is in-flight. */
     boolean isTransitionInFlight() {
         synchronized (lock) {
-            return activeTransitionLeaseId != null;
+            return activeTransitionLeaseId != null || finalEnforceActive;
         }
     }
 
@@ -152,10 +155,17 @@ final class LeaseTransitionCoordinator {
         }
     }
 
-    /** Starts a new lease ONLY if no lease is currently active (never extends). */
+    /**
+     * Starts a new lease ONLY if no lease is currently active AND no prior lease's final
+     * enforcement pass is currently executing (prevents B from being published mid-write).
+     * Never extends an active lease and never blocks waiting on Android/Binder I/O.
+     */
     LeaseInfo beginIfInactive(Store store, String deviceKey, long nowElapsed, long durationMs,
                               long maxDurationMs, int bootCount, String processToken) {
         synchronized (lock) {
+            if (finalEnforceActive) {
+                return null;
+            }
             LeaseInfo existing = store.readLease();
             if (existing != null && classifyLease(existing, nowElapsed, bootCount, processToken, deviceKey, maxDurationMs) == OutcomeKind.ACTIVE) {
                 return null;
@@ -247,6 +257,45 @@ final class LeaseTransitionCoordinator {
             if (runner != null) runner.execute(ticket);
         } finally {
             finishTransition(ticket);
+        }
+    }
+
+    /**
+     * Atomically verifies that {@code ticket} is STILL the current non-revoked transition,
+     * no new lease has been published (or opened and closed), and this lease has not already
+     * run its final enforcement pass. Transfers ownership from transition-commit to
+     * final-enforce with ZERO gap, releases {@link #lock}, then executes {@code enforceAction}.
+     *
+     * Returns true ONLY if {@code enforceAction} actually executed.
+     */
+    boolean runFinalEnforceIfCurrent(TransitionTicket ticket, Store store, Runnable enforceAction) {
+        if (ticket == null || ticket.lease == null || store == null) return false;
+        final long enforceEpoch;
+        synchronized (lock) {
+            String id = ticket.lease.leaseId;
+            if (ticket.epoch != epoch) return false;
+            if (revokedLeaseIds.contains(id) || finalizedLeaseIds.contains(id)) return false;
+            if (!id.equals(activeTransitionLeaseId) || ticket.epoch != activeTransitionEpoch) return false;
+            if (store.readLease() != null) return false;
+            if (finalEnforceActive) return false;
+            // Atomically hand off ownership from transition-commit to final-enforce (no gap).
+            addBounded(finalizedLeaseIds, id);
+            activeTransitionLeaseId = null;
+            activeTransitionEpoch = -1L;
+            finalEnforceActive = true;
+            finalEnforceEpoch = ticket.epoch;
+            enforceEpoch = ticket.epoch;
+        }
+        try {
+            if (enforceAction != null) enforceAction.run();
+            return true;
+        } finally {
+            synchronized (lock) {
+                if (finalEnforceActive && finalEnforceEpoch == enforceEpoch) {
+                    finalEnforceActive = false;
+                    finalEnforceEpoch = -1L;
+                }
+            }
         }
     }
 
