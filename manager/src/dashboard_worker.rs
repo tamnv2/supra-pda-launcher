@@ -1284,8 +1284,15 @@ impl Worker{
         if !string(&saved,"username").eq_ignore_ascii_case("tamnv2"){return Err("Chỉ OWNER có quyền phân phối APK".into())}
         if !proof.is_empty(){
             let client=self.owner_proof(proof)?;
-            if let Err(e)=client.register(&self.store){client.logout();return Err(err(e))}
-            if let Some(old)=self.apk_session.replace(client){old.logout();}
+            if let Err(e)=client.register(&self.store){
+                if let Some(f)=client.take_service_fault(){self.note_service_fault(f);}
+                client.logout();
+                return Err(err(e));
+            }
+            if let Some(old)=self.apk_session.replace(client){
+                if let Some(f)=old.take_service_fault(){self.note_service_fault(f);}
+                old.logout();
+            }
         }
         self.apk_session.as_ref().filter(|c|c.session_valid()).ok_or("Nhập OTP OWNER mới".into())
     }
@@ -2049,11 +2056,18 @@ impl Worker{
                 let saved=crate::vault::remembered_session(&self.store)?.ok_or("Cần phiên quản trị đã xác thực")?;
                 let name=string(&saved,"username").to_owned();
                 let result=if fleet{
-                    let client=RelayClient::login_privileged(&name,&proof,self.client_id_for(&name)?).map_err(err)?;
+                    let client=match RelayClient::login_privileged_with_fault(&name,&proof,self.client_id_for(&name)?){
+                        Ok(c)=>c,
+                        Err((e,fault))=>{
+                            if let Some(f)=fault{self.note_service_fault(f);}
+                            return Err(err(e));
+                        }
+                    };
                     let result=client.fleet_key().map_err(err).and_then(|v|{
                         let f=FleetClock::from_reply(&v,client.session_deadline())?;
                         Ok(supra_pda_manager_core::authenticator_fleet_seed(&f.key))
                     });
+                    if let Some(f)=client.take_service_fault(){self.note_service_fault(f);}
                     client.logout();result
                 }else{
                     let reply=self.relay()?.begin_authenticator(&name,&proof).map_err(err)?;
@@ -3698,6 +3712,8 @@ mod account_id_tests{
             fail_restore_500:bool,
             fail_fleet_500:bool,
             fail_sync_500:bool,
+            fail_login_status:Option<(u16,String)>,
+            fail_register_status:Option<(u16,String)>,
             fail_otp_status:Option<(u16,String)>,
             otp_response_override:Option<Value>,
             timed_lock_writes:usize,
@@ -3768,12 +3784,25 @@ mod account_id_tests{
                                 let exp_ms=now_ms+3_600_000;
                                 let (code,resp_body):(u16,Value)=match path{
                                     "/api/pda-manager/auth/login"=>{
+                                        if let Some((sc,ref ec))=st.fail_login_status{
+                                            (sc,serde_json::json!({"error":ec}))
+                                        }else{
+                                            (200,serde_json::json!({
+                                                "token":"a".repeat(64),
+                                                "expires_at":exp_ms,
+                                                "remember_token":"b".repeat(64),
+                                                "remember_expires_at":exp_ms+86_400_000
+                                            }))
+                                        }
+                                    }
+                                    "/api/pda-manager/auth/business-proof"=>{
                                         (200,serde_json::json!({
-                                            "token":"a".repeat(64),
-                                            "expires_at":exp_ms,
-                                            "remember_token":"b".repeat(64),
-                                            "remember_expires_at":exp_ms+86_400_000
+                                            "token":"e".repeat(64),
+                                            "expires_at":exp_ms
                                         }))
+                                    }
+                                    "/api/pda-manager/auth/logout"=>{
+                                        (200,serde_json::json!({"ok":true}))
                                     }
                                     "/api/pda-manager/auth/restore"=>{
                                         if st.fail_restore_500{
@@ -3798,7 +3827,11 @@ mod account_id_tests{
                                         }
                                     }
                                     "/api/agent/pda-manager/v1/register"=>{
-                                        (200,serde_json::json!({"ack_seq":0,"history_floor":0}))
+                                        if let Some((sc,ref ec))=st.fail_register_status{
+                                            (sc,serde_json::json!({"error":ec}))
+                                        }else{
+                                            (200,serde_json::json!({"ack_seq":0,"history_floor":0}))
+                                        }
                                     }
                                     "/api/agent/pda-manager/v1/sync"=>{
                                         if st.fail_sync_500{
@@ -4278,6 +4311,105 @@ mod account_id_tests{
             let mut out_stop=Update::blank();
             let msg_stop=w.action(Cmd::LocateStop(vec![a.clone()]),&mut out_stop).expect("locate stop");
             assert!(msg_stop.contains("tắt cảnh báo Định vị"),"got: {msg_stop}");
+        }
+
+        #[test]
+        fn pack6_g1b_02_temp_client_fault_apk_register_and_begin_authenticator(){
+            use supra_pda_manager_core::relay::ServiceFault;
+            let diag_dir=std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join("test-profiles").join(format!("g1b-diag-{}",uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&diag_dir).unwrap();
+            let _diag_guard=supra_pda_manager_core::diagnostics::override_thread_log_dir(diag_dir.clone());
+            let dk="00000000000000000000000000000000000000000000000000000000000000aa";
+            let mock=LocalMockRelay::start(MockRelayState::default(),dk,"PDA-G1B",&"2".repeat(64));
+            let _url_guard=supra_pda_manager_core::relay::override_thread_test_base_url(&mock.url);
+
+            let store=Store::open(":memory:").unwrap();
+            let gate=Arc::new(SessionGate::new(supra_pda_manager_core::session_gate::IdlePolicy::MIN5,0));
+            let fleet_cache=Arc::new(FleetKeyCache::new(Dpapi));
+            let mut w=Worker{
+                auth_pending:None,store,legacy_client_id:uuid::Uuid::new_v4().to_string(),relay:None,
+                state_ready:true,policy_rev:0,fleet:Arc::new(Mutex::new(None)),fleet_cache,gate,
+                operator:"tamnv2".into(),projection:Projection::default(),
+                battery_tracker:BatteryTracker::default(),presence_tracker:PresenceTracker::default(),
+                screen_tracker:ScreenPresenceTracker::default(),command_tracker:CommandTracker::default(),
+                exit_issuer:ExitCodeIssuer::default(),pairing_display:Arc::new(PairingDisplay::default()),
+                tracked_keys:BTreeSet::new(),tracked_command_ids:Vec::new(),pending:Vec::new(),
+                discovery_available:true,maintenance_session:None,apk_session:None,stats:None,
+                server_supports_emergency_delete:true,server_supports_immediate_force_return:true,
+                server_supports_safe_asset_update:ServerCapability::Supported,
+                server_supports_department_loan:ServerCapability::Supported,
+                server_supports_per_target_timed_lock:ServerCapability::Supported,
+                server_supports_timed_lock_v2:ServerCapability::Supported,
+                server_supports_locate_v1:ServerCapability::Supported,
+                cached_device_otp_keys:std::collections::HashMap::new(),forced_pending:None,
+                rescue_session:None,rescue_gen:0,last_full_online_auth_server_ms:0,
+                service_unreachable:false,last_action_fault:None,
+            };
+            let sess=serde_json::json!({"token":"a".repeat(64),"expires_at":now_u64()+3_600_000});
+            w.relay=Some(RelayClient::resume_session(&sess,w.legacy_client_id.clone()).unwrap());
+            crate::vault::remember_session(&w.store,"tamnv2",&sess).unwrap();
+
+            // A: apk_client register 503 with known JSON error code -> fault MUST survive drop/logout
+            mock.state.lock().unwrap().fail_register_status=Some((503,"PRIVILEGED_AUTH_UNAVAILABLE".into()));
+            w.clear_action_faults();
+            assert!(w.apk_client("123456").is_err());
+            assert!(w.apk_session.is_none(),"failed register must NOT install apk_session");
+            assert_eq!(w.take_action_fault(),Some(ServiceFault::Http5xx(503)),"apk_client register 503 fault must survive logout/drop");
+
+            // B: apk_client register 409 -> MUST NOT set service fault
+            mock.state.lock().unwrap().fail_register_status=Some((409,"CAS_CONFLICT".into()));
+            w.clear_action_faults();
+            assert!(w.apk_client("123456").is_err());
+            assert_eq!(w.take_action_fault(),None,"409 must NOT mark service unreachable");
+
+            // C: apk_client register 200 -> installs apk_session cleanly, no fault
+            mock.state.lock().unwrap().fail_register_status=None;
+            w.clear_action_faults();
+            assert!(w.apk_client("123456").is_ok());
+            assert!(w.apk_session.is_some());
+            assert_eq!(w.take_action_fault(),None);
+
+            // D: BeginAuthenticator(fleet=true) login 502 JSON -> fault MUST survive
+            mock.state.lock().unwrap().fail_login_status=Some((502,"INTERNAL_ERROR".into()));
+            w.clear_action_faults();
+            let mut u=Update::blank();
+            assert!(w.action(Cmd::BeginAuthenticator(true,Zeroizing::new("pw".into())),&mut u).is_err());
+            assert_eq!(w.take_action_fault(),Some(ServiceFault::Http5xx(502)),"BeginAuthenticator login 502 fault must survive");
+
+            // E: BeginAuthenticator(fleet=true) login 409 -> MUST NOT set service fault
+            mock.state.lock().unwrap().fail_login_status=Some((409,"CAS_CONFLICT".into()));
+            w.clear_action_faults();
+            let mut u=Update::blank();
+            assert!(w.action(Cmd::BeginAuthenticator(true,Zeroizing::new("pw".into())),&mut u).is_err());
+            assert_eq!(w.take_action_fault(),None,"login 409 must NOT mark service unreachable");
+
+            // F: BeginAuthenticator(fleet=true) login 200 + fleet-key 500 JSON -> fault MUST survive logout/drop
+            mock.state.lock().unwrap().fail_login_status=None;
+            mock.state.lock().unwrap().fail_fleet_500=true;
+            w.clear_action_faults();
+            let mut u=Update::blank();
+            assert!(w.action(Cmd::BeginAuthenticator(true,Zeroizing::new("pw".into())),&mut u).is_err());
+            assert_eq!(w.take_action_fault(),Some(ServiceFault::Http5xx(500)),"BeginAuthenticator fleet_key 500 fault must survive logout/drop");
+
+            // G: BeginAuthenticator(fleet=true) success -> Ok, no fault, and does not leak prior fault
+            mock.state.lock().unwrap().fail_fleet_500=false;
+            w.clear_action_faults();
+            let mut u=Update::blank();
+            assert!(w.action(Cmd::BeginAuthenticator(true,Zeroizing::new("pw".into())),&mut u).is_ok());
+            assert_eq!(w.take_action_fault(),None);
+
+            // H: Real transport error on stopped loopback port -> ServiceFault::Transport
+            let dead_listener=TcpListener::bind("127.0.0.1:0").unwrap();
+            let dead_port=dead_listener.local_addr().unwrap().port();
+            drop(dead_listener);
+            let _dead_guard=supra_pda_manager_core::relay::override_thread_test_base_url(&format!("http://127.0.0.1:{dead_port}"));
+            w.clear_action_faults();
+            let mut u=Update::blank();
+            assert!(w.action(Cmd::BeginAuthenticator(true,Zeroizing::new("pw".into())),&mut u).is_err());
+            assert_eq!(w.take_action_fault(),Some(ServiceFault::Transport),"stopped loopback must surface Transport fault");
+            drop(_dead_guard);
+            drop(_url_guard);
+            let _=std::fs::remove_dir_all(&diag_dir);
         }
 
         struct FakeHello{

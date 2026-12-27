@@ -923,11 +923,16 @@ impl AssetUpdateDialogState{
 enum BatchPolicyScope{AllPda,WithEmployee,SelectedList}
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum LockUnlockChoice{LockLauncher,UnlockLauncher}
+fn normalize_locate_status(s:&str)->&str{
+    let t=s.trim();
+    if t.is_empty(){"IDLE"}else{t}
+}
 #[derive(Clone,Debug,PartialEq,Eq)]
 struct LocateConfirmState{
     device_key:String,
     serial:String,
     session_gen:u64,
+    expected_locate_status:String,
     opened_this_frame:bool,
 }
 const ROW_ACTION_COUNT:usize=5;
@@ -2400,6 +2405,7 @@ impl Dashboard{
                             else{dlg.awaiting_reload=false;}
                         }
                     }
+                    self.reconcile_locate_confirm_with_rows();
                 }
             }
             if let Some(stats)=u.stats{self.stats=Some(stats);}
@@ -2543,11 +2549,44 @@ impl Dashboard{
         self.notice_list_req_id=self.notice_list_req_id.wrapping_add(1).max(1);
         self.reset_notice_revoke_draft();
     }
-    fn request_notice_list(&mut self,scope:&str,offset:u32){
-        if !self.service_ready()||!self.authenticated||self.locked||self.logout_pending{return;}
+    fn reconcile_locate_confirm_with_rows(&mut self){
+        let Some(st)=self.locate_confirm.clone() else{return;};
+        if st.session_gen!=self.cmd_queue.session_gen(){
+            self.locate_confirm=None;
+            return;
+        }
+        let invalid_reason:Option<&'static str>=match self.rows.iter().find(|r|string(r,"device_key")==st.device_key){
+            None=>Some("PDA đích không còn trong danh sách — đã hủy xác nhận Định vị."),
+            Some(r)=>{
+                if pending(r){
+                    Some("PDA đích đã chuyển sang chờ duyệt — đã hủy xác nhận Định vị.")
+                }else if model::is_unenrolled_asset(r){
+                    Some("PDA đích đã chuyển sang tài sản chưa đăng ký — đã hủy xác nhận Định vị.")
+                }else if r.get("locate_supported").and_then(Value::as_bool)!=Some(true){
+                    Some("PDA đích không còn hỗ trợ Định vị — đã hủy xác nhận Định vị.")
+                }else if string(r,"serial")!=st.serial&&!(string(r,"serial").is_empty()&&st.serial==st.device_key){
+                    Some("Danh tính (serial) PDA đích đã thay đổi — đã hủy xác nhận Định vị.")
+                }else if normalize_locate_status(string(r,"locate_status"))!=st.expected_locate_status.as_str(){
+                    Some("Trạng thái Định vị của PDA đã thay đổi — đã hủy xác nhận Định vị.")
+                }else{
+                    None
+                }
+            }
+        };
+        if let Some(reason)=invalid_reason{
+            self.locate_confirm=None;
+            self.status=reason.into();
+        }
+    }
+    fn request_notice_list(&mut self,scope:&str,offset:u32)->bool{
+        if !self.service_ready()||!self.authenticated||self.locked||self.logout_pending{return false;}
+        let next_req_id=self.notice_list_req_id.wrapping_add(1).max(1);
+        if self.send(Cmd::NoticeList(scope.to_owned(),50,offset,next_req_id)).is_none(){
+            return false;
+        }
         let scope_changed=self.notice_list_scope!=scope;
         self.notice_list_scope=scope.to_owned();
-        self.notice_list_req_id=self.notice_list_req_id.wrapping_add(1).max(1);
+        self.notice_list_req_id=next_req_id;
         if offset==0{
             self.notice_list_state=NoticeListState::Loading;
             self.notice_list_loading_more=false;
@@ -2557,7 +2596,7 @@ impl Dashboard{
         }else{
             self.notice_list_loading_more=true;
         }
-        self.send(Cmd::NoticeList(self.notice_list_scope.clone(),50,offset,self.notice_list_req_id));
+        true
     }
     fn apply_notice_list_update(&mut self,upd:NoticeListUpdate,session_gen:Option<u64>)->bool{
         if !self.online||!self.authenticated||self.locked||self.logout_pending{return false;}
@@ -3087,7 +3126,11 @@ impl Dashboard{
                         ui.label(bold_text(label).size(12.5));ui.label(T::new(description).size(10.5).color(ui_muted()));
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
-                        if ui.add_enabled(self.online&&!self.busy,egui::Button::new(T::new(action).size(11.5)).min_size(egui::vec2(button_width,26.0))).clicked(){
+                        let en=self.service_ready()&&!self.busy;
+                        let resp=ui.add_enabled(en,egui::Button::new(T::new(action).size(11.5)).min_size(egui::vec2(button_width,26.0)))
+                            .on_disabled_hover_text(if !self.service_ready(){self.service_block_reason()}else{"Đang xử lý lệnh khác"});
+                        #[cfg(test)] {self.test_rects.insert(if fleet{"auth:link_otp".into()}else{"auth:link_login".into()},resp.rect);}
+                        if resp.clicked()&&en{
                             self.auth_open=Some(fleet);self.auth_seed=None;self.auth_proof.zeroize();self.auth_code.zeroize();
                         }
                     });
@@ -3367,7 +3410,12 @@ impl Dashboard{
         let Some(fleet)=self.auth_open else{return;};
         if !self.online{self.auth_open=None;self.auth_seed=None;self.auth_proof.zeroize();self.auth_code.zeroize();return;}
         let mut open=true;let mut cancel=false;
+        let svc_ok=self.service_ready();
+        let svc_reason=self.service_block_reason();
         centered_window(ctx,if fleet{"Supra OTP PDA"}else{"Supra Manager PDA"},340.0).open(&mut open).resizable(false).show(ctx,|ui|{
+            if self.service_unreachable{
+                ui.label(T::new("Không kết nối được dịch vụ — thao tác tạm khóa.").size(12.0).color(red()));
+            }
             if let Some((_,seed))=&self.auth_seed{
                 ui.label("Quét mã QR bằng Google Authenticator, sau đó nhập mã 6 số.");
                 let label=if fleet{"Supra OTP PDA"}else{"Supra Manager PDA"};
@@ -3382,17 +3430,30 @@ impl Dashboard{
                     }}}
                 }
                 ui.add(egui::TextEdit::singleline(&mut self.auth_code).id(egui::Id::new("otp-auth-code")).vertical_align(Align::Center).hint_text("Mã xác nhận 6 số"));
-                if button(ui,"Xác nhận",!self.busy&&self.auth_code.len()==6,true){
-                    let code=Zeroizing::new(std::mem::take(&mut self.auth_code));self.send(Cmd::ConfirmAuthenticator(code));self.auth_seed=None;self.auth_open=None;
+                let r_ok=ui.scope(|ui|button(ui,"Xác nhận",svc_ok&&!self.busy&&self.auth_code.len()==6,true));
+                #[cfg(test)] {self.test_rects.insert("auth_dlg:confirm".into(),r_ok.response.rect);}
+                if r_ok.inner{
+                    let code=Zeroizing::new(self.auth_code.clone());
+                    if self.send(Cmd::ConfirmAuthenticator(code)).is_some(){
+                        self.auth_code.zeroize();self.auth_seed=None;self.auth_open=None;
+                    }
                 }
             }else{
                 ui.label("Xác thực lại tài khoản trước khi cấp mã QR.");
-                if button(ui,"Gửi OTP Email",!self.busy,false){self.send(Cmd::RequestCode(self.user.clone()));}
+                let r_req=ui.scope(|ui|button(ui,"Gửi OTP Email",svc_ok&&!self.busy,false));
+                #[cfg(test)] {self.test_rects.insert("auth_dlg:request_code".into(),r_req.response.rect);}
+                if r_req.inner{let _=self.send(Cmd::RequestCode(self.user.clone()));}
                 ui.add(egui::TextEdit::singleline(&mut self.auth_proof).id(egui::Id::new("secret-auth-proof")).vertical_align(Align::Center).password(true).hint_text("Mật khẩu / OTP Email"));
-                if button(ui,"Tạo QR",!self.busy&&!self.auth_proof.is_empty(),true){
-                    let proof=Zeroizing::new(std::mem::take(&mut self.auth_proof));self.send(Cmd::BeginAuthenticator(fleet,proof));
+                let r_qr=ui.scope(|ui|button(ui,"Tạo QR",svc_ok&&!self.busy&&!self.auth_proof.is_empty(),true));
+                #[cfg(test)] {self.test_rects.insert("auth_dlg:begin_qr".into(),r_qr.response.rect);}
+                if r_qr.inner{
+                    let proof=Zeroizing::new(self.auth_proof.clone());
+                    if self.send(Cmd::BeginAuthenticator(fleet,proof)).is_some(){
+                        self.auth_proof.zeroize();
+                    }
                 }
             }
+            if !svc_ok{muted(ui,svc_reason);}
             if button(ui,"Hủy",true,false){cancel=true;}
         });
         if !open||cancel{self.auth_open=None;self.auth_seed=None;self.auth_proof.zeroize();self.auth_code.zeroize();if !self.busy{self.send(Cmd::CancelAuthenticator);}}
@@ -4084,31 +4145,41 @@ impl Dashboard{
                 // Re-verify target device_key and session generation before executing action
                 let fresh_row=self.rows.iter().find(|row|string(row,"device_key")==target_dk).cloned();
                 if act_sess_gen==self.cmd_queue.session_gen(){
-                    if let Some(row)=fresh_row.or(Some(target_row)){
-                        match act_id{
-                            RowActionId::LockUnlock=>{self.open_lock_unlock_for_rows(&[&row],at);}
-                            RowActionId::Notice=>{self.open_notice_for_rows(&[&row]);}
-                            RowActionId::Locate=>{
-                                let lst=string(&row,"locate_status");
-                                let srv_loc=self.stats.as_ref().and_then(|s|s.get("locate_v1")).and_then(Value::as_bool)==Some(true);
-                                let dev_loc=row.get("locate_supported").and_then(Value::as_bool)==Some(true);
-                                if !self.service_ready()||self.barrier_busy()||self.target_busy(&target_dk)||!srv_loc||!dev_loc{
-                                    self.status=self.service_block_reason().into();
-                                }else if lst=="RINGING"||lst=="PENDING_DELIVERY"{
-                                    self.send(Cmd::LocateStop(vec![target_dk]));
-                                }else if !self.any_row_action_dialog_open(){
-                                    let ser=string(&row,"serial").to_owned();
-                                    let serial_disp=if ser.is_empty(){target_dk.clone()}else{ser};
-                                    self.locate_confirm=Some(LocateConfirmState{
-                                        device_key:target_dk,
-                                        serial:serial_disp,
-                                        session_gen:act_sess_gen,
-                                        opened_this_frame:true,
-                                    });
+                    match act_id{
+                        RowActionId::Locate=>{
+                            let Some(row)=fresh_row else{
+                                self.status="PDA đích không còn trong danh sách — đã hủy thao tác Định vị.".into();
+                                return;
+                            };
+                            let lst=string(&row,"locate_status");
+                            let srv_loc=self.stats.as_ref().and_then(|s|s.get("locate_v1")).and_then(Value::as_bool)==Some(true);
+                            let dev_loc=row.get("locate_supported").and_then(Value::as_bool)==Some(true);
+                            if !self.service_ready()||self.barrier_busy()||self.target_busy(&target_dk)||!srv_loc||!dev_loc{
+                                self.status=self.service_block_reason().into();
+                            }else if lst=="RINGING"||lst=="PENDING_DELIVERY"{
+                                self.send(Cmd::LocateStop(vec![target_dk]));
+                            }else if !self.any_row_action_dialog_open(){
+                                let ser=string(&row,"serial").to_owned();
+                                let serial_disp=if ser.is_empty(){target_dk.clone()}else{ser};
+                                self.locate_confirm=Some(LocateConfirmState{
+                                    device_key:target_dk,
+                                    serial:serial_disp,
+                                    session_gen:act_sess_gen,
+                                    expected_locate_status:normalize_locate_status(lst).to_owned(),
+                                    opened_this_frame:true,
+                                });
+                            }
+                        }
+                        other=>{
+                            if let Some(row)=fresh_row.or(Some(target_row)){
+                                match other{
+                                    RowActionId::LockUnlock=>{self.open_lock_unlock_for_rows(&[&row],at);}
+                                    RowActionId::Notice=>{self.open_notice_for_rows(&[&row]);}
+                                    RowActionId::OfflineOtp=>{self.open_offline_otp_for_row(&row);}
+                                    RowActionId::ExitMnv=>{self.open_exit_mnv_for_rows(&[&row],at);}
+                                    RowActionId::Locate=>unreachable!(),
                                 }
                             }
-                            RowActionId::OfflineOtp=>{self.open_offline_otp_for_row(&row);}
-                            RowActionId::ExitMnv=>{self.open_exit_mnv_for_rows(&[&row],at);}
                         }
                     }
                 }
@@ -4705,9 +4776,9 @@ impl Dashboard{
                 ui.separator();
                 if button(ui,"Chuyển về chờ duyệt",can_reapprove,false){self.reapproval_target=Some((key.clone(),revision));close=true;}
                 if button(ui,"Xóa thông tin PDA (OWNER)",can_delete,false){self.delete_proof.zeroize();self.delete_reason.clear();self.delete_emergency_ack=false;self.delete_idem_key=format!("del-{}",uuid::Uuid::new_v4());self.delete_target=Some((key.clone(),serial.clone(),revision));close=true;}
-                if button(ui,"Sửa tình trạng máy",self.online&&!self.busy,false){self.condition_target=Some((key.clone(),serial.clone(),revision));self.condition_broken=model::broken(&r);self.condition_damaged=model::damaged(&r);self.condition_proof.zeroize();close=true;}
-                if button(ui,"Bàn giao / thu hồi Launcher",self.online&&!self.busy&&self.user.eq_ignore_ascii_case("tamnv2"),false){self.maintenance_target=Some(key.clone());self.maintenance_proof.zeroize();self.confirm=Some(("owner-maintenance".into(),menu_id.clone()));close=true;}
-                let manager=self.online&&!self.busy&&!self.adb_panel.busy()&&self.drafts.is_empty();
+                if button(ui,"Sửa tình trạng máy",self.service_ready()&&!self.busy,false){self.condition_target=Some((key.clone(),serial.clone(),revision));self.condition_broken=model::broken(&r);self.condition_damaged=model::damaged(&r);self.condition_proof.zeroize();close=true;}
+                if button(ui,"Bàn giao / thu hồi Launcher",self.service_ready()&&!self.busy&&self.user.eq_ignore_ascii_case("tamnv2"),false){self.maintenance_target=Some(key.clone());self.maintenance_proof.zeroize();self.confirm=Some(("owner-maintenance".into(),menu_id.clone()));close=true;}
+                let manager=self.service_ready()&&!self.busy&&!self.adb_panel.busy()&&self.drafts.is_empty();
                 let owner=manager&&self.user.trim().eq_ignore_ascii_case("tamnv2");
                 let model=string(&r,"model").to_owned();
                 if button(ui,"Sửa tình trạng (không OTP)",manager,false){
@@ -4739,7 +4810,7 @@ impl Dashboard{
             let row_ok=self.rows.iter().any(|r|string(r,"device_key")==t.device_key&&!pending(r)&&number(r,"state_rev")==t.revision&&(!needs_identity||(string(r,"serial")==t.serial&&string(r,"model")==t.model)));
             let reason_text=reason.trim().to_owned();
             let reason_ok=!reason_text.is_empty()&&reason_text.encode_utf16().count()<=500&&!reason_text.chars().any(|c|matches!(c as u32,0..=8|11|12|14..=31|127));
-            let valid=self.online&&!self.busy&&!self.adb_panel.busy()&&self.drafts.is_empty()&&(!needs_owner||owner)&&row_ok&&reason_ok;
+            let valid=self.service_ready()&&!self.busy&&!self.adb_panel.busy()&&self.drafts.is_empty()&&(!needs_owner||owner)&&row_ok&&reason_ok;
             let (title_text,lead,tail)=match t.operation{
                 "force-return"=>("Buộc trả PDA","Buộc trả PDA đang cho mượn; dùng khi không thể trả qua quy trình thường.","Ghi nhận trả theo quyền quản trị và không thể hoàn tác từ Manager; đối chiếu biên bản với người đang giữ máy."),
                 "force-recall"=>("Gọi PDA về chờ duyệt lại","Đưa PDA về trạng thái chờ duyệt để xác minh lại thiết bị.","PDA phải được duyệt lại trước khi sử dụng; serial và lịch sử được giữ nguyên."),
@@ -5131,7 +5202,7 @@ impl Dashboard{
                             self.reset_notice_revoke_draft();
                             self.notice_revoke_id=self.notice_id.clone();
                             self.notice_tab=1;
-                            self.request_notice_list("active",0);
+                            if self.service_ready(){let _=self.request_notice_list("active",0);}
                         }
                         if button(ui,"Đóng",!self.busy,false){close=true;}
                     });
@@ -5148,16 +5219,26 @@ impl Dashboard{
                 }else{
                     let is_active_scope=self.notice_list_scope!="history";
                     let loading=matches!(self.notice_list_state,NoticeListState::Loading);
+                    let svc_ok=self.service_ready();
+                    if self.service_unreachable{
+                        ui.label(T::new("Không kết nối được dịch vụ — chỉ xem được danh sách đã tải.").size(12.0).color(red()));
+                    }
                     ui.horizontal_wrapped(|ui|{
-                        if button(ui,"Còn hiệu lực / chờ ACK",!loading&&!self.busy,is_active_scope){
-                            self.request_notice_list("active",0);
+                        let r_act=ui.scope(|ui|button(ui,"Còn hiệu lực / chờ ACK",svc_ok&&!loading&&!self.busy,is_active_scope));
+                        #[cfg(test)] {self.test_rects.insert("notice:scope_active".into(),r_act.response.rect);}
+                        if r_act.inner{
+                            let _=self.request_notice_list("active",0);
                         }
-                        if button(ui,&format!("Lịch sử ({} ngày)",self.notice_history_window_days),!loading&&!self.busy,!is_active_scope){
-                            self.request_notice_list("history",0);
+                        let r_hist=ui.scope(|ui|button(ui,&format!("Lịch sử ({} ngày)",self.notice_history_window_days),svc_ok&&!loading&&!self.busy,!is_active_scope));
+                        #[cfg(test)] {self.test_rects.insert("notice:scope_history".into(),r_hist.response.rect);}
+                        if r_hist.inner{
+                            let _=self.request_notice_list("history",0);
                         }
-                        if button(ui,"Làm mới danh sách",self.online&&!self.busy&&!loading,false){
+                        let r_ref=ui.scope(|ui|button(ui,"Làm mới danh sách",svc_ok&&!self.busy&&!loading,false));
+                        #[cfg(test)] {self.test_rects.insert("notice:refresh_list".into(),r_ref.response.rect);}
+                        if r_ref.inner{
                             let scope=self.notice_list_scope.clone();
-                            self.request_notice_list(&scope,0);
+                            let _=self.request_notice_list(&scope,0);
                         }
                         if button(ui,"Đóng",!self.busy,false){close=true;}
                     });
@@ -5168,9 +5249,11 @@ impl Dashboard{
                         NoticeListState::Unloaded=>{
                             ui.horizontal(|ui|{
                                 muted(ui,"Chưa tải danh sách thông báo.");
-                                if button(ui,"Tải danh sách",self.online&&!self.busy,true){
+                                let r_load=ui.scope(|ui|button(ui,"Tải danh sách",svc_ok&&!self.busy,true));
+                                #[cfg(test)] {self.test_rects.insert("notice:load_list".into(),r_load.response.rect);}
+                                if r_load.inner{
                                     let scope=self.notice_list_scope.clone();
-                                    self.request_notice_list(&scope,0);
+                                    let _=self.request_notice_list(&scope,0);
                                 }
                             });
                         }
@@ -5185,9 +5268,11 @@ impl Dashboard{
                                 ui.label(bold_text("Không tải được danh sách thông báo").color(red()));
                                 ui.add(egui::Label::new(T::new(err_msg).size(12.5).color(white())).wrap());
                                 ui.add_space(4.0);
-                                if button(ui,"Thử lại",self.online&&!self.busy,true){
+                                let r_retry=ui.scope(|ui|button(ui,"Thử lại",svc_ok&&!self.busy,true));
+                                #[cfg(test)] {self.test_rects.insert("notice:retry_list".into(),r_retry.response.rect);}
+                                if r_retry.inner{
                                     let scope=self.notice_list_scope.clone();
-                                    self.request_notice_list(&scope,0);
+                                    let _=self.request_notice_list(&scope,0);
                                 }
                             });
                         }
@@ -5221,10 +5306,12 @@ impl Dashboard{
                                     }
                                     if self.notice_list_has_more{
                                         ui.add_space(4.0);
-                                        if button(ui,if self.notice_list_loading_more{"Đang tải thêm…"}else{"Tải thêm thông báo"},self.online&&!self.busy&&!self.notice_list_loading_more,false){
+                                        let r_more=ui.scope(|ui|button(ui,if self.notice_list_loading_more{"Đang tải thêm…"}else{"Tải thêm thông báo"},svc_ok&&!self.busy&&!self.notice_list_loading_more,false));
+                                        #[cfg(test)] {self.test_rects.insert("notice:load_more".into(),r_more.response.rect);}
+                                        if r_more.inner{
                                             let scope=self.notice_list_scope.clone();
                                             let next_offset=self.notice_list.len() as u32;
-                                            self.request_notice_list(&scope,next_offset);
+                                            let _=self.request_notice_list(&scope,next_offset);
                                         }
                                     }
                                 });
@@ -5727,13 +5814,15 @@ impl Dashboard{
         if self.locate_confirm.as_ref().is_some_and(|st|self.locked||!self.online||st.session_gen!=self.cmd_queue.session_gen()){
             self.locate_confirm=None;
         }
+        // Cancel immediately before rendering or handling clicks if target became invalid/changed
+        self.reconcile_locate_confirm_with_rows();
         if let Some(mut st)=self.locate_confirm.clone(){
             let mut open=true;let mut close=false;let mut confirm=false;
             let esc=ctx.input(|i|i.key_pressed(egui::Key::Escape));
             let srv_loc=self.stats.as_ref().and_then(|s|s.get("locate_v1")).and_then(Value::as_bool)==Some(true);
             let target_row=self.rows.iter().find(|r|string(r,"device_key")==st.device_key).cloned();
-            let loc_status=target_row.as_ref().map(|r|string(r,"locate_status")).unwrap_or("");
-            let row_ok=target_row.as_ref().is_some_and(|r|!pending(r)&&!model::is_unenrolled_asset(r)&&r.get("locate_supported").and_then(Value::as_bool)==Some(true)&&loc_status!="RINGING"&&loc_status!="PENDING_DELIVERY");
+            let loc_status=target_row.as_ref().map(|r|normalize_locate_status(string(r,"locate_status"))).unwrap_or("");
+            let row_ok=target_row.as_ref().is_some_and(|r|!pending(r)&&!model::is_unenrolled_asset(r)&&r.get("locate_supported").and_then(Value::as_bool)==Some(true)&&loc_status==st.expected_locate_status.as_str()&&loc_status!="RINGING"&&loc_status!="PENDING_DELIVERY");
             let can_confirm=self.service_ready()&&!self.locked&&!self.logout_pending&&!self.barrier_busy()&&!self.target_busy(&st.device_key)&&srv_loc&&row_ok;
             let win=centered_window(ctx,"Xác nhận Định vị PDA",430.0).id(egui::Id::new("locate-confirm-dialog")).open(&mut open).resizable(false).show(ctx,|ui|{
                 ui.label(bold_text(format!("PDA: {}",st.serial)).size(15.0).color(accent()));
@@ -5764,7 +5853,7 @@ impl Dashboard{
             st.opened_this_frame=false;
             if confirm{
                 let fresh_row=self.rows.iter().find(|r|string(r,"device_key")==st.device_key).cloned();
-                let fresh_st=fresh_row.as_ref().map(|r|string(r,"locate_status")).unwrap_or("");
+                let fresh_st=fresh_row.as_ref().map(|r|normalize_locate_status(string(r,"locate_status"))).unwrap_or("");
                 let fresh_srv=self.stats.as_ref().and_then(|s|s.get("locate_v1")).and_then(Value::as_bool)==Some(true);
                 let fresh_ok=self.service_ready()
                     &&!self.locked
@@ -5773,13 +5862,13 @@ impl Dashboard{
                     &&!self.barrier_busy()
                     &&!self.target_busy(&st.device_key)
                     &&fresh_srv
-                    &&fresh_row.as_ref().is_some_and(|r|!pending(r)&&!model::is_unenrolled_asset(r)&&r.get("locate_supported").and_then(Value::as_bool)==Some(true)&&fresh_st!="RINGING"&&fresh_st!="PENDING_DELIVERY");
+                    &&fresh_row.as_ref().is_some_and(|r|!pending(r)&&!model::is_unenrolled_asset(r)&&r.get("locate_supported").and_then(Value::as_bool)==Some(true)&&fresh_st==st.expected_locate_status.as_str()&&fresh_st!="RINGING"&&fresh_st!="PENDING_DELIVERY"&&(string(r,"serial")==st.serial||(string(r,"serial").is_empty()&&st.serial==st.device_key)));
                 if fresh_ok{
                     self.send(Cmd::LocateStart(vec![st.device_key]));
                 }else{
                     self.status=if !self.service_ready(){
                         "Không kết nối được dịch vụ — đã hủy bật Định vị.".into()
-                    }else if fresh_st=="RINGING"||fresh_st=="PENDING_DELIVERY"{
+                    }else if fresh_st!=st.expected_locate_status.as_str(){
                         "PDA đã chuyển trạng thái Định vị — đã hủy bật (không tự chuyển sang tắt).".into()
                     }else{
                         "PDA đích không còn hợp lệ để bật Định vị — đã hủy yêu cầu.".into()
@@ -6168,21 +6257,29 @@ impl Dashboard{
                             });
                             let retryable=report.retryable_targets();
                             if !retryable.is_empty(){
-                                if button(ui,&format!("Thử lại {} mục chưa xong",retryable.len()),self.online&&!self.barrier_busy(),true){
+                                let r_retry=ui.scope(|ui|button(ui,&format!("Thử lại {} mục chưa xong",retryable.len()),self.service_ready()&&!self.barrier_busy(),true));
+                                #[cfg(test)] {self.test_rects.insert("asset:batch_retry".into(),r_retry.response.rect);}
+                                if r_retry.inner{
                                     retry_targets=Some(retryable);
                                 }
                             }
                             if conflict>0{
-                                if button(ui,"Tải lại & xem trước mới",self.online&&!self.barrier_busy(),false){
+                                let reload_en=if dlg.is_manual{self.service_ready()}else{self.online}&&!self.barrier_busy();
+                                let r_br=ui.scope(|ui|button(ui,"Tải lại & xem trước mới",reload_en,false));
+                                #[cfg(test)] {self.test_rects.insert("asset:batch_reload".into(),r_br.response.rect);}
+                                if r_br.inner{
                                     reload=true;
                                 }
                             }
                         });
                     }
+                    if self.service_unreachable{ui.label(T::new("Không kết nối được dịch vụ — không thể lưu hoặc thử lại lúc này.").size(12.0).color(red()));}
                     ui.add_space(6.0);
-                    let can_save=self.online&&!self.barrier_busy()&&dlg.has_changes()&&!eligible.is_empty()&&dlg.batch_report.is_none();
+                    let can_save=self.service_ready()&&!self.barrier_busy()&&dlg.has_changes()&&!eligible.is_empty()&&dlg.batch_report.is_none();
                     ui.horizontal(|ui|{
-                        if button(ui,&format!("Lưu ({} tài sản)",eligible.len()),can_save,true){submit=true;}
+                        let r_bs=ui.scope(|ui|button(ui,&format!("Lưu ({} tài sản)",eligible.len()),can_save,true));
+                        #[cfg(test)] {self.test_rects.insert("asset:batch_save".into(),r_bs.response.rect);}
+                        if r_bs.inner{submit=true;}
                         if button(ui,"Đóng",true,false){close=true;}
                     });
                 }else{
@@ -6226,7 +6323,10 @@ impl Dashboard{
                             ui.label(bold_text("Dữ liệu đã thay đổi").color(red()));
                             ui.label(T::new(conflict).size(12.5).color(white()));
                             ui.add_space(4.0);
-                            if button(ui,"Tải lại dữ liệu mới nhất",self.online&&!self.barrier_busy(),true){reload=true;}
+                            let reload_en=if dlg.is_manual{self.service_ready()}else{self.online}&&!self.barrier_busy();
+                            let r_sr=ui.scope(|ui|button(ui,"Tải lại dữ liệu mới nhất",reload_en,true));
+                            #[cfg(test)] {self.test_rects.insert("asset:single_reload".into(),r_sr.response.rect);}
+                            if r_sr.inner{reload=true;}
                         });
                     }else if let Some(err_msg)=&dlg.error_message{
                         ui.add_space(4.0);
@@ -6252,14 +6352,18 @@ impl Dashboard{
                 }
                 self.asset_update_dialog=Some(dlg);
             }else if reload{
-                dlg.awaiting_reload=true;
                 let is_manual=dlg.is_manual;
-                if dlg.is_batch(){
-                    self.asset_update_dialog=None;
+                let cmd=if is_manual{Cmd::ManualAssets}else{Cmd::RefreshState};
+                if self.send(cmd).is_some(){
+                    if dlg.is_batch(){
+                        self.asset_update_dialog=None;
+                    }else{
+                        dlg.awaiting_reload=true;
+                        self.asset_update_dialog=Some(dlg);
+                    }
                 }else{
                     self.asset_update_dialog=Some(dlg);
                 }
-                if is_manual{self.send(Cmd::ManualAssets);}else{self.send(Cmd::RefreshState);}
             }else if submit{
                 if dlg.is_batch(){
                     let (eligible,_)=dlg.plan_batch();
@@ -6271,11 +6375,13 @@ impl Dashboard{
                     self.asset_update_dialog=Some(dlg);
                 }else{
                     let req=dlg.to_request();
-                    dlg.error_message=None;
+                    let prev_err=dlg.error_message.take();
                     let ctx_meta=AssetOpContext{session_gen:dlg.session_gen,dialog_id:dlg.dialog_id,targets:dlg.canonical_targets()};
                     if let Some(op_id)=self.send(Cmd::V2AssetUpdate(req)){
                         dlg.pending_op_id=Some(op_id);
                         self.asset_op_meta.insert(op_id,ctx_meta);
+                    }else{
+                        dlg.error_message=prev_err;
                     }
                     self.asset_update_dialog=Some(dlg);
                 }
@@ -9342,7 +9448,7 @@ mod ui_refinement_tests{
         u_busy.online=true;u_busy.authenticated=true;u_busy.ws_live=true;
         u_busy.service_unreachable=Some(true);
         u_busy.status="Không kết nối được service".into();
-        d.locate_confirm=Some(LocateConfirmState{device_key:dk.clone(),serial:"PDA-OFF-1".into(),session_gen:gen,opened_this_frame:false});
+        d.locate_confirm=Some(LocateConfirmState{device_key:dk.clone(),serial:"PDA-OFF-1".into(),session_gen:gen,expected_locate_status:"IDLE".into(),opened_this_frame:false});
         tx_upd.send(u_busy).unwrap();
         d.updates();
         assert!(d.online&&d.authenticated&&d.ws_live,"session and WS stay independent");
@@ -9457,19 +9563,21 @@ mod ui_refinement_tests{
         configure(&ctx);
         apply_theme(&ctx,true);
         let (tx_cmd,rx_cmd)=mpsc::channel();
-        let (_tx_upd,rx_upd)=mpsc::channel();
+        let (tx_upd,rx_upd)=mpsc::channel();
         let mut d=Dashboard::empty();
         d.tx=Some(tx_cmd);d.rx=Some(rx_upd);
         d.authenticated=true;d.online=true;d.user="tamnv2".into();d.page=Page::Pda;
+        let gen=d.cmd_queue.session_gen();
         d.stats=Some(serde_json::json!({"locate_v1":true}));
         let dk_a=format!("{:064x}",301);
         let dk_p=format!("{:064x}",302);
         let dk_off=format!("{:064x}",303);
-        d.rows=vec![
-            serde_json::json!({"device_key":dk_a,"serial":"LOC-A","launcher_version":"0.4.19","online":true,"locate_supported":true,"locate_status":"IDLE"}),
+        let make_rows=|a_status:&str|vec![
+            serde_json::json!({"device_key":dk_a,"serial":"LOC-A","launcher_version":"0.4.19","online":true,"locate_supported":true,"locate_status":a_status}),
             serde_json::json!({"device_key":dk_p,"serial":"LOC-P","launcher_version":"0.4.19","online":true,"locate_supported":true,"locate_status":"PENDING_DELIVERY"}),
             serde_json::json!({"device_key":dk_off,"serial":"LOC-OFF","launcher_version":"0.4.19","online":false,"locate_supported":true,"locate_status":"IDLE"}),
         ];
+        d.rows=make_rows("IDLE");
         d.selected.insert(dk_off.clone());
         let screen=egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1366.0,768.0));
         let frame=|d:&mut Dashboard,events:Vec<egui::Event>|{
@@ -9500,18 +9608,56 @@ mod ui_refinement_tests{
         assert!(d.locate_confirm.is_none());
         assert!(rx_cmd.try_recv().is_err());
 
-        // 3. Target changes to RINGING while modal is open -> confirm cancels, 0 commands (never auto-converts to Stop)
+        // 3. Two consecutive updates IDLE -> RINGING -> IDLE before render: app auto-cancels and NEVER resurrects modal
         click(&mut d,pos_a);
+        assert!(d.locate_confirm.is_some());
+        let mut u_ring=Update::blank();
+        u_ring.command_done=false;u_ring.op_session_gen=Some(gen);
+        u_ring.online=true;u_ring.authenticated=true;u_ring.snapshot_seq=2;
+        u_ring.rows=Some(make_rows("RINGING"));
+        let mut u_idle=Update::blank();
+        u_idle.command_done=false;u_idle.op_session_gen=Some(gen);
+        u_idle.online=true;u_idle.authenticated=true;u_idle.snapshot_seq=3;
+        u_idle.rows=Some(make_rows("IDLE"));
+        tx_upd.send(u_ring).unwrap();
+        tx_upd.send(u_idle).unwrap();
+        d.updates();
+        assert!(d.locate_confirm.is_none(),"RINGING transition must permanently cancel open confirm even if IDLE arrives before render");
+        frame(&mut d,vec![]);
+        assert!(d.locate_confirm.is_none(),"cancelled modal must not resurrect on render");
+        assert!(rx_cmd.try_recv().is_err(),"must emit 0 Start/Stop commands");
+
+        // Stale snapshot (seq < last_snapshot_seq) and sort/filter do NOT cancel a newly opened modal
         d.device_sort=(0,false);
-        d.rows[0]["locate_status"]=serde_json::json!("RINGING");
+        frame(&mut d,vec![]);
+        let pos_a=d.test_rects["row_act:LOC-A:locate"].center();
+        click(&mut d,pos_a);
+        assert!(d.locate_confirm.is_some());
+        let mut u_stale=Update::blank();
+        u_stale.command_done=false;u_stale.op_session_gen=Some(gen);
+        u_stale.online=true;u_stale.authenticated=true;u_stale.snapshot_seq=1;
+        u_stale.rows=Some(make_rows("RINGING"));
+        tx_upd.send(u_stale).unwrap();
+        d.updates();
+        assert!(d.locate_confirm.is_some(),"stale snapshot must be ignored");
+
+        // Fresh reopen and confirm sends exactly one LocateStart for dk_a
         frame(&mut d,vec![]);
         let pos_ok=d.test_rects["locate:confirm"].center();
         click(&mut d,pos_ok);
-        assert!(rx_cmd.try_recv().is_err(),"must NOT convert LocateStart confirm into LocateStop");
-        d.locate_confirm=None;
-        d.rows[0]["locate_status"]=serde_json::json!("IDLE");
+        assert!(d.locate_confirm.is_none());
+        let mut start_cmds=Vec::new();
+        while let Ok(mut c)=rx_cmd.try_recv(){
+            loop{c=match c{Cmd::Tracked{cmd,..}=>*cmd,Cmd::Guarded(_,cmd)=>*cmd,other=>{start_cmds.push(other);break;}}}
+        }
+        assert_eq!(start_cmds.len(),1);
+        assert!(matches!(&start_cmds[0],Cmd::LocateStart(k) if k==&vec![dk_a.clone()]));
+        if let Some(op)=d.cmd_queue.in_flight().cloned(){
+            let _=d.cmd_queue.complete(op.id,op.session_gen,supra_pda_manager_core::command_queue::OpState::Succeeded,"ok",false);
+            d.busy=false;
+        }
 
-        // 4. Click outside modal closes it with 0 commands (re-read pos_a after sort changed!)
+        // 4. Click outside modal closes it with 0 commands
         frame(&mut d,vec![]);
         let pos_a=d.test_rects["row_act:LOC-A:locate"].center();
         click(&mut d,pos_a);
@@ -9547,5 +9693,157 @@ mod ui_refinement_tests{
         let pos_off=d.test_rects["row_act:LOC-OFF:locate"].center();
         click(&mut d,pos_off);
         assert!(d.locate_confirm.as_ref().is_some_and(|s|s.device_key==dk_off),"target PDA offline stays allowed when Manager is online");
+    }
+
+    #[test]
+    fn pack6_g1b_01_auth_notice_asset_offline_disabled_and_no_consume(){
+        let ctx=egui::Context::default();
+        configure(&ctx);
+        apply_theme(&ctx,true);
+        let (tx_cmd,rx_cmd)=mpsc::channel();
+        let (_tx_upd,rx_upd)=mpsc::channel();
+        let mut d=Dashboard::empty();
+        d.tx=Some(tx_cmd);d.rx=Some(rx_upd);
+        d.authenticated=true;d.online=true;d.service_unreachable=true;d.user="tamnv2".into();d.page=Page::Pda;
+        let screen=egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1600.0,900.0));
+        let frame=|d:&mut Dashboard,events:Vec<egui::Event>|{
+            let _=ctx.run(egui::RawInput{screen_rect:Some(screen),events,..Default::default()},|ctx|{d.render(ctx);});
+        };
+        let click=|d:&mut Dashboard,pos:egui::Pos2|{
+            frame(d,vec![egui::Event::PointerMoved(pos),egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed:true,modifiers:egui::Modifiers::NONE}]);
+            frame(d,vec![egui::Event::PointerMoved(pos),egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed:false,modifiers:egui::Modifiers::NONE}]);
+            frame(d,vec![]);
+        };
+
+        let click_rect=|d:&mut Dashboard,key:&str|{
+            let p=d.test_rects.get(key).unwrap_or_else(||panic!("missing test rect {key}")).center();
+            click(d,p);
+        };
+
+        // 1. Auth card link buttons disabled when online=true && service_unreachable=true
+        frame(&mut d,vec![]);
+        click_rect(&mut d,"auth:link_login");
+        assert!(d.auth_open.is_none(),"auth:link_login must stay disabled when service_unreachable");
+        click_rect(&mut d,"auth:link_otp");
+        assert!(d.auth_open.is_none(),"auth:link_otp must stay disabled when service_unreachable");
+
+        // 2. Open authenticator_dialog (proof state) while service_unreachable -> disabled + proof NOT consumed
+        d.auth_open=Some(true);
+        d.auth_proof="secret-pw".into();
+        frame(&mut d,vec![]);
+        click_rect(&mut d,"auth_dlg:request_code");
+        click_rect(&mut d,"auth_dlg:begin_qr");
+        assert!(rx_cmd.try_recv().is_err());
+        assert_eq!(d.auth_open,Some(true));
+        assert_eq!(d.auth_proof,"secret-pw","proof must NOT be consumed when send is blocked");
+
+        // Confirm state: seed & code preserved when blocked
+        d.auth_seed=Some((true,Zeroizing::new([7u8;32])));
+        d.auth_code="123456".into();
+        frame(&mut d,vec![]);
+        click_rect(&mut d,"auth_dlg:confirm");
+        assert!(rx_cmd.try_recv().is_err());
+        assert!(d.auth_seed.is_some(),"seed must NOT be wiped when send is blocked");
+        assert_eq!(d.auth_code,"123456","code must NOT be consumed when send is blocked");
+
+        // Recovery re-enables confirm without auto-sending
+        d.service_unreachable=false;
+        frame(&mut d,vec![]);
+        assert!(rx_cmd.try_recv().is_err(),"recovery must NOT auto-resend");
+        d.auth_open=None;d.auth_seed=None;d.auth_proof.zeroize();d.auth_code.zeroize();
+
+        // 3. Notice tab 1: scope/refresh/load/retry/load_more disabled while service_unreachable; cache & req_id preserved
+        d.service_unreachable=true;
+        d.notice_open=true;
+        d.notice_session_gen=d.cmd_queue.session_gen();
+        d.notice_tab=1;
+        d.notice_list_scope="active".into();
+        d.notice_list_req_id=9;
+        d.notice_list_state=NoticeListState::Loaded;
+        d.notice_list_has_more=true;
+        d.notice_list=vec![serde_json::json!({"message_id":"m1","actor":"tamnv2","text":"cached","ttl_minutes":30,"summary":{"total":1},"targets":[]})];
+        d.notice_revoke_id="m1".into();
+        d.notice_revoke_reason="keep-me".into();
+        assert!(!d.request_notice_list("history",0));
+        assert_eq!(d.notice_list_scope,"active");
+        assert_eq!(d.notice_list_req_id,9);
+        assert_eq!(d.notice_list_state,NoticeListState::Loaded);
+        assert!(!d.notice_list_loading_more);
+        assert_eq!(d.notice_revoke_reason,"keep-me");
+        frame(&mut d,vec![]);
+        for k in ["notice:scope_active","notice:scope_history","notice:refresh_list","notice:load_more"]{
+            click_rect(&mut d,k);
+        }
+        assert!(rx_cmd.try_recv().is_err(),"notice tab 1 buttons must emit 0 cmds when offline");
+        assert_eq!(d.notice_list.len(),1,"cached notice list stays viewable");
+        d.notice_list_state=NoticeListState::Unloaded;
+        frame(&mut d,vec![]);
+        click_rect(&mut d,"notice:load_list");
+        assert!(rx_cmd.try_recv().is_err());
+        d.notice_list_state=NoticeListState::Error("old".into());
+        frame(&mut d,vec![]);
+        click_rect(&mut d,"notice:retry_list");
+        assert!(rx_cmd.try_recv().is_err());
+        d.notice_open=false;
+
+        // 4. Asset update dialog: batch save/retry/manual reload disabled when offline; enrolled RefreshState reload stays enabled
+        let row_m=serde_json::json!({"serial":"MAN-1","manual_asset_only":true,"asset_revision":1,"asset_state":"AVAILABLE","exterior":"GOOD"});
+        let mut dlg_save=AssetUpdateDialogState::from_rows(&[&row_m,&serde_json::json!({"serial":"MAN-2","manual_asset_only":true,"asset_revision":1,"asset_state":"AVAILABLE","exterior":"GOOD"})]).unwrap();
+        dlg_save.batch_asset_state=Some(v2_contract::AssetState::DamagedAtDc);
+        d.open_asset_dialog(dlg_save);
+        frame(&mut d,vec![]);
+        click_rect(&mut d,"asset:batch_save");
+        assert!(rx_cmd.try_recv().is_err(),"batch save must stay disabled when offline");
+
+        let t1=AssetBatchTarget{
+            device_key:None,serial:"MAN-1".into(),is_manual:true,
+            request:v2_contract::AssetUpdateRequest{
+                device_key:None,serial:Some("MAN-1".into()),request_id:"r1".into(),expected_asset_revision:1,
+                asset_state:Some(v2_contract::AssetState::DamagedAtDc),exterior:None,physical_state:None,
+                employee_code:None,expected_loan_session_id:None,expected_revision:None,review_required:None,
+                expected_manual_only:Some(true),allow_loan_recall:Some(false),
+            },
+        };
+        let t2=AssetBatchTarget{
+            device_key:None,serial:"MAN-2".into(),is_manual:true,
+            request:v2_contract::AssetUpdateRequest{
+                device_key:None,serial:Some("MAN-2".into()),request_id:"r2".into(),expected_asset_revision:1,
+                asset_state:Some(v2_contract::AssetState::DamagedAtDc),exterior:None,physical_state:None,
+                employee_code:None,expected_loan_session_id:None,expected_revision:None,review_required:None,
+                expected_manual_only:Some(true),allow_loan_recall:Some(false),
+            },
+        };
+        let mut dlg=AssetUpdateDialogState::from_rows(&[&row_m,&serde_json::json!({"serial":"MAN-2","manual_asset_only":true,"asset_revision":1,"asset_state":"AVAILABLE","exterior":"GOOD"})]).unwrap();
+        dlg.batch_asset_state=Some(v2_contract::AssetState::DamagedAtDc);
+        dlg.batch_report=Some(AssetBatchReport{
+            results:vec![
+                AssetBatchItemResult{target:t1,outcome:AssetBatchItemOutcome::Conflict,message:"conflict".into(),new_revision:None},
+                AssetBatchItemResult{target:t2,outcome:AssetBatchItemOutcome::Failed,message:"failed".into(),new_revision:None},
+            ],
+            refresh_failed:false,
+        });
+        d.open_asset_dialog(dlg);
+        frame(&mut d,vec![]);
+        click_rect(&mut d,"asset:batch_retry");
+        click_rect(&mut d,"asset:batch_reload");
+        assert!(rx_cmd.try_recv().is_err(),"batch retry and manual reload must stay disabled when offline");
+        assert!(d.asset_update_dialog.as_ref().is_some_and(|x|x.batch_report.is_some()&&!x.awaiting_reload),"dialog, report, awaiting_reload preserved");
+
+        // Recovery on batch retry/reload: re-enables without auto-sending
+        d.service_unreachable=false;
+        frame(&mut d,vec![]);
+        assert!(rx_cmd.try_recv().is_err());
+
+        // Single enrolled conflict reload stays enabled when service_unreachable (uses RefreshState recovery path)
+        d.service_unreachable=true;
+        let dk_e=format!("{:064x}",401);
+        let row_e=serde_json::json!({"device_key":dk_e,"serial":"ENR-1","asset_revision":1,"asset_state":"AVAILABLE","exterior":"GOOD"});
+        let mut s_dlg=AssetUpdateDialogState::from_row(&row_e);
+        s_dlg.conflict_message=Some("CAS conflict".into());
+        d.open_asset_dialog(s_dlg);
+        frame(&mut d,vec![]);
+        click_rect(&mut d,"asset:single_reload");
+        assert!(matches!(rx_cmd.try_recv(),Ok(Cmd::Tracked{cmd,..}) if matches!(*cmd,Cmd::RefreshState)),"enrolled conflict reload uses RefreshState recovery");
+        assert!(d.asset_update_dialog.as_ref().is_some_and(|x|x.awaiting_reload));
     }
 }

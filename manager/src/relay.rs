@@ -280,14 +280,20 @@ impl RelayClient{
         if cur.is_none(){*cur=Some(fault);}
     }
     /// Dedicated opaque PDA Manager session; no Inventory interactive/Agent session.
-    pub fn login_privileged(username:&str,proof:&str,client_id:String)->Result<Self,RelayError>{
-        let http=client()?;
-        let body=serde_json::to_vec(&json!({"username":username,"password":proof,"remember":true})).map_err(|_|RelayError::Malformed)?;
+    pub fn login_privileged_with_fault(username:&str,proof:&str,client_id:String)->Result<Self,(RelayError,Option<ServiceFault>)>{
+        let http=client().map_err(|e|(e,Some(ServiceFault::Transport)))?;
+        let body=serde_json::to_vec(&json!({"username":username,"password":proof,"remember":true})).map_err(|_|(RelayError::Malformed,None))?;
         let started=Instant::now();
         let resp=http.post(format!("{}/api/pda-manager/auth/login",selected_base_url()))
-            .header("Content-Type","application/json").body(body).send().map_err(|e|record_transport_error("auth/login",started.elapsed().as_millis() as u64,&e))?;
-        let reply=decode_with_meta("auth/login",started.elapsed().as_millis() as u64,resp)?;
-        Ok(Self{http,session:RefCell::new(Session::from_reply(&reply)?),client_id,last_fault:RefCell::new(None)})
+            .header("Content-Type","application/json").body(body).send().map_err(|e|{
+                (record_transport_error("auth/login",started.elapsed().as_millis() as u64,&e),Some(ServiceFault::Transport))
+            })?;
+        let reply=decode_with_meta_fault("auth/login",started.elapsed().as_millis() as u64,resp)?;
+        let session=Session::from_reply(&reply).map_err(|e|(e,None))?;
+        Ok(Self{http,session:RefCell::new(session),client_id,last_fault:RefCell::new(None)})
+    }
+    pub fn login_privileged(username:&str,proof:&str,client_id:String)->Result<Self,RelayError>{
+        Self::login_privileged_with_fault(username,proof,client_id).map_err(|(e,_)|e)
     }
     pub fn login_authenticator(username:&str,proof:&str,client_id:String)->Result<Self,RelayError>{
         let http=client()?;
