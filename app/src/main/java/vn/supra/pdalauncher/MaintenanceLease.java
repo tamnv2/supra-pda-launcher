@@ -24,6 +24,12 @@ final class MaintenanceLease {
     private static final String KEY_PROCESS = "process_token";
     private static final String PROCESS_TOKEN = UUID.randomUUID().toString();
 
+    enum LeaseStatus {
+        ACTIVE,
+        EXPIRED_CLEAN,
+        INVALID_OR_MISSING
+    }
+
     static final class State {
         final long startedAtElapsed;
         final long expiresAtElapsed;
@@ -52,19 +58,32 @@ final class MaintenanceLease {
         return new State(safeStart, safeStart + safeDuration, bootCount, processToken);
     }
 
-    static long remainingMs(State state, long nowElapsed, int currentBoot, String currentProcessToken) {
-        if (state == null) return 0L;
-        if (state.expiresAtElapsed <= state.startedAtElapsed) return 0L;
-        if (nowElapsed < state.startedAtElapsed) return 0L;
+    static LeaseStatus classify(State state, long nowElapsed, int currentBoot, String currentProcessToken) {
+        if (state == null || state.expiresAtElapsed <= state.startedAtElapsed) {
+            return LeaseStatus.INVALID_OR_MISSING;
+        }
+        if (nowElapsed < state.startedAtElapsed) {
+            return LeaseStatus.INVALID_OR_MISSING;
+        }
         if (state.bootCount >= 0 && currentBoot >= 0) {
-            if (state.bootCount != currentBoot) return 0L;
+            if (state.bootCount != currentBoot) return LeaseStatus.INVALID_OR_MISSING;
         } else {
             String token = currentProcessToken == null ? "" : currentProcessToken;
-            if (token.isEmpty() || !token.equals(state.processToken)) return 0L;
+            if (token.isEmpty() || !token.equals(state.processToken)) {
+                return LeaseStatus.INVALID_OR_MISSING;
+            }
         }
         long remaining = state.expiresAtElapsed - nowElapsed;
-        if (remaining <= 0L || remaining > MAX_DURATION_MS) return 0L;
-        return remaining;
+        if (remaining > MAX_DURATION_MS) return LeaseStatus.INVALID_OR_MISSING;
+        return remaining > 0L ? LeaseStatus.ACTIVE : LeaseStatus.EXPIRED_CLEAN;
+    }
+
+    static long remainingMs(State state, long nowElapsed, int currentBoot, String currentProcessToken) {
+        if (classify(state, nowElapsed, currentBoot, currentProcessToken) != LeaseStatus.ACTIVE) {
+            return 0L;
+        }
+        long remaining = state.expiresAtElapsed - nowElapsed;
+        return (remaining > 0L && remaining <= MAX_DURATION_MS) ? remaining : 0L;
     }
 
     static boolean isActive(State state, long nowElapsed, int currentBoot, String currentProcessToken) {
@@ -89,7 +108,26 @@ final class MaintenanceLease {
         }
     }
 
-    static synchronized void begin(Context c, long durationMs) {
+    static String processToken() {
+        return PROCESS_TOKEN;
+    }
+
+    static int currentBootCount(Context c) {
+        return bootCount(c);
+    }
+
+    static synchronized State snapshotState(Context c) {
+        SharedPreferences p = prefs(c);
+        long expires = p.getLong(KEY_EXPIRES, 0L);
+        if (expires <= 0L) return null;
+        return new State(
+                p.getLong(KEY_STARTED, 0L),
+                expires,
+                p.getInt(KEY_BOOT, -1),
+                p.getString(KEY_PROCESS, ""));
+    }
+
+    static synchronized State beginAndReturn(Context c, long durationMs) {
         State state = create(SystemClock.elapsedRealtime(), durationMs, bootCount(c), PROCESS_TOKEN);
         prefs(c).edit()
                 .putLong(KEY_STARTED, state.startedAtElapsed)
@@ -97,22 +135,26 @@ final class MaintenanceLease {
                 .putInt(KEY_BOOT, state.bootCount)
                 .putString(KEY_PROCESS, state.processToken)
                 .commit();
+        return state;
+    }
+
+    static synchronized void begin(Context c, long durationMs) {
+        beginAndReturn(c, durationMs);
     }
 
     static synchronized long remainingMs(Context c) {
-        SharedPreferences p = prefs(c);
-        long expires = p.getLong(KEY_EXPIRES, 0L);
-        if (expires <= 0L) return 0L;
-        State state = new State(
-                p.getLong(KEY_STARTED, 0L),
-                expires,
-                p.getInt(KEY_BOOT, -1),
-                p.getString(KEY_PROCESS, ""));
-        long remaining = remainingMs(state, SystemClock.elapsedRealtime(), bootCount(c), PROCESS_TOKEN);
-        if (remaining <= 0L) {
+        State state = snapshotState(c);
+        if (state == null) return 0L;
+        long now = SystemClock.elapsedRealtime();
+        int boot = bootCount(c);
+        LeaseStatus status = classify(state, now, boot, PROCESS_TOKEN);
+        if (status != LeaseStatus.ACTIVE) {
+            // Preserve strict timing semantics: notify settings enforcer BEFORE clearing lease state.
+            DeviceSettingsEnforcer.onLeaseTransition(c, state, status == LeaseStatus.EXPIRED_CLEAN, false, now, boot);
             clear(c);
+            return 0L;
         }
-        return remaining;
+        return remainingMs(state, now, boot, PROCESS_TOKEN);
     }
 
     static boolean isActive(Context c) {
@@ -123,8 +165,9 @@ final class MaintenanceLease {
         prefs(c).edit().clear().commit();
     }
 
-    /** Always revoke any active maintenance lease after device reboot. */
+    /** Always revoke any active maintenance lease after device reboot without committing exceptions. */
     static synchronized void revokeOnBoot(Context c) {
         clear(c);
+        DeviceSettingsEnforcer.discardLeaseWithoutCommit(c);
     }
 }

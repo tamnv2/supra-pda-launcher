@@ -39,6 +39,8 @@ final class UpdateManager {
 
     private static final AtomicBoolean CHECK_IN_FLIGHT = new AtomicBoolean(false);
     private static final AtomicBoolean DOWNLOAD_IN_FLIGHT = new AtomicBoolean(false);
+    private static final NetworkDiagnostics.RateLimiter FAIL_LOG_LIMIT = new NetworkDiagnostics.RateLimiter(30_000L, 12);
+    private static volatile boolean pendingClockRecoveryCheck;
     private static WeakReference<AlertDialog> activeRequiredDialog =
             new WeakReference<>(null);
     private static String activeRequiredVersion = "";
@@ -131,9 +133,16 @@ final class UpdateManager {
 
     static void onNetworkAvailable(final Activity activity) {
         if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
-        if (RETRY_SCHEDULER.shouldTriggerOnNetworkRestored(android.os.SystemClock.elapsedRealtime())) {
+        if (pendingClockRecoveryCheck || RETRY_SCHEDULER.shouldTriggerOnNetworkRestored(android.os.SystemClock.elapsedRealtime())) {
+            pendingClockRecoveryCheck = false;
             checkOnLaunch(activity);
         }
+    }
+
+    /** Called once when trusted server clock recovers after skew/TLS failure. */
+    static void onClockRecovered() {
+        RETRY_SCHEDULER.reset();
+        pendingClockRecoveryCheck = true;
     }
 
     private UpdateManager() {}
@@ -160,6 +169,11 @@ final class UpdateManager {
             RETRY_SCHEDULER.markPendingOffline();
             return;
         }
+        if (pendingClockRecoveryCheck) {
+            pendingClockRecoveryCheck = false;
+            checkInternal(activity, false);
+            return;
+        }
         if (!RETRY_SCHEDULER.allowAutoAttempt(android.os.SystemClock.elapsedRealtime())) return;
         checkInternal(activity, false);
     }
@@ -176,6 +190,7 @@ final class UpdateManager {
         HTTP_ERROR,
         NETWORK_TIMEOUT,
         DNS_ERROR,
+        CONNECT_ERROR,
         TLS_ERROR,
         INVALID_MANIFEST,
         UNKNOWN_ERROR
@@ -297,25 +312,29 @@ final class UpdateManager {
     }
 
     static CheckResult classifyFailure(Throwable error, int installedVersionCode) {
-        Throwable cursor = error;
-        for (int depth = 0; cursor != null && depth < 6; depth++) {
-            if (cursor instanceof javax.net.ssl.SSLException
-                    || cursor instanceof java.security.cert.CertificateException) {
-                return new CheckResult(CheckStatus.TLS_ERROR, 0, "", 0, "", "", false, "",
-                        "kind=tls;installed=" + installedVersionCode,
-                        "Lỗi bảo mật TLS khi kiểm tra cập nhật (kiểm tra ngày giờ thiết bị).");
-            }
-            if (cursor instanceof java.net.SocketTimeoutException) {
-                return new CheckResult(CheckStatus.NETWORK_TIMEOUT, 0, "", 0, "", "", false, "",
-                        "kind=timeout;installed=" + installedVersionCode,
-                        "Hết thời gian kết nối khi kiểm tra cập nhật.");
-            }
-            if (cursor instanceof java.net.UnknownHostException) {
-                return new CheckResult(CheckStatus.DNS_ERROR, 0, "", 0, "", "", false, "",
-                        "kind=dns;installed=" + installedVersionCode,
-                        "Không kết nối được máy chủ cập nhật (kiểm tra mạng/DNS).");
-            }
-            cursor = cursor.getCause();
+        NetworkDiagnostics.FailureInfo info = NetworkDiagnostics.classifyFailure(error, System.currentTimeMillis());
+        if (info.isTls()) {
+            boolean skew = NetworkDiagnostics.KIND_TLS_SKEW.equals(info.kind);
+            return new CheckResult(CheckStatus.TLS_ERROR, 0, "", 0, "", "", false, "",
+                    "kind=tls;sub=" + (skew ? "skew" : "other") + ";installed=" + installedVersionCode,
+                    skew
+                            ? "Lỗi bảo mật TLS khi kiểm tra cập nhật (kiểm tra ngày giờ thiết bị)."
+                            : "Lỗi bảo mật TLS khi kiểm tra cập nhật.");
+        }
+        if (NetworkDiagnostics.KIND_TIMEOUT.equals(info.kind)) {
+            return new CheckResult(CheckStatus.NETWORK_TIMEOUT, 0, "", 0, "", "", false, "",
+                    "kind=timeout;installed=" + installedVersionCode,
+                    "Hết thời gian kết nối khi kiểm tra cập nhật.");
+        }
+        if (NetworkDiagnostics.KIND_DNS.equals(info.kind)) {
+            return new CheckResult(CheckStatus.DNS_ERROR, 0, "", 0, "", "", false, "",
+                    "kind=dns;installed=" + installedVersionCode,
+                    "Không kết nối được máy chủ cập nhật (kiểm tra mạng/DNS).");
+        }
+        if (NetworkDiagnostics.KIND_CONNECT.equals(info.kind)) {
+            return new CheckResult(CheckStatus.CONNECT_ERROR, 0, "", 0, "", "", false, "",
+                    "kind=connect;installed=" + installedVersionCode,
+                    "Không thể kết nối máy chủ cập nhật.");
         }
         String name = error == null ? "Unknown" : error.getClass().getSimpleName();
         if (!name.matches("[A-Za-z0-9_]{1,48}")) name = "Error";
@@ -446,8 +465,14 @@ final class UpdateManager {
                         android.os.SystemClock.elapsedRealtime(),
                         java.util.concurrent.ThreadLocalRandom.current().nextLong(3000L));
                 CheckResult failed = classifyFailure(e, BuildConfig.VERSION_CODE);
-                LauncherDiagnostics.recordUpdateEvent(
-                        activity, "update_check_failed", failed.diagnosticDetail);
+                if (FAIL_LOG_LIMIT.allow(failed.status.name(), android.os.SystemClock.elapsedRealtime())) {
+                    LauncherDiagnostics.recordUpdateEvent(
+                            activity, "update_check_failed", failed.diagnosticDetail);
+                }
+                if (failed.status == CheckStatus.TLS_ERROR && failed.diagnosticDetail.contains("sub=skew")) {
+                    pendingClockRecoveryCheck = true;
+                    ManagedNetworkPolicy.triggerRecovery(activity, "tls_skew_suspected");
+                }
                 if (showUpToDate) {
                     activity.runOnUiThread(() -> Toast.makeText(
                             activity, failed.userMessage, Toast.LENGTH_LONG).show());

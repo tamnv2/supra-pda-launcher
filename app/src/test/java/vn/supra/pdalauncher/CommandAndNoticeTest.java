@@ -393,8 +393,8 @@ public class CommandAndNoticeTest {
         // Background with overlay permission selects OVERLAY
         assertEquals(NoticeInbox.SurfaceDecision.OVERLAY,
                 NoticeInbox.decideSurface(true, false, false, false, false, true, true));
-        // Background with overlay denied + notifications enabled selects NOTIFICATION_FALLBACK
-        assertEquals(NoticeInbox.SurfaceDecision.NOTIFICATION_FALLBACK,
+        // Background with overlay denied -> DEFERRED_NO_PERMISSION (never falls back to status bar notification!)
+        assertEquals(NoticeInbox.SurfaceDecision.DEFERRED_NO_PERMISSION,
                 NoticeInbox.decideSurface(true, false, false, false, false, false, true));
         // Background with BOTH overlay and notification restricted -> DEFERRED_NO_PERMISSION (never fakes displayed/fallback!)
         assertEquals(NoticeInbox.SurfaceDecision.DEFERRED_NO_PERMISSION,

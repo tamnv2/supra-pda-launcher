@@ -19,6 +19,9 @@ public class GuardService extends AccessibilityService {
     private static volatile GuardService active;
     private SharedPreferences.OnSharedPreferenceChangeListener managedListener,lockListener;
     private BroadcastReceiver batteryTelemetryReceiver;
+    private BroadcastReceiver settingsPolicyReceiver;
+    private android.database.ContentObserver settingsContentObserver;
+    private boolean lastOverlayGranted;
     private String lastMeaningfulPackage,lastMeaningfulClass="";
     private final android.os.Handler maintenanceHandler=new android.os.Handler(android.os.Looper.getMainLooper());
     private final Runnable activeSync=new Runnable(){public void run(){
@@ -29,8 +32,17 @@ public class GuardService extends AccessibilityService {
         else if(pm!=null&&pm.isInteractive()&&OfflineSessionJournal.enrolled(GuardService.this)&&EnterprisePolicy.isDefaultHome(GuardService.this))
             {ScreenPresence.reconcile(GuardService.this,true);ChargeEvents.observeIntent(GuardService.this,BatteryTelemetry.sticky(GuardService.this),null);ManagedEvents.tick(GuardService.this,null);ManagedSync.run(GuardService.this,false,null);}
         else if(OfflineSessionJournal.enrolled(GuardService.this)){ScreenPresence.reconcile(GuardService.this,false);}
-        if(!OfflineSessionJournal.revoked(GuardService.this))TimedLock.reconcile(GuardService.this);
-        if(!OfflineSessionJournal.revoked(GuardService.this))LockController.reconcile(GuardService.this);
+        if(!OfflineSessionJournal.revoked(GuardService.this)){
+            TimedLock.reconcile(GuardService.this);
+            LockController.reconcile(GuardService.this);
+            // Commit expired 5-min guard pause lease & enforce one-way settings even in other apps.
+            DeviceSettingsEnforcer.tick(GuardService.this);
+            boolean overlayNow=android.os.Build.VERSION.SDK_INT<23||android.provider.Settings.canDrawOverlays(GuardService.this);
+            if(overlayNow&&!lastOverlayGranted&&NoticeInbox.hasPendingNotice(GuardService.this)){
+                NoticeOverlayService.refresh(GuardService.this);
+            }
+            lastOverlayGranted=overlayNow;
+        }
         maintenanceHandler.postDelayed(this,5000L);
     }};
     private final Runnable maintenanceExpiry=()->{
@@ -77,6 +89,44 @@ public class GuardService extends AccessibilityService {
                 else registerReceiver(batteryTelemetryReceiver,new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
             }catch(RuntimeException ignored){ /* sticky-battery telemetry is best effort */ }
         }
+        if(settingsPolicyReceiver==null){
+            settingsPolicyReceiver=new BroadcastReceiver(){
+                @Override public void onReceive(Context context,Intent intent){
+                    if(intent==null||RingerPolicy.isSelfEnforcing())return;
+                    String action=intent.getAction()==null?"":intent.getAction();
+                    DeviceSettingsEnforcer.onSettingEvent(getApplicationContext(),action);
+                }
+            };
+            IntentFilter sf=new IntentFilter();
+            sf.addAction(android.media.AudioManager.RINGER_MODE_CHANGED_ACTION);
+            sf.addAction("android.media.VOLUME_CHANGED_ACTION");
+            sf.addAction(android.bluetooth.BluetoothAdapter.ACTION_STATE_CHANGED);
+            if(android.os.Build.VERSION.SDK_INT>=23)sf.addAction(android.app.NotificationManager.ACTION_INTERRUPTION_FILTER_CHANGED);
+            sf.addAction(android.os.PowerManager.ACTION_POWER_SAVE_MODE_CHANGED);
+            sf.addAction(Intent.ACTION_AIRPLANE_MODE_CHANGED);
+            try{
+                if(android.os.Build.VERSION.SDK_INT>=33)registerReceiver(settingsPolicyReceiver,sf,Context.RECEIVER_NOT_EXPORTED);
+                else registerReceiver(settingsPolicyReceiver,sf);
+            }catch(RuntimeException ignored){ }
+        }
+        if(settingsContentObserver==null){
+            settingsContentObserver=new android.database.ContentObserver(maintenanceHandler){
+                @Override public void onChange(boolean selfChange){
+                    if(!RingerPolicy.isSelfEnforcing()){
+                        DeviceSettingsEnforcer.onSettingEvent(getApplicationContext(),"content_setting_changed");
+                    }
+                }
+            };
+            try{
+                getContentResolver().registerContentObserver(
+                    android.provider.Settings.System.getUriFor(android.provider.Settings.System.ACCELEROMETER_ROTATION),
+                    false,settingsContentObserver);
+                getContentResolver().registerContentObserver(
+                    android.provider.Settings.Global.getUriFor(android.provider.Settings.Global.AIRPLANE_MODE_ON),
+                    false,settingsContentObserver);
+            }catch(RuntimeException ignored){ }
+        }
+        lastOverlayGranted=android.os.Build.VERSION.SDK_INT<23||android.provider.Settings.canDrawOverlays(this);
         maintenanceHandler.removeCallbacks(activeSync);maintenanceHandler.post(activeSync);
     }
 
@@ -88,6 +138,8 @@ public class GuardService extends AccessibilityService {
     @Override public void onDestroy() {
         connected=false;if(active==this)active=null;
         maintenanceHandler.removeCallbacks(maintenanceExpiry);maintenanceHandler.removeCallbacks(activeSync);
+        if(settingsContentObserver!=null){try{getContentResolver().unregisterContentObserver(settingsContentObserver);}catch(RuntimeException ignored){ }settingsContentObserver=null;}
+        if(settingsPolicyReceiver!=null){try{unregisterReceiver(settingsPolicyReceiver);}catch(RuntimeException ignored){ }settingsPolicyReceiver=null;}
         if(batteryTelemetryReceiver!=null){try{unregisterReceiver(batteryTelemetryReceiver);}catch(RuntimeException ignored){ }batteryTelemetryReceiver=null;}
         if(lockListener!=null){getSharedPreferences("managed_timed_lock",Context.MODE_PRIVATE).unregisterOnSharedPreferenceChangeListener(lockListener);lockListener=null;}
         if(managedListener!=null){OfflineSessionJournal.prefs(this).unregisterOnSharedPreferenceChangeListener(managedListener);managedListener=null;}
@@ -112,8 +164,19 @@ public class GuardService extends AccessibilityService {
         String pkg = event.getPackageName().toString();
         String className = event.getClassName() == null ? "" : event.getClassName().toString();
 
-        // Never run the legacy HOME loop in Device Owner mode or when our HOME is not active.
-        if (EnterprisePolicy.isOwner(this) || !EnterprisePolicy.isDefaultHome(this)) return;
+        // Dedicated strict check for an active Owner permission-fix session BEFORE the early Owner return.
+        // Outside a scoped permission session, Owner continues returning early unchanged.
+        if (EnterprisePolicy.isOwner(this)) {
+            if (Prefs.isPermissionFixSession() && !pkg.equals(getPackageName()) && !isAlwaysAllowedSystem(pkg)) {
+                if (!Prefs.allowsScopedSettingsScreen(this, pkg, className)) {
+                    Prefs.clearPermissionFixSession();
+                    performGlobalAction(GLOBAL_ACTION_HOME);
+                }
+            }
+            return;
+        }
+        // Never run the legacy HOME loop when our HOME is not active.
+        if (!EnterprisePolicy.isDefaultHome(this)) return;
 
         if(OfflineSessionJournal.revoked(this)){
             if(pkg.equals(getPackageName())||isAlwaysAllowedSystem(pkg)||"com.android.settings".equals(pkg)
@@ -168,6 +231,7 @@ public class GuardService extends AccessibilityService {
 
         if (Prefs.isUninstallPackageAllowed(this, pkg)) return;
         if (Prefs.isTimeFixSession(this) && "com.android.settings".equals(pkg)) return;
+        if (Prefs.allowsScopedSettingsScreen(this, pkg, className)) return;
 
         Prefs.clearUninstallSession(this);
         Prefs.clearUpdateSession(this);

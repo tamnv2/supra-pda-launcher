@@ -17,7 +17,13 @@ import java.util.Set;
 final class NoticeInbox {
     private static final int MAX_DISMISSED_IDS=200;
     private static final int MAX_REVOKED_IDS=200;
+    private static volatile String lastSurfaceReason="idle";
     private NoticeInbox(){}
+    static String lastSurfaceReason(){return lastSurfaceReason;}
+    static void setLastSurfaceReason(String reason){
+        if(reason!=null&&reason.matches("[a-z0-9_]{1,48}"))lastSurfaceReason=reason;
+    }
+    static boolean hasPendingNotice(Context c){return c!=null&&next(c)!=null;}
     interface Transport{JSONObject call(String operation,JSONObject body)throws Exception;}
     static final class MergeResult{
         final JSONArray items;
@@ -277,7 +283,8 @@ final class NoticeInbox {
         NOTIFICATION_FALLBACK,
         DEFERRED_NO_PERMISSION
     }
-    /** Pure single-surface arbitration: at most one interactive surface per notice at any instant. */
+    /** Pure single-surface arbitration: at most one box surface per notice.
+     *  Never falls back to status-bar notifications with notice text or Read action. */
     static SurfaceDecision decideSurface(
             boolean hasNotice,
             boolean revoked,
@@ -291,7 +298,6 @@ final class NoticeInbox {
         }
         if(launcherForeground)return SurfaceDecision.IN_APP_DIALOG;
         if(canDrawOverlays)return SurfaceDecision.OVERLAY;
-        if(notificationsEnabled)return SurfaceDecision.NOTIFICATION_FALLBACK;
         return SurfaceDecision.DEFERRED_NO_PERMISSION;
     }
     private static synchronized List<JSONObject> pending(Context c,String key){

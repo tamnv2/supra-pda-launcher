@@ -63,6 +63,21 @@ public class MainActivity extends Activity {
     private LinearLayout timeWarningCard;
     private TextView timeWarningText;
     private ImageView guardPauseIcon;
+    private ImageView permissionWarningIcon;
+    private android.animation.ObjectAnimator warningPulseAnimator;
+    private AlertDialog permissionDialog;
+    private boolean permissionDialogOpenedWithLease;
+    private long permissionDialogGen;
+    private static final int REQ_PERMISSION_SETTINGS = 4305;
+    private static final int REQ_BT_CONNECT = 4306;
+    private final Runnable permissionScopeExpiry = () -> {
+        Prefs.clearPermissionFixSession();
+        try { finishActivity(REQ_PERMISSION_SETTINGS); } catch (RuntimeException ignored) { }
+        if (permissionDialog != null && permissionDialog.isShowing()) {
+            permissionDialog.dismiss();
+            permissionDialog = null;
+        }
+    };
     private TextView developerIcon;
     private LinearLayout deviceIdentityCard;
     private ImageView deviceBarcode;
@@ -98,7 +113,7 @@ public class MainActivity extends Activity {
     private final android.content.BroadcastReceiver ringerReceiver=new android.content.BroadcastReceiver(){
         @Override public void onReceive(Context ctx,Intent intent){
             if(!RingerPolicy.isSelfEnforcing()){
-                RingerPolicy.enforce(ctx,"audio_changed");
+                DeviceSettingsEnforcer.onSettingEvent(ctx,"audio_changed");
             }
         }
     };
@@ -147,8 +162,10 @@ public class MainActivity extends Activity {
             if(OfflineSessionJournal.revoked(MainActivity.this)){handler.removeCallbacks(this);showRevokedScreen();return;}
             updateClock();
             updateGuardPauseUi();
-        updateDeveloperIcon();
+            updatePermissionWarningUi();
+            updateDeveloperIcon();
             syncEnterprisePolicy();
+            DeviceSettingsEnforcer.tick(MainActivity.this);
             ManagedNetworkPolicy.maintain(MainActivity.this,false);
             LauncherDiagnostics.tick(MainActivity.this);
             // Reuse the visible clock tick, but the existing 60-minute cache
@@ -192,10 +209,7 @@ public class MainActivity extends Activity {
         if(OfflineSessionJournal.revoked(this)){showRevokedScreen();applyImmersive();return;}
         updateDeviceIdentityUi();
         updateDeviceConditionUi();
-        if(Build.VERSION.SDK_INT>=33&&!Settings.canDrawOverlays(this)
-                &&checkSelfPermission("android.permission.POST_NOTIFICATIONS")!=PackageManager.PERMISSION_GRANTED){
-            requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"},4301);
-        }
+        NoticeOverlayService.cleanupLegacyFallbacks(this);
         DeviceRegistryClient.syncIfNeeded(this);
         UpdateManager.checkOnLaunch(this);
         applyImmersive();
@@ -258,7 +272,7 @@ public class MainActivity extends Activity {
             packageReceiverRegistered=true;
         }
         Prefs.clearAdminSession(this);
-        RingerPolicy.enforce(this,"resume");
+        DeviceSettingsEnforcer.tick(this);
         LocateController.setListener(ringing->handler.post(this::updateLocateBannerUi));
         updateLocateBannerUi();
         if(!ringerReceiverRegistered){
@@ -274,6 +288,7 @@ public class MainActivity extends Activity {
             catch(RuntimeException e){android.util.Log.w("SUPRA_SETUP","OWNER_DEFAULTS_"+e.getClass().getSimpleName());}
         });
         Prefs.clearTimeFixSession(this);
+        Prefs.clearPermissionFixSession();
         syncEnterprisePolicy();
         loadAllowedApps();
         refreshManagedSession();
@@ -286,6 +301,8 @@ public class MainActivity extends Activity {
         updateDeviceIdentityUi();
         updateDeviceConditionUi();
         updateGuardPauseUi();
+        updatePermissionWarningUi();
+        refreshOpenPermissionDialogIfAny();
         DeviceRegistryClient.retryPending(this);
         trySetupEnrollment();
         discoverIfNeeded(false);
@@ -323,6 +340,7 @@ public class MainActivity extends Activity {
 
     @Override protected void onPause() {
         noticeForeground=false;
+        stopWarningPulse();
         if(noticeDialog!=null){noticeDialog.dismiss();noticeDialog=null;noticeDialogId="";}
         NoticeOverlayService.setLauncherForeground(this,false);
         super.onPause();
@@ -390,6 +408,19 @@ public class MainActivity extends Activity {
                 new LinearLayout.LayoutParams(settingsSize, settingsSize);
         updateLp.setMargins(0, 0, dp(6), 0);
         topRow.addView(update, updateLp);
+        permissionWarningIcon = new ImageView(this);
+        permissionWarningIcon.setImageResource(R.drawable.ic_supra_warning);
+        permissionWarningIcon.setPadding(dp(8), dp(8), dp(8), dp(8));
+        GradientDrawable warnBg = roundRect(0xFFFEF2F2, 12f, false);
+        warnBg.setStroke(dp(1), 0xFFFCA5A5);
+        permissionWarningIcon.setBackground(warnBg);
+        permissionWarningIcon.setContentDescription("Thiếu quyền cần thiết. Chạm để xác thực OTP và cấp quyền.");
+        permissionWarningIcon.setVisibility(View.GONE);
+        permissionWarningIcon.setOnClickListener(v -> handlePermissionWarningClick());
+        LinearLayout.LayoutParams warnLp =
+                new LinearLayout.LayoutParams(settingsSize, settingsSize);
+        warnLp.setMargins(0, 0, dp(6), 0);
+        topRow.addView(permissionWarningIcon, warnLp);
         ImageView sync=new ImageView(this);sync.setImageResource(R.drawable.ic_supra_sync);sync.setPadding(dp(9),dp(9),dp(9),dp(9));sync.setBackground(roundRect(0xFFFFFFFF,12f,true));sync.setContentDescription("Đồng bộ dữ liệu Launcher");
         sync.setOnClickListener(v->confirmManualSync());
         LinearLayout.LayoutParams syncLp=new LinearLayout.LayoutParams(settingsSize,settingsSize);syncLp.setMargins(0,0,dp(6),0);topRow.addView(sync,syncLp);
@@ -1021,11 +1052,18 @@ public class MainActivity extends Activity {
             ||LockActivity.isActive()||LockOverlayService.isActive();
         if(blocked){
             if(noticeDialog!=null){noticeDialog.dismiss();noticeDialog=null;noticeDialogId="";}
+            if(LockController.locked(this)||LockController.securityLocked(this)||LockController.gate(this)
+                    ||LockActivity.isActive()||LockOverlayService.isActive()){
+                NoticeInbox.setLastSurfaceReason("locked");
+            }else if(OfflineSessionJournal.maintenanceLocked(this)){
+                NoticeInbox.setLastSurfaceReason("maintenance");
+            }
             return;
         }
         JSONObject next=NoticeInbox.next(this);
         if(next==null){
             if(noticeDialog!=null){noticeDialog.dismiss();noticeDialog=null;noticeDialogId="";}
+            NoticeInbox.setLastSurfaceReason("idle");
             return;
         }
         String id=next.optString("message_id");
@@ -1037,14 +1075,23 @@ public class MainActivity extends Activity {
         NoticeOverlayService.stop(this);
         NoticeOverlayService.cancelFallbackForId(this,id);
         hideSoftKeyboardKeepingInput();
+        ScrollView scroll=new ScrollView(this);
+        scroll.setFillViewport(false);
+        TextView msg=new TextView(this);
+        msg.setText(next.optString("text"));
+        msg.setTextColor(0xFF263445);
+        msg.setTextSize(15f);
+        msg.setPadding(dp(20),dp(12),dp(20),dp(12));
+        scroll.addView(msg,new ScrollView.LayoutParams(ScrollView.LayoutParams.MATCH_PARENT,ScrollView.LayoutParams.WRAP_CONTENT));
         AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Thông báo từ Chuyên viên")
-            .setMessage(next.optString("text")).setPositiveButton("Đã đọc",null).setCancelable(false).create();
+            .setView(scroll).setPositiveButton("Đã đọc",null).setCancelable(false).create();
         dialog.setCanceledOnTouchOutside(false);
         noticeDialog=dialog;
         noticeDialogId=id;
         dialog.setOnDismissListener(d->{if(noticeDialog==dialog){noticeDialog=null;noticeDialogId="";}});
         dialog.setOnShowListener(d->{
             hideSoftKeyboardKeepingInput();
+            NoticeInbox.setLastSurfaceReason("shown_in_app");
             if(NoticeInbox.mark(this,id,1))ManagedSync.invalidate(this);
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
                 NoticeOverlayService.cancelFallbackForId(this,id);
@@ -1574,6 +1621,18 @@ public class MainActivity extends Activity {
             handler.post(()->{if(!OfflineSessionJournal.enrolled(this)&&!isFinishing()){
                 Prefs.beginAdminSession(this);startActivity(new Intent(this,AdminActivity.class));
             }});
+        }else if(requestCode==REQ_PERMISSION_SETTINGS){
+            handler.removeCallbacks(permissionScopeExpiry);
+            Prefs.clearPermissionFixSession();
+            updatePermissionWarningUi();
+            refreshOpenPermissionDialogIfAny();
+        }
+    }
+    @Override public void onRequestPermissionsResult(int requestCode,String[] permissions,int[] grantResults){
+        super.onRequestPermissionsResult(requestCode,permissions,grantResults);
+        if(requestCode==REQ_BT_CONNECT){
+            updatePermissionWarningUi();
+            refreshOpenPermissionDialogIfAny();
         }
     }
 
@@ -1672,6 +1731,302 @@ public class MainActivity extends Activity {
             try{DeviceControlAdapter.applyPackagePolicy(getApplicationContext());}
             finally{policyQueued.set(false);}
         });
+    }
+
+    private boolean isReduceMotionEnabled(){
+        try{
+            float scale=Settings.Global.getFloat(getContentResolver(),Settings.Global.ANIMATOR_DURATION_SCALE,1f);
+            return scale<=0f;
+        }catch(RuntimeException ignored){
+            return false;
+        }
+    }
+    private void stopWarningPulse(){
+        if(warningPulseAnimator!=null){
+            warningPulseAnimator.cancel();
+            warningPulseAnimator=null;
+        }
+        if(permissionWarningIcon!=null)permissionWarningIcon.setAlpha(1f);
+    }
+    private void updatePermissionWarningUi(){
+        if(permissionWarningIcon==null)return;
+        boolean hiddenByLifecycle=OfflineSessionJournal.revoked(this)||OfflineSessionJournal.maintenanceLocked(this);
+        boolean show=!hiddenByLifecycle&&PermissionChecklist.shouldShowWarningBadge(PermissionChecklist.evaluate(this));
+        permissionWarningIcon.setVisibility(show?View.VISIBLE:View.GONE);
+        if(!show||!noticeForeground||isReduceMotionEnabled()){
+            stopWarningPulse();
+            return;
+        }
+        if(warningPulseAnimator==null){
+            warningPulseAnimator=android.animation.ObjectAnimator.ofFloat(permissionWarningIcon,"alpha",1f,0.52f);
+            warningPulseAnimator.setDuration(900L);
+            warningPulseAnimator.setRepeatMode(android.animation.ValueAnimator.REVERSE);
+            warningPulseAnimator.setRepeatCount(android.animation.ValueAnimator.INFINITE);
+            warningPulseAnimator.start();
+        }
+    }
+    private boolean canOpenPermissionFlow(){
+        return !isFinishing()&&!isDestroyed()
+            &&!OfflineSessionJournal.revoked(this)
+            &&!OfflineSessionJournal.maintenanceLocked(this)
+            &&!OfflineSessionJournal.reapprovalPending(this)
+            &&!LockController.gate(this)
+            &&!TimedLock.active(this);
+    }
+    private void handlePermissionWarningClick(){
+        if(!canOpenPermissionFlow()){
+            Toast.makeText(this,"Không thể mở danh sách quyền trong trạng thái hiện tại.",Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if(!AdminOtp.available(this)&&!DeviceOtpV21.available(this)){
+            Toast.makeText(this,"Thiết bị chưa có phương thức OTP quản trị.",Toast.LENGTH_LONG).show();
+            return;
+        }
+        final long gen=++permissionDialogGen;
+        showFleetAdminOtp("Xác thực cấp quyền thiếu",()->{
+            // Reject stale OTP callback from a superseded dialog attempt.
+            if(gen!=permissionDialogGen||!canOpenPermissionFlow()){
+                Prefs.clearPermissionFixSession();
+                return;
+            }
+            boolean isOwner=EnterprisePolicy.isOwner(this);
+            permissionDialogOpenedWithLease=!isOwner;
+            if(!isOwner){
+                // Standard mode: start 5-min guard pause ONLY if not already active (never extends lease).
+                if(!Prefs.isGuardPaused(this)){
+                    Prefs.beginGuardPause(this);
+                    updateGuardPauseUi();
+                }
+            }
+            // Device Owner: NEVER start global 5-min guard pause; only scoped page intents below.
+            showPermissionChecklistDialog(gen);
+        });
+    }
+    private void refreshOpenPermissionDialogIfAny(){
+        if(permissionDialog==null||!permissionDialog.isShowing())return;
+        if(!canOpenPermissionFlow()){
+            handler.removeCallbacks(permissionScopeExpiry);
+            Prefs.clearPermissionFixSession();
+            permissionDialog.dismiss();
+            permissionDialog=null;
+            return;
+        }
+        if(permissionDialogOpenedWithLease&&!Prefs.isGuardPaused(this)){
+            handler.removeCallbacks(permissionScopeExpiry);
+            Prefs.clearPermissionFixSession();
+            permissionDialog.dismiss();
+            permissionDialog=null;
+            Toast.makeText(this,"Hết phiên tạm hoãn, đã đóng danh sách quyền.",Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if(!PermissionChecklist.shouldShowWarningBadge(PermissionChecklist.evaluate(this))){
+            handler.removeCallbacks(permissionScopeExpiry);
+            Prefs.clearPermissionFixSession();
+            permissionDialog.dismiss();
+            permissionDialog=null;
+            updatePermissionWarningUi();
+            Toast.makeText(this,"Đã cấp đủ quyền cần thiết.",Toast.LENGTH_SHORT).show();
+            return;
+        }
+        long currentGen=permissionDialogGen;
+        permissionDialog.dismiss();
+        permissionDialog=null;
+        showPermissionChecklistDialog(currentGen);
+    }
+    private void showPermissionChecklistDialog(final long dialogGen){
+        if(!canOpenPermissionFlow()||dialogGen!=permissionDialogGen)return;
+        List<PermissionChecklist.Item> all=PermissionChecklist.evaluate(this);
+        DeviceSettingsPolicy.Exceptions ex=DeviceSettingsEnforcer.loadExceptions(this);
+        ScrollView scroll=new ScrollView(this);
+        LinearLayout container=new LinearLayout(this);
+        container.setOrientation(LinearLayout.VERTICAL);
+        container.setPadding(dp(16),dp(10),dp(16),dp(10));
+        scroll.addView(container);
+
+        boolean hasMissing=false;
+        for(PermissionChecklist.Item item:all){
+            if(item.triggersBadge&&!item.granted){
+                hasMissing=true;
+                container.addView(buildPermissionRow(item,dialogGen));
+            }
+        }
+        if(!hasMissing){
+            TextView ok=new TextView(this);
+            ok.setText("Tất cả quyền có thể cấp đã đầy đủ.");
+            ok.setTextColor(0xFF16784A);
+            ok.setTextSize(14f);
+            container.addView(ok);
+        }
+
+        // Direct in-Launcher disable controls for active one-way setting exceptions.
+        if(ex.hasAny()){
+            TextView exHeader=new TextView(this);
+            exHeader.setText("Ngoại lệ đang bật (tắt để khóa lại)");
+            exHeader.setTextColor(0xFF152238);
+            exHeader.setTypeface(Typeface.DEFAULT,Typeface.BOLD);
+            exHeader.setTextSize(13.5f);
+            exHeader.setPadding(0,dp(12),0,dp(6));
+            container.addView(exHeader);
+            for(DeviceSettingsPolicy.Toggle t:DeviceSettingsPolicy.Toggle.values()){
+                if(ex.isToggleAllowed(t)){
+                    LinearLayout erow=new LinearLayout(this);
+                    erow.setOrientation(LinearLayout.HORIZONTAL);
+                    erow.setGravity(Gravity.CENTER_VERTICAL);
+                    erow.setPadding(0,dp(4),0,dp(4));
+                    TextView lbl=new TextView(this);
+                    lbl.setText(toggleLabel(t));
+                    lbl.setTextColor(0xFF263445);
+                    lbl.setTextSize(13.5f);
+                    erow.addView(lbl,new LinearLayout.LayoutParams(0,LinearLayout.LayoutParams.WRAP_CONTENT,1f));
+                    Button offBtn=new Button(this);
+                    offBtn.setAllCaps(false);
+                    offBtn.setText("Tắt");
+                    offBtn.setMinimumHeight(dp(44));
+                    offBtn.setOnClickListener(v->{
+                        DeviceSettingsEnforcer.disableException(MainActivity.this,t);
+                        if(permissionDialog!=null&&permissionDialog.isShowing())permissionDialog.dismiss();
+                        showPermissionChecklistDialog(dialogGen);
+                    });
+                    erow.addView(offBtn);
+                    container.addView(erow);
+                }
+            }
+        }
+
+        // Informational section for ROM/OS-limited or hardware-absent items (never triggers red badge).
+        boolean addedNotes=false;
+        for(PermissionChecklist.Item item:all){
+            if(item.category==PermissionChecklist.Category.OS_OR_ROM_LIMITED
+                    ||item.category==PermissionChecklist.Category.HARDWARE_ABSENT){
+                if(!addedNotes){
+                    TextView nh=new TextView(this);
+                    nh.setText("Giới hạn hệ điều hành / phần cứng");
+                    nh.setTextColor(0xFF475569);
+                    nh.setTypeface(Typeface.DEFAULT,Typeface.BOLD);
+                    nh.setTextSize(12.5f);
+                    nh.setPadding(0,dp(12),0,dp(4));
+                    container.addView(nh);
+                    addedNotes=true;
+                }
+                TextView note=new TextView(this);
+                note.setText("• "+item.title+": "+item.effect);
+                note.setTextColor(0xFF64748B);
+                note.setTextSize(12f);
+                note.setPadding(0,dp(2),0,dp(2));
+                container.addView(note);
+            }
+        }
+
+        AlertDialog d=new AlertDialog.Builder(this)
+            .setTitle("Quyền cần thiết")
+            .setView(scroll)
+            .setPositiveButton("Đóng",null)
+            .create();
+        d.setOnDismissListener(ignored->{
+            if(permissionDialog==d)permissionDialog=null;
+        });
+        permissionDialog=d;
+        d.show();
+    }
+    private View buildPermissionRow(PermissionChecklist.Item item,final long dialogGen){
+        LinearLayout card=new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(10),dp(8),dp(10),dp(8));
+        card.setBackground(roundRect(0xFFFFFFFF,10f,true));
+        LinearLayout.LayoutParams cardLp=new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,LinearLayout.LayoutParams.WRAP_CONTENT);
+        cardLp.bottomMargin=dp(8);
+        card.setLayoutParams(cardLp);
+
+        TextView title=new TextView(this);
+        String cat=item.category==PermissionChecklist.Category.RUNTIME?"Quyền ứng dụng":"Quyền đặc biệt";
+        title.setText(item.title+" • "+cat);
+        title.setTextColor(0xFF991B1B);
+        title.setTypeface(Typeface.DEFAULT,Typeface.BOLD);
+        title.setTextSize(13.5f);
+        card.addView(title);
+
+        TextView effect=new TextView(this);
+        effect.setText(item.effect);
+        effect.setTextColor(0xFF334155);
+        effect.setTextSize(12.5f);
+        effect.setPadding(0,dp(2),0,dp(6));
+        card.addView(effect);
+
+        Button open=new Button(this);
+        open.setAllCaps(false);
+        open.setText("bluetooth_connect".equals(item.key)?"Cấp quyền trong ứng dụng":"Mở trang cấp quyền");
+        open.setMinimumHeight(dp(44));
+        open.setOnClickListener(v->launchPermissionSettings(item,dialogGen));
+        card.addView(open,new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,dp(44)));
+        return card;
+    }
+    private void launchPermissionSettings(PermissionChecklist.Item item,final long dialogGen){
+        if(dialogGen!=permissionDialogGen||!canOpenPermissionFlow()){
+            Prefs.clearPermissionFixSession();
+            return;
+        }
+        boolean isOwner=EnterprisePolicy.isOwner(this);
+        if(!isOwner&&!Prefs.isGuardPaused(this)){
+            Toast.makeText(this,"Hết phiên tạm hoãn, hãy xác thực OTP lại.",Toast.LENGTH_SHORT).show();
+            refreshOpenPermissionDialogIfAny();
+            return;
+        }
+        // Native runtime prompt for BLUETOOTH_CONNECT (API 31+) stays strictly inside Launcher.
+        if("bluetooth_connect".equals(item.key)&&Build.VERSION.SDK_INT>=31){
+            try{
+                requestPermissions(new String[]{android.Manifest.permission.BLUETOOTH_CONNECT},REQ_BT_CONNECT);
+                return;
+            }catch(RuntimeException ignored){
+                // Fall through to strictly scoped app details page only if prompt cannot be shown.
+            }
+        }
+        boolean canMonitorOwner=GuardService.isConnected();
+        PermissionChecklist.ScopedIntentResult scoped=
+            PermissionChecklist.buildScopedSettingsIntent(this,item,isOwner,canMonitorOwner);
+        if(!scoped.ok()){
+            String extra="owner_scope_unbounded".equals(scoped.blockReason)
+                ?"\n\nGiới hạn Device Owner: ROM/Android không cho khóa phạm vi riêng trang này, nên Launcher không mở danh sách Cài đặt chung."
+                :"";
+            new AlertDialog.Builder(this).setTitle(item.title)
+                .setMessage((item.manualGuide.isEmpty()?"ROM không có trang cấp quyền riêng hợp lệ cho mục này.":item.manualGuide)+extra)
+                .setPositiveButton("Đóng",null).show();
+            return;
+        }
+        boolean began=Prefs.beginPermissionFixSession(
+            this,item,scoped.resolvedPackage,scoped.resolvedClass,isOwner,dialogGen);
+        if(!began){
+            Toast.makeText(this,"Phiên cấp quyền đã hết hạn, hãy xác thực OTP lại.",Toast.LENGTH_SHORT).show();
+            return;
+        }
+        PermissionChecklist.ScopeSession s=Prefs.permissionScopeSession();
+        if(s==null){
+            Prefs.clearPermissionFixSession();
+            return;
+        }
+        long remaining=s.remainingMs(SystemClock.elapsedRealtime());
+        handler.removeCallbacks(permissionScopeExpiry);
+        handler.postDelayed(permissionScopeExpiry,Math.max(1_000L,remaining));
+        try{
+            startActivityForResult(scoped.intent,REQ_PERMISSION_SETTINGS);
+        }catch(SecurityException|android.content.ActivityNotFoundException e){
+            handler.removeCallbacks(permissionScopeExpiry);
+            Prefs.clearPermissionFixSession();
+            new AlertDialog.Builder(this).setTitle(item.title)
+                .setMessage(item.manualGuide.isEmpty()?"Không mở được trang cấp quyền trên thiết bị này.":item.manualGuide)
+                .setPositiveButton("Đóng",null).show();
+        }
+    }
+    private static String toggleLabel(DeviceSettingsPolicy.Toggle t){
+        switch(t){
+            case BLUETOOTH:return "Bluetooth";
+            case DND:return "Không làm phiền (DND)";
+            case FLASHLIGHT:return "Đèn pin";
+            case AUTO_ROTATE:return "Tự động xoay";
+            case BATTERY_SAVER:return "Tiết kiệm pin";
+            case AIRPLANE_MODE:return "Chế độ máy bay";
+            default:return t.name();
+        }
     }
 
     private void updateGuardPauseUi() {
@@ -1793,6 +2148,7 @@ public class MainActivity extends Activity {
                 handler.post(() -> {
                     updateWifiIndicator();
                     ManagedSync.onNetworkRestored(MainActivity.this);
+                    ManagedNetworkPolicy.triggerRecovery(MainActivity.this, "network_available");
                 });
             }
             @Override public void onLost(Network n) {

@@ -33,6 +33,10 @@ final class ManagedNetworkPolicy {
     private static volatile Context appContext;
     private static volatile long networkValidatedAt = -1L;
     private static volatile boolean tlsSkewSuspected = false;
+    private static volatile boolean lastClockTrusted = false;
+    private static volatile String lastProbeKind = "";
+    private static volatile int lastProbeHttp = 0;
+    private static final NetworkDiagnostics.RateLimiter LOG_LIMIT = new NetworkDiagnostics.RateLimiter(30_000L, 16);
     private static final long[] SELF_ZONE_CHANGE_ELAPSED = new long[]{0L};
     private static volatile Sample sample;
     private static final ClockPolicy.ClockRecoveryCoordinator COORDINATOR =
@@ -96,11 +100,19 @@ final class ManagedNetworkPolicy {
         long date = connection.getDate();
         if (!TrustedServerClock.isValidEpochMs(date)) return;
         long estimated = date + rtt / 2L + 500L;
+        boolean prevTrusted = lastClockTrusted;
         sample = new Sample(estimated, received);
         tlsSkewSuspected = false;
+        lastClockTrusted = true;
         TrustedServerClock.observeEpoch(c, estimated);
         appContext = c.getApplicationContext();
         COORDINATOR.onTrustedSampleObserved();
+        if (NetworkDiagnostics.shouldWakeAfterClockRecovery(prevTrusted, true)) {
+            LauncherDiagnostics.recordOperationalEvent(c, "managed_clock",
+                    "recovered;ver=" + BuildConfig.VERSION_CODE + ";src=manifest");
+            ManagedSync.onClockRecovered(c);
+            UpdateManager.onClockRecovered();
+        }
         maintain(c, true);
     }
 
@@ -175,30 +187,25 @@ final class ManagedNetworkPolicy {
             int code = conn.getResponseCode();
             long rtt = SystemClock.elapsedRealtime() - started;
             if (code != 200 || !"inventory.supra.cc.cd".equalsIgnoreCase(conn.getURL().getHost())) {
+                lastProbeKind = NetworkDiagnostics.KIND_HTTP;
+                lastProbeHttp = code;
                 return ClockPolicy.TimeSampleResult.networkFailure();
             }
             long date = conn.getDate();
             int age = conn.getHeaderFieldInt("Age", 0);
             if (!TrustedServerClock.isValidEpochMs(date)) {
+                lastProbeKind = NetworkDiagnostics.KIND_UNKNOWN;
+                lastProbeHttp = code;
                 return ClockPolicy.TimeSampleResult.networkFailure();
             }
+            lastProbeKind = "";
+            lastProbeHttp = 200;
             return ClockPolicy.TimeSampleResult.success(date, rtt, age);
         } catch (Exception e) {
-            Throwable cursor = e;
-            boolean sawTls = false;
-            boolean sawCertTime = false;
-            for (int i = 0; cursor != null && i < 8; i++) {
-                if (cursor instanceof java.security.cert.CertificateExpiredException
-                        || cursor instanceof java.security.cert.CertificateNotYetValidException) {
-                    sawTls = true;
-                    sawCertTime = true;
-                } else if (cursor instanceof javax.net.ssl.SSLException
-                        || cursor instanceof java.security.cert.CertificateException) {
-                    sawTls = true;
-                }
-                cursor = cursor.getCause();
-            }
-            if (sawTls) return ClockPolicy.TimeSampleResult.tlsFailure(sawCertTime);
+            NetworkDiagnostics.FailureInfo info = NetworkDiagnostics.classifyFailure(e, System.currentTimeMillis());
+            lastProbeKind = info.kind;
+            lastProbeHttp = info.httpStatus;
+            if (info.isTls()) return ClockPolicy.TimeSampleResult.tlsFailure(info.certTimeError);
             return ClockPolicy.TimeSampleResult.networkFailure();
         } finally {
             if (conn != null) conn.disconnect();
@@ -298,16 +305,33 @@ final class ManagedNetworkPolicy {
                 networkValidatedAt, SELF_ZONE_CHANGE_ELAPSED);
 
         boolean validated = env.isNetworkValidated();
+        boolean prevTrusted = lastClockTrusted;
+        boolean nowTrusted = report.appTrustedAcquired || report.systemTimeVerified;
         tlsSkewSuspected = report.tlsSkewSuspected;
+        lastClockTrusted = nowTrusted;
+        report.failureKind = lastProbeKind;
+        report.httpStatus = lastProbeHttp;
 
-        if (report.systemTimeCorrected || report.systemZoneFallbackApplied
-                || report.crashRecoveredAutoTime || report.crashRecoveredAutoTz
-                || report.tlsSkewSuspected || report.policyRejected) {
+        if (NetworkDiagnostics.shouldWakeAfterClockRecovery(prevTrusted, nowTrusted)) {
             LauncherDiagnostics.recordOperationalEvent(c, "managed_clock",
-                    "trigger=" + trigger + ";outcome=" + report.outcome
-                            + ";tz_fb=" + report.displayZone.usingFallback
-                            + ";app_ms=" + report.msToAppTrusted
-                            + ";sys_ms=" + report.msToSystemVerified);
+                    "recovered;trigger=" + trigger + ";ver=" + BuildConfig.VERSION_CODE
+                            + ";sys=" + report.systemTimeVerified);
+            ManagedSync.onClockRecovered(c);
+            UpdateManager.onClockRecovered();
+        } else if (report.systemTimeCorrected || report.systemZoneFallbackApplied
+                || report.crashRecoveredAutoTime || report.crashRecoveredAutoTz
+                || report.tlsSkewSuspected || report.tlsNonClockError || report.policyRejected) {
+            String rateKey = trigger + ":" + report.outcome + ":" + report.failureKind;
+            if (LOG_LIMIT.allow(rateKey, SystemClock.elapsedRealtime())) {
+                LauncherDiagnostics.recordOperationalEvent(c, "managed_clock",
+                        "trigger=" + trigger + ";outcome=" + report.outcome
+                                + ";kind=" + (report.failureKind.isEmpty() ? "none" : report.failureKind)
+                                + (report.httpStatus > 0 ? ";http=" + report.httpStatus : "")
+                                + ";ver=" + BuildConfig.VERSION_CODE
+                                + ";tz_fb=" + report.displayZone.usingFallback
+                                + ";app_ms=" + report.msToAppTrusted
+                                + ";sys_ms=" + report.msToSystemVerified);
+            }
         }
         return new ClockPolicy.RecoveryOutcome(report, validated);
     }

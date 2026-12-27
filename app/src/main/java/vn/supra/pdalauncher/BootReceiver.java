@@ -15,7 +15,7 @@ public class BootReceiver extends BroadcastReceiver {
             if(OfflineSessionJournal.revoked(context))return;
             ChargeEvents.initialize(context);
             if(OfflineSessionJournal.maintenanceLocked(context))return;
-            RingerPolicy.enforce(context,"boot");
+            DeviceSettingsEnforcer.enforce(context,"boot",true);
             ManagedNetworkPolicy.triggerRecovery(context,"boot");
             if(EnterprisePolicy.isOwner(context)&&!EnterprisePolicy.isDefaultHome(context))
                 EnterprisePolicy.recoverHomeAfterUpdate(context);

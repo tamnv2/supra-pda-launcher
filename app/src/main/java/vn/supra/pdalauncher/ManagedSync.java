@@ -21,6 +21,7 @@ final class ManagedSync {
     private static volatile long lastAttempt=-120000;
     private static volatile long retryInterval=ACTIVE_INTERVAL_MS;
     private static volatile long retryJitter=0;
+    private static final NetworkDiagnostics.RateLimiter FAIL_LOG_LIMIT=new NetworkDiagnostics.RateLimiter(30_000L,12);
     // Only failure retries are staggered; preserve the existing successful
     // 60s reconciliation and immediate authenticated event handling.
     static long failureJitter(long interval){
@@ -50,6 +51,10 @@ final class ManagedSync {
         retryJitter=0L;
         lastAttempt=-120000L;
         run(c,false,null);
+    }
+    /** Trigger a single missed sync once when trusted clock recovers. */
+    static void onClockRecovered(Context c){
+        onNetworkRestored(c);
     }
     static boolean networkAvailable(Context c){
         try{
@@ -89,7 +94,15 @@ final class ManagedSync {
                             manual?BorrowErrorMapper.PHASE_MANUAL_SYNC:BorrowErrorMapper.PHASE_BG_SYNC,
                             r.status,r.code,r.correlationId,rev,r.recovery));
                 }else{
-                    LauncherDiagnostics.recordOperationalEvent(c,"managed_sync",manual?"manual_retry_required":"retry_required");
+                    NetworkDiagnostics.FailureInfo info=NetworkDiagnostics.classifyFailure(e,System.currentTimeMillis());
+                    String base=manual?"manual_retry_required":"retry_required";
+                    if(FAIL_LOG_LIMIT.allow(base+":"+info.kind,SystemClock.elapsedRealtime())){
+                        LauncherDiagnostics.recordOperationalEvent(c,"managed_sync",
+                            base+";"+info.formatTag(manual?"manual":"bg",BuildConfig.VERSION_CODE));
+                    }
+                    if(NetworkDiagnostics.KIND_TLS_SKEW.equals(info.kind)){
+                        ManagedNetworkPolicy.triggerRecovery(c,"tls_skew_suspected");
+                    }
                 }
             }finally{
                 if(!OfflineSessionJournal.revoked(c)){
