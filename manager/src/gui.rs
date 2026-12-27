@@ -944,11 +944,37 @@ struct LocateConfirmState{
     expected_locate_status:String,
     opened_this_frame:bool,
 }
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct ShiftPreviewContext{
+    device_keys:Vec<String>,
+    resolve_business_date:Option<String>,
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum ShiftOpKind{
+    Preview,
+    Change,
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct ShiftOpBinding{
+    op_kind:ShiftOpKind,
+    req_id:u64,
+    session_gen:u64,
+    idempotency_key:String,
+}
 #[derive(Clone,Debug)]
 struct ShiftChangeDialogState{
     session_gen:u64,
     req_id:u64,
+    /// Initial selection snapshot when the dialog was opened (reference only).
     selected_keys:Vec<String>,
+    /// Exact normalized scope of the active preview/retry/review cycle.
+    active_scope:Vec<String>,
+    active_resolve_date:Option<String>,
+    /// Exact parameters of the most recent preview intent (kept on error for exact retry).
+    active_preview_req:ShiftPreviewContext,
+    /// True only when `preview` corresponds to the current completed preview request.
+    preview_matches_active:bool,
+    pending_op_id:Option<u64>,
     resolve_keys_selected:BTreeSet<String>,
     resolve_date_input:String,
     loading:bool,
@@ -963,6 +989,54 @@ struct ShiftChangeDialogState{
     submit_error:String,
     submit_uncertain:bool,
     result:Option<Value>,
+}
+fn normalize_shift_device_keys(raw:&[String])->Vec<String>{
+    let mut keys:Vec<String>=raw.iter().filter(|k|k.len()==64).cloned().collect();
+    keys.sort();
+    keys.dedup();
+    keys
+}
+/// Collect ONLY `selected_device_keys` for groups in `skipped_groups`, matched strictly
+/// by `(employee_code, business_date)` against the preview that produced `result`.
+/// Excludes `updated_groups` and `noop_groups`, and never falls back to `all_device_keys`
+/// or `extra_device_keys`.
+fn extract_skipped_retry_keys(preview:&Value,result:&Value)->Result<Vec<String>,&'static str>{
+    let skip=result.get("skipped_groups").and_then(Value::as_array).ok_or("Phản hồi thiếu danh sách nhóm bị bỏ qua.")?;
+    if skip.is_empty(){return Err("Không còn nhóm bị bỏ qua để xem trước lại.");}
+    let pg_arr=preview.get("groups").and_then(Value::as_array).ok_or("Thiếu dữ liệu nhóm của lần xem trước gốc.")?;
+    let mut resolved_groups:BTreeSet<(String,String)>=BTreeSet::new();
+    for field in ["updated_groups","noop_groups"]{
+        if let Some(arr)=result.get(field).and_then(Value::as_array){
+            for g in arr{
+                let e=string(g,"employee_code").to_ascii_lowercase();
+                let b=string(g,"business_date").to_owned();
+                if !e.is_empty()&&!b.is_empty(){resolved_groups.insert((e,b));}
+            }
+        }
+    }
+    let mut out:Vec<String>=Vec::new();
+    for sg in skip{
+        let se=string(sg,"employee_code");
+        let sb=string(sg,"business_date");
+        if se.is_empty()||sb.is_empty(){continue;}
+        let gkey=(se.to_ascii_lowercase(),sb.to_owned());
+        if resolved_groups.contains(&gkey){continue;}
+        let Some(pg)=pg_arr.iter().find(|p|string(p,"employee_code").eq_ignore_ascii_case(se)&&string(p,"business_date")==sb) else {
+            return Err("Không khớp được nhóm bị bỏ qua với lần xem trước hiện hành.");
+        };
+        let Some(skeys)=pg.get("selected_device_keys").and_then(Value::as_array) else {
+            return Err("Nhóm bị bỏ qua thiếu selected_device_keys hợp lệ.");
+        };
+        for k in skeys{
+            if let Some(s)=k.as_str().filter(|s|s.len()==64){
+                out.push(s.to_owned());
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    if out.is_empty(){return Err("Không xác định được tập máy hợp lệ để xem trước lại.");}
+    Ok(out)
 }
 const ROW_ACTION_COUNT:usize=6;
 const ROW_ACTION_BTN:f32=22.0;
@@ -1007,6 +1081,7 @@ struct Dashboard{
     last_snapshot_seq:u64,
     next_dialog_id:u64,
     asset_op_meta:BTreeMap<u64,AssetOpContext>,
+    shift_op_meta:BTreeMap<u64,ShiftOpBinding>,
     recent_asset_outcomes:std::collections::VecDeque<(u64,String)>,
     capture:Option<PathBuf>,capture_requested:bool,capture_start:Instant,lifecycle_marker:Option<PathBuf>,lifecycle_frames:u64,
     #[cfg(test)] approval_bounds:Option<(egui::Rect,egui::Rect)>,
@@ -1050,6 +1125,7 @@ impl Dashboard{
             last_snapshot_seq:0,
             next_dialog_id:1,
             asset_op_meta:BTreeMap::new(),
+            shift_op_meta:BTreeMap::new(),
             recent_asset_outcomes:std::collections::VecDeque::new(),
             pairing_open:false,pairing_device:String::new(),pairing_revoke:false,pairing_display,
             offline_otp_open:false,offline_otp_tab:0,offline_otp_device:String::new(),offline_otp_serial:String::new(),offline_otp_session_gen:0,offline_otp_purpose:None,offline_otp_employee:String::new(),offline_otp_challenge:String::new(),offline_otp_code:String::new(),
@@ -1627,6 +1703,7 @@ impl Dashboard{
         for d in dropped{
             self.queued_cmds.remove(&d.id);
             self.asset_op_meta.remove(&d.id);
+            self.fail_shift_op(d.id,"Đã hủy yêu cầu do thay đổi phiên.");
         }
         self.recent_asset_outcomes.clear();
         self.proof.zeroize();
@@ -1645,6 +1722,7 @@ impl Dashboard{
         while let Some(entry)=self.cmd_queue.start_next(){
             let Some(cmd)=self.queued_cmds.remove(&entry.id) else{
                 self.cmd_queue.complete(entry.id,entry.session_gen,supra_pda_manager_core::command_queue::OpState::Failed,"Mất nội dung lệnh",false);
+                self.fail_shift_op(entry.id,"Không gửi được lệnh: mất nội dung lệnh trong hàng đợi.");
                 continue;
             };
             let is_auth=matches!(entry.kind,supra_pda_manager_core::command_queue::OpKind::AuthBarrier);
@@ -1652,12 +1730,14 @@ impl Dashboard{
             if entry.session_gen!=self.cmd_queue.session_gen()||(locked&&!is_auth&&cmd.is_mutation()){
                 self.cmd_queue.complete(entry.id,entry.session_gen,supra_pda_manager_core::command_queue::OpState::Failed,"Đã hủy do thay đổi phiên hoặc khóa màn hình",false);
                 self.asset_op_meta.remove(&entry.id);
+                self.fail_shift_op(entry.id,"Đã hủy lệnh do thay đổi phiên hoặc khóa màn hình.");
                 continue;
             }
             if self.service_unreachable&&cmd.requires_service(){
                 let msg="Không kết nối được dịch vụ — đã hủy lệnh đang chờ";
                 self.cmd_queue.complete(entry.id,entry.session_gen,supra_pda_manager_core::command_queue::OpState::Failed,msg,false);
                 self.asset_op_meta.remove(&entry.id);
+                self.fail_shift_op(entry.id,msg);
                 let ts=self.toast_now_ms();
                 self.toasts.push(supra_pda_manager_core::command_queue::ToastKind::Error,"Không kết nối được dịch vụ",msg,ts);
                 self.status=msg.into();
@@ -1675,6 +1755,8 @@ impl Dashboard{
             }else{
                 let msg=self.worker_init_error.clone().unwrap_or_else(||"Không kết nối được luồng xử lý".into());
                 self.cmd_queue.complete(entry.id,entry.session_gen,supra_pda_manager_core::command_queue::OpState::Failed,msg.clone(),false);
+                self.asset_op_meta.remove(&entry.id);
+                self.fail_shift_op(entry.id,&msg);
                 let ts=self.toast_now_ms();
                 self.toasts.push(supra_pda_manager_core::command_queue::ToastKind::Error,"Không gửi được lệnh",msg.clone(),ts);
                 self.status=msg;
@@ -1710,6 +1792,9 @@ impl Dashboard{
         self.recent_asset_outcomes.push_back((session_gen,msg));
     }
     fn send(&mut self,cmd:Cmd)->Option<u64>{
+        self.send_with_shift_binding(cmd,None)
+    }
+    fn send_with_shift_binding(&mut self,cmd:Cmd,shift_binding:Option<ShiftOpBinding>)->Option<u64>{
         if self.review{return None;}
         if self.locked&&!matches!(cmd,Cmd::RefreshState|Cmd::Logout){return None;}
         if self.service_unreachable&&cmd.requires_service(){
@@ -1748,9 +1833,11 @@ impl Dashboard{
             for d in dropped{
                 self.queued_cmds.remove(&d.id);
                 self.asset_op_meta.remove(&d.id);
+                self.fail_shift_op(d.id,"Đã hủy yêu cầu do thay đổi phiên.");
             }
             let cur_gen=self.cmd_queue.session_gen();
             self.asset_op_meta.retain(|_,ctx|ctx.session_gen==cur_gen);
+            self.shift_op_meta.retain(|_,b|b.session_gen==cur_gen);
             self.recent_asset_outcomes.clear();
             self.last_snapshot_seq=0;
         }
@@ -1764,6 +1851,14 @@ impl Dashboard{
                 return None;
             }
         };
+        if let Some(binding)=shift_binding{
+            if let Some(d)=self.shift_change_dialog.as_mut(){
+                if d.session_gen==binding.session_gen&&d.req_id==binding.req_id{
+                    d.pending_op_id=Some(entry.id);
+                }
+            }
+            self.shift_op_meta.insert(entry.id,binding);
+        }
         let tracked=Cmd::Tracked{op_id:entry.id,session_gen:entry.session_gen,cmd:Box::new(outgoing)};
         self.queued_cmds.insert(entry.id,tracked);
         if self.cmd_queue.in_flight().is_some(){
@@ -1809,6 +1904,7 @@ impl Dashboard{
         for d in dropped{
             self.queued_cmds.remove(&d.id);
             self.asset_op_meta.remove(&d.id);
+            self.fail_shift_op(d.id,"Đã hủy yêu cầu do thay đổi phiên.");
         }
         self.recent_asset_outcomes.clear();
         self.lock_code.zeroize();self.lock_password.zeroize();self.lock_pw_code.zeroize();
@@ -2498,30 +2594,55 @@ impl Dashboard{
     fn server_shift_v1(&self)->bool{
         self.stats.as_ref().and_then(|s|s.get("shift_v1")).and_then(Value::as_bool)==Some(true)
     }
+    fn fail_shift_op(&mut self,op_id:u64,msg:&str){
+        let Some(binding)=self.shift_op_meta.remove(&op_id) else {return;};
+        let Some(dlg)=self.shift_change_dialog.as_mut() else {return;};
+        if dlg.session_gen!=binding.session_gen||dlg.req_id!=binding.req_id||dlg.pending_op_id!=Some(op_id){
+            return;
+        }
+        dlg.pending_op_id=None;
+        match binding.op_kind{
+            ShiftOpKind::Preview=>{
+                dlg.loading=false;
+                dlg.preview_matches_active=false;
+                dlg.preview_error=msg.to_owned();
+            }
+            ShiftOpKind::Change=>{
+                if !binding.idempotency_key.is_empty()&&dlg.idempotency_key!=binding.idempotency_key{
+                    return;
+                }
+                dlg.submitting=false;
+                dlg.submit_error=msg.to_owned();
+                // Keep `submit_uncertain`, `idempotency_key`, and `pending_retry_payload` intact
+                // when retrying an uncertain mutation; fresh local rejections never mark uncertain.
+            }
+        }
+    }
     fn open_shift_change_for_rows(&mut self,targets:&[&Value])->bool{
         if self.any_row_action_dialog_open()||!self.service_ready()||self.barrier_busy(){return false;}
         if !self.server_shift_v1(){
             self.status="Máy chủ chưa hỗ trợ đổi Ca làm việc (shift_v1).".into();
             return false;
         }
-        let mut keys:Vec<String>=Vec::new();
-        for r in targets{
-            if pending(r)||model::is_unenrolled_asset(r){continue;}
-            let dk=string(r,"device_key");
-            if dk.len()==64&&!keys.iter().any(|k|k==dk){keys.push(dk.to_owned());}
-        }
-        keys.sort();
+        let raw_keys:Vec<String>=targets.iter()
+            .filter(|r|!pending(r)&&!model::is_unenrolled_asset(r))
+            .map(|r|string(r,"device_key").to_owned())
+            .collect();
+        let keys=normalize_shift_device_keys(&raw_keys);
         if keys.is_empty()||keys.len()>200{return false;}
-        self.shift_req_seq=self.shift_req_seq.wrapping_add(1).max(1);
-        let req_id=self.shift_req_seq;
         let session_gen=self.cmd_queue.session_gen();
         self.shift_change_dialog=Some(ShiftChangeDialogState{
             session_gen,
-            req_id,
+            req_id:0,
             selected_keys:keys.clone(),
+            active_scope:keys.clone(),
+            active_resolve_date:None,
+            active_preview_req:ShiftPreviewContext{device_keys:keys.clone(),resolve_business_date:None},
+            preview_matches_active:false,
+            pending_op_id:None,
             resolve_keys_selected:BTreeSet::new(),
             resolve_date_input:String::new(),
-            loading:true,
+            loading:false,
             submitting:false,
             preview:None,
             preview_error:String::new(),
@@ -2534,23 +2655,140 @@ impl Dashboard{
             submit_uncertain:false,
             result:None,
         });
-        if self.send(Cmd::ShiftPreview{req_id,device_keys:keys,resolve_business_date:None}).is_none(){
-            if let Some(d)=self.shift_change_dialog.as_mut(){
-                d.loading=false;
-                d.preview_error="Không gửi được yêu cầu xem trước đổi Ca.".into();
-            }
+        self.dispatch_shift_preview(keys,None)
+    }
+    fn dispatch_shift_preview(&mut self,raw_keys:Vec<String>,resolve_date:Option<String>)->bool{
+        let keys=normalize_shift_device_keys(&raw_keys);
+        let norm_date=resolve_date.map(|s|s.trim().to_owned()).filter(|s|!s.is_empty());
+        let Some(dlg)=self.shift_change_dialog.as_mut() else {return false;};
+        if dlg.loading||dlg.submitting{return false;}
+        if keys.is_empty()||keys.len()>200{
+            dlg.preview_matches_active=false;
+            dlg.preview_error="Không xác định được tập PDA hợp lệ để xem trước đổi Ca.".into();
             return false;
         }
-        true
+        if let Some(d)=norm_date.as_deref(){
+            if !model::is_iso_business_date(d){
+                dlg.preview_matches_active=false;
+                dlg.preview_error="Ngày xác nhận phải đúng định dạng YYYY-MM-DD.".into();
+                return false;
+            }
+        }
+        self.shift_req_seq=self.shift_req_seq.wrapping_add(1).max(1);
+        let req_id=self.shift_req_seq;
+        let session_gen=dlg.session_gen;
+        dlg.req_id=req_id;
+        dlg.active_scope=keys.clone();
+        dlg.active_resolve_date=norm_date.clone();
+        dlg.active_preview_req=ShiftPreviewContext{device_keys:keys.clone(),resolve_business_date:norm_date.clone()};
+        dlg.preview_matches_active=false;
+        dlg.pending_op_id=None;
+        dlg.loading=true;
+        dlg.preview=None;
+        dlg.preview_error.clear();
+        dlg.result=None;
+        dlg.submit_error.clear();
+        dlg.submit_uncertain=false;
+        dlg.pending_retry_payload=None;
+        dlg.last_intent_sig.clear();
+        dlg.idempotency_key.clear();
+        dlg.resolve_keys_selected.clear();
+        let binding=ShiftOpBinding{op_kind:ShiftOpKind::Preview,req_id,session_gen,idempotency_key:String::new()};
+        let cmd=Cmd::ShiftPreview{req_id,device_keys:keys,resolve_business_date:norm_date};
+        match self.send_with_shift_binding(cmd,Some(binding)){
+            Some(op_id)=>{
+                // Only set pending_op_id if pump_queue didn't already synchronously fail and clear loading.
+                if let Some(d)=self.shift_change_dialog.as_mut(){
+                    if d.session_gen==session_gen&&d.req_id==req_id&&d.loading{
+                        d.pending_op_id=Some(op_id);
+                    }
+                }
+                self.shift_change_dialog.as_ref().is_some_and(|d|d.req_id==req_id&&(d.loading||d.preview_matches_active))
+            }
+            None=>{
+                let fallback_msg=if self.service_unreachable{
+                    "Không kết nối được dịch vụ — chưa gửi được yêu cầu xem trước đổi Ca."
+                }else if self.locked||self.gate.is_locked(){
+                    "Phiên đang khóa — chưa gửi được yêu cầu xem trước đổi Ca."
+                }else{
+                    "Không thể đưa yêu cầu xem trước đổi Ca vào hàng đợi (đang bận hoặc chưa sẵn sàng)."
+                };
+                if let Some(d)=self.shift_change_dialog.as_mut(){
+                    if d.session_gen==session_gen&&d.req_id==req_id{
+                        d.loading=false;
+                        d.pending_op_id=None;
+                        d.preview_matches_active=false;
+                        d.preview_error=fallback_msg.into();
+                    }
+                }
+                false
+            }
+        }
+    }
+    fn dispatch_shift_change(&mut self,shift_code:String,groups:Vec<Value>,reason:String,idempotency_key:String,is_retry:bool)->bool{
+        let Some(dlg)=self.shift_change_dialog.as_mut() else {return false;};
+        if dlg.loading||dlg.submitting{return false;}
+        if !is_retry&&!dlg.preview_matches_active{
+            dlg.submit_error="Cần tải xem trước hợp lệ trước khi áp dụng đổi Ca.".into();
+            return false;
+        }
+        let req_id=dlg.req_id;
+        let session_gen=dlg.session_gen;
+        let prev_uncertain=dlg.submit_uncertain;
+        if !is_retry{
+            dlg.last_intent_sig=format!("{}|{}|{}",shift_code,reason,Value::Array(groups.clone()));
+            dlg.idempotency_key=idempotency_key.clone();
+            dlg.pending_retry_payload=Some((shift_code.clone(),groups.clone(),reason.clone(),idempotency_key.clone()));
+        }
+        dlg.submitting=true;
+        dlg.pending_op_id=None;
+        dlg.submit_error.clear();
+        let binding=ShiftOpBinding{op_kind:ShiftOpKind::Change,req_id,session_gen,idempotency_key:idempotency_key.clone()};
+        let cmd=Cmd::ShiftChange{req_id,shift_code,groups,reason,idempotency_key:idempotency_key.clone()};
+        match self.send_with_shift_binding(cmd,Some(binding)){
+            Some(op_id)=>{
+                if let Some(d)=self.shift_change_dialog.as_mut(){
+                    if d.session_gen==session_gen&&d.req_id==req_id&&d.idempotency_key==idempotency_key&&d.submitting{
+                        d.pending_op_id=Some(op_id);
+                    }
+                }
+                self.shift_change_dialog.as_ref().is_some_and(|d|d.req_id==req_id&&d.idempotency_key==idempotency_key&&(d.submitting||d.result.is_some()))
+            }
+            None=>{
+                let fallback_msg=if self.service_unreachable{
+                    "Không kết nối được dịch vụ — chưa gửi được yêu cầu đổi Ca."
+                }else if self.locked||self.gate.is_locked(){
+                    "Phiên đang khóa — chưa gửi được yêu cầu đổi Ca."
+                }else{
+                    "Không thể đưa yêu cầu đổi Ca vào hàng đợi (đang bận hoặc chưa sẵn sàng)."
+                };
+                if let Some(d)=self.shift_change_dialog.as_mut(){
+                    if d.session_gen==session_gen&&d.req_id==req_id&&d.idempotency_key==idempotency_key{
+                        d.submitting=false;
+                        d.pending_op_id=None;
+                        d.submit_error=fallback_msg.into();
+                        // Fresh local rejection is definitely NOT sent; retrying an uncertain mutation keeps uncertain state & key!
+                        d.submit_uncertain=if is_retry{prev_uncertain}else{false};
+                    }
+                }
+                false
+            }
+        }
     }
     fn apply_shift_preview_update(&mut self,upd:ShiftPreviewUpdate,session_gen:Option<u64>)->bool{
         if !self.online||!self.authenticated||self.locked||self.logout_pending{return false;}
         if session_gen.is_some_and(|g|g!=self.cmd_queue.session_gen()){return false;}
         let Some(dlg)=self.shift_change_dialog.as_mut() else {return false;};
         if dlg.session_gen!=self.cmd_queue.session_gen()||dlg.req_id!=upd.req_id{return false;}
+        if let Some(op_id)=dlg.pending_op_id.take(){self.shift_op_meta.remove(&op_id);}
         dlg.loading=false;
         match upd.result{
             Ok(val)=>{
+                if upd.resolve_business_date!=dlg.active_preview_req.resolve_business_date{
+                    dlg.preview_matches_active=false;
+                    dlg.preview_error="Phản hồi xem trước không khớp ngày nghiệp vụ đang yêu cầu.".into();
+                    return false;
+                }
                 dlg.preview_error.clear();
                 dlg.result=None;
                 dlg.submit_error.clear();
@@ -2559,9 +2797,11 @@ impl Dashboard{
                 dlg.last_intent_sig.clear();
                 dlg.idempotency_key.clear();
                 dlg.resolve_keys_selected.clear();
+                dlg.preview_matches_active=true;
                 dlg.preview=Some(val);
             }
             Err(msg)=>{
+                dlg.preview_matches_active=false;
                 dlg.preview_error=msg;
             }
         }
@@ -2572,6 +2812,7 @@ impl Dashboard{
         if session_gen.is_some_and(|g|g!=self.cmd_queue.session_gen()){return false;}
         let Some(dlg)=self.shift_change_dialog.as_mut() else {return false;};
         if dlg.session_gen!=self.cmd_queue.session_gen()||dlg.req_id!=upd.req_id||dlg.idempotency_key!=upd.idempotency_key{return false;}
+        if let Some(op_id)=dlg.pending_op_id.take(){self.shift_op_meta.remove(&op_id);}
         dlg.submitting=false;
         match upd.result{
             Ok(val)=>{
@@ -6096,15 +6337,15 @@ impl Dashboard{
             let mut open=true;
             let mut close=false;
             let mut send_preview:Option<(Vec<String>,Option<String>)>=None;
-            let mut send_change:Option<(String,Vec<Value>,String,String)>=None;
-            let mut retry_change:Option<(String,Vec<Value>,String,String)>=None;
+            let mut send_change:Option<(String,Vec<Value>,String,String,bool)>=None;
             let key_to_serial=|dk:&str|->String{
                 self.rows.iter().find(|r|string(r,"device_key")==dk).map(|r|string(r,"serial").to_owned()).filter(|s|!s.is_empty()).unwrap_or_else(||dk.chars().take(10).collect())
             };
-            let title_text=if dlg.selected_keys.len()==1{
-                format!("Đổi Ca làm việc • {}",key_to_serial(&dlg.selected_keys[0]))
+            let scope_keys=if dlg.active_scope.is_empty(){&dlg.selected_keys}else{&dlg.active_scope};
+            let title_text=if scope_keys.len()==1{
+                format!("Đổi Ca làm việc • {}",key_to_serial(&scope_keys[0]))
             }else{
-                format!("Đổi Ca làm việc ({} PDA)",dlg.selected_keys.len())
+                format!("Đổi Ca làm việc ({} PDA)",scope_keys.len())
             };
             centered_window(ctx,&title_text,640.0).id(egui::Id::new("pack6-shift-change-modal")).open(&mut open).resizable(false).show(ctx,|ui|{
                 if !svc_ok{
@@ -6116,7 +6357,7 @@ impl Dashboard{
                     ui.label(bold_text("Máy chủ chưa hỗ trợ Ca làm việc (shift_v1).").color(amber()));
                     ui.add_space(4.0);
                 }
-                let offline_selected=dlg.selected_keys.iter().filter(|k|{
+                let offline_selected=scope_keys.iter().filter(|k|{
                     self.rows.iter().find(|r|string(r,"device_key")==k.as_str()).is_some_and(|r|v2_presence_cell(r,now(),self.online,&self.live_presence,&self.live_screen).0=="Ngoại tuyến")
                 }).count();
                 if offline_selected>0{
@@ -6127,8 +6368,15 @@ impl Dashboard{
                 }
                 if !dlg.preview_error.is_empty(){
                     ui.label(bold_text(format!("Lỗi xem trước: {}",dlg.preview_error)).color(red()));
-                    if button(ui,"Xem trước lại",svc_ok&&srv_shift&&!dlg.loading&&!dlg.submitting,false){
-                        send_preview=Some((dlg.selected_keys.clone(),None));
+                    let retry_ctx=&dlg.active_preview_req;
+                    let retry_serials:Vec<_>=retry_ctx.device_keys.iter().map(|k|key_to_serial(k)).collect();
+                    let date_note=retry_ctx.resolve_business_date.as_deref().map_or(String::new(),|d|format!(" • Ngày xác nhận: {d}"));
+                    muted(ui,format!("Phạm vi sẽ thử lại ({} PDA): {}{date_note}",retry_ctx.device_keys.len(),retry_serials.join(", ")));
+                    let can_retry_prev=svc_ok&&srv_shift&&!dlg.loading&&!dlg.submitting&&!retry_ctx.device_keys.is_empty();
+                    let r_retry=ui.scope(|ui|button(ui,"Xem trước lại",can_retry_prev,false));
+                    #[cfg(test)] {self.test_rects.insert("shift:retry_preview".into(),r_retry.response.rect);}
+                    if r_retry.inner{
+                        send_preview=Some((retry_ctx.device_keys.clone(),retry_ctx.resolve_business_date.clone()));
                     }
                 }
                 if let Some(res)=dlg.result.clone(){
@@ -6151,26 +6399,21 @@ impl Dashboard{
                         }
                     });
                     if !skip.is_empty(){
-                        let mut retry_keys=Vec::new();
-                        if let Some(prev)=dlg.preview.as_ref(){
-                            if let Some(pgs)=prev.get("groups").and_then(Value::as_array){
-                                for sg in &skip{
-                                    let se=string(sg,"employee_code");
-                                    let sb=string(sg,"business_date");
-                                    if let Some(pg)=pgs.iter().find(|p|string(p,"employee_code")==se&&string(p,"business_date")==sb){
-                                        if let Some(skeys)=pg.get("selected_device_keys").and_then(Value::as_array){
-                                            for k in skeys{if let Some(s)=k.as_str(){retry_keys.push(s.to_owned());}}
-                                        }
-                                    }
+                        match dlg.preview.as_ref().ok_or("Thiếu dữ liệu lần xem trước gốc.").and_then(|p|extract_skipped_retry_keys(p,&res)){
+                            Ok(retry_keys)=>{
+                                let r_skip=ui.scope(|ui|button(ui,"Xem trước lại nhóm bị bỏ qua",svc_ok&&srv_shift&&!dlg.loading&&!dlg.submitting,false));
+                                #[cfg(test)] {self.test_rects.insert("shift:retry_skipped".into(),r_skip.response.rect);}
+                                if r_skip.inner{
+                                    send_preview=Some((retry_keys,dlg.active_resolve_date.clone()));
                                 }
                             }
-                        }
-                        retry_keys.sort();retry_keys.dedup();
-                        if !retry_keys.is_empty()&&button(ui,"Xem trước lại nhóm bị bỏ qua",svc_ok&&srv_shift&&!dlg.loading,false){
-                            send_preview=Some((retry_keys,None));
+                            Err(err_txt)=>{
+                                muted(ui,format!("Không thể xem trước lại tự động: {err_txt}"));
+                            }
                         }
                     }
-                }else if let Some(prev)=dlg.preview.clone(){
+                }else if dlg.preview_matches_active{
+                  if let Some(prev)=dlg.preview.clone(){
                     let sum=prev.get("summary");
                     let emp_n=sum.and_then(|s|s.get("affected_employee_count")).and_then(Value::as_u64).unwrap_or(0);
                     let tot_n=sum.and_then(|s|s.get("total_affected_device_count")).and_then(Value::as_u64).unwrap_or(0);
@@ -6178,6 +6421,9 @@ impl Dashboard{
                     let unres_n=sum.and_then(|s|s.get("unresolved_time_count")).and_then(Value::as_u64).unwrap_or(0);
                     let skip_n=sum.and_then(|s|s.get("skipped_count")).and_then(Value::as_u64).unwrap_or(0);
                     ui.label(bold_text(format!("Phạm vi: {emp_n} người • {tot_n} máy bị ảnh hưởng ({extra_n} ngoài lựa chọn) • {unres_n} chờ xác minh ngày • {skip_n} bỏ qua")));
+                    if let Some(rd)=dlg.active_resolve_date.as_deref(){
+                        muted(ui,format!("Ngày xác nhận đang dùng: {rd}"));
+                    }
                     let groups=prev.get("groups").and_then(Value::as_array).cloned().unwrap_or_default();
                     let unres=prev.get("unresolved_time_devices").and_then(Value::as_array).cloned().unwrap_or_default();
                     let skipped=prev.get("skipped").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -6217,18 +6463,14 @@ impl Dashboard{
                                 ui.add(egui::TextEdit::singleline(&mut dlg.resolve_date_input).desired_width(110.0).hint_text("YYYY-MM-DD"));
                                 let date_ok=model::is_iso_business_date(&dlg.resolve_date_input);
                                 let chosen_unres:Vec<String>=if dlg.resolve_keys_selected.is_empty(){
-                                    dlg.selected_keys.clone()
+                                    scope_keys.clone()
                                 }else{
-                                    let mut v:Vec<String>=dlg.resolve_keys_selected.iter().cloned().collect();
-                                    for g in &groups{
-                                        if let Some(arr)=g.get("selected_device_keys").and_then(Value::as_array){
-                                            for k in arr{if let Some(s)=k.as_str(){if !v.iter().any(|x|x==s){v.push(s.to_owned());}}}
-                                        }
-                                    }
-                                    v.sort();v.dedup();v
+                                    dlg.resolve_keys_selected.iter().cloned().collect()
                                 };
                                 let btn_lbl=if dlg.resolve_keys_selected.is_empty(){"Xem trước với ngày này"}else{"Xem trước nhóm đã chọn"};
-                                if button(ui,btn_lbl,svc_ok&&srv_shift&&date_ok&&!dlg.loading&&!dlg.submitting,false){
+                                let r_date=ui.scope(|ui|button(ui,btn_lbl,svc_ok&&srv_shift&&date_ok&&!dlg.loading&&!dlg.submitting,false));
+                                #[cfg(test)] {self.test_rects.insert("shift:resolve_date_preview".into(),r_date.response.rect);}
+                                if r_date.inner{
                                     send_preview=Some((chosen_unres,Some(dlg.resolve_date_input.trim().to_owned())));
                                 }
                             });
@@ -6259,14 +6501,18 @@ impl Dashboard{
                     if dlg.submit_uncertain{
                         if let Some((sc,gr,rs,ik))=dlg.pending_retry_payload.clone(){
                             ui.label(T::new("Kết quả mạng chưa rõ — giữ nguyên khóa chống lặp để thử lại an toàn.").color(amber()));
-                            if button(ui,"Thử lại cùng yêu cầu",svc_ok&&srv_shift&&!dlg.submitting,true){
-                                retry_change=Some((sc,gr,rs,ik));
+                            let r_ret=ui.scope(|ui|button(ui,"Thử lại cùng yêu cầu",svc_ok&&srv_shift&&!dlg.loading&&!dlg.submitting,true));
+                            #[cfg(test)] {self.test_rects.insert("shift:retry_change".into(),r_ret.response.rect);}
+                            if r_ret.inner{
+                                send_change=Some((sc,gr,rs,ik,true));
                             }
                         }
                     }else{
                         let built_groups=model::build_shift_change_groups(&groups);
                         let can_apply=svc_ok&&srv_shift&&!dlg.loading&&!dlg.submitting&&!dlg.target_shift.is_empty()&&built_groups.is_ok();
-                        if button(ui,if dlg.submitting{"Đang áp dụng…"}else{"Áp dụng đổi Ca"},can_apply,true){
+                        let r_app=ui.scope(|ui|button(ui,if dlg.submitting{"Đang áp dụng…"}else{"Áp dụng đổi Ca"},can_apply,true));
+                        #[cfg(test)] {self.test_rects.insert("shift:apply_change".into(),r_app.response.rect);}
+                        if r_app.inner{
                             if let Ok(gr)=built_groups{
                                 let reason_trim=dlg.reason.trim().to_owned();
                                 let sig=format!("{}|{}|{}",dlg.target_shift,reason_trim,Value::Array(gr.clone()));
@@ -6275,10 +6521,11 @@ impl Dashboard{
                                 }else{
                                     format!("shift-{}",uuid::Uuid::new_v4())
                                 };
-                                send_change=Some((dlg.target_shift.clone(),gr,reason_trim,idem));
+                                send_change=Some((dlg.target_shift.clone(),gr,reason_trim,idem,false));
                             }
                         }
                     }
+                  }
                 }
                 ui.add_space(6.0);
                 ui.horizontal(|ui|{
@@ -6287,25 +6534,15 @@ impl Dashboard{
             });
             if !open||close{
                 self.shift_change_dialog=None;
-            }else if let Some((keys,res_date))=send_preview{
-                self.shift_req_seq=self.shift_req_seq.wrapping_add(1).max(1);
-                dlg.req_id=self.shift_req_seq;
-                dlg.loading=true;
-                dlg.preview_error.clear();
-                let req_id=dlg.req_id;
-                self.shift_change_dialog=Some(dlg);
-                self.send(Cmd::ShiftPreview{req_id,device_keys:keys,resolve_business_date:res_date});
-            }else if let Some((sc,gr,rs,ik))=send_change.or(retry_change){
-                dlg.last_intent_sig=format!("{}|{}|{}",sc,rs,Value::Array(gr.clone()));
-                dlg.idempotency_key=ik.clone();
-                dlg.pending_retry_payload=Some((sc.clone(),gr.clone(),rs.clone(),ik.clone()));
-                dlg.submitting=true;
-                dlg.submit_error.clear();
-                let req_id=dlg.req_id;
-                self.shift_change_dialog=Some(dlg);
-                self.send(Cmd::ShiftChange{req_id,shift_code:sc,groups:gr,reason:rs,idempotency_key:ik});
             }else{
+                // Persist non-dispatch UI edits (target_shift, reason, resolve_date_input, checkboxes)
+                // first, then dispatch through shared helpers which own loading/submitting/error state.
                 self.shift_change_dialog=Some(dlg);
+                if let Some((keys,res_date))=send_preview{
+                    self.dispatch_shift_preview(keys,res_date);
+                }else if let Some((sc,gr,rs,ik,is_retry))=send_change{
+                    self.dispatch_shift_change(sc,gr,rs,ik,is_retry);
+                }
             }
         }
         // ---- Dialog: Xem chi tiết & Nhật ký thiết bị (hỗ trợ cả PDA đã enroll và tài sản nhập tay) ----
@@ -7095,6 +7332,105 @@ pub fn run()->Result<(),String>{
         if d.capture.is_some()&&std::env::args_os().any(|a|a=="--ui-review-autosize"){d.auto_size_pda=true;}
         apply_theme(&cc.egui_ctx,d.ui_mode.light());
         if d.capture.is_some()&&std::env::args_os().any(|a|a=="--ui-review-setup"){d.adb_panel.prepare_review();}
+        if d.capture.is_some()&&std::env::args_os().any(|a|a=="--ui-review-shift-preview-err"){
+            d.authenticated=true;
+            d.stats=Some(serde_json::json!({"shift_v1":true,"ota_target":{"status":"verified","version":"0.4.18","release_tag":"v0.4.18","stale":false}}));
+            let dk_a=format!("{:064x}",1);
+            let dk_b=format!("{:064x}",2);
+            let dk_c=format!("{:064x}",3);
+            let req_id=2u64;
+            let sg=d.cmd_queue.session_gen();
+            d.shift_req_seq=req_id;
+            d.shift_change_dialog=Some(ShiftChangeDialogState{
+                session_gen:sg,
+                req_id,
+                selected_keys:vec![dk_a,dk_b.clone(),dk_c],
+                active_scope:vec![dk_b.clone()],
+                active_resolve_date:Some("2026-12-28".into()),
+                active_preview_req:ShiftPreviewContext{device_keys:vec![dk_b],resolve_business_date:Some("2026-12-28".into())},
+                preview_matches_active:false,
+                pending_op_id:None,
+                resolve_keys_selected:BTreeSet::new(),
+                resolve_date_input:"2026-12-28".into(),
+                loading:true,
+                submitting:false,
+                preview:None,
+                preview_error:String::new(),
+                target_shift:String::new(),
+                reason:String::new(),
+                last_intent_sig:String::new(),
+                idempotency_key:String::new(),
+                pending_retry_payload:None,
+                submit_error:String::new(),
+                submit_uncertain:false,
+                result:None,
+            });
+            d.apply_shift_preview_update(ShiftPreviewUpdate{
+                req_id,
+                resolve_business_date:Some("2026-12-28".into()),
+                result:Err("Lỗi mạng tạm thời (dữ liệu mẫu fixture) — bấm Xem trước lại để gửi lại đúng nhóm B.".into()),
+            },Some(sg));
+        }
+        if d.capture.is_some()&&std::env::args_os().any(|a|a=="--ui-review-shift-send-err"){
+            d.authenticated=true;
+            d.stats=Some(serde_json::json!({"shift_v1":true,"ota_target":{"status":"verified","version":"0.4.18","release_tag":"v0.4.18","stale":false}}));
+            let dk_a=format!("{:064x}",1);
+            let dk_b=format!("{:064x}",2);
+            let req_id=3u64;
+            let sg=d.cmd_queue.session_gen();
+            d.shift_req_seq=req_id;
+            d.shift_change_dialog=Some(ShiftChangeDialogState{
+                session_gen:sg,
+                req_id,
+                selected_keys:vec![dk_a.clone(),dk_b.clone()],
+                active_scope:vec![dk_a.clone(),dk_b.clone()],
+                active_resolve_date:Some("2026-12-28".into()),
+                active_preview_req:ShiftPreviewContext{device_keys:vec![dk_a.clone(),dk_b.clone()],resolve_business_date:Some("2026-12-28".into())},
+                preview_matches_active:false,
+                pending_op_id:None,
+                resolve_keys_selected:BTreeSet::new(),
+                resolve_date_input:"2026-12-28".into(),
+                loading:true,
+                submitting:false,
+                preview:None,
+                preview_error:String::new(),
+                target_shift:"CA_2".into(),
+                reason:"Điều chuyển ca mẫu (fixture)".into(),
+                last_intent_sig:String::new(),
+                idempotency_key:String::new(),
+                pending_retry_payload:None,
+                submit_error:String::new(),
+                submit_uncertain:false,
+                result:None,
+            });
+            d.apply_shift_preview_update(ShiftPreviewUpdate{
+                req_id,
+                resolve_business_date:Some("2026-12-28".into()),
+                result:Ok(serde_json::json!({
+                    "summary":{"affected_employee_count":1,"total_affected_device_count":2,"extra_affected_device_count":0,"unresolved_time_count":0,"skipped_count":0},
+                    "groups":[{
+                        "employee_code":"NV1001",
+                        "full_name":"Trần Văn An",
+                        "business_date":"2026-12-28",
+                        "current_shift_code":"CA_1",
+                        "current_shift_label":"Ca 1",
+                        "current_shift_revision":1,
+                        "selected_device_keys":[dk_a,dk_b],
+                        "extra_device_keys":[],
+                        "all_device_keys":[dk_a,dk_b],
+                        "all_sessions":{format!("{:064x}",1):"sess-1",format!("{:064x}",2):"sess-2"},
+                        "unresolved_device_keys":[]
+                    }],
+                    "unresolved_time_devices":[],
+                    "skipped":[]
+                })),
+            },Some(sg));
+            if let Some(dlg)=d.shift_change_dialog.as_mut(){
+                dlg.submitting=false;
+                dlg.submit_error="Không thể đưa yêu cầu đổi Ca vào hàng đợi (dữ liệu mẫu fixture — đang bận hoặc chưa sẵn sàng).".into();
+                dlg.submit_uncertain=false;
+            }
+        }
         if d.capture.is_none(){
             use raw_window_handle::{HasWindowHandle,RawWindowHandle};
             let hwnd=cc.window_handle().ok().and_then(|h|match h.as_raw(){RawWindowHandle::Win32(w)=>Some(w.hwnd.get() as usize),_=>None}).unwrap_or(0);
@@ -10389,6 +10725,320 @@ mod ui_refinement_tests{
         // 5. All 9 G3C notice display_status enums map cleanly
         for st in ["QUEUED_UNSENT","DELIVERED_UNREPORTED","DEFERRED_BLOCKED","FALLBACK_NOTIFIED","DISPLAYED","DISMISSED","REVOKED_PENDING","REVOKED_CONFIRMED","EXPIRED"]{
             assert_ne!(model::notice_display_status_label(st),"Chưa rõ trạng thái","unmapped status {st}");
+        }
+    }
+
+    fn unwrap_cmd(mut c:Cmd)->Cmd{
+        loop{
+            c=match c{
+                Cmd::Tracked{cmd,..}=>*cmd,
+                Cmd::Guarded(_,cmd)=>*cmd,
+                other=>return other,
+            };
+        }
+    }
+    fn setup_g4b_dashboard(rows:Vec<Value>)->(Dashboard,mpsc::Receiver<Cmd>){
+        let mut d=Dashboard::empty();
+        let (tx,rx)=mpsc::channel();
+        d.tx=Some(tx);
+        d.online=true;d.authenticated=true;d.user="admin".into();
+        d.stats=Some(serde_json::json!({"shift_v1":true}));
+        d.rows=rows;
+        (d,rx)
+    }
+    fn finish_in_flight(d:&mut Dashboard){
+        if let Some(op)=d.cmd_queue.in_flight().cloned(){
+            d.cmd_queue.complete(op.id,op.session_gen,supra_pda_manager_core::command_queue::OpState::Succeeded,"ok",false);
+        }
+        d.pump_queue();
+    }
+    fn g4b_frame(ctx:&egui::Context,d:&mut Dashboard){
+        for _ in 0..2{
+            let input=egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1600.0,900.0))),..Default::default()};
+            let _=ctx.run(input,|ctx|d.render(ctx));
+        }
+    }
+    fn g4b_click(ctx:&egui::Context,d:&mut Dashboard,key:&str){
+        let pos=d.test_rects.get(key).unwrap_or_else(||panic!("missing rect {key}")).center();
+        for pressed in [true,false]{
+            let input=egui::RawInput{
+                screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1600.0,900.0))),
+                events:vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE},
+                ],
+                ..Default::default()
+            };
+            let _=ctx.run(input,|ctx|d.render(ctx));
+        }
+        let input=egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1600.0,900.0))),..Default::default()};
+        let _=ctx.run(input,|ctx|d.render(ctx));
+    }
+
+    #[test]
+    fn pack6_g4b_01_partial_result_retry_keeps_only_skipped_group_b_across_error_and_stale_callback(){
+        let dk_a=format!("{:064x}",101);
+        let dk_b=format!("{:064x}",102);
+        let dk_b_extra=format!("{:064x}",104);
+        let dk_c=format!("{:064x}",103);
+        let row_a=serde_json::json!({"device_key":dk_a,"serial":"PDA-A","session":"s-a","employee":"001","shift_status":"ASSIGNED","shift_code":"CA_1","shift_business_date":"2026-12-28","shift_revision":1});
+        let row_b=serde_json::json!({"device_key":dk_b,"serial":"PDA-B","session":"s-b","employee":"002","shift_status":"ASSIGNED","shift_code":"CA_1","shift_business_date":"2026-12-28","shift_revision":1});
+        let row_c=serde_json::json!({"device_key":dk_c,"serial":"PDA-C","session":"s-c","employee":"003","shift_status":"ASSIGNED","shift_code":"CA_1","shift_business_date":"2026-12-28","shift_revision":1});
+        let (mut d,rx)=setup_g4b_dashboard(vec![row_a.clone(),row_b.clone(),row_c.clone()]);
+        let ctx=egui::Context::default();configure(&ctx);
+        let sg=d.cmd_queue.session_gen();
+
+        assert!(d.open_shift_change_for_rows(&[&row_a,&row_b,&row_c]));
+        let req1=d.shift_change_dialog.as_ref().unwrap().req_id;
+        assert!(matches!(unwrap_cmd(rx.try_recv().unwrap()),Cmd::ShiftPreview{req_id,device_keys,resolve_business_date:None} if req_id==req1 && device_keys==vec![dk_a.clone(),dk_b.clone(),dk_c.clone()]));
+        finish_in_flight(&mut d);
+
+        let initial_preview=serde_json::json!({
+            "summary":{"affected_employee_count":3,"total_affected_device_count":4,"extra_affected_device_count":1,"unresolved_time_count":0,"skipped_count":0},
+            "groups":[
+                {"employee_code":"001","business_date":"2026-12-28","current_shift_revision":1,"selected_device_keys":[dk_a],"all_device_keys":[dk_a],"all_sessions":{dk_a.clone():"s-a"},"unresolved_device_keys":[]},
+                {"employee_code":"002","business_date":"2026-12-28","current_shift_revision":1,"selected_device_keys":[dk_b],"extra_device_keys":[dk_b_extra],"all_device_keys":[dk_b,dk_b_extra],"all_sessions":{dk_b.clone():"s-b",dk_b_extra.clone():"s-bx"},"unresolved_device_keys":[]},
+                {"employee_code":"003","business_date":"2026-12-28","current_shift_revision":1,"selected_device_keys":[dk_c],"all_device_keys":[dk_c],"all_sessions":{dk_c.clone():"s-c"},"unresolved_device_keys":[]}
+            ],
+            "unresolved_time_devices":[],"skipped":[]
+        });
+        assert!(d.apply_shift_preview_update(ShiftPreviewUpdate{req_id:req1,resolve_business_date:None,result:Ok(initial_preview)},Some(sg)));
+        d.shift_change_dialog.as_mut().unwrap().target_shift="CA_2".into();
+        let partial_res=serde_json::json!({
+            "updated_groups":[{"employee_code":"001","business_date":"2026-12-28","previous_shift_code":"CA_1","new_shift_label":"Ca 2"}],
+            "noop_groups":[{"employee_code":"003","business_date":"2026-12-28","shift_label":"Ca 2"}],
+            "skipped_groups":[{"employee_code":"002","business_date":"2026-12-28","reason":"SHIFT_REVISION_CONFLICT"}]
+        });
+        d.shift_change_dialog.as_mut().unwrap().result=Some(partial_res);
+
+        // Click "Xem trước lại nhóm bị bỏ qua" -> must request ONLY dk_b (not A, not C, not B_extra)
+        g4b_frame(&ctx,&mut d);
+        g4b_click(&ctx,&mut d,"shift:retry_skipped");
+        let req2=d.shift_change_dialog.as_ref().unwrap().req_id;
+        assert_ne!(req2,req1);
+        match unwrap_cmd(rx.try_recv().expect("preview for skipped B")){
+            Cmd::ShiftPreview{req_id,device_keys,resolve_business_date}=>{
+                assert_eq!(req_id,req2);
+                assert_eq!(device_keys,vec![dk_b.clone()]);
+                assert_eq!(resolve_business_date,None);
+            }
+            other=>panic!("expected ShiftPreview for B"),
+        }
+        finish_in_flight(&mut d);
+
+        // Preview B fails, table selection changes to A+C, late callback for req1 arrives -> ignored!
+        assert!(d.apply_shift_preview_update(ShiftPreviewUpdate{req_id:req2,resolve_business_date:None,result:Err("network error".into())},Some(sg)));
+        d.selected.clear();d.selected.insert(dk_a.clone());d.selected.insert(dk_c.clone());
+        assert!(!d.apply_shift_preview_update(ShiftPreviewUpdate{req_id:req1,resolve_business_date:None,result:Ok(serde_json::json!({"groups":[]}))},Some(sg)));
+        {
+            let dlg=d.shift_change_dialog.as_ref().unwrap();
+            assert!(!dlg.preview_matches_active,"failed preview must block apply");
+            assert_eq!(dlg.active_scope,vec![dk_b.clone()]);
+            assert!(dlg.preview.is_none());
+        }
+
+        // Click retry preview -> must resend ONLY dk_b!
+        g4b_frame(&ctx,&mut d);
+        g4b_click(&ctx,&mut d,"shift:retry_preview");
+        let req3=d.shift_change_dialog.as_ref().unwrap().req_id;
+        match unwrap_cmd(rx.try_recv().expect("retry preview B")){
+            Cmd::ShiftPreview{req_id,device_keys,resolve_business_date}=>{
+                assert_eq!(req_id,req3);
+                assert_eq!(device_keys,vec![dk_b.clone()]);
+                assert_eq!(resolve_business_date,None);
+            }
+            other=>panic!("expected ShiftPreview retry for B"),
+        }
+        finish_in_flight(&mut d);
+
+        // Fresh preview for B succeeds with extra device B_extra -> submit pins all_device_keys + all_sessions
+        let b_preview=serde_json::json!({
+            "summary":{"affected_employee_count":1,"total_affected_device_count":2,"extra_affected_device_count":1,"unresolved_time_count":0,"skipped_count":0},
+            "groups":[{"employee_code":"002","business_date":"2026-12-28","current_shift_revision":0,"selected_device_keys":[dk_b],"extra_device_keys":[dk_b_extra],"all_device_keys":[dk_b,dk_b_extra],"all_sessions":{dk_b.clone():"s-b",dk_b_extra.clone():"s-bx"},"unresolved_device_keys":[]}],
+            "unresolved_time_devices":[],"skipped":[]
+        });
+        assert!(d.apply_shift_preview_update(ShiftPreviewUpdate{req_id:req3,resolve_business_date:None,result:Ok(b_preview)},Some(sg)));
+        d.shift_change_dialog.as_mut().unwrap().target_shift="CA_2".into();
+        g4b_frame(&ctx,&mut d);
+        g4b_click(&ctx,&mut d,"shift:apply_change");
+        match unwrap_cmd(rx.try_recv().expect("shift change B")){
+            Cmd::ShiftChange{groups,..}=>{
+                assert_eq!(groups.len(),1);
+                assert_eq!(groups[0]["employee_code"],"002");
+                assert_eq!(groups[0]["expected_shift_revision"],0);
+                assert_eq!(groups[0]["expected_device_keys"],serde_json::json!([dk_b,dk_b_extra]));
+                assert_eq!(groups[0]["expected_sessions"].as_object().unwrap().len(),2);
+            }
+            other=>panic!("expected ShiftChange"),
+        }
+    }
+
+    #[test]
+    fn pack6_g4b_02_unresolved_subset_date_retry_preserves_date_and_rejects_unmatched_skipped(){
+        let dk_u1=format!("{:064x}",201);
+        let dk_u2=format!("{:064x}",202);
+        let row_u1=serde_json::json!({"device_key":dk_u1,"serial":"U1","session":"offline:1","employee":"010","shift_status":"PENDING_SHIFT_VERIFICATION"});
+        let row_u2=serde_json::json!({"device_key":dk_u2,"serial":"U2","session":"offline:2","employee":"011","shift_status":"PENDING_SHIFT_VERIFICATION"});
+        let (mut d,rx)=setup_g4b_dashboard(vec![row_u1.clone(),row_u2.clone()]);
+        let ctx=egui::Context::default();configure(&ctx);
+        let sg=d.cmd_queue.session_gen();
+
+        // Unmatched skipped group must return Err instead of falling back to full selected_keys
+        let bad_prev=serde_json::json!({"groups":[{"employee_code":"010","business_date":"2026-12-27","selected_device_keys":[dk_u1]}]});
+        let bad_res=serde_json::json!({"skipped_groups":[{"employee_code":"999","business_date":"2026-12-27","reason":"NO_ACTIVE_SESSION"}]});
+        assert!(extract_skipped_retry_keys(&bad_prev,&bad_res).is_err());
+
+        assert!(d.open_shift_change_for_rows(&[&row_u1,&row_u2]));
+        let req_init=d.shift_change_dialog.as_ref().unwrap().req_id;
+        let _=rx.try_recv().unwrap();
+        finish_in_flight(&mut d);
+        assert!(d.apply_shift_preview_update(ShiftPreviewUpdate{req_id:req_init,resolve_business_date:None,result:Err("initial fail".into())},Some(sg)));
+
+        // Narrow to subset [dk_u1] with explicit date 2026-12-27
+        assert!(d.dispatch_shift_preview(vec![dk_u1.clone()],Some("2026-12-27".into())));
+        let req_sub=d.shift_change_dialog.as_ref().unwrap().req_id;
+        match unwrap_cmd(rx.try_recv().unwrap()){
+            Cmd::ShiftPreview{device_keys,resolve_business_date,..}=>{
+                assert_eq!(device_keys,vec![dk_u1.clone()]);
+                assert_eq!(resolve_business_date.as_deref(),Some("2026-12-27"));
+            }
+            other=>panic!("expected subset preview"),
+        }
+        finish_in_flight(&mut d);
+
+        // Fail subset preview -> retry via UI must keep EXACTLY [dk_u1] and Some("2026-12-27")
+        assert!(d.apply_shift_preview_update(ShiftPreviewUpdate{req_id:req_sub,resolve_business_date:Some("2026-12-27".into()),result:Err("timeout".into())},Some(sg)));
+        g4b_frame(&ctx,&mut d);
+        g4b_click(&ctx,&mut d,"shift:retry_preview");
+        match unwrap_cmd(rx.try_recv().unwrap()){
+            Cmd::ShiftPreview{device_keys,resolve_business_date,..}=>{
+                assert_eq!(device_keys,vec![dk_u1.clone()]);
+                assert_eq!(resolve_business_date.as_deref(),Some("2026-12-27"));
+            }
+            other=>panic!("expected exact subset+date retry"),
+        }
+        finish_in_flight(&mut d);
+
+        // Close & reopen -> stale callback with wrong date rejected
+        let req_stale=d.shift_change_dialog.as_ref().unwrap().req_id;
+        d.shift_change_dialog=None;
+        assert!(!d.apply_shift_preview_update(ShiftPreviewUpdate{req_id:req_stale,resolve_business_date:Some("2026-12-27".into()),result:Ok(serde_json::json!({"groups":[]}))},Some(sg)));
+        assert!(d.shift_change_dialog.is_none());
+
+        assert!(d.open_shift_change_for_rows(&[&row_u2]));
+        let req_new=d.shift_change_dialog.as_ref().unwrap().req_id;
+        let _=rx.try_recv().unwrap();
+        assert!(!d.apply_shift_preview_update(ShiftPreviewUpdate{req_id:req_new,resolve_business_date:Some("2026-12-27".into()),result:Ok(serde_json::json!({"groups":[]}))},Some(sg)));
+        assert!(!d.shift_change_dialog.as_ref().unwrap().preview_matches_active);
+    }
+
+    #[test]
+    fn pack6_g4b_03_enqueue_reject_sync_and_queued_drop_clear_busy_without_stuck_state(){
+        let dk=format!("{:064x}",301);
+        let row=serde_json::json!({"device_key":dk,"serial":"PDA-Q","session":"sess-q","employee":"020","shift_status":"ASSIGNED","shift_code":"CA_1","shift_business_date":"2026-12-28","shift_revision":1});
+        let (mut d,rx)=setup_g4b_dashboard(vec![row.clone()]);
+        let sg=d.cmd_queue.session_gen();
+
+        // A. Enqueue rejected (service_unreachable=true) on re-preview -> clears loading + shows error
+        assert!(d.open_shift_change_for_rows(&[&row]));
+        let req_init=d.shift_change_dialog.as_ref().unwrap().req_id;
+        let _=rx.try_recv().unwrap();
+        finish_in_flight(&mut d);
+        assert!(d.apply_shift_preview_update(ShiftPreviewUpdate{req_id:req_init,resolve_business_date:None,result:Err("init err".into())},Some(sg)));
+        d.service_unreachable=true;
+        assert!(!d.dispatch_shift_preview(vec![dk.clone()],Some("2026-12-28".into())));
+        {
+            let dlg=d.shift_change_dialog.as_ref().unwrap();
+            assert!(!dlg.loading);
+            assert!(!dlg.preview_error.is_empty());
+            assert_eq!(dlg.active_preview_req.resolve_business_date.as_deref(),Some("2026-12-28"));
+        }
+        assert!(rx.try_recv().is_err());
+
+        // Recover -> preview succeeds
+        d.service_unreachable=false;
+        assert!(d.dispatch_shift_preview(vec![dk.clone()],None));
+        let req_ok=d.shift_change_dialog.as_ref().unwrap().req_id;
+        let _=rx.try_recv().unwrap();
+        finish_in_flight(&mut d);
+        let ok_prev=serde_json::json!({"groups":[{"employee_code":"020","business_date":"2026-12-28","current_shift_revision":1,"selected_device_keys":[dk],"all_device_keys":[dk],"all_sessions":{dk.clone():"sess-q"},"unresolved_device_keys":[]}]});
+        assert!(d.apply_shift_preview_update(ShiftPreviewUpdate{req_id:req_ok,resolve_business_date:None,result:Ok(ok_prev)},Some(sg)));
+
+        // B. Delayed drop in pump_queue (unrelated mutation in-flight -> enqueue ShiftChange behind it -> flip unreachable -> finish blocker)
+        let other_target:BTreeSet<String>=[format!("{:064x}",999)].into_iter().collect();
+        let blocker=d.cmd_queue.enqueue(supra_pda_manager_core::command_queue::OpKind::TargetMutation(other_target),"other").unwrap();
+        assert!(d.cmd_queue.start_next().is_some());
+        let groups=model::build_shift_change_groups(d.shift_change_dialog.as_ref().unwrap().preview.as_ref().unwrap()["groups"].as_array().unwrap()).unwrap();
+        assert!(d.dispatch_shift_change("CA_2".into(),groups.clone(),"".into(),"idem-q-drop".into(),false));
+        assert!(d.shift_change_dialog.as_ref().unwrap().submitting);
+        d.service_unreachable=true;
+        d.cmd_queue.complete(blocker.id,blocker.session_gen,supra_pda_manager_core::command_queue::OpState::Succeeded,"done",false);
+        d.pump_queue();
+        {
+            let dlg=d.shift_change_dialog.as_ref().unwrap();
+            assert!(!dlg.submitting,"queued drop must clear submitting");
+            assert!(!dlg.submit_error.is_empty());
+            assert!(!dlg.submit_uncertain,"local drop before dispatch must NOT mark uncertain");
+        }
+        assert!(rx.try_recv().is_err());
+
+        // C. Synchronous drop in pump_queue (worker channel closed) -> clears loading immediately
+        d.service_unreachable=false;
+        drop(rx);
+        assert!(!d.dispatch_shift_preview(vec![dk],None));
+        {
+            let dlg=d.shift_change_dialog.as_ref().unwrap();
+            assert!(!dlg.loading,"sync tx failure must clear loading");
+            assert!(!dlg.preview_error.is_empty());
+        }
+    }
+
+    #[test]
+    fn pack6_g4b_04_uncertain_mutation_local_retry_reject_preserves_exact_payload_and_key(){
+        let dk=format!("{:064x}",401);
+        let row=serde_json::json!({"device_key":dk,"serial":"PDA-U","session":"sess-u","employee":"030","shift_status":"ASSIGNED","shift_code":"CA_1","shift_business_date":"2026-12-28","shift_revision":2});
+        let (mut d,rx)=setup_g4b_dashboard(vec![row.clone()]);
+        let sg=d.cmd_queue.session_gen();
+
+        assert!(d.open_shift_change_for_rows(&[&row]));
+        let req=d.shift_change_dialog.as_ref().unwrap().req_id;
+        let _=rx.try_recv().unwrap();
+        finish_in_flight(&mut d);
+        let prev=serde_json::json!({"groups":[{"employee_code":"030","business_date":"2026-12-28","current_shift_revision":2,"selected_device_keys":[dk],"all_device_keys":[dk],"all_sessions":{dk.clone():"sess-u"},"unresolved_device_keys":[]}]});
+        assert!(d.apply_shift_preview_update(ShiftPreviewUpdate{req_id:req,resolve_business_date:None,result:Ok(prev)},Some(sg)));
+        let groups=model::build_shift_change_groups(d.shift_change_dialog.as_ref().unwrap().preview.as_ref().unwrap()["groups"].as_array().unwrap()).unwrap();
+
+        // First submit goes out and returns uncertain transport error
+        let idem="shift-idem-exact-401".to_owned();
+        assert!(d.dispatch_shift_change("CA_HC".into(),groups.clone(),"Dieu chuyen".into(),idem.clone(),false));
+        let _=rx.try_recv().unwrap();
+        finish_in_flight(&mut d);
+        assert!(d.apply_shift_change_update(ShiftChangeUpdate{req_id:req,idempotency_key:idem.clone(),result:Err("timeout".into()),uncertain:true},Some(sg)));
+
+        // Retry blocked locally while service_unreachable -> MUST keep uncertain, key, and payload!
+        d.service_unreachable=true;
+        assert!(!d.dispatch_shift_change("CA_HC".into(),groups.clone(),"Dieu chuyen".into(),idem.clone(),true));
+        {
+            let dlg=d.shift_change_dialog.as_ref().unwrap();
+            assert!(!dlg.submitting);
+            assert!(dlg.submit_uncertain,"local retry reject must preserve submit_uncertain");
+            assert_eq!(dlg.idempotency_key,idem);
+            assert_eq!(dlg.pending_retry_payload,Some(("CA_HC".into(),groups.clone(),"Dieu chuyen".into(),idem.clone())));
+            assert!(!dlg.submit_error.is_empty());
+        }
+        assert!(rx.try_recv().is_err());
+
+        // Service recovers -> retry sends EXACT same payload and idempotency key
+        d.service_unreachable=false;
+        assert!(d.dispatch_shift_change("CA_HC".into(),groups.clone(),"Dieu chuyen".into(),idem.clone(),true));
+        match unwrap_cmd(rx.try_recv().expect("retry sent")){
+            Cmd::ShiftChange{shift_code,groups:sent_groups,reason,idempotency_key,..}=>{
+                assert_eq!(shift_code,"CA_HC");
+                assert_eq!(sent_groups,groups);
+                assert_eq!(reason,"Dieu chuyen");
+                assert_eq!(idempotency_key,idem);
+            }
+            other=>panic!("expected exact ShiftChange retry"),
         }
     }
 }
