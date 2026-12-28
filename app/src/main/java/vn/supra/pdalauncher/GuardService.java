@@ -23,6 +23,104 @@ public class GuardService extends AccessibilityService {
     private android.database.ContentObserver settingsContentObserver;
     private boolean lastOverlayGranted;
     private String lastMeaningfulPackage,lastMeaningfulClass="";
+    private long ownerScopeGen=-1L;
+    private boolean ownerScopeConfirmed;
+    private long ownerScopeUnverifiedSince;
+    private String ownerScopeLastPkg="";
+    private PermissionChecklist.ScopeSession ownerScopeSession;
+    private Runnable ownerScopeDeadlineRunnable;
+    private void cancelOwnerScopeDeadline(){
+        if(ownerScopeDeadlineRunnable!=null){
+            maintenanceHandler.removeCallbacks(ownerScopeDeadlineRunnable);
+            ownerScopeDeadlineRunnable=null;
+        }
+    }
+    private void resetOwnerScopeTracking(){
+        cancelOwnerScopeDeadline();
+        ownerScopeSession=null;
+        ownerScopeGen=-1L;
+        ownerScopeConfirmed=false;
+        ownerScopeUnverifiedSince=0L;
+        ownerScopeLastPkg="";
+    }
+    private void bindOwnerScopeSession(PermissionChecklist.ScopeSession scope){
+        if(scope==null)return;
+        if(ownerScopeSession==scope){
+            if(ownerScopeDeadlineRunnable==null)scheduleOwnerScopeDeadline(scope);
+            return;
+        }
+        resetOwnerScopeTracking();
+        ownerScopeSession=scope;
+        ownerScopeGen=scope.dialogGeneration;
+        scheduleOwnerScopeDeadline(scope);
+    }
+    private void scheduleOwnerScopeDeadline(final PermissionChecklist.ScopeSession bound){
+        if(!connected||bound==null||ownerScopeSession!=bound)return;
+        cancelOwnerScopeDeadline();
+        long now=android.os.SystemClock.elapsedRealtime();
+        long deadline=LauncherUiDecisions.scopeDeadlineElapsed(
+                bound.startedElapsed,bound.expiresElapsed,ownerScopeConfirmed,ownerScopeUnverifiedSince);
+        long delay=deadline-now;
+        if(delay<1L)delay=1L;
+        final Runnable check=new Runnable(){@Override public void run(){
+            if(ownerScopeDeadlineRunnable!=this)return;
+            if(!connected||ownerScopeSession!=bound)return;
+            ownerScopeDeadlineRunnable=null;
+            enforceOwnerScopeDeadline(bound);
+        }};
+        ownerScopeDeadlineRunnable=check;
+        maintenanceHandler.postDelayed(check,delay);
+    }
+    private void enforceOwnerScopeDeadline(final PermissionChecklist.ScopeSession bound){
+        if(!connected||bound==null||ownerScopeSession!=bound)return;
+        if(Prefs.peekPermissionScopeSession()!=bound){
+            // Old/superseded scope: drop only local tracking; never clear or HOME for a new session.
+            resetOwnerScopeTracking();
+            return;
+        }
+        long now=android.os.SystemClock.elapsedRealtime();
+        if(bound.isActive(now)){
+            long deadline=LauncherUiDecisions.scopeDeadlineElapsed(
+                    bound.startedElapsed,bound.expiresElapsed,ownerScopeConfirmed,ownerScopeUnverifiedSince);
+            if(deadline>0L&&now<deadline){
+                scheduleOwnerScopeDeadline(bound);
+                return;
+            }
+        }
+        boolean locked=LockController.gate(this)||TimedLock.active(this);
+        LauncherUiDecisions.ScopeEventVerdict verdict=bound.evaluateEvent(
+                now,
+                Prefs.getRegistryDeviceKey(this),
+                OfflineSessionJournal.revoked(this),
+                OfflineSessionJournal.maintenanceLocked(this),
+                locked,
+                connected,
+                ownerScopeUnverifiedSince>0L,
+                ownerScopeLastPkg,
+                "",
+                ownerScopeConfirmed,
+                ownerScopeUnverifiedSince);
+        if(verdict==LauncherUiDecisions.ScopeEventVerdict.ALLOW_CONFIRMED
+                ||verdict==LauncherUiDecisions.ScopeEventVerdict.IGNORE_NOISE){
+            scheduleOwnerScopeDeadline(bound);
+            return;
+        }
+        String leftPkg=ownerScopeLastPkg;
+        Prefs.clearPermissionFixSessionIf(bound);
+        resetOwnerScopeTracking();
+        if(leftPkg==null||!getPackageName().equals(leftPkg))performGlobalAction(GLOBAL_ACTION_HOME);
+    }
+    static void onPermissionFixSessionStarted(final PermissionChecklist.ScopeSession scope){
+        final GuardService svc=active;
+        if(svc==null||scope==null||!connected||!scope.isOwner)return;
+        if(!EnterprisePolicy.isOwner(svc))return;
+        svc.maintenanceHandler.post(new Runnable(){@Override public void run(){
+            if(!connected||active!=svc)return;
+            PermissionChecklist.ScopeSession current=Prefs.peekPermissionScopeSession();
+            if(current!=scope)return;
+            svc.bindOwnerScopeSession(scope);
+        }});
+    }
     private final android.os.Handler maintenanceHandler=new android.os.Handler(android.os.Looper.getMainLooper());
     private final Runnable activeSync=new Runnable(){public void run(){
         if(!connected)return;
@@ -42,6 +140,37 @@ public class GuardService extends AccessibilityService {
                 NoticeOverlayService.refresh(GuardService.this);
             }
             lastOverlayGranted=overlayNow;
+        }
+        if(EnterprisePolicy.isOwner(GuardService.this)&&ownerScopeGen>=0L&&!Prefs.isPermissionFixSession()){
+            String leftPkg=ownerScopeLastPkg;
+            resetOwnerScopeTracking();
+            if(leftPkg!=null&&!leftPkg.isEmpty()&&!leftPkg.equals(getPackageName())){
+                performGlobalAction(GLOBAL_ACTION_HOME);
+            }
+        }
+        if(EnterprisePolicy.isOwner(GuardService.this)){
+            long now=android.os.SystemClock.elapsedRealtime();
+            PermissionChecklist.ScopeSession current=Prefs.peekPermissionScopeSession();
+            if(current==null){
+                if(ownerScopeSession!=null){
+                    String leftPkg=ownerScopeLastPkg;
+                    resetOwnerScopeTracking();
+                    if(leftPkg!=null&&!leftPkg.isEmpty()&&!leftPkg.equals(getPackageName())){
+                        performGlobalAction(GLOBAL_ACTION_HOME);
+                    }
+                }
+            }else{
+                if(ownerScopeSession!=current)bindOwnerScopeSession(current);
+                if(ownerScopeSession==current){
+                    long deadline=LauncherUiDecisions.scopeDeadlineElapsed(
+                            current.startedElapsed,current.expiresElapsed,ownerScopeConfirmed,ownerScopeUnverifiedSince);
+                    if(!current.isActive(now)||(deadline>0L&&now>=deadline)){
+                        enforceOwnerScopeDeadline(current);
+                    }else if(ownerScopeDeadlineRunnable==null){
+                        scheduleOwnerScopeDeadline(current);
+                    }
+                }
+            }
         }
         maintenanceHandler.postDelayed(this,5000L);
     }};
@@ -137,6 +266,7 @@ public class GuardService extends AccessibilityService {
 
     @Override public void onDestroy() {
         connected=false;if(active==this)active=null;
+        resetOwnerScopeTracking();
         maintenanceHandler.removeCallbacks(maintenanceExpiry);maintenanceHandler.removeCallbacks(activeSync);
         if(settingsContentObserver!=null){try{getContentResolver().unregisterContentObserver(settingsContentObserver);}catch(RuntimeException ignored){ }settingsContentObserver=null;}
         if(settingsPolicyReceiver!=null){try{unregisterReceiver(settingsPolicyReceiver);}catch(RuntimeException ignored){ }settingsPolicyReceiver=null;}
@@ -158,6 +288,43 @@ public class GuardService extends AccessibilityService {
         try{org.json.JSONObject m=OfflineSessionJournal.maintenance(this);return m!=null&&m.optBoolean("policy_released")&&!EnterprisePolicy.ownerPresentVerified(this);}
         catch(Exception e){return false;}
     }
+    private LauncherUiDecisions.ScopeEventVerdict handleOwnerScopeNoise(boolean isWindowStateChanged, String pkg, String className) {
+        PermissionChecklist.ScopeSession scope = Prefs.permissionScopeSession();
+        if (scope == null) return LauncherUiDecisions.ScopeEventVerdict.BLOCK_AND_HOME;
+        if (scope != ownerScopeSession) {
+            bindOwnerScopeSession(scope);
+        }
+        boolean locked = LockController.gate(this) || TimedLock.active(this);
+        long nowElapsed = android.os.SystemClock.elapsedRealtime();
+        LauncherUiDecisions.ScopeEventVerdict verdict = scope.evaluateEvent(
+                nowElapsed,
+                Prefs.getRegistryDeviceKey(this),
+                OfflineSessionJournal.revoked(this),
+                OfflineSessionJournal.maintenanceLocked(this),
+                locked,
+                connected,
+                isWindowStateChanged,
+                pkg,
+                className,
+                ownerScopeConfirmed,
+                ownerScopeUnverifiedSince);
+        if (verdict == LauncherUiDecisions.ScopeEventVerdict.ALLOW_CONFIRMED) {
+            ownerScopeConfirmed = true;
+            ownerScopeUnverifiedSince = 0L;
+            ownerScopeLastPkg = pkg;
+            scheduleOwnerScopeDeadline(scope);
+            return verdict;
+        }
+        if (verdict == LauncherUiDecisions.ScopeEventVerdict.IGNORE_NOISE) {
+            if (isWindowStateChanged && ownerScopeUnverifiedSince <= 0L) {
+                ownerScopeUnverifiedSince = nowElapsed;
+            }
+            scheduleOwnerScopeDeadline(scope);
+            return verdict;
+        }
+        return verdict;
+    }
+
     @Override public void onAccessibilityEvent(AccessibilityEvent event) {
         if(releaseRequested()){disableSelf();return;}
         if (event == null || event.getPackageName() == null) return;
@@ -167,8 +334,24 @@ public class GuardService extends AccessibilityService {
         // Dedicated strict check for an active Owner permission-fix session BEFORE the early Owner return.
         // Outside a scoped permission session, Owner continues returning early unchanged.
         if (EnterprisePolicy.isOwner(this)) {
+            if (pkg.equals(getPackageName())) {
+                resetOwnerScopeTracking();
+                return;
+            }
             if (Prefs.isPermissionFixSession() && !pkg.equals(getPackageName()) && !isAlwaysAllowedSystem(pkg)) {
+                boolean isWindowStateChanged = event.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED;
+                LauncherUiDecisions.ScopeEventVerdict verdict =
+                        handleOwnerScopeNoise(isWindowStateChanged, pkg, className);
+                if (verdict == LauncherUiDecisions.ScopeEventVerdict.IGNORE_NOISE) {
+                    return;
+                }
+                // Fail closed through the existing pinned-screen guard: any non-confirmed event
+                // gets an empty class, which never matches a scoped target, so the guard denies it.
+                if (verdict != LauncherUiDecisions.ScopeEventVerdict.ALLOW_CONFIRMED) {
+                    className = "";
+                }
                 if (!Prefs.allowsScopedSettingsScreen(this, pkg, className)) {
+                    resetOwnerScopeTracking();
                     Prefs.clearPermissionFixSession();
                     performGlobalAction(GLOBAL_ACTION_HOME);
                 }
@@ -270,6 +453,7 @@ public class GuardService extends AccessibilityService {
 
     @Override public boolean onUnbind(android.content.Intent intent) {
         connected=false;if(active==this)active=null;
+        resetOwnerScopeTracking();
         return super.onUnbind(intent);
     }
 

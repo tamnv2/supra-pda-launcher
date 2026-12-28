@@ -959,13 +959,78 @@ pub fn shift_label(code:&str)->&'static str{
     }
 }
 
+pub fn vn_today_from_utc(now_utc:chrono::DateTime<chrono::Utc>)->chrono::NaiveDate{
+    let vn_offset=chrono::FixedOffset::east_opt(7*3600).expect("UTC+7 offset valid");
+    now_utc.with_timezone(&vn_offset).date_naive()
+}
+
+pub fn vn_today()->chrono::NaiveDate{
+    vn_today_from_utc(chrono::Utc::now())
+}
+
+pub fn format_iso_date(d:chrono::NaiveDate)->String{
+    d.format("%Y-%m-%d").to_string()
+}
+
+pub fn format_vn_date(d:chrono::NaiveDate)->String{
+    d.format("%d/%m/%Y").to_string()
+}
+
+pub fn parse_iso_date(s:&str)->Option<chrono::NaiveDate>{
+    let trimmed=s.trim();
+    let b=trimmed.as_bytes();
+    if b.len()!=10||b[4]!=b'-'||b[7]!=b'-'{return None;}
+    if !b.iter().enumerate().all(|(i,c)|i==4||i==7||c.is_ascii_digit()){return None;}
+    let y:i32=trimmed[0..4].parse().ok()?;
+    let m:u32=trimmed[5..7].parse().ok()?;
+    let d:u32=trimmed[8..10].parse().ok()?;
+    chrono::NaiveDate::from_ymd_opt(y,m,d)
+}
+
+pub fn format_iso_as_vn_date(s:&str)->String{
+    parse_iso_date(s).map(format_vn_date).unwrap_or_else(||s.trim().to_owned())
+}
+
 pub fn is_iso_business_date(s:&str)->bool{
-    let b=s.trim().as_bytes();
-    if b.len()!=10||b[4]!=b'-'||b[7]!=b'-'{return false;}
-    if !b.iter().enumerate().all(|(i,c)|i==4||i==7||c.is_ascii_digit()){return false;}
-    let m:u32=s[5..7].parse().unwrap_or(0);
-    let d:u32=s[8..10].parse().unwrap_or(0);
-    (1..=12).contains(&m)&&(1..=31).contains(&d)
+    parse_iso_date(s).is_some()
+}
+
+pub fn days_in_month(year:i32,month:u32)->u32{
+    if !(1..=12).contains(&month){return 0;}
+    let (ny,nm)=if month==12{(year+1,1)}else{(year,month+1)};
+    let Some(first)=chrono::NaiveDate::from_ymd_opt(year,month,1) else {return 0;};
+    let Some(next)=chrono::NaiveDate::from_ymd_opt(ny,nm,1) else {return 0;};
+    (next-first).num_days().max(0) as u32
+}
+
+pub fn shift_calendar_month(year:i32,month:u32,delta_months:i32)->(i32,u32){
+    let clamped_m=month.clamp(1,12) as i32;
+    let total=(year*12+(clamped_m-1)).saturating_add(delta_months);
+    let min_total=2000*12;
+    let max_total=2100*12+11;
+    let bounded=total.clamp(min_total,max_total);
+    (bounded.div_euclid(12),(bounded.rem_euclid(12)+1) as u32)
+}
+
+pub fn shift_calendar_year(year:i32,month:u32,delta_years:i32)->(i32,u32){
+    ((year.saturating_add(delta_years)).clamp(2000,2100),month.clamp(1,12))
+}
+
+/// Returns a Monday-first (T2..CN) calendar grid for `(year, month)`, padded to full 7-day weeks.
+pub fn calendar_month_grid(year:i32,month:u32)->Vec<Option<chrono::NaiveDate>>{
+    use chrono::Datelike;
+    let Some(first)=chrono::NaiveDate::from_ymd_opt(year,month,1) else {return Vec::new();};
+    let lead=first.weekday().num_days_from_monday() as usize;
+    let dim=days_in_month(year,month);
+    let mut cells=Vec::with_capacity(((lead+dim as usize+6)/7)*7);
+    cells.resize(lead,None);
+    for day in 1..=dim{
+        cells.push(chrono::NaiveDate::from_ymd_opt(year,month,day));
+    }
+    while cells.len()%7!=0{
+        cells.push(None);
+    }
+    cells
 }
 
 pub fn shift_column_display(row:&Value,server_shift_v1:bool)->ShiftCellInfo{
@@ -2048,5 +2113,55 @@ mod tests{
         let lv_leg=classify_timed_lock(&row_legacy,at);
         assert!(!lv_leg.is_active());
         assert_eq!(lv_leg.command_status,TimedLockCommandStatus::Received);
+    }
+
+    #[test]
+    fn pack7_3a_vn_today_utc_boundary_and_calendar_math(){
+        use chrono::{Datelike,TimeZone,Utc};
+        // 16:59:59 UTC -> 23:59:59 UTC+7 (same day)
+        let before_midnight_vn=Utc.with_ymd_and_hms(2026,12,28,16,59,59).unwrap();
+        assert_eq!(vn_today_from_utc(before_midnight_vn),chrono::NaiveDate::from_ymd_opt(2026,12,28).unwrap());
+        // 17:00:00 UTC -> 00:00:00 UTC+7 (next day)
+        let at_midnight_vn=Utc.with_ymd_and_hms(2026,12,28,17,0,0).unwrap();
+        assert_eq!(vn_today_from_utc(at_midnight_vn),chrono::NaiveDate::from_ymd_opt(2026,12,29).unwrap());
+        // Year rollover at 17:00 UTC on Dec 31 -> Jan 1 next year in VN
+        let new_year_vn=Utc.with_ymd_and_hms(2026,12,31,17,0,0).unwrap();
+        assert_eq!(vn_today_from_utc(new_year_vn),chrono::NaiveDate::from_ymd_opt(2027,1,1).unwrap());
+
+        // Short months & leap years
+        assert_eq!(days_in_month(2025,2),28);
+        assert_eq!(days_in_month(2026,2),28);
+        assert_eq!(days_in_month(2024,2),29);
+        assert_eq!(days_in_month(2028,2),29);
+        assert_eq!(days_in_month(2100,2),28);
+        assert_eq!(days_in_month(2000,2),29);
+        assert_eq!(days_in_month(2026,4),30);
+        assert_eq!(days_in_month(2026,12),31);
+
+        // ISO validation rejects impossible calendar dates
+        assert!(is_iso_business_date("2024-02-29"));
+        assert!(!is_iso_business_date("2026-02-29"));
+        assert!(!is_iso_business_date("2026-04-31"));
+        assert_eq!(format_iso_as_vn_date("2026-12-28"),"28/12/2026");
+
+        // Month & year rollover
+        assert_eq!(shift_calendar_month(2026,1,-1),(2025,12));
+        assert_eq!(shift_calendar_month(2026,12,1),(2027,1));
+        assert_eq!(shift_calendar_year(2026,2,-1),(2025,2));
+        assert_eq!(shift_calendar_year(2026,2,1),(2027,2));
+
+        // Monday-first grid alignment (2026-02-01 is Sunday -> index 6)
+        let grid_feb26=calendar_month_grid(2026,2);
+        assert_eq!(grid_feb26.len()%7,0);
+        assert!(grid_feb26[0..6].iter().all(Option::is_none));
+        assert_eq!(grid_feb26[6],chrono::NaiveDate::from_ymd_opt(2026,2,1));
+        assert_eq!(grid_feb26[6].unwrap().weekday(),chrono::Weekday::Sun);
+        let non_empty:Vec<_>=grid_feb26.iter().flatten().collect();
+        assert_eq!(non_empty.len(),28);
+
+        // Leap Feb 2024 has 29 days
+        let grid_feb24=calendar_month_grid(2024,2);
+        assert_eq!(grid_feb24.iter().flatten().count(),29);
+        assert_eq!(grid_feb24.iter().flatten().last().copied(),chrono::NaiveDate::from_ymd_opt(2024,2,29));
     }
 }

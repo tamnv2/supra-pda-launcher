@@ -28,6 +28,33 @@ final class OfflineSessionJournal {
     private static volatile java.util.Set<String> cachedApprovals;
     private static volatile java.util.Set<String> cachedPackageDeny;
     private static volatile boolean cachedConflict;
+    static final class LocalPolicyOutcomeEvent {
+        final String deviceKey;
+        final String packageName;
+        final String eventId;
+        final boolean conflict;
+        final long seq;
+        LocalPolicyOutcomeEvent(String deviceKey, String packageName, String eventId, boolean conflict, long seq) {
+            this.deviceKey = deviceKey == null ? "" : deviceKey;
+            this.packageName = packageName == null ? "" : packageName;
+            this.eventId = eventId == null ? "" : eventId;
+            this.conflict = conflict;
+            this.seq = seq;
+        }
+    }
+    private static final java.util.concurrent.atomic.AtomicLong LOCAL_POLICY_SEQ = new java.util.concurrent.atomic.AtomicLong();
+    private static volatile LocalPolicyOutcomeEvent lastLocalPolicyOutcome;
+    static LocalPolicyOutcomeEvent lastLocalPolicyOutcome() { return lastLocalPolicyOutcome; }
+    private static final LauncherUiDecisions.LocalPolicyOutcomeInbox localPolicyOutcomeInbox =
+            new LauncherUiDecisions.LocalPolicyOutcomeInbox();
+    static LauncherUiDecisions.LocalPolicyOutcomeInbox.Entry takeLocalPolicyOutcome(
+            String deviceKey, String eventId, String packageName) {
+        return localPolicyOutcomeInbox.take(deviceKey, eventId, packageName);
+    }
+    static boolean hasConflict(Context c) {
+        if (!enrolled(c)) return false;
+        try { current(c); return cachedConflict; } catch (Exception e) { return false; }
+    }
     private OfflineSessionJournal() {}
 
     static SharedPreferences prefs(Context c) {
@@ -54,6 +81,7 @@ final class OfflineSessionJournal {
         if (!prefs(c).edit().clear().commit())
             throw new IllegalStateException("Revocation cleanup failed");
         cached = null; cachedApprovals = null; cachedPackageDeny = null; cachedConflict = false;
+        localPolicyOutcomeInbox.clear();
     }
     private static KeyStore keyStore() throws Exception {
         KeyStore ks=KeyStore.getInstance("AndroidKeyStore");
@@ -410,7 +438,7 @@ final class OfflineSessionJournal {
         for(JSONObject rule:local.values())result.put(rule);
         return result;
     }
-    static synchronized void queueLocalPolicy(Context c,String pkg,boolean allowed)throws Exception{
+    static synchronized String queueLocalPolicy(Context c,String pkg,boolean allowed)throws Exception{
         if(reapprovalPending(c)||maintenanceLocked(c))throw new IllegalStateException("Maintenance locked");
         if(LauncherOperationalState.isDepartmentLentOut(c))throw new IllegalStateException("Thiết bị đang cho bộ phận khác mượn");
         if(!Prefs.isAdminSession(c))throw new IllegalStateException("Admin session required");
@@ -424,12 +452,14 @@ final class OfflineSessionJournal {
         for(int i=0;i<effective.length();i++){JSONObject rule=effective.getJSONObject(i);
             if(j.getString("device").equals(rule.getString("device_key"))&&pkg.equals(rule.getString("package_name"))
                 &&cert.equals(rule.getString("cert_hash")))expected=rule.getInt("allowed");}
-        if(expected==(allowed?1:0))return;
-        queue.put(new JSONObject().put("event_id",java.util.UUID.randomUUID().toString()).put("package_name",pkg)
+        if(expected==(allowed?1:0))return null;
+        String eventId=java.util.UUID.randomUUID().toString();
+        queue.put(new JSONObject().put("event_id",eventId).put("package_name",pkg)
             .put("cert_hash",cert).put("expected",expected).put("allowed",allowed));
         j.put("pending_policy",queue);
         j.put("approved",new JSONArray(ManagedApps.approved(j.getString("device"),policyWithLocal(j,j.getJSONArray("policy")),apps,packageDenySet(j))));
         save(c,j,state(j));
+        return eventId;
     }
     static synchronized JSONArray pendingPolicy(Context c)throws Exception{return localPolicyQueue(read(c));}
     static synchronized void finishLocalPolicy(Context c,JSONObject event,boolean conflict,JSONObject remote,JSONArray apps)throws Exception{
@@ -453,6 +483,33 @@ final class OfflineSessionJournal {
             .put("device_policy_revision",devRev).put("package_deny",new JSONArray(deny))
             .put("approved",new JSONArray(ManagedApps.approved(j.getString("device"),policyWithLocal(j,policy),apps,deny)));
         save(c,j,state(j));
+        lastLocalPolicyOutcome = new LocalPolicyOutcomeEvent(
+                j.getString("device"),
+                event.optString("package_name",""),
+                event.optString("event_id",""),
+                conflict,
+                LOCAL_POLICY_SEQ.incrementAndGet());
+        LauncherUiDecisions.LocalPolicyOutcomeInbox.Entry out =
+                new LauncherUiDecisions.LocalPolicyOutcomeInbox.Entry(
+                        lastLocalPolicyOutcome.deviceKey,
+                        lastLocalPolicyOutcome.packageName,
+                        lastLocalPolicyOutcome.eventId,
+                        lastLocalPolicyOutcome.conflict,
+                        lastLocalPolicyOutcome.seq);
+        localPolicyOutcomeInbox.record(out);
+    }
+    /** Re-evaluates local approved cache against the currently stored policy and installed apps.
+     * Never changes revisions, pending queue, conflict flags, cert checks, or package_deny. */
+    static synchronized boolean recomputeApprovedFromStoredPolicy(Context c,JSONArray apps)throws Exception{
+        if(!enrolled(c)||revoked(c))return false;
+        JSONObject j=read(c);
+        java.util.Set<String> deny=packageDenySet(j);
+        JSONArray effective=policyWithLocal(j,j.getJSONArray("policy"));
+        java.util.Set<String> allowed=ManagedApps.approved(j.getString("device"),effective,apps,deny);
+        if(allowed.equals(approvalSet(j)))return false;
+        j.put("approved",new JSONArray(allowed));
+        save(c,j,state(j));
+        return true;
     }
     static synchronized void applyPolicy(Context c,JSONObject response,JSONArray apps)throws Exception{
         JSONObject j=read(c);long rev=response.getLong("policy_rev");

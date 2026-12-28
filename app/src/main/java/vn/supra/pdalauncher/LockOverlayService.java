@@ -49,7 +49,15 @@ public class LockOverlayService extends Service {
         detail.setText(reason==null||reason.trim().isEmpty()
             ?"Thiết bị đang bị khóa bởi quản trị.\nVui lòng liên hệ quản trị viên."
             :"Thiết bị đang bị khóa bởi quản trị.\n"+reason.trim());
-        root.addView(title);root.addView(detail);
+        TextView instruction=new TextView(this);
+        instruction.setText(LauncherUiDecisions.LOCK_INSTRUCTION_TEXT);
+        instruction.setTextColor(Color.rgb(255,224,130));
+        instruction.setTextSize(18);
+        instruction.setTypeface(android.graphics.Typeface.DEFAULT,android.graphics.Typeface.BOLD);
+        instruction.setGravity(Gravity.CENTER);
+        instruction.setSingleLine(false);
+        instruction.setPadding(48,28,48,0);
+        root.addView(title);root.addView(detail);root.addView(instruction);
         int type=Build.VERSION.SDK_INT>=26?WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY:WindowManager.LayoutParams.TYPE_PHONE;
         WindowManager.LayoutParams params=new WindowManager.LayoutParams(WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,type,
