@@ -88,6 +88,14 @@ jobs:
           sparse-checkout: service/src/pda-manager-relay.ts
           sparse-checkout-cone-mode: false
           persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: tamnv2/supra-inventory
+          ref: 847ef13e9160d6da37e3dba567e5144ec2891421
+          path: .contract-backend-pack6
+          sparse-checkout: service/src/pda-manager-relay.ts
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -98,6 +106,18 @@ jobs:
           test "$(git -C .contract-backend rev-parse HEAD)" = "ea19c6371e01a19356ac8d2a86ccb7ea95ff783d"
           node tools/pda-relay-contract.mjs .contract-backend/service/src/pda-manager-relay.ts pda-relay-contract.json
           test -s pda-relay-contract.json
+      - name: Generate PACK6 G3C contract from exact backend on synthetic SQLite
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expected = '847ef13e9160d6da37e3dba567e5144ec2891421'
+          $actual = (git -C .contract-backend-pack6 rev-parse HEAD).Trim()
+          if ($actual -ne $expected) { throw "PACK6 backend SHA mismatch: expected=$expected actual=$actual" }
+          node tools/pda-relay-pack6-contract.mjs .contract-backend-pack6/service/src/pda-manager-relay.ts pda-relay-pack6-contract.json $expected
+          if ($LASTEXITCODE -ne 0) { throw "PACK6 contract generation failed: exit=$LASTEXITCODE" }
+          if (-not (Test-Path pda-relay-pack6-contract.json) -or (Get-Item pda-relay-pack6-contract.json).Length -le 0) {
+            throw "PACK6 contract fixture missing or empty"
+          }
       - name: Parse production CMD setup script using Windows PowerShell
         shell: powershell
         run: |
@@ -113,6 +133,23 @@ jobs:
         env:
           PDAM_CONTRACT_FIXTURE: ${{ github.workspace }}/pda-relay-contract.json
         run: cargo test --manifest-path manager/Cargo.toml backend_wire_deletion_contract -- --ignored --nocapture
+      - name: Replay PACK6 G3C backend wire in Manager consumer
+        shell: pwsh
+        env:
+          PDAM_PACK6_FIXTURE: ${{ github.workspace }}/pda-relay-pack6-contract.json
+          PDAM_PACK6_SHA: 847ef13e9160d6da37e3dba567e5144ec2891421
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Test-Path $env:PDAM_PACK6_FIXTURE) -or (Get-Item $env:PDAM_PACK6_FIXTURE).Length -le 0) {
+            throw "PDAM_PACK6_FIXTURE missing or empty"
+          }
+          $out = cargo test --manifest-path manager/Cargo.toml --test pack6_g3c_wire_contract pack6_g3c_backend_wire_contract -- --ignored --nocapture 2>&1
+          $code = $LASTEXITCODE
+          $out | ForEach-Object { Write-Host $_ }
+          if ($code -ne 0) { throw "PACK6 consumer test failed: exit=$code" }
+          if (-not (($out -join "`n") -match 'test result: ok\. 1 passed; 0 failed;')) {
+            throw "PACK6 consumer test did not execute exactly 1 test"
+          }
       - name: Build native Manager candidate
         id: manager_build
         if: ${{ !cancelled() }}

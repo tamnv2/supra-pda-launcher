@@ -871,6 +871,7 @@ pub struct SelectionCapabilities{
     pub can_notice:bool,
     pub can_exit_mnv:bool,
     pub can_offline_otp:bool,
+    pub can_shift_change:bool,
     pub can_timed_lock:bool,
     pub can_update_asset:bool,
     pub can_sync_now:bool,
@@ -916,6 +917,7 @@ pub fn compute_selection_capabilities(
     cap.can_notice=active&&only_enrolled&&cap.enrolled_count<=100;
     cap.can_exit_mnv=active&&cap.manual_count==0&&cap.server_loan_count>0&&cap.server_loan_count<=100;
     cap.can_offline_otp=(online||authenticated)&&!busy&&cap.total_selected==1&&cap.enrolled_count==1&&cap.manual_count==0;
+    cap.can_shift_change=active&&only_enrolled&&cap.enrolled_count<=200&&cap.server_loan_count>0;
     cap.can_timed_lock=active&&only_enrolled&&cap.enrolled_count<=100;
     cap.can_update_asset=active&&(cap.enrolled_count+cap.manual_count)>=1;
     cap.can_sync_now=active&&only_enrolled;
@@ -924,6 +926,235 @@ pub fn compute_selection_capabilities(
     cap.can_view_detail_log=cap.total_selected==1&&(cap.enrolled_count==1||cap.manual_count==1);
     cap.can_delete_device=active&&is_owner&&cap.total_selected>0&&(cap.enrolled_count>0||cap.manual_count>0);
     cap
+}
+
+// =============================================================================
+// PACK 6 G4: Shift, Permission Report & Notice Display helpers
+// =============================================================================
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ShiftTone{
+    Assigned,
+    PendingSelection,
+    PendingVerification,
+    Unassigned,
+    Empty,
+    Unsupported,
+}
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct ShiftCellInfo{
+    pub label:String,
+    pub tooltip:String,
+    pub sort_key:String,
+    pub tone:ShiftTone,
+}
+
+pub fn shift_label(code:&str)->&'static str{
+    match code{
+        "CA_1"=>"Ca 1",
+        "CA_2"=>"Ca 2",
+        "CA_HC"=>"Ca HC",
+        _=>"",
+    }
+}
+
+pub fn is_iso_business_date(s:&str)->bool{
+    let b=s.trim().as_bytes();
+    if b.len()!=10||b[4]!=b'-'||b[7]!=b'-'{return false;}
+    if !b.iter().enumerate().all(|(i,c)|i==4||i==7||c.is_ascii_digit()){return false;}
+    let m:u32=s[5..7].parse().unwrap_or(0);
+    let d:u32=s[8..10].parse().unwrap_or(0);
+    (1..=12).contains(&m)&&(1..=31).contains(&d)
+}
+
+pub fn shift_column_display(row:&Value,server_shift_v1:bool)->ShiftCellInfo{
+    if is_unenrolled_asset(row)||pending(row){
+        return ShiftCellInfo{label:"—".into(),tooltip:"Chưa áp dụng Ca làm việc".into(),sort_key:"9".into(),tone:ShiftTone::Empty};
+    }
+    if !server_shift_v1{
+        return ShiftCellInfo{label:"—".into(),tooltip:"Máy chủ chưa hỗ trợ Ca làm việc".into(),sort_key:"8".into(),tone:ShiftTone::Unsupported};
+    }
+    let has_session=!text(row,"session").is_empty();
+    let st=text(row,"shift_status");
+    let code=text(row,"shift_code");
+    let lbl=text(row,"shift_label");
+    let bd=text(row,"shift_business_date");
+    let rev=row.get("shift_revision").and_then(Value::as_i64).unwrap_or(0);
+    let src=text(row,"shift_business_date_source");
+    let verified=row.get("shift_time_verified").and_then(Value::as_bool).unwrap_or(false);
+    let cont=row.get("shift_continued_from_previous_day").and_then(Value::as_bool).unwrap_or(false);
+    if !has_session||st=="IDLE"{
+        return ShiftCellInfo{label:"—".into(),tooltip:"Không có phiên mượn".into(),sort_key:"7".into(),tone:ShiftTone::Empty};
+    }
+    match st{
+        "ASSIGNED"=>{
+            let shown=if !lbl.is_empty(){lbl.to_owned()}else{shift_label(code).to_owned()};
+            let shown=if shown.is_empty(){code.to_owned()}else{shown};
+            let mut tip=format!("Ca: {shown}");
+            if !bd.is_empty(){tip.push_str(&format!("\nNgày nghiệp vụ: {bd}"));}
+            if rev>0{tip.push_str(&format!("\nRevision Ca: {rev}"));}
+            if cont{tip.push_str("\nNối từ ngày trước (D-1)");}
+            if !src.is_empty(){tip.push_str(&format!("\nNguồn ngày: {src}"));}
+            tip.push_str(if verified{"\nGiờ sự kiện: Đã xác minh"}else{"\nGiờ sự kiện: Chưa xác minh độc lập"});
+            let sort=match code{"CA_1"=>"1_CA_1","CA_2"=>"2_CA_2","CA_HC"=>"3_CA_HC",_=>"3_OTHER"}.to_owned();
+            ShiftCellInfo{label:shown,tooltip:tip,sort_key:sort,tone:ShiftTone::Assigned}
+        }
+        "PENDING_SHIFT_VERIFICATION"=>{
+            ShiftCellInfo{
+                label:"Chờ xác minh".into(),
+                tooltip:"Chờ xác minh Ca — cần quản trị viên xác nhận ngày nghiệp vụ trong hộp thoại Đổi ca.".into(),
+                sort_key:"4_VERIFY".into(),
+                tone:ShiftTone::PendingVerification,
+            }
+        }
+        "PENDING_SELECTION"=>{
+            let mut tip="Chờ nhân viên chọn Ca lần đầu".to_owned();
+            if !bd.is_empty(){tip.push_str(&format!(" (ngày {bd})"));}
+            ShiftCellInfo{label:"Chờ chọn".into(),tooltip:tip,sort_key:"5_SELECT".into(),tone:ShiftTone::PendingSelection}
+        }
+        "UNASSIGNED"=>{
+            ShiftCellInfo{
+                label:"Chưa gán".into(),
+                tooltip:"Phiên cũ hoặc thiếu dữ liệu Ca — quản trị viên có thể gán qua Đổi ca.".into(),
+                sort_key:"6_UNASSIGNED".into(),
+                tone:ShiftTone::Unassigned,
+            }
+        }
+        _=>{
+            ShiftCellInfo{label:"—".into(),tooltip:"Chưa có dữ liệu Ca từ máy chủ".into(),sort_key:"8".into(),tone:ShiftTone::Empty}
+        }
+    }
+}
+
+/// Builds strict preview-pinned `groups[]` for POST /shift-change.
+/// Never reconstructs expectations from the refreshed device table.
+pub fn build_shift_change_groups(preview_groups:&[Value])->Result<Vec<Value>,&'static str>{
+    if preview_groups.is_empty(){return Err("Không có nhóm hợp lệ để đổi Ca.");}
+    let mut out=Vec::with_capacity(preview_groups.len());
+    for g in preview_groups{
+        let emp=text(g,"employee_code");
+        let bd=text(g,"business_date");
+        if emp.is_empty()||!is_iso_business_date(&bd){return Err("Dữ liệu nhóm thiếu MNV hoặc ngày nghiệp vụ hợp lệ.");}
+        let rev=g.get("current_shift_revision").and_then(Value::as_i64).ok_or("Thiếu current_shift_revision từ preview.")?;
+        if rev<0{return Err("Revision Ca không hợp lệ.");}
+        let all_keys=g.get("all_device_keys").and_then(Value::as_array).ok_or("Thiếu all_device_keys từ preview.")?;
+        let mut expected_keys=Vec::with_capacity(all_keys.len());
+        for k in all_keys{
+            let s=k.as_str().ok_or("device_key không hợp lệ.")?;
+            if s.len()!=64{return Err("device_key không hợp lệ.");}
+            expected_keys.push(Value::String(s.to_owned()));
+        }
+        if expected_keys.is_empty(){return Err("Nhóm không có thiết bị nào.");}
+        let all_sessions=g.get("all_sessions").and_then(Value::as_object).ok_or("Thiếu all_sessions từ preview.")?;
+        if all_sessions.len()!=expected_keys.len(){return Err("expected_sessions không khớp số lượng all_device_keys.");}
+        let mut item=serde_json::json!({
+            "employee_code":emp,
+            "business_date":bd,
+            "expected_shift_revision":rev,
+            "expected_device_keys":expected_keys,
+            "expected_sessions":Value::Object(all_sessions.clone()),
+        });
+        if let Some(unres)=g.get("unresolved_device_keys").and_then(Value::as_array).filter(|a|!a.is_empty()){
+            item["resolve_device_keys"]=Value::Array(unres.clone());
+        }
+        out.push(item);
+    }
+    Ok(out)
+}
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct PermissionReportSummary{
+    pub reported:bool,
+    pub mode_label:String,
+    pub headline:String,
+    pub missing_badge_count:i64,
+    pub grantable_missing:Vec<String>,
+    pub os_or_hw_limits:Vec<String>,
+    pub policy_items:Vec<String>,
+    pub exceptions_summary:String,
+}
+
+pub fn permission_report_summary(row:&Value)->PermissionReportSummary{
+    let Some(pr)=row.get("permission_report").and_then(Value::as_object) else {
+        return PermissionReportSummary{
+            reported:false,mode_label:"—".into(),headline:"Chưa báo cáo quyền (chưa có dữ liệu từ PDA)".into(),
+            missing_badge_count:0,grantable_missing:Vec::new(),os_or_hw_limits:Vec::new(),policy_items:Vec::new(),exceptions_summary:"—".into(),
+        };
+    };
+    if pr.get("reported").and_then(Value::as_bool)!=Some(true){
+        return PermissionReportSummary{
+            reported:false,mode_label:"—".into(),headline:"Chưa báo cáo quyền (không suy ra đủ quyền)".into(),
+            missing_badge_count:0,grantable_missing:Vec::new(),os_or_hw_limits:Vec::new(),policy_items:Vec::new(),exceptions_summary:"—".into(),
+        };
+    }
+    let mode=pr.get("mode").and_then(Value::as_str).unwrap_or("");
+    let mode_label=match mode{
+        "DEVICE_OWNER"=>"Device Owner".into(),
+        "STANDARD"=>"Launcher thường".into(),
+        _=>"Không rõ".into(),
+    };
+    let missing=pr.get("missing_badge_count").and_then(Value::as_i64).unwrap_or(0);
+    let mut grantable_missing=Vec::new();
+    let mut os_or_hw_limits=Vec::new();
+    let mut policy_items=Vec::new();
+    if let Some(items)=pr.get("items").and_then(Value::as_array){
+        for it in items{
+            let key=it.get("key").and_then(Value::as_str).unwrap_or("");
+            let cat=it.get("category").and_then(Value::as_str).unwrap_or("");
+            let granted=it.get("granted").and_then(Value::as_bool).unwrap_or(false);
+            let badge=it.get("badge").and_then(Value::as_bool).unwrap_or(false);
+            let reason=it.get("reason").and_then(Value::as_str).unwrap_or("");
+            let entry=if reason.is_empty(){key.to_owned()}else{format!("{key} ({reason})")};
+            match cat{
+                "OS_OR_ROM_LIMITED"|"HARDWARE_ABSENT"=>os_or_hw_limits.push(entry),
+                "POLICY_MANAGED"=>policy_items.push(entry),
+                _ if !granted||badge=>grantable_missing.push(entry),
+                _=>{}
+            }
+        }
+    }
+    let headline=if missing>0||!grantable_missing.is_empty(){
+        format!("Thiếu {missing} quyền cấp được ({mode_label})")
+    }else{
+        format!("Đủ quyền bắt buộc ({mode_label})")
+    };
+    let exceptions_summary=match pr.get("exceptions").and_then(Value::as_object){
+        None=>"Không có ngoại lệ".into(),
+        Some(ex)=>{
+            let mut parts=Vec::new();
+            if let Some(r)=ex.get("ringer").and_then(Value::as_str).filter(|r|*r!="NORMAL"){
+                parts.push(format!("Chuông: {r}"));
+            }
+            if let Some(vols)=ex.get("volumes").and_then(Value::as_object){
+                for (k,v) in vols{
+                    if let Some(n)=v.as_i64(){parts.push(format!("{k}:{n}"));}
+                }
+            }
+            if let Some(togs)=ex.get("toggles").and_then(Value::as_object){
+                for (k,v) in togs{
+                    if v.as_bool()==Some(true){parts.push(format!("{k}=BẬT"));}
+                }
+            }
+            if parts.is_empty(){"Không có ngoại lệ".into()}else{parts.join(", ")}
+        }
+    };
+    PermissionReportSummary{reported:true,mode_label,headline,missing_badge_count:missing,grantable_missing,os_or_hw_limits,policy_items,exceptions_summary}
+}
+
+pub fn notice_display_status_label(display_status:&str)->&'static str{
+    match display_status{
+        "QUEUED_UNSENT"=>"Chờ gửi tới PDA",
+        "DELIVERED_UNREPORTED"=>"Đã chuyển tới PDA — chưa báo hiển thị",
+        "DEFERRED_BLOCKED"=>"Chưa thể hiện (bị chặn/thiếu quyền)",
+        "FALLBACK_NOTIFIED"=>"Thông báo dự phòng (client cũ)",
+        "DISPLAYED"=>"Đã hiển thị trên PDA",
+        "DISMISSED"=>"Đã đọc (ACK)",
+        "REVOKED_PENDING"=>"Đã thu hồi — chờ PDA xác nhận đóng",
+        "REVOKED_CONFIRMED"=>"Đã thu hồi — PDA đã đóng",
+        "EXPIRED"=>"Hết hạn",
+        _=>"Chưa rõ trạng thái",
+    }
 }
 
 #[derive(Debug,Clone,PartialEq,Eq)]

@@ -49,8 +49,32 @@ fn valid_test_base_url(raw:&str)->bool{
         &&(url.scheme()=="https"||(url.scheme()=="http"&&matches!(host,"127.0.0.1"|"localhost"|"::1")))
 }
 const MAX_BODY:u64=16*1024*1024;
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ServiceFault {Transport,Http5xx(u16)}
 #[derive(Debug,PartialEq,Eq)]
 pub enum RelayError {Auth,AuthDetail(&'static str,u64,Option<String>),Transport,Http(u16),Malformed,LocalStorage,HistoryBootstrap}
+fn transport_error_kind(err:&reqwest::Error)->&'static str{
+    if err.is_timeout(){"TIMEOUT"}
+    else if err.is_connect(){"CONNECT_ERROR"}
+    else if err.is_body()||err.is_decode(){"BODY_ERROR"}
+    else{"TRANSPORT_ERROR"}
+}
+fn io_error_kind(err:&std::io::Error)->&'static str{
+    use std::io::ErrorKind;
+    match err.kind(){
+        ErrorKind::TimedOut=>"TIMEOUT",
+        ErrorKind::ConnectionReset|ErrorKind::ConnectionAborted|ErrorKind::BrokenPipe|ErrorKind::UnexpectedEof=>"CONNECT_ERROR",
+        _=>"BODY_READ_ERROR",
+    }
+}
+fn record_transport_error(route:&str,duration_ms:u64,err:&reqwest::Error)->RelayError{
+    let action=sanitize_route_action(route);
+    crate::diagnostics::record(&action,"error",transport_error_kind(err),None,duration_ms,"");
+    RelayError::Transport
+}
+fn service_fault_from_status(status:u16)->Option<ServiceFault>{
+    if (500..=599).contains(&status){Some(ServiceFault::Http5xx(status))}else{None}
+}
 fn client()->Result<Client,RelayError>{
     let builder=Client::builder().redirect(reqwest::redirect::Policy::none());
     #[cfg(not(feature="test-endpoint"))]
@@ -69,6 +93,9 @@ fn decode(r:reqwest::blocking::Response)->Result<Value,RelayError>{
     decode_with_meta("",0,r)
 }
 fn decode_with_meta(route:&str,duration_ms:u64,r:reqwest::blocking::Response)->Result<Value,RelayError>{
+    decode_with_meta_fault(route,duration_ms,r).map_err(|(e,_)|e)
+}
+fn decode_with_meta_fault(route:&str,duration_ms:u64,r:reqwest::blocking::Response)->Result<Value,(RelayError,Option<ServiceFault>)>{
     let status=r.status().as_u16();
     let action=sanitize_route_action(route);
     let header_corr=r.headers().get("x-correlation-id")
@@ -151,7 +178,7 @@ fn decode_with_meta(route:&str,duration_ms:u64,r:reqwest::blocking::Response)->R
                 };
                 if let Some(code)=known{
                     crate::diagnostics::record(&action, "error", code, Some(status), duration_ms, correlation.as_deref().unwrap_or(""));
-                    return Err(RelayError::AuthDetail(code,retry,correlation));
+                    return Err((RelayError::AuthDetail(code,retry,correlation),service_fault_from_status(status)));
                 }
                 let sanitized_code=sanitize_relay_error_code(code);
                 if !sanitized_code.is_empty(){
@@ -163,13 +190,16 @@ fn decode_with_meta(route:&str,duration_ms:u64,r:reqwest::blocking::Response)->R
         if !logged{
             crate::diagnostics::record(&action, "error", &format!("HTTP_{status}"), Some(status), duration_ms, &header_corr);
         }
-        if status==401||status==403{return Err(RelayError::Auth);}
-        return Err(RelayError::Http(status));
+        if status==401||status==403{return Err((RelayError::Auth,None));}
+        return Err((RelayError::Http(status),service_fault_from_status(status)));
     }
     let mut bytes=Vec::new();
-    r.take(MAX_BODY+1).read_to_end(&mut bytes).map_err(|_|RelayError::Transport)?;
-    if bytes.len() as u64>MAX_BODY{return Err(RelayError::Malformed);}
-    serde_json::from_slice(&bytes).map_err(|_|RelayError::Malformed)
+    r.take(MAX_BODY+1).read_to_end(&mut bytes).map_err(|e|{
+        crate::diagnostics::record(&action,"error",io_error_kind(&e),Some(status),duration_ms,&header_corr);
+        (RelayError::Transport,Some(ServiceFault::Transport))
+    })?;
+    if bytes.len() as u64>MAX_BODY{return Err((RelayError::Malformed,None));}
+    serde_json::from_slice(&bytes).map_err(|_|(RelayError::Malformed,None))
 }
 pub fn sanitize_relay_error_code(raw:&str)->String{
     raw.to_ascii_uppercase().chars().filter(|c|c.is_ascii_uppercase()||c.is_ascii_digit()||*c=='_').take(64).collect()
@@ -186,7 +216,7 @@ impl Session{
         Ok(Self{bearer,expires:Instant::now()+Duration::from_millis(remaining),expires_at:expires,remember,remember_expires})
     }
 }
-pub struct RelayClient{http:Client,session:RefCell<Session>,client_id:String}
+pub struct RelayClient{http:Client,session:RefCell<Session>,client_id:String,last_fault:RefCell<Option<ServiceFault>>}
 #[derive(Deserialize,Serialize)]
 struct WireEvent {seq:i64,event:WireLoan}
 #[derive(Deserialize,Serialize)]
@@ -209,6 +239,10 @@ struct SyncPage {#[serde(default)] archive:Option<Vec<Value>>,events:Vec<WireEve
     #[serde(default)] locate_v1:Option<bool>,
     #[serde(default)] locate_modes:Option<Vec<String>>,
     #[serde(default)] notice_revoke_v1:Option<bool>,
+    #[serde(default)] shift_v1:Option<bool>,
+    #[serde(default)] shift_codes:Option<Vec<String>>,
+    #[serde(default)] permission_report_v1:Option<bool>,
+    #[serde(default)] notice_display_v1:Option<bool>,
     #[serde(default)] ota_target:Option<Value>}
 const KPI_KEYS:[&str;8]=["available","borrowed","broken","damaged","locked","pending_approval","pending_repair","total"];
 /// The KPI snapshot is a readback assertion: only trust it when it describes
@@ -243,24 +277,47 @@ fn validate_rules(rules:&[Value])->bool{
     true
 }
 impl RelayClient{
+    pub fn take_service_fault(&self)->Option<ServiceFault>{self.last_fault.borrow_mut().take()}
+    pub fn clear_service_fault(&self){*self.last_fault.borrow_mut()=None;}
+    fn note_fault(&self,fault:ServiceFault){
+        let mut cur=self.last_fault.borrow_mut();
+        if cur.is_none(){*cur=Some(fault);}
+    }
     /// Dedicated opaque PDA Manager session; no Inventory interactive/Agent session.
+    pub fn login_privileged_with_fault(username:&str,proof:&str,client_id:String)->Result<Self,(RelayError,Option<ServiceFault>)>{
+        let http=client().map_err(|e|(e,Some(ServiceFault::Transport)))?;
+        let body=serde_json::to_vec(&json!({"username":username,"password":proof,"remember":true})).map_err(|_|(RelayError::Malformed,None))?;
+        let started=Instant::now();
+        let resp=http.post(format!("{}/api/pda-manager/auth/login",selected_base_url()))
+            .header("Content-Type","application/json").body(body).send().map_err(|e|{
+                (record_transport_error("auth/login",started.elapsed().as_millis() as u64,&e),Some(ServiceFault::Transport))
+            })?;
+        let reply=decode_with_meta_fault("auth/login",started.elapsed().as_millis() as u64,resp)?;
+        let session=Session::from_reply(&reply).map_err(|e|(e,None))?;
+        Ok(Self{http,session:RefCell::new(session),client_id,last_fault:RefCell::new(None)})
+    }
     pub fn login_privileged(username:&str,proof:&str,client_id:String)->Result<Self,RelayError>{
-        let http=client()?;
-        let body=serde_json::to_vec(&json!({"username":username,"password":proof,"remember":true})).map_err(|_|RelayError::Malformed)?;
-        let reply=decode(http.post(format!("{}/api/pda-manager/auth/login",selected_base_url()))
-            .header("Content-Type","application/json").body(body).send().map_err(|_|RelayError::Transport)?)?;
-        Ok(Self{http,session:RefCell::new(Session::from_reply(&reply)?),client_id})
+        Self::login_privileged_with_fault(username,proof,client_id).map_err(|(e,_)|e)
     }
     pub fn login_authenticator(username:&str,proof:&str,client_id:String)->Result<Self,RelayError>{
         let http=client()?;
-        let reply=decode(http.post(format!("{}/api/pda-manager/auth/totp-login",selected_base_url())).header("Content-Type","application/json").body(json!({"username":username,"password":proof,"remember":true}).to_string()).send().map_err(|_|RelayError::Transport)?)?;
-        Ok(Self{http,session:RefCell::new(Session::from_reply(&reply)?),client_id})
+        let started=Instant::now();
+        let resp=http.post(format!("{}/api/pda-manager/auth/totp-login",selected_base_url())).header("Content-Type","application/json").body(json!({"username":username,"password":proof,"remember":true}).to_string()).send().map_err(|e|record_transport_error("auth/totp-login",started.elapsed().as_millis() as u64,&e))?;
+        let reply=decode_with_meta("auth/totp-login",started.elapsed().as_millis() as u64,resp)?;
+        Ok(Self{http,session:RefCell::new(Session::from_reply(&reply)?),client_id,last_fault:RefCell::new(None)})
     }
     pub(crate) fn auth_action(&self,operation:&str,body:Value)->Result<Value,RelayError>{
         if !self.session_valid(){return Err(RelayError::Auth);}
+        let route=format!("auth/{operation}");
         let started=Instant::now();
-        let resp=self.http.post(format!("{}/api/pda-manager/auth/{operation}",selected_base_url())).bearer_auth(&self.session.borrow().bearer).header("Content-Type","application/json").body(body.to_string()).send().map_err(|_|RelayError::Transport)?;
-        decode_with_meta(&format!("auth/{operation}"),started.elapsed().as_millis() as u64,resp)
+        let resp=self.http.post(format!("{}/api/pda-manager/auth/{operation}",selected_base_url())).bearer_auth(&self.session.borrow().bearer).header("Content-Type","application/json").body(body.to_string()).send().map_err(|e|{
+            self.note_fault(ServiceFault::Transport);
+            record_transport_error(&route,started.elapsed().as_millis() as u64,&e)
+        })?;
+        match decode_with_meta_fault(&route,started.elapsed().as_millis() as u64,resp){
+            Ok(v)=>Ok(v),
+            Err((e,fault))=>{if let Some(f)=fault{self.note_fault(f);} Err(e)}
+        }
     }
     pub fn begin_authenticator(&self,username:&str,proof:&str)->Result<Value,RelayError>{
         self.auth_action("totp-begin",json!({"username":username,"password":proof}))
@@ -271,16 +328,18 @@ impl RelayClient{
     }
     pub fn business_step_up(&self,code:&str)->Result<Self,RelayError>{
         let reply=self.auth_action("business-proof",json!({"code":code}))?;
-        Ok(Self{http:self.http.clone(),session:RefCell::new(Session::from_reply(&reply)?),client_id:self.client_id.clone()})
+        Ok(Self{http:self.http.clone(),session:RefCell::new(Session::from_reply(&reply)?),client_id:self.client_id.clone(),last_fault:RefCell::new(None)})
     }
     pub fn saved_session(&self)->Value{let s=self.session.borrow();json!({"token":s.bearer,"expires_at":s.expires_at,"remember_token":s.remember,"remember_expires_at":s.remember_expires})}
     pub fn resume_session(reply:&Value,client_id:String)->Result<Self,RelayError>{
         let http=client()?;
         let session=if let Some(token)=reply.get("remember_token").and_then(Value::as_str).filter(|v|v.len()==64){
-            let response=decode(http.post(format!("{}/api/pda-manager/auth/restore",selected_base_url())).bearer_auth(token).header("Content-Type","application/json").body("{}").send().map_err(|_|RelayError::Transport)?)?;
+            let started=Instant::now();
+            let resp=http.post(format!("{}/api/pda-manager/auth/restore",selected_base_url())).bearer_auth(token).header("Content-Type","application/json").body("{}").send().map_err(|e|record_transport_error("auth/restore",started.elapsed().as_millis() as u64,&e))?;
+            let response=decode_with_meta("auth/restore",started.elapsed().as_millis() as u64,resp)?;
             Session::from_reply(&response)?
         }else{Session::from_reply(reply)?};
-        Ok(Self{http,session:RefCell::new(session),client_id})
+        Ok(Self{http,session:RefCell::new(session),client_id,last_fault:RefCell::new(None)})
     }
     pub fn forget_remembered(reply:&Value){
         if let Some(token)=reply.get("remember_token").and_then(Value::as_str).filter(|v|v.len()==64){
@@ -308,8 +367,14 @@ impl RelayClient{
         let started=Instant::now();
         let resp=self.http.post(format!("{}/api/agent/pda-manager/v1/{operation}",selected_base_url()))
             .bearer_auth(&self.session.borrow().bearer).header("Content-Type","application/json")
-            .body(raw).send().map_err(|_|RelayError::Transport)?;
-        decode_with_meta(operation,started.elapsed().as_millis() as u64,resp)
+            .body(raw).send().map_err(|e|{
+                self.note_fault(ServiceFault::Transport);
+                record_transport_error(operation,started.elapsed().as_millis() as u64,&e)
+            })?;
+        match decode_with_meta_fault(operation,started.elapsed().as_millis() as u64,resp){
+            Ok(v)=>Ok(v),
+            Err((e,fault))=>{if let Some(f)=fault{self.note_fault(f);} Err(e)}
+        }
     }
     pub fn use_new_registration_id(&mut self,id:String){self.client_id=id;}
     pub fn register(&self,store:&Store)->Result<(),RelayError>{
@@ -394,6 +459,24 @@ impl RelayClient{
         let mut body=json!({"message_id":id,"reason":reason,"idempotency_key":idempotency_key});
         if let Some(k)=keys{body["device_keys"]=json!(k);}
         self.call("notice-revoke",body)
+    }
+    pub fn shift_preview(&self,device_keys:&[String],resolve_business_date:Option<&str>)->Result<Value,RelayError>{
+        let mut body=json!({"client_id":self.client_id,"device_keys":device_keys});
+        if let Some(bd)=resolve_business_date.map(str::trim).filter(|s|!s.is_empty()){
+            body["resolve_business_date"]=Value::String(bd.to_owned());
+        }
+        self.call("shift-preview",body)
+    }
+    pub fn shift_change(&self,shift_code:&str,groups:&[Value],reason:&str,idempotency_key:&str)->Result<Value,RelayError>{
+        let mut body=json!({
+            "client_id":self.client_id,
+            "shift_code":shift_code,
+            "groups":groups,
+            "idempotency_key":idempotency_key,
+        });
+        let r=reason.trim();
+        if !r.is_empty(){body["reason"]=Value::String(r.to_owned());}
+        self.call("shift-change",body)
     }
     pub fn apk_create(&self,manifest:Value)->Result<Value,RelayError>{self.call("apk-create",manifest)}
     pub fn apk_upload(&self,id:&str,index:usize,data:&str)->Result<Value,RelayError>{self.call("apk-upload",json!({"job_id":id,"chunk_index":index,"data":data}))}
@@ -502,15 +585,33 @@ impl RelayClient{
     fn maintenance_call(&self,operation:&str,mut body:Value)->Result<Value,String>{
         if !self.session_valid(){return Err("AUTH_REQUIRED".into());}
         body["client_id"]=json!(self.client_id);
+        let started=Instant::now();
         let mut response=self.http.post(format!("{}/api/agent/pda-manager/v1/{operation}",selected_base_url()))
             .bearer_auth(&self.session.borrow().bearer).header("Content-Type","application/json")
-            .body(body.to_string()).send().map_err(|_|"OFFLINE".to_string())?;
+            .body(body.to_string()).send().map_err(|e|{
+                self.note_fault(ServiceFault::Transport);
+                let _=record_transport_error(operation,started.elapsed().as_millis() as u64,&e);
+                "OFFLINE".to_string()
+            })?;
         let status=response.status().as_u16();
-        let mut bytes=Vec::new();response.by_ref().take(8193).read_to_end(&mut bytes).map_err(|_|"OFFLINE".to_string())?;
+        let dur_ms=started.elapsed().as_millis() as u64;
+        let mut bytes=Vec::new();response.by_ref().take(8193).read_to_end(&mut bytes).map_err(|e|{
+            self.note_fault(ServiceFault::Transport);
+            crate::diagnostics::record(&sanitize_route_action(operation),"error",io_error_kind(&e),Some(status),dur_ms,"");
+            "OFFLINE".to_string()
+        })?;
         if bytes.len()>8192{return Err("INVALID_RESPONSE".into());}
-        let reply:Value=serde_json::from_slice(&bytes).map_err(|_|if status==404{"UNSUPPORTED".to_string()}else{"INVALID_RESPONSE".to_string()})?;
+        let reply:Value=serde_json::from_slice(&bytes).map_err(|_|{
+            if let Some(f)=service_fault_from_status(status){
+                self.note_fault(f);
+                crate::diagnostics::record(&sanitize_route_action(operation),"error",&format!("HTTP_{status}"),Some(status),dur_ms,"");
+            }
+            if status==404{"UNSUPPORTED".to_string()}else{"INVALID_RESPONSE".to_string()}
+        })?;
         if status!=200{
+            if let Some(f)=service_fault_from_status(status){self.note_fault(f);}
             let code=reply.get("error").and_then(Value::as_str).unwrap_or("");
+            crate::diagnostics::record(&sanitize_route_action(operation),"error",&if code.is_empty(){format!("HTTP_{status}")}else{sanitize_relay_error_code(code)},Some(status),dur_ms,"");
             return Err(match code{
                 "AUTH_REQUIRED"|"AUTH_DENIED"|"DEVICE_MISMATCH"|"ACTIVE_LOAN"|"OFFLINE"|"EXPIRED"|"UNSUPPORTED"|"MAINTENANCE_ALREADY_PENDING"=>code,
                 "OWNER_REQUIRED"|"PDA_MANAGER_OPERATOR_REQUIRED"=>"AUTH_DENIED",
@@ -594,14 +695,19 @@ impl RelayClient{
             ||page.policy_exceptions.is_some()||page.manual_assets.is_some()||page.global_policy_revision.is_some()||page.global_package_deny.is_some()
             ||page.delete_modes.is_some()||page.force_return_modes.is_some()||page.asset_update_modes.is_some()||page.timed_lock_modes.is_some()
             ||page.timed_lock_v2.is_some()||page.locate_v1.is_some()||page.locate_modes.is_some()
-            ||page.notice_revoke_v1.is_some()||resolved_ota_target.is_some(){
+            ||page.notice_revoke_v1.is_some()||page.shift_v1.is_some()||page.shift_codes.is_some()
+            ||page.permission_report_v1.is_some()||page.notice_display_v1.is_some()||resolved_ota_target.is_some(){
             Some(json!({"stats":page.stats,"pending_repair":page.pending_repair,"kpi_snapshot":kpi,"kpi_v2":page.kpi_v2,"kpi_v21":page.kpi_v21,
                 "connectivity":connectivity,"policy_exceptions":page.policy_exceptions,"manual_assets":page.manual_assets,
                 "global_policy_revision":page.global_policy_revision,"global_package_deny":page.global_package_deny,
                 "delete_modes":page.delete_modes,"force_return_modes":page.force_return_modes,
                 "asset_update_modes":page.asset_update_modes,"timed_lock_modes":page.timed_lock_modes,
                 "timed_lock_v2":page.timed_lock_v2,"locate_v1":page.locate_v1,"locate_modes":page.locate_modes,
-                "notice_revoke_v1":page.notice_revoke_v1,"ota_target":resolved_ota_target}))
+                "notice_revoke_v1":page.notice_revoke_v1,
+                "shift_v1":page.shift_v1,"shift_codes":page.shift_codes,
+                "permission_report_v1":page.permission_report_v1,
+                "notice_display_v1":page.notice_display_v1,
+                "ota_target":resolved_ota_target}))
         }else{None};
         if let Some(archive)=&page.archive{if archive.len()>100{return Err(RelayError::Malformed);}store.apply_archive(archive).map_err(|_|RelayError::LocalStorage)?;}
         if let Some(rules)=&page.policy{
@@ -898,5 +1004,19 @@ mod session_tests{
         let lst=legacy_st.unwrap();
         assert!(lst.get("asset_update_modes").and_then(Value::as_array).is_none());
         assert!(lst.get("timed_lock_modes").and_then(Value::as_array).is_none());
+    }
+    #[test]
+    fn pack6_g1_service_fault_classification(){
+        assert_eq!(service_fault_from_status(500),Some(ServiceFault::Http5xx(500)));
+        assert_eq!(service_fault_from_status(502),Some(ServiceFault::Http5xx(502)));
+        assert_eq!(service_fault_from_status(503),Some(ServiceFault::Http5xx(503)));
+        assert_eq!(service_fault_from_status(599),Some(ServiceFault::Http5xx(599)));
+        assert_eq!(service_fault_from_status(409),None);
+        assert_eq!(service_fault_from_status(401),None);
+        assert_eq!(service_fault_from_status(403),None);
+        assert_eq!(service_fault_from_status(404),None);
+        assert_eq!(service_fault_from_status(400),None);
+        assert_eq!(service_fault_from_status(429),None);
+        assert_eq!(service_fault_from_status(200),None);
     }
 }

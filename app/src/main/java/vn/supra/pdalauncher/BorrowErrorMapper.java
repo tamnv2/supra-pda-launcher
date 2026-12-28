@@ -25,6 +25,13 @@ final class BorrowErrorMapper {
     static final String OFFLINE_JOURNAL_PENDING = "OFFLINE_JOURNAL_PENDING";
     static final String BORROW_RESPONSE_LOST = "BORROW_RESPONSE_LOST";
     static final String COMMAND_CONDITION_REQUIRED = "COMMAND_CONDITION_REQUIRED";
+    static final String INVALID_SHIFT_CODE = "INVALID_SHIFT_CODE";
+    static final String INVALID_BUSINESS_DATE = "INVALID_BUSINESS_DATE";
+    static final String SHIFT_REQUIRED = "SHIFT_REQUIRED";
+    static final String SHIFT_BUSINESS_DATE_CHANGED = "SHIFT_BUSINESS_DATE_CHANGED";
+    static final String SHIFT_ALREADY_ASSIGNED = "SHIFT_ALREADY_ASSIGNED";
+    static final String SHIFT_TIME_UNVERIFIED = "SHIFT_TIME_UNVERIFIED";
+    static final String SESSION_MISMATCH = "SESSION_MISMATCH";
 
     static final String PHASE_PRE_SYNC = "pre_sync";
     static final String PHASE_BORROW = "borrow";
@@ -41,12 +48,18 @@ final class BorrowErrorMapper {
         final String errorCode;
         final long currentLoanRevision;
         final long expectedLoanRevision;
+        final String rawBody;
 
         ParsedError(int status, String errorCode, long currentLoanRevision, long expectedLoanRevision) {
+            this(status, errorCode, currentLoanRevision, expectedLoanRevision, "");
+        }
+
+        ParsedError(int status, String errorCode, long currentLoanRevision, long expectedLoanRevision, String rawBody) {
             this.status = status;
             this.errorCode = errorCode == null ? "" : errorCode;
             this.currentLoanRevision = currentLoanRevision;
             this.expectedLoanRevision = expectedLoanRevision;
+            this.rawBody = rawBody == null ? "" : rawBody;
         }
     }
 
@@ -118,7 +131,7 @@ final class BorrowErrorMapper {
             }
             long currentRev = obj.has("current_loan_revision") ? obj.optLong("current_loan_revision", -1L) : -1L;
             long expectedRev = obj.has("expected_loan_revision") ? obj.optLong("expected_loan_revision", -1L) : -1L;
-            return new ParsedError(status, code, currentRev, expectedRev);
+            return new ParsedError(status, code, currentRev, expectedRev, rawBody);
         } catch (Exception ignored) {
             return new ParsedError(status, "", -1L, -1L);
         }
@@ -176,6 +189,27 @@ final class BorrowErrorMapper {
         }
         if (COMMAND_CONDITION_REQUIRED.equals(code)) {
             return "Lệnh đồng bộ từ máy chủ chưa hoàn tất, vui lòng bấm Đồng bộ lại.";
+        }
+        if (SHIFT_REQUIRED.equals(code)) {
+            return "Cần chọn Ca làm việc trước khi mượn PDA.";
+        }
+        if (SHIFT_BUSINESS_DATE_CHANGED.equals(code)) {
+            return "Ngày nghiệp vụ đã thay đổi. Vui lòng xem lại và xác nhận Ca làm việc.";
+        }
+        if (SHIFT_ALREADY_ASSIGNED.equals(code)) {
+            return "Nhân viên đã được gán Ca khác trong ngày. Đã cập nhật thông tin Ca hiện tại.";
+        }
+        if (SHIFT_TIME_UNVERIFIED.equals(code)) {
+            return "Phiên này chưa xác minh được ngày nghiệp vụ. Liên hệ quản trị viên để xác nhận Ca.";
+        }
+        if (INVALID_SHIFT_CODE.equals(code)) {
+            return "Ca làm việc không hợp lệ.";
+        }
+        if (INVALID_BUSINESS_DATE.equals(code)) {
+            return "Ngày nghiệp vụ không hợp lệ.";
+        }
+        if (SESSION_MISMATCH.equals(code)) {
+            return "Phiên làm việc đã thay đổi, vui lòng đồng bộ lại.";
         }
         if (INVALID_EMPLOYEE_CODE.equals(code) || (status == 400 && PHASE_BORROW.equals(p))) {
             return "Mã nhân viên hoặc tên đăng nhập không đúng định dạng.";

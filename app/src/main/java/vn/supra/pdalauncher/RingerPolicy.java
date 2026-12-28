@@ -43,7 +43,7 @@ final class RingerPolicy {
     }
 
     static boolean isSelfEnforcing() {
-        return enforcing;
+        return enforcing || DeviceSettingsEnforcer.isSelfEnforcing();
     }
 
     static synchronized Result enforce(Context c, String reason) {
@@ -55,6 +55,12 @@ final class RingerPolicy {
         // Stop enforcing when device is revoked or in maintenance handover.
         if (OfflineSessionJournal.revoked(c) || OfflineSessionJournal.maintenanceLocked(c)) {
             Result r = new Result(true, "SKIPPED_LIFECYCLE", "Thiết bị đã thu hồi hoặc đang bảo trì", false, false, false);
+            lastResult = r;
+            return r;
+        }
+        // Respect active authenticated 5-minute lease unless Locate alarm is explicitly starting.
+        if (!"locate_start".equals(reason) && MaintenanceLease.isActive(c)) {
+            Result r = new Result(true, "SKIPPED_LEASE", "Đang trong phiên tạm hoãn thiết lập", false, false, false);
             lastResult = r;
             return r;
         }
@@ -123,19 +129,39 @@ final class RingerPolicy {
                 }
             }
 
+            if (!"locate_start".equals(reason)) {
+                DeviceSettingsPolicy.Exceptions ex = DeviceSettingsEnforcer.loadExceptions(c);
+                if (ex.ringer != DeviceSettingsPolicy.RingerKind.NORMAL) {
+                    Result r = new Result(true, "EXCEPTION_ALLOWED", "Đang giữ ngoại lệ chế độ chuông", false, false, false);
+                    lastResult = r;
+                    return r;
+                }
+                if (DeviceSettingsEnforcer.isExternalAudioOutputConnected(am)) {
+                    Result r = new Result(true, "EXTERNAL_ROUTE_SKIPPED", "Đang kết nối tai nghe/loa ngoài; không chỉnh âm lượng loa máy", false, false, false);
+                    lastResult = r;
+                    return r;
+                }
+            }
             // Dynamically read device max volume for RING and ALARM only; never touch CALL or MEDIA.
+            // Respect active one-way volume floors except during explicit Locate alarm start.
+            boolean isLocate = "locate_start".equals(reason);
+            DeviceSettingsPolicy.Exceptions ex = isLocate ? null : DeviceSettingsEnforcer.loadExceptions(c);
             int maxRing = am.getStreamMaxVolume(AudioManager.STREAM_RING);
-            if (maxRing > 0 && am.getStreamVolume(AudioManager.STREAM_RING) < maxRing) {
-                am.setStreamVolume(AudioManager.STREAM_RING, maxRing, 0);
+            int ringFloor = ex == null ? -1 : ex.volumeFloor(DeviceSettingsPolicy.AudioStream.RING);
+            int targetRing = (ringFloor >= 0 && maxRing > 0) ? Math.min(ringFloor, maxRing) : maxRing;
+            if (targetRing > 0 && am.getStreamVolume(AudioManager.STREAM_RING) < targetRing) {
+                am.setStreamVolume(AudioManager.STREAM_RING, targetRing, 0);
             }
             int maxAlarm = am.getStreamMaxVolume(AudioManager.STREAM_ALARM);
-            if (maxAlarm > 0 && am.getStreamVolume(AudioManager.STREAM_ALARM) < maxAlarm) {
-                am.setStreamVolume(AudioManager.STREAM_ALARM, maxAlarm, 0);
+            int alarmFloor = ex == null ? -1 : ex.volumeFloor(DeviceSettingsPolicy.AudioStream.ALARM);
+            int targetAlarm = (alarmFloor >= 0 && maxAlarm > 0) ? Math.min(alarmFloor, maxAlarm) : maxAlarm;
+            if (targetAlarm > 0 && am.getStreamVolume(AudioManager.STREAM_ALARM) < targetAlarm) {
+                am.setStreamVolume(AudioManager.STREAM_ALARM, targetAlarm, 0);
             }
 
             boolean ringerOk = am.getRingerMode() == AudioManager.RINGER_MODE_NORMAL;
-            boolean ringOk = maxRing <= 0 || am.getStreamVolume(AudioManager.STREAM_RING) >= maxRing;
-            boolean alarmOk = maxAlarm <= 0 || am.getStreamVolume(AudioManager.STREAM_ALARM) >= maxAlarm;
+            boolean ringOk = targetRing <= 0 || am.getStreamVolume(AudioManager.STREAM_RING) >= targetRing;
+            boolean alarmOk = targetAlarm <= 0 || am.getStreamVolume(AudioManager.STREAM_ALARM) >= targetAlarm;
             if (!ringerOk || !ringOk || !alarmOk) {
                 Result r = new Result(false, "OEM_OR_DND_RESTRICTED",
                         "Không thể giữ chuông/cảnh báo ở mức tối đa do giới hạn DND hoặc OEM.",

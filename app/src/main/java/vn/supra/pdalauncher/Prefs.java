@@ -28,6 +28,8 @@ final class Prefs {
     private static final String KEY_GUARD_PAUSE_UNTIL_WALL = "guard_pause_until_wall";
     private static final String KEY_GUARD_PAUSE_UNTIL_ELAPSED = "guard_pause_until_elapsed";
     private static final long GUARD_PAUSE_MS = 5L * 60L * 1000L;
+    private static final long PERM_FIX_SESSION_MS = 90L * 1000L;
+    private static volatile PermissionChecklist.ScopeSession permScopeSession;
     private static final String KEY_REG_DEVICE_KEY = "registry_device_key";
     private static final String KEY_REG_PAYLOAD_HASH = "registry_payload_hash";
     private static final String KEY_REG_REGISTERED = "registry_registered";
@@ -182,23 +184,110 @@ final class Prefs {
     }
 
     static void beginGuardPause(Context c) {
-        MaintenanceLease.begin(c, GUARD_PAUSE_MS);
+        MaintenanceLease.State state = MaintenanceLease.beginAndReturn(c, GUARD_PAUSE_MS);
+        if (state == null) return; // Already active or invalid: never extend.
+        DeviceSettingsEnforcer.onLeaseStarted(c, state);
     }
 
     static boolean isGuardPaused(Context c) {
-        return MaintenanceLease.isActive(c);
+        return guardPauseRemainingMs(c) > 0L;
     }
 
     static long guardPauseRemainingMs(Context c) {
+        // Coordinator clears expired lease and claims transition outside lock before returning 0.
         return MaintenanceLease.remainingMs(c);
     }
 
     static void clearGuardPause(Context c) {
-        MaintenanceLease.clear(c);
+        MaintenanceLease.stopAndCommit(c);
         c.getSharedPreferences(NAME, Context.MODE_PRIVATE).edit()
                 .remove(KEY_GUARD_PAUSE_UNTIL_WALL)
                 .remove(KEY_GUARD_PAUSE_UNTIL_ELAPSED)
                 .apply();
+    }
+
+    /** Revoke/reset/deletion cleanup: never commits new one-way exceptions. */
+    static void clearGuardPauseForRevoke(Context c) {
+        MaintenanceLease.revokeOnBoot(c);
+        clearPermissionFixSession();
+        c.getSharedPreferences(NAME, Context.MODE_PRIVATE).edit()
+                .remove(KEY_GUARD_PAUSE_UNTIL_WALL)
+                .remove(KEY_GUARD_PAUSE_UNTIL_ELAPSED)
+                .apply();
+    }
+
+    /**
+     * Monotonic, strictly scoped permission-settings window bound to device, item, action,
+     * verified system Settings component, and dialog generation.
+     * In Standard mode, NEVER extends beyond the active 5-minute guard pause lease.
+     */
+    static boolean beginPermissionFixSession(
+            Context c,
+            PermissionChecklist.Item item,
+            String resolvedPkg,
+            String resolvedCls,
+            boolean isOwner,
+            long dialogGeneration) {
+        if (c == null || item == null || resolvedPkg == null || resolvedPkg.isEmpty()
+                || resolvedCls == null || resolvedCls.isEmpty()) {
+            return false;
+        }
+        long now = SystemClock.elapsedRealtime();
+        long expires = now + PERM_FIX_SESSION_MS;
+        if (!isOwner) {
+            long leaseLeft = MaintenanceLease.remainingMs(c);
+            if (leaseLeft <= 0L) return false;
+            expires = Math.min(expires, now + leaseLeft);
+        }
+        PermissionChecklist.ScopeSession existing = permScopeSession;
+        if (existing != null && existing.isActive(now)
+                && existing.dialogGeneration == dialogGeneration) {
+            // Never extend time when switching items inside the same permission session!
+            expires = Math.min(expires, existing.expiresElapsed);
+        }
+        if (expires <= now) return false;
+        permScopeSession = new PermissionChecklist.ScopeSession(
+                getRegistryDeviceKey(c),
+                item.key,
+                item.settingsAction,
+                resolvedPkg,
+                resolvedCls,
+                isOwner,
+                now,
+                expires,
+                dialogGeneration);
+        return true;
+    }
+
+    static PermissionChecklist.ScopeSession permissionScopeSession() {
+        PermissionChecklist.ScopeSession s = permScopeSession;
+        if (s == null || !s.isActive(SystemClock.elapsedRealtime())) {
+            permScopeSession = null;
+            return null;
+        }
+        return s;
+    }
+
+    static boolean isPermissionFixSession() {
+        return permissionScopeSession() != null;
+    }
+
+    static boolean allowsScopedSettingsScreen(Context c, String actualPkg, String actualCls) {
+        PermissionChecklist.ScopeSession s = permissionScopeSession();
+        if (s == null || c == null) return false;
+        boolean locked = LockController.gate(c) || TimedLock.active(c);
+        return s.allowsScreen(
+                SystemClock.elapsedRealtime(),
+                getRegistryDeviceKey(c),
+                OfflineSessionJournal.revoked(c),
+                OfflineSessionJournal.maintenanceLocked(c),
+                locked,
+                actualPkg,
+                actualCls);
+    }
+
+    static void clearPermissionFixSession() {
+        permScopeSession = null;
     }
 
 
@@ -283,7 +372,7 @@ final class Prefs {
     }
 
     static void resetRegistryForDeletion(Context c)throws Exception{
-        clearAdminSession(c);clearGuardPause(c);clearTimeFixSession(c);clearUpdateSession(c);clearUninstallSession(c);
+        clearAdminSession(c);clearGuardPauseForRevoke(c);clearTimeFixSession(c);clearUpdateSession(c);clearUninstallSession(c);
         if(!preferences(c).edit().remove(KEY_REG_PAYLOAD_HASH).remove(KEY_REG_REGISTERED_AT)
             .remove(KEY_REG_LAST_VALIDATED_AT).remove(KEY_REG_LAST_ATTEMPT_AT).remove(KEY_REG_SCHEMA_VERSION)
             .remove(KEY_REG_RETRY_STEP).remove(KEY_REG_NEXT_RETRY_AT).remove(KEY_ALLOWED)

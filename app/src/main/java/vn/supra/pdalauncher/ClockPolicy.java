@@ -139,7 +139,7 @@ final class ClockPolicy {
                     cancelPendingLocked();
                     consecutiveFailures = 0;
                     episodeActive = true;
-                } else if ("resume".equals(trigger) || "boot".equals(trigger)) {
+                } else if ("resume".equals(trigger) || "boot".equals(trigger) || "network_available".equals(trigger)) {
                     if (episodeActive && (pendingRetry != null || consecutiveFailures >= MAX_BACKOFF_ATTEMPTS || busy)) {
                         return;
                     }
@@ -392,6 +392,8 @@ final class ClockPolicy {
         long msToSystemVerified = -1L;
         DisplayZoneDecision displayZone;
         String outcome = "idle";
+        String failureKind = "";
+        int httpStatus = 0;
     }
 
     private ClockPolicy() {}
