@@ -83,20 +83,55 @@ class PdaV2LauncherTests(unittest.TestCase):
         self.assertEqual(service.get(ns + "foregroundServiceType"), "specialUse")
 
     def test_notice_overlay_is_realtime_fallback_and_lock_safe(self):
-        service = (JAVA / "NoticeOverlayService.java").read_text()
-        self.assertIn("TYPE_APPLICATION_OVERLAY", service)
-        self.assertIn("WindowManager", service)
-        self.assertIn("startForeground", service)
-        self.assertIn("NoticeInbox.next", service)
-        self.assertIn("NoticeInbox.mark(NoticeOverlayService.this,id,1)", service)
-        self.assertIn("NoticeInbox.mark(this,id,2)", service)
-        self.assertIn("ManagedSync.invalidate", service)
-        self.assertIn("Settings.canDrawOverlays", service)
-        self.assertIn("showFallback", service)
-        self.assertIn("LockController.locked", service)
-        self.assertIn("LockController.securityLocked", service)
-        self.assertIn("Đã đọc", service)
-        self.assertIn("handleRevoked", service)
+        service = (JAVA / "NoticeOverlayService.java").read_text(encoding="utf-8")
+        # Strip comments so assertions validate executable code only.
+        def _strip_comments(code):
+            out, i, n = [], 0, len(code)
+            in_str = in_char = False
+            while i < n:
+                ch = code[i]
+                nxt = code[i + 1] if i + 1 < n else ""
+                if in_str:
+                    out.append(ch)
+                    if ch == "\\" and i + 1 < n: out.append(nxt); i += 2; continue
+                    if ch == '"': in_str = False
+                elif in_char:
+                    out.append(ch)
+                    if ch == "\\" and i + 1 < n: out.append(nxt); i += 2; continue
+                    if ch == "'": in_char = False
+                elif ch == "/" and nxt == "/":
+                    while i < n and code[i] != "\n": i += 1
+                    continue
+                elif ch == "/" and nxt == "*":
+                    i += 2
+                    while i + 1 < n and not (code[i] == "*" and code[i + 1] == "/"): i += 1
+                    i += 2
+                    continue
+                else:
+                    if ch == '"': in_str = True
+                    elif ch == "'": in_char = True
+                    out.append(ch)
+                i += 1
+            return "".join(out)
+        code = _strip_comments(service)
+        self.assertIn("TYPE_APPLICATION_OVERLAY", code)
+        self.assertIn("WindowManager", code)
+        self.assertIn("startForeground", code)
+        self.assertIn("CHANNEL_OVERLAY", code)
+        self.assertIn("NoticeInbox.next", code)
+        self.assertIn('NoticeInbox.markDisplayed(NoticeOverlayService.this,id,"shown_overlay","OVERLAY")', code)
+        self.assertIn("NoticeInbox.mark(this,id,2)", code)
+        self.assertEqual(code.count("NoticeInbox.mark("), 1)
+        self.assertNotIn("NoticeInbox.mark(NoticeOverlayService.this,id,1)", code)
+        self.assertNotIn("showFallback(", code)
+        self.assertNotIn("showFallbackIfNeeded(", code)
+        self.assertIn("ManagedSync.invalidate", code)
+        self.assertIn("Settings.canDrawOverlays", code)
+        self.assertIn("LockController.locked", code)
+        self.assertIn("LockController.securityLocked", code)
+        self.assertIn("Đã đọc", code)
+        self.assertIn("handleRevoked", code)
+        self.assertIn("cleanupLegacyFallbacks", code)
 
         ns = "{http://schemas.android.com/apk/res/android}"
         root = ET.parse(ROOT / "app/src/main/AndroidManifest.xml").getroot()
@@ -338,17 +373,113 @@ class PdaV2LauncherTests(unittest.TestCase):
         self.assertEqual(battery.count("send(context,message);"), 2)
 
     def test_p1_overlay_marked_shown_only_after_add_view_success(self):
-        service = (JAVA / "NoticeOverlayService.java").read_text()
-        tick = service[service.index("private final Runnable tick"):service.index("private void showFallbackIfNeeded")]
-        self.assertIn("if(showOverlay(id,text)){", tick)
-        self.assertIn("showFallbackIfNeeded(id,text);", tick)
-        self.assertNotRegex(tick, r'showOverlay\(id,text\);\s*if\(NoticeInbox\.mark')
-        overlay = service[service.index("private boolean showOverlay"):service.index("private boolean showFallback")]
-        self.assertIn("return true;", overlay)
-        self.assertIn("return false;", overlay)
+        raw = (JAVA / "NoticeOverlayService.java").read_text(encoding="utf-8")
+        def _strip_comments(code):
+            out, i, n = [], 0, len(code)
+            in_str = in_char = False
+            while i < n:
+                ch = code[i]
+                nxt = code[i + 1] if i + 1 < n else ""
+                if in_str:
+                    out.append(ch)
+                    if ch == "\\" and i + 1 < n: out.append(nxt); i += 2; continue
+                    if ch == '"': in_str = False
+                elif in_char:
+                    out.append(ch)
+                    if ch == "\\" and i + 1 < n: out.append(nxt); i += 2; continue
+                    if ch == "'": in_char = False
+                elif ch == "/" and nxt == "/":
+                    while i < n and code[i] != "\n": i += 1
+                    continue
+                elif ch == "/" and nxt == "*":
+                    i += 2
+                    while i + 1 < n and not (code[i] == "*" and code[i + 1] == "/"): i += 1
+                    i += 2
+                    continue
+                else:
+                    if ch == '"': in_str = True
+                    elif ch == "'": in_char = True
+                    out.append(ch)
+                i += 1
+            return "".join(out)
+        def _extract_block(text, marker):
+            start = text.index(marker)
+            brace = text.index("{", start)
+            depth, i, n = 0, brace, len(text)
+            in_str = in_char = False
+            while i < n:
+                ch = text[i]
+                if in_str:
+                    if ch == "\\": i += 2; continue
+                    if ch == '"': in_str = False
+                elif in_char:
+                    if ch == "\\": i += 2; continue
+                    if ch == "'": in_char = False
+                else:
+                    if ch == '"': in_str = True
+                    elif ch == "'": in_char = True
+                    elif ch == "{": depth += 1
+                    elif ch == "}":
+                        depth -= 1
+                        if depth == 0:
+                            return text[start:i + 1]
+                i += 1
+            raise AssertionError(f"Unclosed block for marker: {marker}")
+
+        service = _strip_comments(raw)
+        tick = _extract_block(service, "private final Runnable tick=new Runnable()")
+        overlay = _extract_block(service, "private boolean showOverlay(String id,String text)")
+        ack = _extract_block(service, "private void acknowledge(String id)")
+
+        # No legacy status-bar fallback path containing notice content remains.
+        self.assertNotIn("showFallback(", service)
+        self.assertNotIn("showFallbackIfNeeded(", service)
+        self.assertNotIn("fallback_notified", service)
+
+        # Suppressed lock/maintenance branch defers without displayed/dismissed and shuts down.
+        suppressed = _extract_block(tick, "if(decision==NoticeInbox.SurfaceDecision.SUPPRESSED_LOCK_OR_MAINTENANCE)")
+        self.assertIn('"SUPPRESSED_LOCK_OR_MAINTENANCE"', suppressed)
+        self.assertIn("NoticeInbox.markDeferred", suppressed)
+        self.assertNotIn("markDisplayed", suppressed)
+        self.assertNotIn("NoticeInbox.mark(", suppressed)
+        self.assertIn("shutdown();return;", suppressed)
+
+        # Overlay decision branch: keep same-ID active overlay separate; markDisplayed ONLY on showOverlay true.
+        overlay_branch = _extract_block(tick, "if(decision==NoticeInbox.SurfaceDecision.OVERLAY)")
+        same_id_guard = _extract_block(overlay_branch, "if(overlay!=null&&id.equals(shownId))")
+        self.assertIn("handler.postDelayed(this,POLL_MS);return;", same_id_guard)
+        self.assertNotIn("showOverlay(", same_id_guard)
+        self.assertNotIn("markDisplayed", same_id_guard)
+        shown_block = _extract_block(overlay_branch, "if(showOverlay(id,text))")
+        self.assertIn('NoticeInbox.markDisplayed(NoticeOverlayService.this,id,"shown_overlay","OVERLAY")', shown_block)
+        self.assertIn("ManagedSync.invalidate(NoticeOverlayService.this)", shown_block)
+        self.assertNotIn("NoticeInbox.mark(", shown_block)
+        add_view_fail = overlay_branch[overlay_branch.index(shown_block) + len(shown_block):]
+        self.assertIn('"add_view_failed"', add_view_fail)
+        self.assertIn('"DEFERRED_NO_PERMISSION"', add_view_fail)
+        self.assertIn("NoticeInbox.markDeferred", add_view_fail)
+        self.assertNotIn("markDisplayed", add_view_fail)
+        self.assertIn("shutdown();", add_view_fail)
+        self.assertEqual(tick.count("markDisplayed"), 1)
+
+        # Missing overlay permission branch defers cleanly and shuts down without claiming displayed/read.
+        no_perm_branch = overlay_branch_after = tick[tick.index(overlay_branch) + len(overlay_branch):]
+        self.assertIn('"overlay_permission_missing"', no_perm_branch)
+        self.assertIn('"DEFERRED_NO_PERMISSION"', no_perm_branch)
+        self.assertIn("NoticeInbox.markDeferred", no_perm_branch)
+        self.assertNotIn("markDisplayed", no_perm_branch)
+        self.assertNotIn("NoticeInbox.mark(", no_perm_branch)
+        self.assertIn("shutdown();", no_perm_branch)
+
+        # showOverlay marks overlay/shownId ONLY after windowManager.addView succeeds.
         self.assertLess(overlay.index("windowManager.addView(root,params);"), overlay.index("overlay=root;shownId=id;"))
-        fallback = service[service.index("private void showFallbackIfNeeded"):service.index("private boolean showOverlay")]
-        self.assertIn("if(showFallback(id,text)&&NoticeInbox.mark", fallback)
+        self.assertIn("return true;", overlay)
+        self.assertIn("overlay=null;shownId=\"\";return false;", overlay)
+
+        # Only explicit acknowledge (Đã đọc button) records read status (mark(..., 2)), guarded by shownId & revoked.
+        self.assertIn("id==null||!id.equals(shownId)||OfflineSessionJournal.revoked(this)", ack)
+        self.assertIn("if(NoticeInbox.mark(this,id,2))ManagedSync.invalidate(this);", ack)
+        self.assertIn("read.setOnClickListener(v->acknowledge(id));", overlay)
 
     def test_p0_offline_exit_and_borrow_share_one_ordered_queue(self):
         journal = (JAVA / "OfflineSessionJournal.java").read_text()

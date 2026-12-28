@@ -1,6 +1,6 @@
 [package]
 name = "supra-pda-manager-core"
-version = "1.0.25"
+version = "1.0.26"
 edition = "2021"
 publish = false
 
