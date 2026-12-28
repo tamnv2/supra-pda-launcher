@@ -70,6 +70,7 @@ final class Prefs {
         return left>0&&left<=ADMIN_SESSION_MS?left:0;
     }
     static boolean isAdminSession(Context c) { return adminRemainingMs()>0; }
+    static long adminSessionDeadlineElapsed() { return adminUntilElapsed; }
 
     static void clearAdminSession(Context c) {
         adminUntilElapsed=0;
@@ -256,6 +257,7 @@ final class Prefs {
                 now,
                 expires,
                 dialogGeneration);
+        GuardService.onPermissionFixSessionStarted(permScopeSession);
         return true;
     }
 
@@ -266,6 +268,11 @@ final class Prefs {
             return null;
         }
         return s;
+    }
+
+    /** Current raw session reference without lazy expiry clearing (timer binding checks). */
+    static PermissionChecklist.ScopeSession peekPermissionScopeSession() {
+        return permScopeSession;
     }
 
     static boolean isPermissionFixSession() {
@@ -288,6 +295,11 @@ final class Prefs {
 
     static void clearPermissionFixSession() {
         permScopeSession = null;
+    }
+
+    /** Clears only when the exact scope instance is still current (stale timers must not clear new). */
+    static void clearPermissionFixSessionIf(PermissionChecklist.ScopeSession bound) {
+        if (bound != null && permScopeSession == bound) permScopeSession = null;
     }
 
 

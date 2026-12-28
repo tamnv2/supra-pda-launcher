@@ -25,7 +25,16 @@ public class LockActivity extends Activity {
         detail.setText(reason==null||reason.trim().isEmpty()
             ?"Thiết bị đang bị khóa bởi quản trị.\nVui lòng liên hệ quản trị viên."
             :"Thiết bị đang bị khóa bởi quản trị.\n"+reason.trim());
+        TextView instruction=new TextView(this);
+        instruction.setText(LauncherUiDecisions.LOCK_INSTRUCTION_TEXT);
+        instruction.setTextColor(Color.rgb(255,224,130));
+        instruction.setTextSize(18);
+        instruction.setTypeface(android.graphics.Typeface.DEFAULT,android.graphics.Typeface.BOLD);
+        instruction.setGravity(Gravity.CENTER);
+        instruction.setSingleLine(false);
+        instruction.setPadding(48,28,48,0);
         root.addView(title);root.addView(detail,new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.WRAP_CONTENT));
+        root.addView(instruction,new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.WRAP_CONTENT));
         setContentView(root);
         if(EnterprisePolicy.isOwner(this))try{startLockTask();}catch(RuntimeException ignored){ }
     }

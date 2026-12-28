@@ -99,7 +99,7 @@ final class PermissionChecklist {
                 !overlayOk,
                 sdk >= 23 ? Settings.ACTION_MANAGE_OVERLAY_PERMISSION : "",
                 true,
-                "Mở Cài đặt > Ứng dụng > Launcher PDA > Hiển thị trên ứng dụng khác và bật.",
+                LauncherUiDecisions.overlayPermissionGuide(isOwner, sdk),
                 overlayOk ? "granted" : "overlay_permission_missing"));
 
         // 2. Accessibility GuardService — ONLY for Standard mode (never required for Device Owner).
@@ -304,6 +304,38 @@ final class PermissionChecklist {
             if (expectedClass.isEmpty()) return false;
             return actualClass != null && expectedClass.equals(actualClass);
         }
+
+        LauncherUiDecisions.ScopeEventVerdict evaluateEvent(
+                long nowElapsed,
+                String currentDevice,
+                boolean revoked,
+                boolean maintenanceLocked,
+                boolean securityOrTimedLocked,
+                boolean monitorActive,
+                boolean isWindowStateChanged,
+                String actualPackage,
+                String actualClass,
+                boolean hasConfirmedValidScreen,
+                long unverifiedStateSinceElapsed) {
+            return LauncherUiDecisions.evaluateScopeEvent(
+                    nowElapsed,
+                    startedElapsed,
+                    expiresElapsed,
+                    deviceKey,
+                    currentDevice,
+                    revoked,
+                    maintenanceLocked,
+                    securityOrTimedLocked,
+                    monitorActive,
+                    expectedPackage,
+                    expectedClass,
+                    isWindowStateChanged,
+                    actualPackage,
+                    actualClass,
+                    isGenericSettingsHome(actualClass),
+                    hasConfirmedValidScreen,
+                    unverifiedStateSinceElapsed);
+        }
     }
 
     static boolean isGenericSettingsHome(String className) {
@@ -328,13 +360,19 @@ final class PermissionChecklist {
     }
 
     static boolean isScopeCapableForOwner(Item item, boolean canMonitorOwnerPage) {
-        if (item == null || !item.triggersBadge || item.granted) return false;
-        if ("bluetooth_connect".equals(item.key)) return true; // Uses native in-app runtime prompt first.
-        if (item.usePackageUri) {
-            return isAllowedActionForItem(item.key, item.settingsAction);
-        }
-        // DND policy list has no per-package URI on Android; allow only if active monitor can enforce exit.
-        return "dnd_policy".equals(item.key) && canMonitorOwnerPage;
+        return isScopeCapableForOwner(item, canMonitorOwnerPage, Build.VERSION.SDK_INT);
+    }
+
+    static boolean isScopeCapableForOwner(Item item, boolean canMonitorOwnerPage, int sdkInt) {
+        if (item == null) return false;
+        return LauncherUiDecisions.isOwnerPermissionScopeCapable(
+                item.key,
+                item.triggersBadge,
+                item.granted,
+                item.usePackageUri,
+                isAllowedActionForItem(item.key, item.settingsAction),
+                canMonitorOwnerPage,
+                sdkInt);
     }
 
     static final class ScopedIntentResult {
@@ -367,7 +405,8 @@ final class PermissionChecklist {
             return new ScopedIntentResult(null, "", "", "disallowed_action");
         }
         if (isOwner && !isScopeCapableForOwner(item, canMonitorOwnerPage)) {
-            return new ScopedIntentResult(null, "", "", "owner_scope_unbounded");
+            return new ScopedIntentResult(null, "", "",
+                    LauncherUiDecisions.ownerScopeBlockReason(item.key, Build.VERSION.SDK_INT));
         }
         try {
             PackageManager pm = c.getPackageManager();
@@ -394,7 +433,11 @@ final class PermissionChecklist {
             }
             // Pin explicitly to the verified system Settings component; never fall back to all-apps list.
             intent.setComponent(new ComponentName(pkg, cls));
-            intent.addFlags(Intent.FLAG_ACTIVITY_NO_HISTORY | Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS);
+            int intentFlags = Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS;
+            if (LauncherUiDecisions.shouldUseNoHistoryFlag(item.key, Build.VERSION.SDK_INT)) {
+                intentFlags |= Intent.FLAG_ACTIVITY_NO_HISTORY;
+            }
+            intent.addFlags(intentFlags);
             return new ScopedIntentResult(intent, pkg, cls, "");
         } catch (RuntimeException ignored) {
             return new ScopedIntentResult(null, "", "", "resolve_error");

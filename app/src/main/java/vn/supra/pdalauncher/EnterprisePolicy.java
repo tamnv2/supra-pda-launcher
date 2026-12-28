@@ -13,12 +13,18 @@ final class EnterprisePolicy {
     private static final String OWNED = "suspended_by_launcher";
     private static final String APPROVED = "approved_packages";
     private static final String ERROR = "policy_error";
+    private static final java.util.concurrent.atomic.AtomicLong STATE_EPOCH = new java.util.concurrent.atomic.AtomicLong();
     private EnterprisePolicy() {}
     private static DevicePolicyManager dpm(Context c) {
         return (DevicePolicyManager)c.getSystemService(Context.DEVICE_POLICY_SERVICE);
     }
     private static ComponentName admin(Context c) { return new ComponentName(c, LauncherAdminReceiver.class); }
-    private static SharedPreferences prefs(Context c) { return c.getSharedPreferences(PREF, Context.MODE_PRIVATE); }
+    static SharedPreferences prefs(Context c) { return c.getSharedPreferences(PREF, Context.MODE_PRIVATE); }
+    static long stateEpoch() { return STATE_EPOCH.get(); }
+    static boolean isTrackedSuspendedByLauncher(Context c, String pkg) {
+        if (pkg == null || pkg.isEmpty()) return false;
+        return journal(c).contains(pkg);
+    }
     static boolean isOwner(Context c) {
         try { return Build.VERSION.SDK_INT >= 29 && dpm(c) != null && dpm(c).isDeviceOwnerApp(c.getPackageName()); }
         catch (RuntimeException e) { return false; }
@@ -41,6 +47,7 @@ final class EnterprisePolicy {
     }
     private static void save(Context c,Set<String> set) {
         if(!prefs(c).edit().putStringSet(OWNED,new HashSet<>(set)).commit()) throw new IllegalStateException("Không ghi được nhật ký hoàn tác");
+        STATE_EPOCH.incrementAndGet();
     }
     /** Only user-installed launchable packages; never system apps, current home, IME or device admins. */
     static Set<String> candidates(Context c) {
@@ -193,6 +200,7 @@ final class EnterprisePolicy {
     }
     private static void deactivateInternal(Context c) {
         if(!prefs(c).edit().putBoolean(ENABLED,false).commit())throw new IllegalStateException("Không lưu được chế độ");
+        STATE_EPOCH.incrementAndGet();
         releasePackages(c);
         prefs(c).edit().remove(APPROVED).putBoolean(ERROR,false).commit();
     }

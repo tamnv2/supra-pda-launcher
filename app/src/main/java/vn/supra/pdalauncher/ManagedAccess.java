@@ -51,4 +51,42 @@ final class ManagedAccess {
             deny
         ).allowed;
     }
+    /** Shared UI/click inspection grounded in AppAccessDecision.evaluate. */
+    static LauncherUiDecisions.LaunchDecision inspectLaunch(Context c,String pkg,boolean systemTimeInvalid) {
+        boolean enrolled=OfflineSessionJournal.enrolled(c);
+        boolean activeSession=false;
+        boolean sessionConflict=false;
+        if(enrolled){
+            try{
+                OfflineSessionState s=OfflineSessionJournal.current(c);
+                activeSession=s.active();
+                sessionConflict=OfflineSessionJournal.hasConflict(c);
+            }catch(Exception ignored){
+                activeSession=false;
+                sessionConflict=false;
+            }
+        }
+        boolean locked=TimedLock.active(c)||LockController.gate(c);
+        boolean maintenanceOrReapproval=OfflineSessionJournal.reapprovalPending(c)||OfflineSessionJournal.maintenanceLocked(c);
+        AndroidAppState.LaunchState state=AndroidAppState.launchState(c,pkg);
+        boolean trackedSuspended=state==AndroidAppState.LaunchState.SUSPENDED
+            &&EnterprisePolicy.isTrackedSuspendedByLauncher(c,pkg);
+        boolean approvedByPolicy=enrolled
+            ?ManagedApps.stillMatches(c,pkg,OfflineSessionJournal.approved(c))
+            :Prefs.getAllowed(c).contains(pkg);
+        Set<String> deny=enrolled?OfflineSessionJournal.packageDeny(c):Collections.emptySet();
+        return LauncherUiDecisions.classifyLaunchDecision(
+            pkg,
+            enrolled,
+            activeSession,
+            sessionConflict,
+            locked,
+            maintenanceOrReapproval,
+            state.code(),
+            trackedSuspended,
+            approvedByPolicy,
+            deny,
+            systemTimeInvalid
+        );
+    }
 }
