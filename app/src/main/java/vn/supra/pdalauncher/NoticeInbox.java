@@ -325,20 +325,59 @@ final class NoticeInbox {
             return true;
         }catch(Exception e){return false;}
     }
+    /** Pure explicit-READ helper: marks stage=2 ONLY when live, not revoked, not server-expired. */
+    static boolean applyExplicitUserReadToState(
+            JSONArray rows, Set<String> dismissed, Set<String> revoked,
+            String id, long nowElapsed, int currentBoot) {
+        String canonical = canonicalMessageId(id);
+        if (!validId(canonical) || rows == null) return false;
+        if (revoked != null && revoked.contains(canonical)) return false;
+        JSONObject r = find(rows, canonical);
+        if (r == null || r.optBoolean("server_expired", false)) return false;
+        boolean isLive = currentBoot >= 0 && r.optInt("boot", -2) == currentBoot
+                && nowElapsed < r.optLong("deadline", 0L);
+        if (!isLive) return false;
+        try {
+            r.put("explicit_user_read", true);
+            if (r.optInt("stage", 0) < 2) r.put("stage", 2);
+            if (dismissed != null) dismissed.add(canonical);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** Pure pending-dismissed selector: sends dismissed/READ ONLY for explicit user acknowledgment,
+     *  never for displayed, hidden, revoked, expired, activity destruction, or delivery. */
+    static boolean shouldSendDismissedAck(JSONObject row, Set<String> revoked) {
+        if (row == null) return false;
+        String id = canonicalMessageId(row.optString("message_id", ""));
+        if (!validId(id)) return false;
+        if (revoked != null && revoked.contains(id)) return false;
+        if (row.optBoolean("server_expired", false)) return false;
+        if (row.optBoolean("dismissed_blocked", false)) return false;
+        return row.optInt("stage", 0) >= 2
+                && row.optBoolean("explicit_user_read", true)
+                && row.optInt("ack", 0) < 2;
+    }
+
     static synchronized boolean mark(Context c,String id,int stage){return markForDevice(c,device(c),id,stage);}
     static synchronized boolean markForDevice(Context c,String key,String id,int stage){
         String canonical=canonicalMessageId(id);
         if(key.isEmpty()||!validId(canonical)||stage<1||stage>2)return false;
-        JSONArray rows=read(c,key);Set<String> dismissed=readDismissed(c,key);
+        JSONArray rows=read(c,key);Set<String> dismissed=readDismissed(c,key);Set<String> revoked=readRevoked(c,key);
+        if(stage==2){
+            if(!applyExplicitUserReadToState(rows,dismissed,revoked,canonical,SystemClock.elapsedRealtime(),boot(c)))return false;
+            try{save(c,key,rows,dismissed);return true;}catch(Exception e){return false;}
+        }
         JSONObject r=find(rows,canonical);
-        if(r==null||!live(c,r))return false;
-        if(stage==1){try{r.put("displayed_seen",true).put("dismissed_blocked",false);}catch(Exception ignored){}}
-        if(stage==2)dismissed.add(canonical);
-        if(r.optInt("stage")>=stage){
-            if(stage==1||stage==2){try{save(c,key,rows,dismissed);}catch(Exception ignored){}}
+        if(r==null||!live(c,r)||revoked.contains(canonical)||r.optBoolean("server_expired",false))return false;
+        try{r.put("displayed_seen",true).put("dismissed_blocked",false);}catch(Exception ignored){}
+        if(r.optInt("stage")>=1){
+            try{save(c,key,rows,dismissed);}catch(Exception ignored){}
             return true;
         }
-        try{r.put("stage",stage);save(c,key,rows,dismissed);return true;}catch(Exception e){return false;}
+        try{r.put("stage",1);save(c,key,rows,dismissed);return true;}catch(Exception e){return false;}
     }
     enum SurfaceDecision {
         SUPPRESSED_LOCK_OR_MAINTENANCE,
@@ -365,10 +404,12 @@ final class NoticeInbox {
         return SurfaceDecision.DEFERRED_NO_PERMISSION;
     }
     private static synchronized List<JSONObject> pending(Context c,String key,boolean noticeDisplayV1Supported){
-        List<JSONObject> out=new ArrayList<>();JSONArray rows=read(c,key);
+        List<JSONObject> out=new ArrayList<>();JSONArray rows=read(c,key);Set<String> revoked=readRevoked(c,key);
         for(int i=0;i<rows.length();i++){
             JSONObject r=rows.optJSONObject(i);
             if(r==null||r.optBoolean("server_expired",false))continue;
+            String id=canonicalMessageId(r.optString("message_id",""));
+            if(revoked.contains(id))continue;
             boolean isLive=live(c,r);
             boolean needDeferred=noticeDisplayV1Supported&&isLive
                 &&r.optBoolean("deferred_sent",false)
@@ -377,7 +418,7 @@ final class NoticeInbox {
                 &&(!r.optBoolean("deferred_ack",false)
                     ||!r.optString("deferred_reason","").equals(r.optString("deferred_acked_reason",""))
                     ||!r.optString("deferred_surface","").equals(r.optString("deferred_acked_surface","")));
-            boolean needDismissed=r.optInt("stage")>=2&&r.optInt("ack")<2&&!r.optBoolean("dismissed_blocked",false);
+            boolean needDismissed=shouldSendDismissedAck(r,revoked);
             boolean needFallback=isLive&&r.optBoolean("fallback_sent",false)&&!r.optBoolean("fallback_ack",false)&&r.optInt("ack")<1;
             boolean needDisplayed=isLive&&r.optBoolean("displayed_seen",r.optInt("stage")==1)&&r.optInt("ack")<1;
             if(needDeferred||needFallback||needDisplayed||needDismissed)out.add(r);
@@ -499,7 +540,11 @@ final class NoticeInbox {
                     if(!id.equals(canonicalMessageId(answer.optString("message_id","")))
                             ||!("displayed".equals(status)||"dismissed".equals(status)||"revoked".equals(status)))
                         throw new IllegalStateException("Notice receipt mismatch");
-                    if("revoked".equals(status)){confirm(c,key,id,1,false);continue;}
+                    if("revoked".equals(status)){
+                        Set<String> rev=readRevoked(c,key);rev.add(id);
+                        saveAll(c,key,read(c,key),readDismissed(c,key),rev,readPendingRevokeAcks(c,key));
+                        continue;
+                    }
                     int confirmed="dismissed".equals(status)?2:1;
                     confirm(c,key,id,confirmed,false);
                     ack=Math.max(ack,confirmed);
@@ -509,7 +554,7 @@ final class NoticeInbox {
                     throw rejected;
                 }
             }
-            if(r.optInt("stage")>=2&&ack<2){
+            if(shouldSendDismissedAck(r,readRevoked(c,key))&&ack<2){
                 try{
                     JSONObject answer=transport.call("notice-ack",new JSONObject().put("message_id",id).put("stage","dismissed"));
                     String status=answer.optString("status");

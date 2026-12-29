@@ -84,7 +84,30 @@ final class LauncherDiagnostics {
     static final int UPLOAD_TRANSPORT_ERROR = 6;
     static final int UPLOAD_CONTENT_MISMATCH = 7;
     static final int RECEIPT_UNVERIFIED = 8;
+    static final int UPLOAD_RATE_LIMITED = 9;
+    static final int UPLOAD_SERVICE_UNAVAILABLE = 10;
+    static final int RECEIPT_MISSING_STORED_HASH = 11;
     private static final long JOB_INTERVAL_MS = 3L * 60L * 60L * 1000L;
+    private static final long RATE_LIMIT_DEFAULT_MS = 30_000L;
+    private static final long RATE_LIMIT_MAX_MS = 300_000L;
+    private static final long POST_PACING_MS = 32_000L;
+    private static final long MAX_RETRY_BACKOFF_MS = 60L * 60L * 1000L;
+    private static final long[] RETRY_BACKOFF_MS = new long[] {
+            30_000L,
+            60_000L,
+            2L * 60_000L,
+            5L * 60_000L,
+            15L * 60_000L,
+            30L * 60_000L,
+            60L * 60_000L
+    };
+    private static final long[] BUFFERED_RECHECK_MS = new long[] {
+            60_000L,
+            2L * 60_000L,
+            5L * 60_000L,
+            15L * 60_000L,
+            30L * 60_000L
+    };
     private static final int WINDOW_1_START_MIN = 12 * 60 + 30; // 12:30 VN
     private static final int WINDOW_1_END_MIN = 13 * 60;        // 13:00 VN
     private static final int WINDOW_2_START_MIN = 20 * 60 + 30; // 20:30 VN
@@ -131,6 +154,7 @@ final class LauncherDiagnostics {
                     appendEventSync(app, "process_start", data, true);
                     cleanupOldFiles(app);
                     maintenanceSync(app, false, false);
+                    scheduleResumeIfDue(app);
                 } catch (Throwable ignored) { }
             });
         }
@@ -139,16 +163,57 @@ final class LauncherDiagnostics {
     // The clock UI is already updated once per minute. No minute-based log polling.
     static void tick(Context context) { }
 
-    // L2: No opportunistic foreground drain/retry outside the two scheduled VN windows.
-    static void onLauncherForeground(Context context) { }
+    static void onLauncherForeground(Context context) {
+        final Context app = context.getApplicationContext();
+        long now = SystemClock.elapsedRealtime();
+        if (now - lastForegroundLogCheckElapsedAt < 60_000L) return;
+        lastForegroundLogCheckElapsedAt = now;
+        IO.execute(() -> scheduleResumeIfDue(app));
+    }
 
     static void onScheduledLogAlarm(Context context) {
-        scheduleLogAlarms(context.getApplicationContext());
-        scheduleUploadJob(context.getApplicationContext());
+        Context app = context.getApplicationContext();
+        scheduleLogAlarms(app);
+        scheduleUploadJob(app);
     }
 
     static void onSystemClockOrBoot(Context context) {
-        scheduleLogAlarms(context.getApplicationContext());
+        Context app = context.getApplicationContext();
+        scheduleLogAlarms(app);
+        IO.execute(() -> scheduleResumeIfDue(app));
+    }
+
+    static void onNetworkRestored(Context context) {
+        final Context app = context.getApplicationContext();
+        IO.execute(() -> scheduleResumeIfDue(app));
+    }
+
+    static void onClockRecovered(Context context) {
+        final Context app = context.getApplicationContext();
+        scheduleLogAlarms(app);
+        IO.execute(() -> scheduleResumeIfDue(app));
+    }
+
+    private static void scheduleResumeIfDue(Context app) {
+        try {
+            if (OwnerMaintenance.handedOver(app)) return;
+            String deviceKey = Prefs.getRegistryDeviceKey(app);
+            if (deviceKey == null || !deviceKey.matches("[a-fA-F0-9]{64}")) return;
+            Long trustedNow = TrustedServerClock.trustedTimeMs(app);
+            long nowMs = trustedNow != null ? trustedNow : System.currentTimeMillis();
+            boolean clockTrusted = trustedNow != null;
+            long earliestDue = findEarliestDueDelayMs(logDir(app), deviceKey, nowMs, clockTrusted);
+            if (earliestDue == Long.MAX_VALUE) return;
+            if (earliestDue <= 0L) {
+                if (networkUsable(app)) {
+                    scheduleUploadJob(app);
+                } else {
+                    scheduleDeferredDrain(app, 60_000L);
+                }
+            } else {
+                scheduleDeferredDrain(app, earliestDue);
+            }
+        } catch (Throwable ignored) { }
     }
 
     static int slotMinute(String deviceKey, String date, int windowStartMinutes) {
@@ -214,10 +279,16 @@ final class LauncherDiagnostics {
             JobInfo job = new JobInfo.Builder(UPLOAD_JOB_ID,
                     new ComponentName(context, LauncherDiagnosticJobService.class))
                     .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                    .setPersisted(true)
                     .setOverrideDeadline(15L * 60L * 1000L)
                     .build();
-            scheduler.schedule(job);
+            int res = scheduler.schedule(job);
+            if (res != JobScheduler.RESULT_SUCCESS) {
+                noteUploadStatus(context, 0, "SCHEDULE_UPLOAD_JOB_REJECTED");
+                recordOperationalEvent(context, "upload_job_schedule_error", "result_" + res);
+            }
         } catch (Throwable error) {
+            noteUploadStatus(context, 0, "SCHEDULE_UPLOAD_JOB_ERROR");
             recordOperationalEvent(context, "upload_job_schedule_error", error.getClass().getSimpleName());
         }
     }
@@ -226,14 +297,23 @@ final class LauncherDiagnostics {
         try {
             JobScheduler scheduler = (JobScheduler) context.getSystemService(Context.JOB_SCHEDULER_SERVICE);
             if (scheduler == null) return;
+            long clamped = Math.max(30_000L, Math.min(delayMs, MAX_RETRY_BACKOFF_MS));
             JobInfo job = new JobInfo.Builder(DRAIN_JOB_ID,
                     new ComponentName(context, LauncherDiagnosticJobService.class))
                     .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
-                    .setMinimumLatency(Math.max(45000L, delayMs))
-                    .setOverrideDeadline(Math.max(45000L, delayMs) + 15L * 60L * 1000L)
+                    .setPersisted(true)
+                    .setMinimumLatency(clamped)
+                    .setOverrideDeadline(clamped + 15L * 60L * 1000L)
                     .build();
-            scheduler.schedule(job);
-        } catch (Throwable ignored) { }
+            int res = scheduler.schedule(job);
+            if (res != JobScheduler.RESULT_SUCCESS) {
+                noteUploadStatus(context, 0, "SCHEDULE_DEFERRED_DRAIN_REJECTED");
+                recordOperationalEvent(context, "deferred_drain_schedule_error", "result_" + res);
+            }
+        } catch (Throwable error) {
+            noteUploadStatus(context, 0, "SCHEDULE_DEFERRED_DRAIN_ERROR");
+            recordOperationalEvent(context, "deferred_drain_schedule_error", error.getClass().getSimpleName());
+        }
     }
 
     static void runScheduledUpload(Context context) {
@@ -902,12 +982,24 @@ final class LauncherDiagnostics {
             slot = "s1230";
         }
         File dir = logDir(context);
-        for (int part = 0; part < 1000; part++) {
+        SharedPreferences prefs = diagPrefs(context);
+        String hwmKey = "part_hwm_" + date + "_" + slot;
+        int startPart = Math.max(0, prefs.getInt(hwmKey, 0));
+        for (int part = startPart; part < 10000; part++) {
             String suffix = String.format(Locale.US, "-%s-p%03d%s", slot, part, FILE_SUFFIX);
             File file = new File(dir, FILE_PREFIX + date + suffix);
-            if (closedMarker(file).exists() || sentMarker(file).exists()) continue;
+            if (closedMarker(file).exists() || sentMarker(file).exists()
+                    || metaMarker(file).exists() || bufferedMarker(file).exists()
+                    || conflictMarker(file).exists() || failedMarker(file).exists()) {
+                if (part >= startPart) {
+                    prefs.edit().putInt(hwmKey, part + 1).apply();
+                    startPart = part + 1;
+                }
+                continue;
+            }
             if (file.length() >= MAX_SEGMENT_BYTES || logLineCount(file) >= MAX_SEGMENT_EVENTS) {
                 closeForUpload(file);
+                prefs.edit().putInt(hwmKey, part + 1).apply();
                 continue;
             }
             return file;
@@ -956,37 +1048,56 @@ final class LauncherDiagnostics {
         SharedPreferences prefs = diagPrefs(context);
         File[] pending = logDir(context).listFiles((dir, name) ->
                 name.startsWith(FILE_PREFIX) && name.endsWith(FILE_SUFFIX));
-        int files = pending == null ? 0 : pending.length;
+        int queued = 0;
         int buffered = 0;
-        int failed = 0;
-        int conflicts = 0;
+        int blocked = 0;
+        long nextRetryAt = Long.MAX_VALUE;
         if (pending != null) {
             for (File file : pending) {
-                if (conflictMarker(file).exists()) conflicts++;
-                else if (failedMarker(file).exists()) failed++;
-                else if (bufferedMarker(file).exists()) buffered++;
+                JSONObject meta = readMeta(file);
+                String st = meta != null ? meta.optString("state", "") : "";
+                if ("INVALID".equals(st) || "BLOCKED".equals(st)
+                        || (meta == null && (conflictMarker(file).exists() || failedMarker(file).exists()))) {
+                    blocked++;
+                } else if ("BUFFERED".equals(st) || (meta == null && bufferedMarker(file).exists())) {
+                    buffered++;
+                    long due = meta != null ? meta.optLong("next_due_at", 0L) : 0L;
+                    if (due > 0L && due < nextRetryAt) nextRetryAt = due;
+                } else {
+                    queued++;
+                    long due = meta != null ? meta.optLong("next_due_at", 0L) : 0L;
+                    if (due > 0L && due < nextRetryAt) nextRetryAt = due;
+                }
             }
         }
+        long globalNext = prefs.getLong("upload_next_retry_at", 0L);
+        if (globalNext > System.currentTimeMillis() && globalNext < nextRetryAt) {
+            nextRetryAt = globalNext;
+        }
+        int verified = prefs.getInt("verified_archive_count", 0);
         String key = Prefs.getRegistryDeviceKey(context);
         boolean validKey = key != null && key.matches("[a-fA-F0-9]{64}");
         long last = prefs.getLong("upload_last_attempt_at", 0L);
         SimpleDateFormat timeFormat = new SimpleDateFormat("dd/MM/yyyy HH:mm:ss", Locale.US);
         timeFormat.setTimeZone(VN_TZ);
         String stamp = last <= 0 ? "Chưa có lần thử" : timeFormat.format(new Date(last));
+        String nextRetryStr = nextRetryAt == Long.MAX_VALUE
+                ? ((queued + buffered) > 0 ? "Sẵn sàng gửi ở lượt kế tiếp" : "Không có")
+                : timeFormat.format(new Date(nextRetryAt));
         Long trustedNow = TrustedServerClock.trustedTimeMs(context);
         boolean clockTrusted = trustedNow != null;
         return "Định danh: " + (validKey ? "Đã có DeviceKey" : "Thiếu DeviceKey") +
-                "\nGiờ tin cậy: " + (clockTrusted ? "Đã xác minh" : "Chưa xác minh (giữ cục bộ)") +
-                "\nLog còn trên máy: " + files +
-                "\nĐang chờ Drive: " + buffered +
-                "\nGửi lỗi (giữ lại): " + failed +
-                "\nXung đột (giữ lại): " + conflicts +
+                "\nGiờ tin cậy: " + (clockTrusted ? "Đã xác minh" : "Chưa xác minh (gắn cờ unverified khi gửi)") +
+                "\nĐang chờ gửi (queued): " + queued +
+                "\nĐang chờ Drive xác nhận (buffered): " + buffered +
+                "\nĐã lưu Drive xác minh (verified): " + verified +
+                "\nBị chặn/lỗi cục bộ (blocked): " + blocked +
+                "\nThử lại tiếp theo: " + nextRetryStr +
                 "\nLần thử gần nhất: " + stamp +
                 "\nHTTP: " + prefs.getInt("upload_last_http_status", 0) +
                 "\nKết quả: " + prefs.getString("upload_last_result", "Chưa có dữ liệu") +
-                "\nLịch gửi: 12:30–13:00 và 20:30–21:00 (giờ VN)." +
-                "\nTối đa 1 lượt tự động/cửa sổ; lỗi sẽ chờ cửa sổ kế tiếp." +
-                "\nChỉ xoá log khi Drive xác nhận thành công.";
+                "\nLịch tự động: 12:30–13:00 và 20:30–21:00 (giờ VN), tiếp tục xả backlog tới khi hoàn tất." +
+                "\nChỉ xoá log cục bộ khi GET /status xác nhận DRIVE_SYNCED + content_verified.";
     }
 
     static void uploadManualNow(Context context, Runnable onDone) {
@@ -1067,32 +1178,10 @@ final class LauncherDiagnostics {
     }
 
     private static void uploadPendingSync(Context context, boolean manual) {
-        // Keep local diagnostics and retry metadata; skip optional uploads at rest.
-        if (OwnerMaintenance.handedOver(context) || (!manual && NightSyncPolicy.pause(context))) return;
+        // Respect retirement/maintenance handoff, but never let normal idle/night pause strand due logs.
+        if (OwnerMaintenance.handedOver(context)) return;
         if (!UPLOAD_IN_FLIGHT.compareAndSet(false, true)) return;
         try {
-            Long trustedNow = TrustedServerClock.trustedTimeMs(context);
-            if (trustedNow == null) {
-                noteUploadStatus(context, 0, "CLOCK_UNVERIFIED_KEPT_LOCAL");
-                return;
-            }
-            if (!manual) {
-                Calendar vnNow = Calendar.getInstance(VN_TZ);
-                vnNow.setTimeInMillis(trustedNow);
-                int minuteOfDay = vnNow.get(Calendar.HOUR_OF_DAY) * 60 + vnNow.get(Calendar.MINUTE);
-                String windowId = activeScheduledWindowId(minuteOfDay);
-                if (windowId.isEmpty()) {
-                    noteUploadStatus(context, 0, "OUTSIDE_SCHEDULE_WINDOW");
-                    return;
-                }
-                String windowToken = dateKey(vnNow.getTime()) + "|" + windowId;
-                SharedPreferences prefs = diagPrefs(context);
-                if (windowToken.equals(prefs.getString("last_auto_window_token", ""))) {
-                    return;
-                }
-                // Consume the single automatic attempt for this window before network I/O.
-                prefs.edit().putString("last_auto_window_token", windowToken).apply();
-            }
             String deviceKey = Prefs.getRegistryDeviceKey(context);
             if (deviceKey == null || !deviceKey.matches("[a-fA-F0-9]{64}")) {
                 noteUploadStatus(context, 0, "DEVICE_KEY_NOT_READY");
@@ -1100,160 +1189,538 @@ final class LauncherDiagnostics {
             }
             if (!networkUsable(context)) {
                 noteUploadStatus(context, 0, "NETWORK_NOT_READY");
+                scheduleDeferredDrain(context, 60_000L);
                 return;
             }
+            Long trustedNow = TrustedServerClock.trustedTimeMs(context);
+            boolean clockTrusted = trustedNow != null;
+            long nowMs = clockTrusted ? trustedNow : System.currentTimeMillis();
 
-            processUploadQueue(
+            QueueSummary summary = processUploadQueue(
                     logDir(context),
-                    deviceKey,
-                    trustedNow,
+                    deviceKey.toLowerCase(Locale.US),
+                    nowMs,
+                    clockTrusted,
                     manual,
                     new UploadTransport() {
                         @Override
-                        public int postBundle(
+                        public PostResult postBundle(
                                 File file, String dk, String date, boolean isManual,
                                 String bundleId, String contentSha256) {
                             return uploadFile(context, file, dk, date, isManual, bundleId, contentSha256);
                         }
 
                         @Override
-                        public int checkReceipt(
+                        public ReceiptResult checkReceipt(
                                 File file, String dk, String bundleId, String contentSha256) {
                             return checkDriveArchiveReceipt(file, dk, bundleId, contentSha256);
                         }
                     },
                     (httpCode, status) -> noteUploadStatus(context, httpCode, status));
+
+            SharedPreferences prefs = diagPrefs(context);
+            SharedPreferences.Editor ed = prefs.edit();
+            if (summary.verifiedInPass > 0) {
+                ed.putInt("verified_archive_count",
+                        prefs.getInt("verified_archive_count", 0) + summary.verifiedInPass);
+            }
+            if (summary.nextWakeupDelayMs > 0L && summary.nextWakeupDelayMs < Long.MAX_VALUE) {
+                ed.putLong("upload_next_retry_at", System.currentTimeMillis() + summary.nextWakeupDelayMs);
+                ed.apply();
+                scheduleDeferredDrain(context, summary.nextWakeupDelayMs);
+            } else {
+                ed.putLong("upload_next_retry_at", 0L);
+                ed.apply();
+            }
         } finally {
             UPLOAD_IN_FLIGHT.set(false);
         }
     }
 
+    static final class PostResult {
+        final int status;
+        final int httpCode;
+        final long retryAfterMs;
+        final String reason;
+
+        PostResult(int status, int httpCode, long retryAfterMs, String reason) {
+            this.status = status;
+            this.httpCode = httpCode;
+            this.retryAfterMs = retryAfterMs;
+            this.reason = reason == null ? "" : reason;
+        }
+
+        static PostResult of(int status) {
+            return new PostResult(status, 0, 0L, "");
+        }
+    }
+
+    static final class ReceiptResult {
+        final int status;
+        final int httpCode;
+        final String contentHashState;
+        final String driveEvidence;
+
+        ReceiptResult(int status, int httpCode, String contentHashState, String driveEvidence) {
+            this.status = status;
+            this.httpCode = httpCode;
+            this.contentHashState = contentHashState == null ? "" : contentHashState;
+            this.driveEvidence = driveEvidence == null ? "" : driveEvidence;
+        }
+
+        static ReceiptResult of(int status) {
+            return new ReceiptResult(status, 0, "", "");
+        }
+    }
+
+    static final class QueueSummary {
+        int queued;
+        int buffered;
+        int verifiedInPass;
+        int blocked;
+        int postAttempts;
+        boolean rateLimited;
+        long nextWakeupDelayMs = Long.MAX_VALUE;
+    }
+
     interface UploadTransport {
-        int postBundle(File file, String deviceKey, String date, boolean manual, String bundleId, String contentSha256);
-        int checkReceipt(File file, String deviceKey, String bundleId, String contentSha256);
+        PostResult postBundle(File file, String deviceKey, String date, boolean manual, String bundleId, String contentSha256);
+        ReceiptResult checkReceipt(File file, String deviceKey, String bundleId, String contentSha256);
     }
 
     interface StatusRecorder {
         void record(int httpCode, String status);
     }
 
-    static void processUploadQueue(
+    static QueueSummary processUploadQueue(
             File dir,
             String deviceKey,
-            long trustedNow,
+            long nowMs,
+            boolean clockTrusted,
             boolean manual,
             UploadTransport transport,
             StatusRecorder recorder) {
+        return processUploadQueue(dir, deviceKey, nowMs, clockTrusted, manual, false, transport, recorder);
+    }
+
+    static QueueSummary processUploadQueue(
+            File dir,
+            String deviceKey,
+            long nowMs,
+            boolean clockTrusted,
+            boolean manual,
+            boolean drainWithoutPacingPause,
+            UploadTransport transport,
+            StatusRecorder recorder) {
+        QueueSummary summary = new QueueSummary();
+        String normDeviceKey = deviceKey == null ? "" : deviceKey.toLowerCase(Locale.US);
+        File[] initial = dir.listFiles((d, name) ->
+                name.startsWith(FILE_PREFIX) && name.endsWith(FILE_SUFFIX));
+        if (initial == null || initial.length == 0) {
+            recorder.record(0, "NO_LOCAL_LOGS");
+            return summary;
+        }
+        Arrays.sort(initial, Comparator.comparing(File::getName));
+
+        // Phase 1: Reconcile oversized/legacy segments safely before ordering.
+        for (File file : initial) {
+            String date = dateFromFile(file);
+            if (date.isEmpty()) continue;
+            if (!manual && !isUploadDue(normDeviceKey, file, nowMs, clockTrusted)) continue;
+            closeForUpload(file);
+            splitOversizedSegmentIfNeeded(file, normDeviceKey, date, nowMs);
+        }
+
         File[] files = dir.listFiles((d, name) ->
                 name.startsWith(FILE_PREFIX) && name.endsWith(FILE_SUFFIX));
         if (files == null || files.length == 0) {
             recorder.record(0, "NO_LOCAL_LOGS");
-            return;
+            return summary;
         }
         Arrays.sort(files, Comparator.comparing(File::getName));
 
-        for (File file : files) {
-            if (sentMarker(file).exists()) continue;
-            if (conflictMarker(file).exists()) continue;
-            if (shouldSkipFailed(file, manual)) continue;
+        // Phase 2: Fair newest + backlog interleaving so neither fresh logs nor old backlog starve.
+        List<File> ordered = interleaveNewestAndBacklog(files);
+        boolean postConsumedInPass = false;
+
+        for (File file : ordered) {
+            try {
+            if (!file.isFile()) continue;
             String date = dateFromFile(file);
             if (date.isEmpty()) continue;
-            if (!manual && !isUploadDue(deviceKey, file, trustedNow)) continue;
+            if (!manual && !isUploadDue(normDeviceKey, file, nowMs, clockTrusted)) continue;
 
             closeForUpload(file);
-            String bundleId = "";
-            String contentSha256 = "";
-            try {
-                bundleId = bundleIdFor(file, deviceKey, date);
-                contentSha256 = contentSha256For(file);
-            } catch (Throwable ignored) { }
+            JSONObject meta = reconcileSegmentMeta(file, normDeviceKey, date, nowMs);
+            if (meta == null) {
+                summary.blocked++;
+                continue;
+            }
 
-            File buffered = bufferedMarker(file);
-            if (buffered.isFile()) {
-                int receipt = transport.checkReceipt(file, deviceKey, null, contentSha256);
-                if (receipt == RECEIPT_MISSING || receipt == RECEIPT_UNVERIFIED) {
-                    // Legacy or missing receipt cannot prove content equality; clear marker
-                    // and fall through to an idempotent POST so server verifies full content.
-                    buffered.delete();
-                } else if (receipt == UPLOAD_DRIVE_SYNCED) {
-                    deleteAfterDriveReceipt(file);
-                    recorder.record(200, "DRIVE_SYNCED_RECEIPT");
-                    // Receipt check did not consume the POST slot; continue to next due bundle.
+            String state = meta.optString("state", "QUEUED");
+            if ("INVALID".equals(state)) {
+                if (manual && fileChangedSinceMeta(file, meta)) {
+                    meta.put("state", "QUEUED");
+                    meta.put("attempts", 0);
+                    meta.put("next_due_at", 0L);
+                    writeMetaAtomic(file, meta);
+                    state = "QUEUED";
+                } else {
+                    summary.blocked++;
                     continue;
-                } else if (receipt == UPLOAD_BUFFERED) {
+                }
+            }
+            if ("BLOCKED".equals(state)) {
+                summary.blocked++;
+                continue;
+            }
+
+            long nextDue = meta.optLong("next_due_at", 0L);
+            if (!manual && nextDue > nowMs) {
+                long waitMs = nextDue - nowMs;
+                if (waitMs < summary.nextWakeupDelayMs) summary.nextWakeupDelayMs = waitMs;
+                if ("BUFFERED".equals(state)) summary.buffered++;
+                else summary.queued++;
+                continue;
+            }
+
+            String contentSha256 = meta.optString("content_sha256", "");
+            String canonicalId = meta.optString("bundle_id", "");
+            String legacyId = meta.optString("legacy_bundle_id", "");
+            boolean legacyProbed = meta.optBoolean("legacy_probed", true);
+            boolean hadLegacySent = meta.optBoolean("had_legacy_sent", false);
+
+            // Phase 3: Legacy migration probe (GET /status with legacy 32-hex ID + exact content_sha256 first).
+            if (!legacyProbed && legacyId.matches("[0-9a-f]{32,64}")) {
+                ReceiptResult receipt = transport.checkReceipt(file, normDeviceKey, legacyId, contentSha256);
+                if (receipt.status == UPLOAD_DRIVE_SYNCED) {
+                    deleteAfterDriveReceipt(file);
+                    summary.verifiedInPass++;
+                    recorder.record(200, "DRIVE_SYNCED_LEGACY_VERIFIED");
+                    continue;
+                }
+                if (receipt.status == UPLOAD_BUFFERED) {
+                    int att = meta.optInt("attempts", 0);
+                    long delay = bufferedDelayWithJitter(att, canonicalId);
+                    meta.put("state", "BUFFERED");
+                    meta.put("attempts", att + 1);
+                    meta.put("next_due_at", nowMs + delay);
+                    meta.put("last_error", "LEGACY_BUFFERED_RECHECK");
+                    writeMetaAtomic(file, meta);
+                    if (delay < summary.nextWakeupDelayMs) summary.nextWakeupDelayMs = delay;
+                    summary.buffered++;
+                    recorder.record(202, "SERVER_BUFFERED_LEGACY");
+                    continue;
+                }
+                if (receipt.status == UPLOAD_SERVICE_UNAVAILABLE
+                        || receipt.status == UPLOAD_TRANSPORT_ERROR
+                        || receipt.status == UPLOAD_FAILED) {
+                    // 503/timeout: retry SAME legacy ID, NEVER treat as NOT_FOUND!
+                    int att = meta.optInt("attempts", 0);
+                    long delay = retryDelayWithJitter(att, canonicalId);
+                    meta.put("attempts", att + 1);
+                    meta.put("next_due_at", nowMs + delay);
+                    meta.put("last_error", receipt.status == UPLOAD_SERVICE_UNAVAILABLE
+                            ? "RECEIPT_503_RETRY_SAME_ID" : "RECEIPT_RETRY_SAME_ID");
+                    writeMetaAtomic(file, meta);
+                    if (delay < summary.nextWakeupDelayMs) summary.nextWakeupDelayMs = delay;
+                    summary.queued++;
+                    recorder.record(receipt.httpCode, meta.optString("last_error"));
+                    continue;
+                }
+                if (receipt.status == RECEIPT_MISSING_STORED_HASH || receipt.status == RECEIPT_UNVERIFIED) {
+                    // Missing stored hash: exact idempotent POST replay with SAME legacy ID to prove content.
+                    if (postConsumedInPass && !drainWithoutPacingPause) {
+                        long pace = POST_PACING_MS + deterministicJitterMs(canonicalId, 3000);
+                        if (pace < summary.nextWakeupDelayMs) summary.nextWakeupDelayMs = pace;
+                        summary.queued++;
+                        continue;
+                    }
+                    PostResult replay = transport.postBundle(file, normDeviceKey, date, manual, legacyId, contentSha256);
+                    summary.postAttempts++;
+                    postConsumedInPass = true;
+                    if (replay.status == UPLOAD_RATE_LIMITED) {
+                        long waitMs = clampRetryAfterMs(replay.retryAfterMs) + deterministicJitterMs(canonicalId, 3000);
+                        meta.put("next_due_at", nowMs + waitMs);
+                        meta.put("last_error", "HTTP_429_RATE_LIMITED");
+                        writeMetaAtomic(file, meta);
+                        summary.rateLimited = true;
+                        summary.nextWakeupDelayMs = Math.min(summary.nextWakeupDelayMs, waitMs);
+                        summary.queued++;
+                        recorder.record(429, "HTTP_429_LAUNCHER_LOG_RATE_LIMITED");
+                        break;
+                    } else if (replay.status == UPLOAD_CONFLICT) {
+                        // True conflict on legacy ID -> transition ONCE to canonical 64-hex ID.
+                        transitionLegacyOnce(file, meta, "LEGACY_HASH_CONFLICT_MIGRATED");
+                        // Will be uploaded on next turn/pass under canonical 64-hex ID.
+                        long pace = POST_PACING_MS + deterministicJitterMs(canonicalId, 3000);
+                        if (pace < summary.nextWakeupDelayMs) summary.nextWakeupDelayMs = pace;
+                        summary.queued++;
+                        continue;
+                    } else if (replay.status == UPLOAD_DRIVE_SYNCED || replay.status == UPLOAD_BUFFERED) {
+                        // Never delete on POST alone: verify via GET /status with legacyId + contentSha256.
+                        ReceiptResult verify = transport.checkReceipt(file, normDeviceKey, legacyId, contentSha256);
+                        if (verify.status == UPLOAD_DRIVE_SYNCED) {
+                            deleteAfterDriveReceipt(file);
+                            summary.verifiedInPass++;
+                            recorder.record(200, "DRIVE_SYNCED_RECEIPT");
+                            continue;
+                        }
+                        int att = meta.optInt("attempts", 0);
+                        long delay = bufferedDelayWithJitter(att, canonicalId);
+                        meta.put("state", "BUFFERED");
+                        meta.put("attempts", att + 1);
+                        meta.put("next_due_at", nowMs + delay);
+                        meta.put("last_error", "LEGACY_REPLAY_AWAITING_DRIVE_RECEIPT");
+                        writeMetaAtomic(file, meta);
+                        if (delay < summary.nextWakeupDelayMs) summary.nextWakeupDelayMs = delay;
+                        summary.buffered++;
+                        recorder.record(202, "SERVER_BUFFERED_NOT_DRIVE");
+                        continue;
+                    } else if (replay.status == UPLOAD_LOCAL_INVALID) {
+                        markInvalidMeta(file, meta, replay.reason.isEmpty() ? "LOCAL_VALIDATION_FAILED" : replay.reason);
+                        summary.blocked++;
+                        continue;
+                    } else {
+                        int att = meta.optInt("attempts", 0);
+                        long delay = retryDelayWithJitter(att, canonicalId);
+                        meta.put("attempts", att + 1);
+                        meta.put("next_due_at", nowMs + delay);
+                        meta.put("last_error", "LEGACY_REPLAY_RETRY");
+                        writeMetaAtomic(file, meta);
+                        if (delay < summary.nextWakeupDelayMs) summary.nextWakeupDelayMs = delay;
+                        summary.queued++;
+                        continue;
+                    }
+                }
+                if (receipt.status == RECEIPT_MISSING || receipt.status == UPLOAD_CONTENT_MISMATCH) {
+                    // Safe single transition to canonical 64-hex ID.
+                    String reason = (hadLegacySent && receipt.status == RECEIPT_MISSING)
+                            ? "LEGACY_RECEIPT_EXPIRED_REQUEUED"
+                            : (receipt.status == UPLOAD_CONTENT_MISMATCH
+                            ? "LEGACY_MISMATCH_MIGRATED" : "LEGACY_NOT_FOUND_MIGRATED");
+                    transitionLegacyOnce(file, meta, reason);
+                    // Proceed below to upload with canonical 64-hex ID!
+                }
+            }
+
+            // Phase 4: Active canonical 64-hex bundle processing.
+            String activeBundleId = meta.optString("bundle_id", canonicalId);
+            if ("BUFFERED".equals(meta.optString("state", ""))) {
+                ReceiptResult receipt = transport.checkReceipt(file, normDeviceKey, activeBundleId, contentSha256);
+                if (receipt.status == UPLOAD_DRIVE_SYNCED) {
+                    deleteAfterDriveReceipt(file);
+                    summary.verifiedInPass++;
+                    recorder.record(200, "DRIVE_SYNCED_RECEIPT");
+                    continue;
+                } else if (receipt.status == UPLOAD_BUFFERED) {
+                    int att = meta.optInt("attempts", 0);
+                    long delay = bufferedDelayWithJitter(att, activeBundleId);
+                    meta.put("attempts", att + 1);
+                    meta.put("next_due_at", nowMs + delay);
+                    meta.put("last_error", "SERVER_BUFFERED_NOT_DRIVE");
+                    writeMetaAtomic(file, meta);
+                    if (delay < summary.nextWakeupDelayMs) summary.nextWakeupDelayMs = delay;
+                    summary.buffered++;
                     recorder.record(202, "SERVER_BUFFERED_NOT_DRIVE");
                     continue;
-                } else if (receipt == UPLOAD_CONTENT_MISMATCH) {
-                    buffered.delete();
-                    markConflict(file, bundleId);
+                } else if (receipt.status == UPLOAD_CONTENT_MISMATCH) {
+                    markBlockedMeta(file, meta, "CANONICAL_CONTENT_MISMATCH");
+                    summary.blocked++;
                     recorder.record(409, "HTTP_409_LAUNCHER_LOG_CONTENT_MISMATCH");
                     continue;
-                } else {
-                    recorder.record(0, "DRIVE_RECEIPT_CHECK_FAILED");
-                    break;
+                } else if (receipt.status == UPLOAD_SERVICE_UNAVAILABLE
+                        || receipt.status == UPLOAD_TRANSPORT_ERROR
+                        || receipt.status == UPLOAD_FAILED) {
+                    int att = meta.optInt("attempts", 0);
+                    long delay = retryDelayWithJitter(att, activeBundleId);
+                    meta.put("attempts", att + 1);
+                    meta.put("next_due_at", nowMs + delay);
+                    meta.put("last_error", receipt.status == UPLOAD_SERVICE_UNAVAILABLE
+                            ? "RECEIPT_503_RETRY" : "RECEIPT_CHECK_FAILED");
+                    writeMetaAtomic(file, meta);
+                    if (delay < summary.nextWakeupDelayMs) summary.nextWakeupDelayMs = delay;
+                    summary.buffered++;
+                    recorder.record(receipt.httpCode, meta.optString("last_error"));
+                    continue;
+                } else if (receipt.status == RECEIPT_MISSING || receipt.status == RECEIPT_UNVERIFIED
+                        || receipt.status == RECEIPT_MISSING_STORED_HASH) {
+                    // Not yet recorded or missing stored hash: fall through to idempotent POST with SAME activeBundleId.
+                    bufferedMarker(file).delete();
+                    meta.put("state", "QUEUED");
+                    writeMetaAtomic(file, meta);
                 }
             }
 
-            int result = transport.postBundle(file, deviceKey, date, manual, bundleId, contentSha256);
-            if (result == UPLOAD_DRIVE_SYNCED) {
-                deleteAfterDriveReceipt(file);
-            } else if (result == UPLOAD_BUFFERED) {
-                if (!bundleId.isEmpty()) markBuffered(file, bundleId);
-            } else if (result == UPLOAD_LOCAL_INVALID) {
-                // Local validation failed before any network POST; quarantine without blocking queue.
-                markFailed(file, "LOCAL_VALIDATION_FAILED");
+            // Pace POSTs to honor server 30s per-device limit without unnecessary 429s.
+            if (postConsumedInPass && !drainWithoutPacingPause) {
+                long pace = POST_PACING_MS + deterministicJitterMs(activeBundleId, 3000);
+                if (pace < summary.nextWakeupDelayMs) summary.nextWakeupDelayMs = pace;
+                summary.queued++;
                 continue;
-            } else if (result == UPLOAD_CONFLICT) {
-                // True 409 bundle conflict: NEVER clear or delete via /status by bundle_id alone.
-                // Quarantine for reconciliation and stop (POST slot was consumed).
-                markConflict(file, bundleId);
-                recorder.record(409, "HTTP_409_LAUNCHER_LOG_BUNDLE_CONFLICT");
-                break;
-            } else if (result == UPLOAD_TRANSPORT_ERROR && !bundleId.isEmpty()) {
-                // Lost response after server may have buffered or synced the exact same content.
-                int receipt = transport.checkReceipt(file, deviceKey, bundleId, contentSha256);
-                if (receipt == UPLOAD_DRIVE_SYNCED) {
-                    deleteAfterDriveReceipt(file);
-                    recorder.record(200, "DRIVE_SYNCED_RECOVERED");
-                } else if (receipt == UPLOAD_BUFFERED) {
-                    markBuffered(file, bundleId);
-                    recorder.record(202, "SERVER_BUFFERED_RECOVERED");
-                } else if (receipt == UPLOAD_CONTENT_MISMATCH) {
-                    markConflict(file, bundleId);
-                    recorder.record(409, "HTTP_409_LAUNCHER_LOG_CONTENT_MISMATCH");
-                }
             }
-            // L2: At most one POST attempt per window; never schedule deferred drain/retry outside schedule.
-            break;
+
+            PostResult result = transport.postBundle(file, normDeviceKey, date, manual, activeBundleId, contentSha256);
+            summary.postAttempts++;
+            postConsumedInPass = true;
+
+            if (result.status == UPLOAD_RATE_LIMITED) {
+                long waitMs = clampRetryAfterMs(result.retryAfterMs) + deterministicJitterMs(activeBundleId, 3000);
+                meta.put("next_due_at", nowMs + waitMs);
+                meta.put("last_error", "HTTP_429_RATE_LIMITED");
+                writeMetaAtomic(file, meta);
+                summary.rateLimited = true;
+                summary.nextWakeupDelayMs = Math.min(summary.nextWakeupDelayMs, waitMs);
+                summary.queued++;
+                recorder.record(429, "HTTP_429_LAUNCHER_LOG_RATE_LIMITED");
+                break;
+            } else if (result.status == UPLOAD_DRIVE_SYNCED || result.status == UPLOAD_BUFFERED) {
+                // Strict rule: POST 200 or BUFFERED alone is insufficient. Confirm via GET /status!
+                ReceiptResult verify = transport.checkReceipt(file, normDeviceKey, activeBundleId, contentSha256);
+                if (verify.status == UPLOAD_DRIVE_SYNCED) {
+                    deleteAfterDriveReceipt(file);
+                    summary.verifiedInPass++;
+                    recorder.record(200, "DRIVE_SYNCED_RECEIPT");
+                } else if (verify.status == UPLOAD_CONTENT_MISMATCH) {
+                    markBlockedMeta(file, meta, "POST_RECEIPT_CONTENT_MISMATCH");
+                    summary.blocked++;
+                    recorder.record(409, "HTTP_409_LAUNCHER_LOG_CONTENT_MISMATCH");
+                } else {
+                    int att = meta.optInt("attempts", 0);
+                    long delay = bufferedDelayWithJitter(att, activeBundleId);
+                    markBuffered(file, activeBundleId);
+                    meta.put("state", "BUFFERED");
+                    meta.put("attempts", att + 1);
+                    meta.put("next_due_at", nowMs + delay);
+                    meta.put("last_error", "AWAITING_VERIFIED_DRIVE_RECEIPT");
+                    writeMetaAtomic(file, meta);
+                    if (delay < summary.nextWakeupDelayMs) summary.nextWakeupDelayMs = delay;
+                    summary.buffered++;
+                    recorder.record(202, "SERVER_BUFFERED_NOT_DRIVE");
+                }
+            } else if (result.status == UPLOAD_LOCAL_INVALID) {
+                markInvalidMeta(file, meta, result.reason.isEmpty() ? "LOCAL_VALIDATION_FAILED" : result.reason);
+                summary.blocked++;
+                postConsumedInPass = false; // Local validation failed before hitting network.
+                continue;
+            } else if (result.status == UPLOAD_CONFLICT) {
+                // True 409 on canonical 64-hex ID: quarantine permanently without deleting or blocking other segments.
+                markBlockedMeta(file, meta, "HTTP_409_LAUNCHER_LOG_BUNDLE_CONFLICT");
+                markConflict(file, activeBundleId);
+                summary.blocked++;
+                recorder.record(409, "HTTP_409_LAUNCHER_LOG_BUNDLE_CONFLICT");
+                continue;
+            } else if (result.status == UPLOAD_TRANSPORT_ERROR) {
+                // Lost response after commit: check exact GET /status with activeBundleId + contentSha256.
+                ReceiptResult receipt = transport.checkReceipt(file, normDeviceKey, activeBundleId, contentSha256);
+                if (receipt.status == UPLOAD_DRIVE_SYNCED) {
+                    deleteAfterDriveReceipt(file);
+                    summary.verifiedInPass++;
+                    recorder.record(200, "DRIVE_SYNCED_RECOVERED");
+                } else if (receipt.status == UPLOAD_BUFFERED) {
+                    int att = meta.optInt("attempts", 0);
+                    long delay = bufferedDelayWithJitter(att, activeBundleId);
+                    markBuffered(file, activeBundleId);
+                    meta.put("state", "BUFFERED");
+                    meta.put("attempts", att + 1);
+                    meta.put("next_due_at", nowMs + delay);
+                    meta.put("last_error", "SERVER_BUFFERED_RECOVERED");
+                    writeMetaAtomic(file, meta);
+                    if (delay < summary.nextWakeupDelayMs) summary.nextWakeupDelayMs = delay;
+                    summary.buffered++;
+                    recorder.record(202, "SERVER_BUFFERED_RECOVERED");
+                } else if (receipt.status == UPLOAD_CONTENT_MISMATCH) {
+                    markBlockedMeta(file, meta, "RECOVERED_CONTENT_MISMATCH");
+                    markConflict(file, activeBundleId);
+                    summary.blocked++;
+                    recorder.record(409, "HTTP_409_LAUNCHER_LOG_CONTENT_MISMATCH");
+                } else {
+                    int att = meta.optInt("attempts", 0);
+                    long delay = retryDelayWithJitter(att, activeBundleId);
+                    meta.put("attempts", att + 1);
+                    meta.put("next_due_at", nowMs + delay);
+                    meta.put("last_error", "UPLOAD_TRANSPORT_RETRY");
+                    writeMetaAtomic(file, meta);
+                    if (delay < summary.nextWakeupDelayMs) summary.nextWakeupDelayMs = delay;
+                    summary.queued++;
+                    recorder.record(0, "UPLOAD_TRANSPORT_RETRY");
+                }
+            } else {
+                int att = meta.optInt("attempts", 0);
+                long delay = retryDelayWithJitter(att, activeBundleId);
+                meta.put("attempts", att + 1);
+                meta.put("next_due_at", nowMs + delay);
+                meta.put("last_error", result.reason.isEmpty() ? "UPLOAD_FAILED_RETRY" : safeText(result.reason, 60));
+                writeMetaAtomic(file, meta);
+                if (delay < summary.nextWakeupDelayMs) summary.nextWakeupDelayMs = delay;
+                summary.queued++;
+                recorder.record(result.httpCode, meta.optString("last_error"));
+            }
+            } catch (Throwable ignored) {
+                summary.blocked++;
+            }
         }
+        return summary;
+    }
+
+    static List<File> interleaveNewestAndBacklog(File[] sortedAsc) {
+        List<File> out = new ArrayList<>(sortedAsc.length);
+        int lo = 0;
+        int hi = sortedAsc.length - 1;
+        boolean pickNewest = true;
+        while (lo <= hi) {
+            if (pickNewest) {
+                out.add(sortedAsc[hi--]);
+            } else {
+                out.add(sortedAsc[lo++]);
+            }
+            pickNewest = !pickNewest;
+        }
+        return out;
     }
 
     static int classifyHttpError(int code, String apiError) {
+        if (code == 429) return UPLOAD_RATE_LIMITED;
         if (code == 409 && "LAUNCHER_LOG_BUNDLE_CONFLICT".equals(apiError)) {
             return UPLOAD_CONFLICT;
         }
+        if (code == 503 || code >= 500) return UPLOAD_SERVICE_UNAVAILABLE;
         return UPLOAD_FAILED;
     }
 
     static int parseReceiptResponse(int code, String bodyJson) {
-        if (code == 404) return RECEIPT_MISSING;
-        if (code == 409) return UPLOAD_CONTENT_MISMATCH;
-        if (code != 200) return UPLOAD_FAILED;
+        return parseReceiptResult(code, bodyJson).status;
+    }
+
+    static ReceiptResult parseReceiptResult(int code, String bodyJson) {
+        if (code == 404) return new ReceiptResult(RECEIPT_MISSING, 404, "NOT_FOUND", "");
+        if (code == 409) return new ReceiptResult(UPLOAD_CONTENT_MISMATCH, 409, "MISMATCH", "");
+        if (code == 503 || code >= 500) return new ReceiptResult(UPLOAD_SERVICE_UNAVAILABLE, code, "", "");
+        if (code != 200) return new ReceiptResult(UPLOAD_FAILED, code, "", "");
         try {
             JSONObject receipt = new JSONObject(bodyJson == null ? "" : bodyJson);
+            String hashState = receipt.optString("content_hash_state", "");
+            String driveEv = receipt.optString("drive_evidence", "");
+            if ("MISMATCH".equals(hashState)) {
+                return new ReceiptResult(UPLOAD_CONTENT_MISMATCH, 200, hashState, driveEv);
+            }
+            if ("MISSING_STORED_HASH".equals(hashState)) {
+                return new ReceiptResult(RECEIPT_MISSING_STORED_HASH, 200, hashState, driveEv);
+            }
             if (!receipt.optBoolean("content_verified", false)) {
-                return RECEIPT_UNVERIFIED;
+                return new ReceiptResult(RECEIPT_UNVERIFIED, 200, hashState, driveEv);
             }
             if (receipt.optBoolean("archived", false)
-                    && "DRIVE_SYNCED".equals(receipt.optString("status", ""))) {
-                return UPLOAD_DRIVE_SYNCED;
+                    && "DRIVE_SYNCED".equals(receipt.optString("status", ""))
+                    && (driveEv.isEmpty() || "DRIVE_SYNCED".equals(driveEv))) {
+                return new ReceiptResult(UPLOAD_DRIVE_SYNCED, 200, hashState, driveEv);
             }
             if ("BUFFERED".equals(receipt.optString("status", ""))) {
-                return UPLOAD_BUFFERED;
+                return new ReceiptResult(UPLOAD_BUFFERED, 200, hashState, driveEv);
             }
-            return UPLOAD_FAILED;
+            return new ReceiptResult(UPLOAD_FAILED, 200, hashState, driveEv);
         } catch (Throwable ignored) {
-            return UPLOAD_FAILED;
+            return new ReceiptResult(UPLOAD_FAILED, 200, "", "");
         }
     }
 
@@ -1274,7 +1741,7 @@ final class LauncherDiagnostics {
         return out.toString();
     }
 
-    private static int uploadFile(
+    private static PostResult uploadFile(
             Context context, File file, String deviceKey, String date, boolean manual,
             String bundleId, String contentSha256) {
         HttpURLConnection connection = null;
@@ -1287,7 +1754,8 @@ final class LauncherDiagnostics {
             String lastTs = "";
 
             synchronized (FILE_LOCK) {
-                try (BufferedReader reader = new BufferedReader(new FileReader(file))) {
+                try (BufferedReader reader = new BufferedReader(
+                        new InputStreamReader(new FileInputStream(file), StandardCharsets.UTF_8))) {
                     String line;
                     while ((line = reader.readLine()) != null) {
                         totalLines++;
@@ -1303,7 +1771,7 @@ final class LauncherDiagnostics {
                                 // Never silently archive a partial segment and
                                 // delete its untransmitted records.
                                 noteUploadStatus(context, 0, "LOG_SEGMENT_OVER_180_EVENTS");
-                                return UPLOAD_LOCAL_INVALID;
+                                return new PostResult(UPLOAD_LOCAL_INVALID, 0, 0L, "LOG_SEGMENT_OVER_180_EVENTS");
                             }
                             events.put(sanitizeEventLine(event));
                         } catch (Throwable ignored) {
@@ -1316,20 +1784,16 @@ final class LauncherDiagnostics {
             if (invalidLines > 0 || events.length() != totalLines) {
                 // Invalid JSONL remains on-device for repair/manual analysis.
                 noteUploadStatus(context, 0, "INVALID_LOCAL_JSONL");
-                return UPLOAD_LOCAL_INVALID;
+                return new PostResult(UPLOAD_LOCAL_INVALID, 0, 0L, "INVALID_LOCAL_JSONL");
             }
             if (events.length() == 0) {
                 // Even a damaged/non-parsable log must be retained until
                 // its contents can be inspected or repaired.
                 noteUploadStatus(context, 0, "EMPTY_LOCAL_JSONL");
-                return UPLOAD_LOCAL_INVALID;
+                return new PostResult(UPLOAD_LOCAL_INVALID, 0, 0L, "EMPTY_LOCAL_JSONL");
             }
 
-            String suffix = file.getName().contains("-s1230") ? "s1230"
-                    : file.getName().contains("-s2030") ? "s2030"
-                    : file.getName().contains("-s1330") ? "s1330"
-                    : file.getName().contains("-s2130") ? "s2130"
-                    : file.getName().contains("-late") ? "late" : "main";
+            String suffix = segmentIdFor(file);
             JSONObject summary = new JSONObject();
             summary.put("event_count_uploaded", events.length());
             summary.put("event_count_total", totalLines);
@@ -1375,10 +1839,10 @@ final class LauncherDiagnostics {
                     : suffix.equals("late")
                     ? "launcher_daily_diagnostic_late"
                     : "launcher_daily_diagnostic");
-            String resolvedBundleId = (bundleId != null && !bundleId.isEmpty())
-                    ? bundleId : bundleIdFor(file, deviceKey, date);
             String resolvedContentSha256 = (contentSha256 != null && contentSha256.matches("[0-9a-f]{64}"))
                     ? contentSha256 : contentSha256For(file);
+            String resolvedBundleId = (bundleId != null && bundleId.matches("[0-9a-f]{32}|[0-9a-f]{64}"))
+                    ? bundleId : canonicalBundleId(deviceKey, date, suffix, resolvedContentSha256);
             body.put("bundle_id", resolvedBundleId);
             body.put("content_sha256", resolvedContentSha256);
             body.put("boundary_id",
@@ -1391,7 +1855,7 @@ final class LauncherDiagnostics {
             byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
             if (bytes.length > 155_000) {
                 noteUploadStatus(context, 0, "LOG_PAYLOAD_TOO_LARGE");
-                return UPLOAD_LOCAL_INVALID;
+                return new PostResult(UPLOAD_LOCAL_INVALID, 0, 0L, "LOG_PAYLOAD_TOO_LARGE");
             }
 
             connection = (HttpURLConnection) new URL(API_URL).openConnection();
@@ -1415,22 +1879,29 @@ final class LauncherDiagnostics {
             if (code != 200 && code != 202) {
                 String reason = "HTTP_" + code;
                 String apiError = "";
+                long retryAfterMs = parseRetryAfterHeaderMs(connection.getHeaderField("Retry-After"));
                 try (java.io.InputStream errorStream = connection.getErrorStream()) {
                     if (errorStream != null) {
                         byte[] raw = new byte[512];
                         int length = errorStream.read(raw);
                         if (length > 0) {
                             String value = new String(raw, 0, length, StandardCharsets.UTF_8);
-                            String error = new JSONObject(value).optString("error", "");
+                            JSONObject errJson = new JSONObject(value);
+                            String error = errJson.optString("error", "");
                             if (error.matches("[A-Z0-9_]{3,70}")) {
                                 apiError = error;
                                 reason += "_" + error;
                             }
+                            if (retryAfterMs <= 0L) {
+                                long bodySec = errJson.optLong("retry_after_seconds", 0L);
+                                if (bodySec > 0L) retryAfterMs = bodySec * 1000L;
+                            }
                         }
                     }
                 } catch (Throwable ignored) { }
+                if (code == 429 && retryAfterMs <= 0L) retryAfterMs = RATE_LIMIT_DEFAULT_MS;
                 noteUploadStatus(context, code, reason);
-                return classifyHttpError(code, apiError);
+                return new PostResult(classifyHttpError(code, apiError), code, retryAfterMs, reason);
             }
             JSONObject reply;
             try (BufferedReader reader = new BufferedReader(
@@ -1442,27 +1913,50 @@ final class LauncherDiagnostics {
             }
             if (reply.optBoolean("archived", false)
                     && "DRIVE_SYNCED".equals(reply.optString("archive_status", ""))) {
-                noteUploadStatus(context, code, "DRIVE_SYNCED");
-                return UPLOAD_DRIVE_SYNCED;
+                noteUploadStatus(context, code, "POST_DRIVE_SYNCED_PENDING_VERIFY");
+                return new PostResult(UPLOAD_DRIVE_SYNCED, code, 0L, "DRIVE_SYNCED");
             }
             if ("BUFFERED".equals(reply.optString("status", ""))) {
                 noteUploadStatus(context, code, "SERVER_BUFFERED_NOT_DRIVE");
-                return UPLOAD_BUFFERED;
+                return new PostResult(UPLOAD_BUFFERED, code, 0L, "BUFFERED");
             }
             noteUploadStatus(context, code, "INVALID_SERVER_RECEIPT");
-            return UPLOAD_FAILED;
+            return new PostResult(UPLOAD_FAILED, code, 0L, "INVALID_SERVER_RECEIPT");
         } catch (java.io.IOException error) {
             noteUploadStatus(context, 0, "UPLOAD_EXCEPTION_" + error.getClass().getSimpleName());
-            return UPLOAD_TRANSPORT_ERROR;
+            return new PostResult(UPLOAD_TRANSPORT_ERROR, 0, 0L, error.getClass().getSimpleName());
         } catch (Throwable error) {
             noteUploadStatus(context, 0, "UPLOAD_EXCEPTION_" + error.getClass().getSimpleName());
-            return UPLOAD_FAILED;
+            return new PostResult(UPLOAD_FAILED, 0, 0L, error.getClass().getSimpleName());
         } finally {
             if (connection != null) connection.disconnect();
         }
     }
 
+    static String segmentIdFor(File file) {
+        String name = file.getName();
+        if (name.startsWith(FILE_PREFIX) && name.endsWith(FILE_SUFFIX)
+                && name.length() >= FILE_PREFIX.length() + 10 + FILE_SUFFIX.length()) {
+            String rest = name.substring(FILE_PREFIX.length() + 10, name.length() - FILE_SUFFIX.length());
+            if (rest.startsWith("-")) rest = rest.substring(1);
+            if (!rest.isEmpty()) return rest;
+        }
+        return "main";
+    }
+
+    static String canonicalBundleId(
+            String deviceKey, String dateVn, String segmentId, String contentSha256) throws Exception {
+        String dk = deviceKey == null ? "" : deviceKey.trim().toLowerCase(Locale.US);
+        String sha = contentSha256 == null ? "" : contentSha256.trim().toLowerCase(Locale.US);
+        String seg = (segmentId == null || segmentId.trim().isEmpty()) ? "main" : segmentId.trim();
+        return sha256Hex(dk + "|" + dateVn + "|" + seg + "|" + sha);
+    }
+
     static String bundleIdFor(File file, String deviceKey, String date) throws Exception {
+        return canonicalBundleId(deviceKey, date, segmentIdFor(file), contentSha256For(file));
+    }
+
+    static String legacyBundleIdFor(File file, String deviceKey, String date) throws Exception {
         String name = file.getName();
         String suffix = name.contains("-s1230") ? "s1230"
                 : name.contains("-s2030") ? "s2030"
@@ -1473,6 +1967,328 @@ final class LauncherDiagnostics {
                 ? file.getName() : suffix;
         return sha256Hex(deviceKey + "|" + date + "|" + unique + "|" + file.length())
                 .substring(0, 32);
+    }
+
+    static long parseRetryAfterHeaderMs(String header) {
+        if (header == null) return 0L;
+        String trimmed = header.trim();
+        if (trimmed.matches("\\d{1,5}")) {
+            try {
+                return Long.parseLong(trimmed) * 1000L;
+            } catch (Throwable ignored) { }
+        }
+        return 0L;
+    }
+
+    static long clampRetryAfterMs(long rawMs) {
+        if (rawMs <= 0L) return RATE_LIMIT_DEFAULT_MS;
+        return Math.max(1000L, Math.min(rawMs, RATE_LIMIT_MAX_MS));
+    }
+
+    static long deterministicJitterMs(String seed, int maxJitterMs) {
+        if (maxJitterMs <= 0) return 0L;
+        int h = (seed == null ? 0 : seed.hashCode()) & 0x7fffffff;
+        return h % maxJitterMs;
+    }
+
+    static long retryDelayWithJitter(int attempt, String seed) {
+        int idx = Math.min(Math.max(0, attempt), RETRY_BACKOFF_MS.length - 1);
+        long base = RETRY_BACKOFF_MS[idx];
+        return Math.min(MAX_RETRY_BACKOFF_MS, base + deterministicJitterMs(seed + ":" + attempt, 5000));
+    }
+
+    static long bufferedDelayWithJitter(int attempt, String seed) {
+        int idx = Math.min(Math.max(0, attempt), BUFFERED_RECHECK_MS.length - 1);
+        long base = BUFFERED_RECHECK_MS[idx];
+        return Math.min(MAX_RETRY_BACKOFF_MS, base + deterministicJitterMs(seed + ":b:" + attempt, 5000));
+    }
+
+    static File metaMarker(File file) {
+        return new File(file.getParentFile(), file.getName() + ".meta");
+    }
+
+    static JSONObject readMeta(File file) {
+        File mf = metaMarker(file);
+        if (!mf.isFile()) return null;
+        try (BufferedReader r = new BufferedReader(
+                new InputStreamReader(new FileInputStream(mf), StandardCharsets.UTF_8))) {
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = r.readLine()) != null && sb.length() < 8192) sb.append(line);
+            return new JSONObject(sb.toString());
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    static void writeMetaAtomic(File file, JSONObject meta) {
+        synchronized (FILE_LOCK) {
+            File mf = metaMarker(file);
+            File tmp = new File(file.getParentFile(), file.getName() + ".meta.tmp");
+            try {
+                try (FileOutputStream fos = new FileOutputStream(tmp, false);
+                     BufferedWriter w = new BufferedWriter(new OutputStreamWriter(fos, StandardCharsets.UTF_8))) {
+                    w.write(meta.toString());
+                    w.flush();
+                    fos.getFD().sync();
+                }
+                if (!tmp.renameTo(mf)) {
+                    try (FileOutputStream fos = new FileOutputStream(mf, false)) {
+                        fos.write(meta.toString().getBytes(StandardCharsets.UTF_8));
+                        fos.getFD().sync();
+                    }
+                    tmp.delete();
+                }
+            } catch (Throwable ignored) {
+                tmp.delete();
+            }
+        }
+    }
+
+    private static boolean fileChangedSinceMeta(File file, JSONObject meta) {
+        return file.length() != meta.optLong("file_length", -1L)
+                || file.lastModified() != meta.optLong("file_mtime", -1L);
+    }
+
+    private static String readMarkerLine(File marker) {
+        if (!marker.isFile()) return "";
+        try (BufferedReader r = new BufferedReader(
+                new InputStreamReader(new FileInputStream(marker), StandardCharsets.UTF_8))) {
+            String line = r.readLine();
+            return line == null ? "" : line.trim();
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    static JSONObject reconcileSegmentMeta(File file, String deviceKey, String date, long nowMs) {
+        synchronized (FILE_LOCK) {
+            try {
+                String contentSha = contentSha256For(file);
+                String segId = segmentIdFor(file);
+                String canonicalId = canonicalBundleId(deviceKey, date, segId, contentSha);
+                JSONObject existing = readMeta(file);
+                if (existing != null
+                        && contentSha.equals(existing.optString("content_sha256", ""))
+                        && canonicalId.equals(existing.optString("bundle_id", ""))) {
+                    return existing;
+                }
+
+                // Fresh sealed segment or migrating legacy segment after OTA.
+                JSONObject meta = new JSONObject();
+                meta.put("bundle_id", canonicalId);
+                meta.put("content_sha256", contentSha);
+                meta.put("segment_id", segId);
+                meta.put("file_length", file.length());
+                meta.put("file_mtime", file.lastModified());
+                meta.put("sealed_at", nowMs);
+                meta.put("attempts", 0);
+                meta.put("next_due_at", 0L);
+                meta.put("last_error", "");
+
+                boolean hasBuffered = bufferedMarker(file).isFile();
+                boolean hasConflict = conflictMarker(file).isFile();
+                boolean hasSent = sentMarker(file).isFile();
+                boolean hasFailed = failedMarker(file).isFile();
+                boolean hasRetry = retryMarker(file).isFile();
+
+                String persistedLegacyId = "";
+                if (hasBuffered) {
+                    String raw = readMarkerLine(bufferedMarker(file));
+                    if (raw.matches("[0-9a-f]{32,64}")) persistedLegacyId = raw;
+                }
+                if (persistedLegacyId.isEmpty() && hasConflict) {
+                    String raw = readMarkerLine(conflictMarker(file));
+                    if (raw.matches("[0-9a-f]{32,64}")) persistedLegacyId = raw;
+                }
+
+                boolean isLegacyCandidate = hasBuffered || hasConflict || hasSent || hasFailed || hasRetry;
+                if (persistedLegacyId.isEmpty() && isLegacyCandidate) {
+                    persistedLegacyId = legacyBundleIdFor(file, deviceKey, date);
+                }
+
+                if (!persistedLegacyId.isEmpty() && !persistedLegacyId.equals(canonicalId)) {
+                    meta.put("legacy_bundle_id", persistedLegacyId);
+                    meta.put("legacy_probed", false);
+                    meta.put("migrated_from_legacy", false);
+                    meta.put("had_legacy_sent", hasSent);
+                } else {
+                    meta.put("legacy_bundle_id", "");
+                    meta.put("legacy_probed", true);
+                    meta.put("migrated_from_legacy", false);
+                    meta.put("had_legacy_sent", false);
+                }
+
+                meta.put("state", hasBuffered && persistedLegacyId.equals(canonicalId) ? "BUFFERED" : "QUEUED");
+                writeMetaAtomic(file, meta);
+                return meta;
+            } catch (Throwable ignored) {
+                return null;
+            }
+        }
+    }
+
+    private static void transitionLegacyOnce(File file, JSONObject meta, String reason) {
+        synchronized (FILE_LOCK) {
+            try {
+                meta.put("legacy_probed", true);
+                meta.put("migrated_from_legacy", true);
+                meta.put("state", "QUEUED");
+                meta.put("attempts", 0);
+                meta.put("next_due_at", 0L);
+                meta.put("last_error", safeText(reason, 60));
+                writeMetaAtomic(file, meta);
+                bufferedMarker(file).delete();
+                conflictMarker(file).delete();
+                failedMarker(file).delete();
+                sentMarker(file).delete();
+                retryMarker(file).delete();
+            } catch (Throwable ignored) { }
+        }
+    }
+
+    private static void markInvalidMeta(File file, JSONObject meta, String reason) {
+        synchronized (FILE_LOCK) {
+            try {
+                meta.put("state", "INVALID");
+                meta.put("last_error", safeText(reason, 60));
+                meta.put("file_length", file.length());
+                meta.put("file_mtime", file.lastModified());
+                writeMetaAtomic(file, meta);
+                markFailed(file, reason);
+            } catch (Throwable ignored) { }
+        }
+    }
+
+    private static void markBlockedMeta(File file, JSONObject meta, String reason) {
+        synchronized (FILE_LOCK) {
+            try {
+                meta.put("state", "BLOCKED");
+                meta.put("last_error", safeText(reason, 60));
+                writeMetaAtomic(file, meta);
+            } catch (Throwable ignored) { }
+        }
+    }
+
+    static boolean splitOversizedSegmentIfNeeded(File file, String deviceKey, String date, long nowMs) {
+        synchronized (FILE_LOCK) {
+            if (!file.isFile()) return false;
+            List<String> lines = new ArrayList<>();
+            long totalBytes = 0L;
+            try (BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(new FileInputStream(file), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    new JSONObject(line); // Validate JSON integrity before splitting
+                    lines.add(line);
+                    totalBytes += line.getBytes(StandardCharsets.UTF_8).length + 1L;
+                }
+            } catch (Throwable invalid) {
+                // Invalid JSONL: never drop lines, leave intact for repair/Bluetooth export.
+                return false;
+            }
+            if (lines.size() <= MAX_UPLOAD_EVENTS && totalBytes <= 140_000L) {
+                return false;
+            }
+            if (lines.size() <= 1) {
+                return false;
+            }
+
+            // Deterministically partition into <= MAX_SEGMENT_EVENTS and <= MAX_SEGMENT_BYTES chunks.
+            String baseName = file.getName().substring(0, file.getName().length() - FILE_SUFFIX.length());
+            File dir = file.getParentFile();
+            List<File> createdParts = new ArrayList<>();
+            int idx = 0;
+            int partNum = 0;
+            while (idx < lines.size()) {
+                List<String> chunk = new ArrayList<>();
+                long chunkBytes = 0L;
+                while (idx < lines.size() && chunk.size() < MAX_SEGMENT_EVENTS) {
+                    String candidate = lines.get(idx);
+                    long cBytes = candidate.getBytes(StandardCharsets.UTF_8).length + 1L;
+                    if (!chunk.isEmpty() && chunkBytes + cBytes > MAX_SEGMENT_BYTES) break;
+                    chunk.add(candidate);
+                    chunkBytes += cBytes;
+                    idx++;
+                }
+                File partFile = new File(dir, String.format(Locale.US, "%s-sp%03d%s", baseName, partNum, FILE_SUFFIX));
+                File tmpPart = new File(dir, partFile.getName() + ".tmp");
+                try {
+                    try (FileOutputStream fos = new FileOutputStream(tmpPart, false);
+                         BufferedWriter w = new BufferedWriter(new OutputStreamWriter(fos, StandardCharsets.UTF_8))) {
+                        for (String l : chunk) {
+                            w.write(l);
+                            w.write('\n');
+                        }
+                        w.flush();
+                        fos.getFD().sync();
+                    }
+                    if (partFile.exists()) partFile.delete();
+                    if (!tmpPart.renameTo(partFile)) {
+                        tmpPart.delete();
+                        return false;
+                    }
+                    closeForUpload(partFile);
+                    reconcileSegmentMeta(partFile, deviceKey, date, nowMs);
+                    createdParts.add(partFile);
+                } catch (Throwable err) {
+                    tmpPart.delete();
+                    return false;
+                }
+                partNum++;
+            }
+
+            // Verify all child parts exist and preserve exact total line count before removing parent.
+            int verifiedLines = 0;
+            for (File part : createdParts) {
+                if (!part.isFile() || part.length() <= 0L) return false;
+                try (BufferedReader r = new BufferedReader(
+                        new InputStreamReader(new FileInputStream(part), StandardCharsets.UTF_8))) {
+                    while (r.readLine() != null) verifiedLines++;
+                } catch (Throwable err) {
+                    return false;
+                }
+            }
+            if (verifiedLines != lines.size()) return false;
+
+            // All child parts durably sealed and verified -> clean up parent safely.
+            if (file.delete() || !file.exists()) {
+                SEGMENT_COUNTS.remove(file.getAbsolutePath());
+                clearRetry(file);
+                closedMarker(file).delete();
+                bufferedMarker(file).delete();
+                conflictMarker(file).delete();
+                failedMarker(file).delete();
+                sentMarker(file).delete();
+                metaMarker(file).delete();
+                return true;
+            }
+            return false;
+        }
+    }
+
+    static long findEarliestDueDelayMs(File dir, String deviceKey, long nowMs, boolean clockTrusted) {
+        File[] files = dir.listFiles((d, name) ->
+                name.startsWith(FILE_PREFIX) && name.endsWith(FILE_SUFFIX));
+        if (files == null || files.length == 0) return Long.MAX_VALUE;
+        String normDk = deviceKey == null ? "" : deviceKey.toLowerCase(Locale.US);
+        long earliest = Long.MAX_VALUE;
+        for (File file : files) {
+            String date = dateFromFile(file);
+            if (date.isEmpty()) continue;
+            if (!isUploadDue(normDk, file, nowMs, clockTrusted)) continue;
+            JSONObject meta = readMeta(file);
+            if (meta != null) {
+                String st = meta.optString("state", "QUEUED");
+                if ("INVALID".equals(st) || "BLOCKED".equals(st)) continue;
+                long due = meta.optLong("next_due_at", 0L);
+                long delta = Math.max(0L, due - nowMs);
+                if (delta < earliest) earliest = delta;
+            } else {
+                return 0L;
+            }
+        }
+        return earliest;
     }
 
     private static void scheduleNextQueuedFile(
@@ -1545,18 +2361,19 @@ final class LauncherDiagnostics {
         return false;
     }
 
-    private static int checkDriveArchiveReceipt(
+    private static ReceiptResult checkDriveArchiveReceipt(
             File file, String deviceKey, String explicitBundleId, String contentSha256) {
         HttpURLConnection connection = null;
         try {
             String bundleId = explicitBundleId;
             if (bundleId == null || bundleId.isEmpty()) {
-                try (BufferedReader reader = new BufferedReader(new FileReader(bufferedMarker(file)))) {
-                    bundleId = reader.readLine();
-                }
+                bundleId = readMarkerLine(bufferedMarker(file));
             }
-            if (bundleId == null || !bundleId.matches("[0-9a-f]{32,64}")) return RECEIPT_MISSING;
-            String url = API_URL + "/status?device_key=" + deviceKey + "&bundle_id=" + bundleId;
+            if (bundleId == null || !bundleId.matches("[0-9a-f]{32}|[0-9a-f]{64}")) {
+                return new ReceiptResult(RECEIPT_MISSING, 404, "NOT_FOUND", "");
+            }
+            String url = API_URL + "/status?device_key=" + deviceKey.toLowerCase(Locale.US)
+                    + "&bundle_id=" + bundleId;
             if (contentSha256 != null && contentSha256.matches("[0-9a-f]{64}")) {
                 url += "&content_sha256=" + contentSha256;
             }
@@ -1566,17 +2383,21 @@ final class LauncherDiagnostics {
             connection.setRequestProperty("Accept", "application/json");
             connection.setRequestProperty("x-supra-launcher-log-version", "1");
             int code = connection.getResponseCode();
-            if (code == 404 || code == 409) return parseReceiptResponse(code, "");
-            if (code != 200) return UPLOAD_FAILED;
+            if (code == 404 || code == 409 || code == 503 || code >= 500) {
+                return parseReceiptResult(code, "");
+            }
+            if (code != 200) return new ReceiptResult(UPLOAD_FAILED, code, "", "");
             try (BufferedReader reader = new BufferedReader(
                     new InputStreamReader(connection.getInputStream(), StandardCharsets.UTF_8))) {
                 StringBuilder raw = new StringBuilder();
                 String line;
                 while ((line = reader.readLine()) != null && raw.length() < 4096) raw.append(line);
-                return parseReceiptResponse(code, raw.toString());
+                return parseReceiptResult(code, raw.toString());
             }
+        } catch (java.io.IOException ignored) {
+            return new ReceiptResult(UPLOAD_TRANSPORT_ERROR, 0, "", "");
         } catch (Throwable ignored) {
-            return UPLOAD_FAILED;
+            return new ReceiptResult(UPLOAD_FAILED, 0, "", "");
         } finally {
             if (connection != null) connection.disconnect();
         }
@@ -1594,26 +2415,29 @@ final class LauncherDiagnostics {
                 bufferedMarker(file).delete();
                 conflictMarker(file).delete();
                 failedMarker(file).delete();
+                metaMarker(file).delete();
                 sentMarker(file).delete();
             }
         }
     }
 
-    private static long nextRetryDelay(File file) {
-        File marker = retryMarker(file);
-        try (BufferedReader reader = new BufferedReader(new FileReader(marker))) {
-            String[] parts = reader.readLine().split(",");
-            return Math.max(60_000L, Long.parseLong(parts[1]) - System.currentTimeMillis());
-        } catch (Throwable ignored) {
-            return 15L * 60L * 1000L;
-        }
+    static boolean isUploadDue(String deviceKey, File file, long nowMs) {
+        return isUploadDue(deviceKey, file, nowMs, true);
     }
 
-    static boolean isUploadDue(String deviceKey, File file, long trustedNowMs) {
+    static boolean isUploadDue(String deviceKey, File file, long nowMs, boolean clockTrusted) {
         String date = dateFromFile(file);
         if (date.isEmpty()) return false;
+        // If clock is untrusted, any sealed/migrating segment is eligible to drain when transport allows.
+        if (!clockTrusted) {
+            if (closedMarker(file).exists() || metaMarker(file).exists()
+                    || bufferedMarker(file).exists() || conflictMarker(file).exists()
+                    || sentMarker(file).exists() || failedMarker(file).exists()) {
+                return true;
+            }
+        }
         Calendar calendar = Calendar.getInstance(VN_TZ);
-        calendar.setTimeInMillis(trustedNowMs);
+        calendar.setTimeInMillis(nowMs);
         String today = dateKey(calendar.getTime());
         int comparison = date.compareTo(today);
         // Past backlog OR future-dated files written under a skewed wall clock are immediately due.
@@ -1727,36 +2551,32 @@ final class LauncherDiagnostics {
     private static void cleanupOldFiles(Context context) {
         File[] files = logDir(context).listFiles();
         if (files == null) return;
-        final String deviceKey = Prefs.getRegistryDeviceKey(context);
         final long staleMarkerCutoff = System.currentTimeMillis() - 7L * 24L * 60L * 60L * 1000L;
         for (File file : files) {
             try {
                 String name = file.getName();
+                if (name.endsWith(".tmp")) {
+                    if (file.lastModified() < System.currentTimeMillis() - 60_000L) {
+                        file.delete();
+                    }
+                    continue;
+                }
                 if (name.startsWith(FILE_PREFIX) && name.endsWith(FILE_SUFFIX)) {
-                    // Old v0.3.24 clients mistakenly wrote .sent for HTTP 200
-                    // even when Drive was DEFERRED. Revalidate historical logs
-                    // that still exist instead of discarding them.
-                    if (sentMarker(file).exists()
-                            && !name.contains("-s1330")
-                            && !name.contains("-s2130")
-                            && deviceKey != null && deviceKey.matches("[a-fA-F0-9]{64}")) {
-                        markBuffered(file, bundleIdFor(file, deviceKey, dateFromFile(file)));
-                        sentMarker(file).delete();
-                    }
-                    if (sentMarker(file).exists()) {
-                        // Already Drive-verified on v0.3.25. Complete a previous
-                        // interrupted deletion; never clear .sent if file remains.
-                        deleteAfterDriveReceipt(file);
-                    }
-                } else if ((name.endsWith(".retry") || name.endsWith(".closed")
-                        || name.endsWith(".buffered") || name.endsWith(".sent"))
+                    // Never trust legacy .sent blindly or delete unverified JSONL here.
+                    // The queue reconciler verifies exact GET /status before any deletion.
+                    continue;
+                }
+                if ((name.endsWith(".retry") || name.endsWith(".closed")
+                        || name.endsWith(".buffered") || name.endsWith(".sent")
+                        || name.endsWith(".conflict") || name.endsWith(".failed")
+                        || name.endsWith(".meta"))
                         && file.lastModified() < staleMarkerCutoff) {
                     String suffix = name.substring(name.lastIndexOf('.'));
                     File parentLog = new File(file.getParentFile(),
                             name.substring(0, name.length() - suffix.length()));
                     if (!parentLog.exists()) file.delete();
                 }
-                // NEVER auto-delete an unsent JSONL because it is 14 days old.
+                // NEVER auto-delete an unsent JSONL because it is old.
                 // If Drive is unavailable, data must survive until confirmed.
             } catch (Throwable ignored) { }
         }

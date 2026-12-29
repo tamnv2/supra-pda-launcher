@@ -177,13 +177,9 @@ final class TimedLock {
     static boolean unlockWithOtp(Context c,long expectedRevision,String code,boolean recovery)throws Exception{
         synchronized(TimedLock.class){
             if(revision(c)!=expectedRevision||!active(c)||OfflineSessionJournal.maintenanceLocked(c))return false;
-            boolean verified;
-            if(recovery&&DeviceOtpV21.available(c)){
-                verified=DeviceOtpV21.verifyPurposeRecovery(c,DeviceOtpV21.Purpose.ADMIN,code);
-            }else{
-                verified=AdminOtp.verify(c,code,recovery);
-            }
-            if(!verified)return false;
+            UnifiedOtpVerifier.Result res=UnifiedOtpVerifier.verify(
+                c,UnifiedOtpVerifier.Purpose.ADMIN,code,recovery,"","","");
+            if(!res.valid)return false;
             if(!prefs(c).edit().putBoolean("indefinite",false).putLong("duration",0).putLong("checkpoint_remaining",0).putLong("local_unlock_revision",expectedRevision)
                 .putLong("checkpoint_at",SystemClock.elapsedRealtime()).commit())
                 throw new IllegalStateException("Unlock persist failed");

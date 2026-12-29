@@ -9,6 +9,7 @@ public class BootReceiver extends BroadcastReceiver {
         if(!Intent.ACTION_BOOT_COMPLETED.equals(intent.getAction()))return;
         try {
             MaintenanceLease.revokeOnBoot(context);
+            BluetoothDiagnosticExport.revokeAndCleanup(context, "boot");
             Prefs.clearAdminSession(context);
             LocateController.onBoot(context);
             LauncherDiagnostics.onSystemClockOrBoot(context);

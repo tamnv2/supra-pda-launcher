@@ -22,6 +22,8 @@ final class ManagedSync {
     private static volatile long retryInterval=ACTIVE_INTERVAL_MS;
     private static volatile long retryJitter=0;
     private static final NetworkDiagnostics.RateLimiter FAIL_LOG_LIMIT=new NetworkDiagnostics.RateLimiter(30_000L,12);
+    private static volatile Runnable onSyncCompleted;
+    static void setOnSyncCompleted(Runnable listener){onSyncCompleted=listener;}
     // Only failure retries are staggered; preserve the existing successful
     // 60s reconciliation and immediate authenticated event handling.
     static long failureJitter(long interval){
@@ -46,7 +48,9 @@ final class ManagedSync {
     }
     static void invalidate(Context c){if(OfflineSessionJournal.revoked(c))return;run(c,true,null);}
     static void onNetworkRestored(Context c){
-        if(c==null||OfflineSessionJournal.revoked(c))return;
+        if(c==null)return;
+        LauncherDiagnostics.onNetworkRestored(c);
+        if(OfflineSessionJournal.revoked(c))return;
         retryInterval=ACTIVE_INTERVAL_MS;
         retryJitter=0L;
         lastAttempt=-120000L;
@@ -54,6 +58,7 @@ final class ManagedSync {
     }
     /** Trigger a single missed sync once when trusted clock recovers. */
     static void onClockRecovered(Context c){
+        if(c!=null)LauncherDiagnostics.onClockRecovered(c);
         onNetworkRestored(c);
     }
     static boolean networkAvailable(Context c){
@@ -109,6 +114,8 @@ final class ManagedSync {
                     try{EnterprisePolicy.sync(c);}catch(RuntimeException ignored){}
                     TimedLock.reconcile(c);
                 }
+                Runnable cb=onSyncCompleted;
+                if(cb!=null){try{cb.run();}catch(RuntimeException ignored){}}
             }
             return ok;
         },done==null?null:done::completed);

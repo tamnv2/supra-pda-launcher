@@ -178,6 +178,7 @@ public class AdminActivity extends Activity {
         close.setContentDescription("Đóng quản trị");
         close.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
+                BluetoothDiagnosticExport.revokeAndCleanup(AdminActivity.this, "admin_logout");
                 Prefs.clearAdminSession(AdminActivity.this);
                 finish();
             }
@@ -235,6 +236,7 @@ public class AdminActivity extends Activity {
                         }
                     }));
                 })
+                .setNegativeButton("Gửi log qua Bluetooth",(d,w)->promptBluetoothExportOtp())
                 .setPositiveButton("Đóng",null).show()));
         if(EnterprisePolicy.isOwner(this)){
             maintenance.addView(actionRow(android.R.drawable.ic_secure,"Kiểm tra chính sách quản trị",v->
@@ -247,6 +249,81 @@ public class AdminActivity extends Activity {
         TextView foot=new TextView(this);foot.setText("v"+BuildConfig.VERSION_NAME+" • Phát triển hệ thống bởi tamnv2 - Pick Pack 1291");
         foot.setGravity(Gravity.CENTER);foot.setTextSize(11f);foot.setPadding(0,dp(18),0,0);root.addView(foot);
         setContentView(scroll);
+    }
+
+    private void promptBluetoothExportOtp(){
+        if(!Prefs.isAdminSession(this)||isFinishing()||isDestroyed()){finish();return;}
+        boolean clockUntrusted=AdminOtp.clockUntrusted(this);
+        String challenge="";
+        if(clockUntrusted){
+            try{
+                challenge=DeviceOtpV21.available(this)
+                    ?DeviceOtpV21.recoveryChallengeForPurpose(this,DeviceOtpV21.Purpose.ADMIN)
+                    :AdminOtp.recoveryChallenge(this);
+            }catch(Exception ignored){challenge="";}
+        }
+        final boolean recoveryMode=clockUntrusted;
+        EditText input=new EditText(this);
+        input.setInputType(android.text.InputType.TYPE_CLASS_NUMBER|android.text.InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+        input.setHint(recoveryMode?"Nhập OTP khôi phục 6 số (ADMIN)":"Nhập OTP quản trị 6 số (Manager/GA)");
+        String msg=recoveryMode
+            ?(challenge.isEmpty()
+                ?"Giờ máy chưa xác minh và không tạo được mã thử thách 4 số."
+                :"Giờ máy chưa xác minh. Đọc mã thử thách 4 số cho quản trị: " + challenge + "\nSau đó nhập mã khôi phục 6 số (ADMIN) để mở tạm Bluetooth tối đa 5 phút.")
+            :"Nhập mã OTP 6 số hợp lệ để đóng gói log đã che thông tin nhạy cảm và mở tạm Bluetooth tối đa 5 phút (không ảnh hưởng lịch Drive).";
+        AlertDialog dialog=new AlertDialog.Builder(this)
+            .setTitle("Xác thực gửi log qua Bluetooth")
+            .setMessage(msg)
+            .setView(input)
+            .setNegativeButton("Hủy",null)
+            .setPositiveButton("Xác nhận",null)
+            .create();
+        dialog.setOnShowListener(di->dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(btn->{
+            String code=input.getText().toString().trim();
+            UnifiedOtpVerifier.Result res=UnifiedOtpVerifier.verify(
+                getApplicationContext(),UnifiedOtpVerifier.Purpose.ADMIN,code,recoveryMode,"","","");
+            if(!res.valid){
+                input.setError(res.userMessage.isEmpty()?"OTP không hợp lệ":res.userMessage);
+                return;
+            }
+            dialog.dismiss();
+            startBluetoothDiagnosticExport();
+        }));
+        dialog.show();
+    }
+
+    private void startBluetoothDiagnosticExport(){
+        BluetoothDiagnosticExport.ExportLaunchResult launch=
+            BluetoothDiagnosticExport.beginAuthenticatedExport(this);
+        if(!launch.ok||launch.bluetoothIntent==null){
+            Toast.makeText(this,launch.errorMessage.isEmpty()
+                ?"Không thể xuất log qua Bluetooth":launch.errorMessage,Toast.LENGTH_LONG).show();
+            return;
+        }
+        try{
+            startActivity(launch.bluetoothIntent);
+        }catch(Exception err){
+            BluetoothDiagnosticExport.revokeAndCleanup(this,"launch_failed");
+            Toast.makeText(this,"Không mở được màn hình chọn thiết bị Bluetooth.",Toast.LENGTH_LONG).show();
+            return;
+        }
+        if(!isFinishing()&&!isDestroyed()){
+            new AlertDialog.Builder(this)
+                .setTitle("Đang xuất log qua Bluetooth")
+                .setMessage("Đã đóng gói " + launch.exportedLogCount
+                    + " tệp log (đã che bí mật). Bluetooth chỉ mở tạm tối đa 5 phút và không xóa log gốc.\n"
+                    + "Sau khi máy nhận hoàn tất, bấm nút bên dưới để khóa lại Bluetooth và xóa tệp tạm.")
+                .setCancelable(false)
+                .setNegativeButton("Hủy & xóa tệp tạm",(d,w)->{
+                    BluetoothDiagnosticExport.revokeAndCleanup(this,"admin_cancelled");
+                    Toast.makeText(this,"Đã hủy và khôi phục chính sách Bluetooth.",Toast.LENGTH_SHORT).show();
+                })
+                .setPositiveButton("Hoàn tất & khóa lại Bluetooth",(d,w)->{
+                    BluetoothDiagnosticExport.revokeAndCleanup(this,"admin_finished");
+                    Toast.makeText(this,"Đã khóa lại Bluetooth và dọn tệp tạm.",Toast.LENGTH_SHORT).show();
+                })
+                .show();
+        }
     }
 
     private void showAppApproval(){

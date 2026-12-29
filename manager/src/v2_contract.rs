@@ -171,19 +171,34 @@ impl LauncherCapabilities {
         });
         owner && healthy && self.home_verified == Some(true) && self.guard_connected == Some(true)
     }
-    pub fn is_owner_mode(&self, row: &Value) -> bool {
+    pub fn verified_owner_mode(&self, row: &Value) -> Option<bool> {
         if let Some(mode) = self.launcher_mode.as_deref() {
-            let up = mode.to_ascii_uppercase();
+            let up = mode.trim().to_ascii_uppercase();
             if up.contains("OWNER") || up == "DO" || up == "FULL_DO" {
-                return true;
+                return Some(true);
             }
             if up.contains("STANDARD") || up.contains("NORMAL") || up.contains("USER") || up.contains("OVERLAY") {
-                return false;
+                return Some(false);
             }
         }
-        row.pointer("/device_info/owner")
-            .and_then(Value::as_str)
-            .is_some_and(|s| s.eq_ignore_ascii_case("Có") || s.eq_ignore_ascii_case("true"))
+        if let Some(val) = row.pointer("/device_info/owner") {
+            if let Some(b) = val.as_bool() {
+                return Some(b);
+            }
+            if let Some(s) = val.as_str() {
+                let low = s.trim().to_ascii_lowercase();
+                if matches!(low.as_str(), "có" | "co" | "true" | "yes" | "1") {
+                    return Some(true);
+                }
+                if matches!(low.as_str(), "không" | "khong" | "false" | "no" | "0") {
+                    return Some(false);
+                }
+            }
+        }
+        None
+    }
+    pub fn is_owner_mode(&self, row: &Value) -> bool {
+        self.verified_owner_mode(row).unwrap_or(false)
     }
     pub fn has_health_warning(&self) -> bool {
         if self.home_verified == Some(false) || self.guard_connected == Some(false) {

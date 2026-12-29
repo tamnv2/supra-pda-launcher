@@ -472,6 +472,7 @@ struct Update{
     policy_batch_update:Option<Result<v2_contract::PolicyBatchSession,String>>,
     pending_delete_batch:Option<Option<supra_pda_manager_core::store::DurableDeleteBatch>>,
     pending_force_return_batch:Option<Option<supra_pda_manager_core::store::DurableForceReturnBatch>>,
+    b2_closure_updates:Vec<model::B2TrackedClosure>,
     server_supports_immediate_force_return:Option<bool>,
     notice_list_update:Option<NoticeListUpdate>,
     notice_revoke_done:Option<(String,String)>,
@@ -491,7 +492,7 @@ struct Update{
 }
 impl Update{
     fn blank()->Self{
-        Self{authenticator:None,operator:None,verifier_session:None,status:String::new(),rows:None,stats:None,auth_delivery:None,policy_preview:None,manual_assets:None,audit:None,launcher_password:None,output:None,offline_exit_code:None,online:false,ws_live:false,authenticated:false,sync_changed:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None,notice:None,apk:None,apk_manifest:None,apk_last_id:None,live_batteries:None,live_presence:None,live_screen:None,live_commands:None,asset_update_result:None,asset_batch_report:None,v21_otp_outcome:None,policy_batch_update:None,pending_delete_batch:None,pending_force_return_batch:None,server_supports_immediate_force_return:None,notice_list_update:None,notice_revoke_done:None,shift_preview_update:None,shift_change_update:None,completed_op_id:None,op_session_gen:None,op_ok:true,op_refresh_failed:false,op_outcome:None,sync_ok:None,service_unreachable:None,history_incomplete:None,rescue_eligible:None,rescue_active:None,snapshot_seq:0}
+        Self{authenticator:None,operator:None,verifier_session:None,status:String::new(),rows:None,stats:None,auth_delivery:None,policy_preview:None,manual_assets:None,audit:None,launcher_password:None,output:None,offline_exit_code:None,online:false,ws_live:false,authenticated:false,sync_changed:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None,notice:None,apk:None,apk_manifest:None,apk_last_id:None,live_batteries:None,live_presence:None,live_screen:None,live_commands:None,asset_update_result:None,asset_batch_report:None,v21_otp_outcome:None,policy_batch_update:None,pending_delete_batch:None,pending_force_return_batch:None,b2_closure_updates:Vec::new(),server_supports_immediate_force_return:None,notice_list_update:None,notice_revoke_done:None,shift_preview_update:None,shift_change_update:None,completed_op_id:None,op_session_gen:None,op_ok:true,op_refresh_failed:false,op_outcome:None,sync_ok:None,service_unreachable:None,history_incomplete:None,rescue_eligible:None,rescue_active:None,snapshot_seq:0}
     }
 }
 type RuleKey=(String,String,String);
@@ -2513,16 +2514,38 @@ impl Worker{
                 }
                 let relay=self.relay()?;
                 let actor_name=self.operator.clone();
+                let mut b2_receipts:Vec<model::B2TrackedClosure>=Vec::new();
                 let batch_res=self.store.execute_durable_force_return_batch(batch_id,&actor_name,reason,items,|item|{
-                    relay.force_return_immediate(
+                    let resp=relay.force_return_immediate(
                         &item.device_key,
                         item.expected_revision,
                         &item.expected_loan_session_id,
                         item.expected_loan_rev,
                         reason,
                         &item.idempotency_key,
-                    ).map_err(err)
+                    ).map_err(err)?;
+                    if resp.get("returned").and_then(Value::as_bool)==Some(true)
+                        &&resp.get("server_closed").and_then(Value::as_bool)==Some(true)
+                    {
+                        let closed_sess=string(&resp,"closed_session");
+                        let closed_emp=string(&resp,"closed_employee");
+                        let picker_st=string(&resp,"picker_revoke_status");
+                        let picker_err=resp.pointer("/picker_revoke/last_error").and_then(Value::as_str).unwrap_or("");
+                        b2_receipts.push(model::B2TrackedClosure{
+                            device_key:item.device_key.clone(),
+                            serial:item.serial.clone(),
+                            closed_session:if closed_sess.is_empty(){item.expected_loan_session_id.clone()}else{closed_sess.to_owned()},
+                            closed_employee:if closed_emp.is_empty(){item.employee.clone()}else{closed_emp.to_owned()},
+                            session_revision:resp.get("session_revision").and_then(Value::as_i64).unwrap_or(0),
+                            server_closed:true,
+                            initial_device_synced:resp.get("device_synced").and_then(Value::as_bool).unwrap_or(false),
+                            initial_picker_status:picker_st.to_owned(),
+                            initial_picker_error:picker_err.to_owned(),
+                        });
+                    }
+                    Ok(resp)
                 })?;
+                out.b2_closure_updates=b2_receipts;
                 let returned_keys:Vec<String>=batch_res.items.iter().filter(|i|i.state=="returned").map(|i|i.device_key.clone()).collect();
                 if !returned_keys.is_empty(){
                     self.clear_device_commands(&returned_keys);
@@ -2539,9 +2562,9 @@ impl Worker{
                     return Err(format!("Thoát ngay trên server: đã đóng {ok_count}/{total} PDA, thay đổi trạng thái {stale_count}, lỗi mạng/khác {fail_count}. Kiểm tra danh sách tồn để đối soát hoặc thử lại."));
                 }
                 Ok(if total==1{
-                    format!("Đã thoát MNV ngay trên server cho {} (PDA sẽ tự đồng bộ khi trực tuyến).",batch_res.items[0].serial)
+                    format!("Service đã đóng phiên của {} • Launcher & Báo hàng 1291 đang đồng bộ.",batch_res.items[0].serial)
                 }else{
-                    format!("Đã thoát MNV ngay trên server cho {ok_count}/{total} PDA (PDA sẽ tự đồng bộ khi trực tuyến).")
+                    format!("Service đã đóng phiên của {ok_count}/{total} PDA • Launcher & Báo hàng 1291 đang đồng bộ.")
                 })
             }
             Cmd::ForceReturn(device,revision,reason)=>{
