@@ -88,6 +88,35 @@ final class OfflineSessionJournal {
         ks.load(null);
         return ks;
     }
+    static String offlineExitKeyAlias() {
+        return ALIAS;
+    }
+    static SecretKey loadOfflineExitKey() throws Exception {
+        return (SecretKey) keyStore().getKey(ALIAS, null);
+    }
+    static synchronized UnifiedOtpVerifier.LockoutState readLegacyExitLockout(Context c) {
+        UnifiedOtpVerifier.LockoutState st = new UnifiedOtpVerifier.LockoutState();
+        try {
+            String raw = prefs(c).getString(RECORD, null);
+            if (raw == null) return st;
+            JSONObject record = new JSONObject(raw);
+            st.failures = Math.max(0, record.optInt("exit_failures", 0));
+            st.blockedUntilElapsed = Math.max(0L, record.optLong("exit_blocked_until", 0L));
+        } catch (Exception ignored) { }
+        return st;
+    }
+    static synchronized void clearLegacyExitLockout(Context c) {
+        try {
+            String raw = prefs(c).getString(RECORD, null);
+            if (raw == null) return;
+            JSONObject record = new JSONObject(raw);
+            if (record.has("exit_failures") || record.has("exit_blocked_until")) {
+                record.remove("exit_failures");
+                record.remove("exit_blocked_until");
+                prefs(c).edit().putString(RECORD, record.toString()).apply();
+            }
+        } catch (Exception ignored) { }
+    }
     private static JSONObject read(Context c) throws Exception {
         String raw=prefs(c).getString(RECORD,null);
         if(raw==null)throw new IllegalStateException("Not enrolled");
@@ -358,6 +387,7 @@ final class OfflineSessionJournal {
         // Chain A -> B -> C even while previous EXIT/borrow events are not yet
         // acknowledged: one monotonic queue keeps EXIT/BORROW order for the relay.
         appendBorrow(c,j,after.session,canonical,expected);
+        j.remove("pending_closure_ack");j.remove("last_local_exit_session");
         j.put("shift_state",ShiftContract.ShiftState.pendingOffline(after.session).toJson());
         save(c,j,after);
         return after;
@@ -549,6 +579,218 @@ final class OfflineSessionJournal {
         if(!session.equals(j.optString("discard_ack")))throw new IllegalStateException("Conflict ACK mismatch");
         j.remove("discard_ack");save(c,j,state(j));
     }
+    static final class ClosureAck {
+        final long revision;
+        final String session;
+        ClosureAck(long revision, String session) {
+            this.revision = revision;
+            this.session = session;
+        }
+    }
+
+    private static boolean hasJournalEntryForSession(JSONObject j, String session) throws Exception {
+        if (session == null || session.isEmpty()) return false;
+        JSONArray entries = orderedJournal(j);
+        for (int i = 0; i < entries.length(); i++) {
+            JSONObject e = entries.optJSONObject(i);
+            if (e != null && session.equals(e.optString("session", ""))) return true;
+        }
+        return false;
+    }
+
+    private static boolean hasPendingBorrowForDifferentSession(JSONObject j, String closedSession) throws Exception {
+        JSONArray entries = orderedJournal(j);
+        for (int i = 0; i < entries.length(); i++) {
+            JSONObject e = entries.optJSONObject(i);
+            if (e != null && "BORROW".equals(e.optString("entry_type", ""))
+                    && !closedSession.equals(e.optString("session", ""))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void pruneJournalForSession(JSONObject j, String closedSession) throws Exception {
+        if (closedSession == null || closedSession.isEmpty()) return;
+        JSONArray v2 = journal(j);
+        JSONArray keptV2 = new JSONArray();
+        for (int i = 0; i < v2.length(); i++) {
+            JSONObject e = v2.optJSONObject(i);
+            if (e == null || closedSession.equals(e.optString("session", ""))) continue;
+            keptV2.put(e);
+        }
+        j.put("v2_journal", keptV2);
+        JSONArray legacy = j.optJSONArray("pending");
+        if (legacy != null && legacy.length() > 0) {
+            JSONArray keptLegacy = new JSONArray();
+            for (int i = 0; i < legacy.length(); i++) {
+                JSONObject e = legacy.optJSONObject(i);
+                if (e == null || closedSession.equals(e.optString("session", ""))) continue;
+                keptLegacy.put(e);
+            }
+            j.put("pending", keptLegacy);
+        }
+    }
+
+    /**
+     * Pure authoritative server closure evaluator for B2 (server_immediate force-return).
+     * Processes closure before stale borrow/journal replay while preserving conditional holds,
+     * pending command results, security locks, and newer unrelated offline loans.
+     */
+    static boolean applyServerClosureToJournal(JSONObject j, JSONObject remote) throws Exception {
+        if (j == null || remote == null || !remote.has("session_revision")) return false;
+        if (V2Commands.hasConditionalRevocation(remote) || conditionalHolds(j).length() > 0) return false;
+        JSONObject pendingResults = j.optJSONObject("v2_results");
+        if (pendingResults != null && pendingResults.length() > 0) return false;
+
+        long serverRev = remote.optLong("session_revision", -1L);
+        if (serverRev <= 0L) return false;
+        long localRev = j.optLong("session_revision", 0L);
+        boolean hasSyncedRev = remote.has("session_synced_revision");
+        long serverSyncedRev = remote.optLong("session_synced_revision", -1L);
+        boolean deleted = remote.optBoolean("deleted", false);
+        String serverSession = deleted ? "" : remote.optString("session", "").trim();
+        String lastReturned = remote.optString("last_returned_session", "").trim();
+
+        // 1. Reconcile any existing pending_closure_ack against the latest server snapshot.
+        JSONObject existingAck = j.optJSONObject("pending_closure_ack");
+        if (existingAck != null) {
+            long ackRev = existingAck.optLong("revision", 0L);
+            String ackSession = existingAck.optString("session", "");
+            if (!serverSession.isEmpty()
+                    || (hasSyncedRev && serverSyncedRev >= ackRev)
+                    || (serverRev > ackRev && !ackSession.equals(lastReturned))) {
+                j.remove("pending_closure_ack");
+            }
+        }
+
+        // 2. Apply authoritative server closure if server is idle and reports a returned session.
+        if (!serverSession.isEmpty() || lastReturned.isEmpty()) return false;
+        if (hasSyncedRev && serverSyncedRev >= serverRev) {
+            OfflineSessionState before = state(j);
+            if (before.active() && lastReturned.equals(before.session) && serverRev >= localRev) {
+                j.put("session_revision", Math.max(localRev, serverRev));
+                if (remote.has("loan_rev")) {
+                    j.put("loan_rev", Math.max(j.optLong("loan_rev", 0L), remote.optLong("loan_rev", 0L)));
+                }
+                pruneJournalForSession(j, lastReturned);
+                clearSessionUiFields(j);
+                writeStateToJson(j, OfflineSessionState.empty(before.deviceKey));
+                j.remove("pending_closure_ack");
+                return true;
+            }
+            return false;
+        }
+
+        OfflineSessionState before = state(j);
+        boolean matchesActive = before.active() && lastReturned.equals(before.session);
+        boolean matchesLocalExit = !before.active()
+                && (lastReturned.equals(j.optString("last_local_exit_session", ""))
+                || hasJournalEntryForSession(j, lastReturned));
+
+        if (!matchesActive && !matchesLocalExit) {
+            if (hasJournalEntryForSession(j, lastReturned) && serverRev >= localRev) {
+                pruneJournalForSession(j, lastReturned);
+                return true;
+            }
+            return false;
+        }
+        if (serverRev < localRev) return false;
+
+        j.put("session_revision", Math.max(localRev, serverRev));
+        if (remote.has("loan_rev")) {
+            j.put("loan_rev", Math.max(j.optLong("loan_rev", 0L), remote.optLong("loan_rev", 0L)));
+        }
+        pruneJournalForSession(j, lastReturned);
+        if (matchesActive) {
+            clearSessionUiFields(j);
+            writeStateToJson(j, OfflineSessionState.empty(before.deviceKey));
+        } else {
+            j.remove("return_ack");
+            j.remove("discard_ack");
+            j.remove("discarded_wait");
+            j.put("conflict", false);
+        }
+        j.remove("last_local_exit_session");
+
+        // Persist exact closure receipt only when locally idle with no newer offline borrow queued.
+        if (!state(j).active() && !hasPendingBorrowForDifferentSession(j, lastReturned)) {
+            j.put("pending_closure_ack", new JSONObject()
+                    .put("revision", serverRev)
+                    .put("session", lastReturned));
+        }
+        return true;
+    }
+
+    private static void writeStateToJson(JSONObject j, OfflineSessionState s) throws Exception {
+        j.put("device", s.deviceKey).put("employee", s.employee).put("challenge", s.challenge)
+                .put("session", s.session).put("failures", s.failures)
+                .put("blocked", s.blockedUntil).put("elapsed", s.lastElapsed);
+    }
+
+    private static void clearSessionUiFields(JSONObject j) throws Exception {
+        j.remove("return_ack");
+        j.remove("discard_ack");
+        j.remove("discarded_wait");
+        j.put("conflict", false);
+        j.remove("shift_state");
+        j.remove("employee_full_name");
+        j.remove("employee_contractor");
+        j.remove("employee_meta_session");
+        j.remove("exit_challenge");
+        j.remove("exit_session");
+        j.remove("exit_employee");
+        j.remove("exit_failures");
+        j.remove("exit_blocked_until");
+    }
+
+    static synchronized boolean applyServerClosure(Context c, JSONObject remote) throws Exception {
+        if (remote == null || !enrolled(c)) return false;
+        JSONObject j = read(c);
+        String beforeJson = j.toString();
+        boolean applied = applyServerClosureToJournal(j, remote);
+        if (applied || !beforeJson.equals(j.toString())) {
+            save(c, j, state(j));
+        }
+        return applied;
+    }
+
+    static synchronized ClosureAck pendingClosureAck(Context c) throws Exception {
+        if (!enrolled(c)) return null;
+        JSONObject j = read(c);
+        OfflineSessionState s = state(j);
+        if (s.active()) return null;
+        if (journal(j).length() > 0) return null;
+        JSONArray legacy = j.optJSONArray("pending");
+        if (legacy != null && legacy.length() > 0) return null;
+        JSONObject ack = j.optJSONObject("pending_closure_ack");
+        if (ack == null) return null;
+        long rev = ack.optLong("revision", 0L);
+        String sess = ack.optString("session", "").trim();
+        if (rev <= 0L || sess.isEmpty()) return null;
+        if (rev != j.optLong("session_revision", 0L)) return null;
+        return new ClosureAck(rev, sess);
+    }
+
+    static synchronized void reconcileClosureAckAfterSync(
+            Context c, ClosureAck sent, JSONObject response) throws Exception {
+        if (sent == null || response == null || !enrolled(c)) return;
+        JSONObject j = read(c);
+        JSONObject currentAck = j.optJSONObject("pending_closure_ack");
+        if (currentAck == null) return;
+        if (currentAck.optLong("revision", 0L) != sent.revision
+                || !sent.session.equals(currentAck.optString("session", ""))) {
+            return;
+        }
+        boolean hasSyncedRev = response.has("session_synced_revision");
+        long syncedRev = response.optLong("session_synced_revision", -1L);
+        String serverSession = response.optString("session", "").trim();
+        if (!hasSyncedRev || syncedRev >= sent.revision || !serverSession.isEmpty()) {
+            j.remove("pending_closure_ack");
+            save(c, j, state(j));
+        }
+    }
+
     static synchronized long sessionRevision(Context c)throws Exception{
         return read(c).optLong("session_revision",0L);
     }
@@ -707,7 +949,10 @@ final class OfflineSessionJournal {
         if(sameMeta&&!shiftChanged&&!discardedWait&&!j.optBoolean("conflict")&&revision==j.optLong("loan_rev",0)&&session.equals(before.session)&&(session.isEmpty()||employee.equals(before.employee)))return;
         j.put("employee_full_name",name).put("employee_contractor",ncc).put("employee_meta_session",session);
         if(session.isEmpty())j.remove("shift_state");
-        else if(hasShift)j.put("shift_state",nextShift.toJson());
+        else{
+            j.remove("pending_closure_ack");j.remove("last_local_exit_session");
+            if(hasShift)j.put("shift_state",nextShift.toJson());
+        }
         j.put("loan_rev",revision).put("conflict",false);
         OfflineSessionState next=session.isEmpty()?before:new OfflineSessionState(before.deviceKey,employee,"",session,0,0,SystemClock.elapsedRealtime());
         save(c,j,next);
@@ -868,49 +1113,45 @@ final class OfflineSessionJournal {
             &&s.employee.equals(j.optString("exit_employee","")))return current;
         String challenge=OfflineUnlockCode.newChallenge();
         j.put("exit_challenge",challenge).put("exit_session",s.session)
-            .put("exit_employee",s.employee).put("exit_failures",0).remove("exit_blocked_until");
+            .put("exit_employee",s.employee);
         save(c,j,s);
         return challenge;
     }
-    /** Verify a 6-digit Authenticator TOTP or an 8-digit EXE response, then commit
-     *  the EXIT journal entry and used_otps together with clearing the loan. */
+    /** Verify a 6-digit business/device TOTP (trusted time), purpose-bound REC4P
+     *  (untrusted time), or an 8-digit EXE response via UnifiedOtpVerifier, then commit
+     *  the EXIT journal entry and step/challenge replay digest atomically with clearing the loan. */
     static synchronized boolean confirmOfflineExit(Context c,String supplied)throws Exception{
-        if(reapprovalPending(c)||maintenanceLocked(c)||LockController.gate(c))throw new IllegalStateException("Exit not allowed");
+        return confirmOfflineExitDetailed(c,supplied).valid;
+    }
+    /** Same atomic verification + commit as confirmOfflineExit, returning safe specific status/message. */
+    static synchronized UnifiedOtpVerifier.Result confirmOfflineExitDetailed(Context c,String supplied)throws Exception{
+        if(reapprovalPending(c)||maintenanceLocked(c)||LockController.gate(c)){
+            return new UnifiedOtpVerifier.Result(false,UnifiedOtpVerifier.Status.LOCKED_OUT,"",-1L,"",
+                "PDA đang bị khóa hoặc chờ duyệt lại, không thể thoát MNV.");
+        }
         JSONObject j=read(c);
-        if(j.optBoolean("conflict")||j.has("return_ack"))throw new IllegalStateException("Synchronization required");
+        if(j.optBoolean("conflict")||j.has("return_ack")){
+            return new UnifiedOtpVerifier.Result(false,UnifiedOtpVerifier.Status.SESSION_CHANGED,"",-1L,"",
+                "Phiên đang chờ đồng bộ với máy chủ. Vui lòng đồng bộ trước khi thoát.");
+        }
         OfflineSessionState s=state(j);
-        if(!s.active())throw new IllegalStateException("No active loan");
+        if(!s.active()){
+            return new UnifiedOtpVerifier.Result(false,UnifiedOtpVerifier.Status.SESSION_CHANGED,"",-1L,"",
+                "Phiên mượn máy đã kết thúc hoặc đã thay đổi.");
+        }
         String challenge=j.optString("exit_challenge","");
         if(!challenge.matches("[0-9]{16}")||!s.session.equals(j.optString("exit_session",""))
-            ||!s.employee.equals(j.optString("exit_employee","")))throw new IllegalStateException("Exit challenge expired");
-        if(j.optLong("exit_blocked_until",0L)>SystemClock.elapsedRealtime())return false;
-        String code=supplied==null?"":supplied.trim();
-        boolean challengeResponse=code.matches("[0-9]{8}"),totp=code.matches("[0-9]{6}");
-        if(!challengeResponse&&!totp)return false;
-        String usedKey=otpHash((challengeResponse?"EXE:"+challenge+":":"TOTP:")+code);
-        if(contains(j.optJSONArray("used_otps"),usedKey))return false;
-        boolean valid;
-        if(challengeResponse){
-            SecretKey key=(SecretKey)keyStore().getKey(ALIAS,null);
-            if(key==null)throw new IllegalStateException("Missing device key");
-            valid=java.security.MessageDigest.isEqual(
-                OfflineUnlockCode.response(key,s.deviceKey,challenge,s.employee).getBytes(java.nio.charset.StandardCharsets.US_ASCII),
-                code.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
-        }else if(DeviceOtpV21.available(c)){
-            // PACK3 R3 (B.4): Purpose-bound EXIT_SESSION 6-digit OTP only; never accept ADMIN or unscoped REC4.
-            valid=DeviceOtpV21.verifyPurposeRecovery(c,DeviceOtpV21.Purpose.EXIT_SESSION,code);
-        }else valid=AdminOtp.verify(c,code,false);
-        if(!valid){
-            // AdminOtp has its own failure limit for TOTP; zero-knowledge challenge
-            // responses also need a local anti-bruteforce limit.
-            if(challengeResponse){
-                int fails=j.optInt("exit_failures",0)+1;
-                j.put("exit_failures",fails);
-                if(fails>=3)j.put("exit_blocked_until",SystemClock.elapsedRealtime()+300_000L);
-                save(c,j,s);
-            }
-            return false;
+            ||!s.employee.equals(j.optString("exit_employee",""))){
+            return new UnifiedOtpVerifier.Result(false,UnifiedOtpVerifier.Status.CHALLENGE_EXPIRED,"",-1L,"",
+                "Thử thách thoát máy đã hết hạn hoặc phiên đã thay đổi. Vui lòng mở lại.");
         }
+        String code=supplied==null?"":supplied.trim();
+        boolean challengeResponse=code.matches("[0-9]{8}");
+        boolean clockUntrusted=UnifiedOtpVerifier.isClockUntrusted(c);
+        UnifiedOtpVerifier.Result res=UnifiedOtpVerifier.verify(
+            c,UnifiedOtpVerifier.Purpose.EXIT_SESSION,code,!challengeResponse&&clockUntrusted,
+            s.session,s.employee,challenge);
+        if(!res.valid)return res;
         JSONArray pendingJournal=journal(j);
         long seq=nextJournalSequence(j);
         JSONObject exitEntry=new JSONObject().put("entry_id",java.util.UUID.randomUUID().toString())
@@ -919,13 +1160,17 @@ final class OfflineSessionJournal {
             .put("otp_verified",true).put("auth_method","OTP");
         TrustedServerClock.stampEntry(c,exitEntry);
         pendingJournal.put(exitEntry);
+        String usedKey=!res.replayDigest.isEmpty()?res.replayDigest
+            :otpHash((challengeResponse?"EXE:"+challenge+":":"STEP:"+res.acceptedStep+":")+s.session);
         JSONArray used=usedOtps(j);used.put(usedKey);
         while(used.length()>MAX_USED_OTPS)used.remove(0);
         j.put("v2_journal",pendingJournal).put("journal_seq",seq).put("used_otps",used);
+        j.put("last_local_exit_session",s.session);
+        j.remove("shift_state");
         j.remove("exit_challenge");j.remove("exit_session");j.remove("exit_employee");
         j.remove("exit_failures");j.remove("exit_blocked_until");
         save(c,j,OfflineSessionState.empty(s.deviceKey));
-        return true;
+        return res;
     }
     /** SECURITY/REASSIGN revocation: only clear the loan when the observed
      *  session and revision still match the command condition. Re-reads the

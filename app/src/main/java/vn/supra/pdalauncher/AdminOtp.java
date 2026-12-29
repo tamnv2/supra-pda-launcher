@@ -29,10 +29,12 @@ final class AdminOtp {
         SecretKey k=(SecretKey)ks().getKey(ALIAS+version(c),null);
         if(k==null)throw new IllegalStateException("OTP key missing");return k;
     }
+    static SecretKey loadKeyForVerifier(Context c)throws Exception{return key(c);}
     static boolean available(Context c){return version(c)>0||DeviceOtpV21.available(c);}
     static synchronized void clearForDeletion(Context c)throws Exception{
         long old=version(c);
         if(old>0)ks().deleteEntry(ALIAS+old);
+        UnifiedOtpVerifier.clearForDeletion(c);
         if(!prefs(c).edit().clear().commit())throw new IllegalStateException("OTP cleanup failed");
     }
     static synchronized void observe(Context c,org.json.JSONObject remote)throws Exception{
@@ -64,7 +66,7 @@ final class AdminOtp {
         return epoch+delta;
     }
     static boolean clockUntrusted(Context c){
-        return DeviceOtpV21.available(c)?DeviceOtpV21.trustedTimeMs(c)==null:trustedTimeMs(c)==null;
+        return UnifiedOtpVerifier.isClockUntrusted(c);
     }
     static synchronized String recoveryChallenge(Context c)throws Exception{
         if(DeviceOtpV21.available(c))return DeviceOtpV21.recoveryChallenge(c);
@@ -113,37 +115,8 @@ final class AdminOtp {
     }
     static synchronized boolean verify(Context c,String supplied)throws Exception{return verify(c,supplied,false);}
     static synchronized boolean verify(Context c,String supplied,boolean recoveryMode)throws Exception{
-        if(DeviceOtpV21.available(c)&&DeviceOtpV21.verify(c,supplied,recoveryMode))return true;
-        if(version(c)<=0)return false;
-        SharedPreferences p=prefs(c);long elapsed=SystemClock.elapsedRealtime();int b=boot(c);
-        int failures=p.getInt("failures",0);
-        long blocked=p.getLong("blocked",0);
-        if(failures>=3&&(p.getInt("failure_boot",-2)!=b||elapsed<p.getLong("failure_elapsed",0))){
-            blocked=elapsed+LOCK;
-            if(!p.edit().putInt("failure_boot",b).putLong("failure_elapsed",elapsed).putLong("blocked",blocked).commit())
-                throw new IllegalStateException("Lock persist failed");
-        }
-        if(failures>=3&&elapsed<blocked)return false;
-        if(failures>=3)failures=0;
-        SecretKey k=key(c);boolean valid=false;long accepted=-1;
-        Long now=trustedTimeMs(c);
-        if(!recoveryMode&&now!=null&&supplied.matches("[0-9]{6}")){
-            long step=now/STEP,last=p.getLong("last_step",-1);
-            for(long n=step-2;n<=step+2;n++)if(n>last&&(same(totp(k,n),supplied)||same(authenticatorTotp(k,n),supplied))){valid=true;accepted=n;break;}
-        }else if(recoveryMode&&supplied.matches("[0-9]{6}")){
-            String n=p.getString("challenge","");
-            long delta=elapsed-p.getLong("challenge_elapsed",-1);
-            if(n.matches("[0-9]{4}")&&p.getInt("challenge_boot",-2)==b&&delta>=0&&delta<=LOCK)
-                valid=same(recovery(k,Prefs.getRegistryDeviceKey(c),n),supplied);
-        }
-        SharedPreferences.Editor edit=p.edit().putInt("failure_boot",b).putLong("failure_elapsed",elapsed);
-        if(valid){
-            edit.putInt("failures",0).putLong("blocked",0).remove("challenge");
-            if(accepted>=0)edit.putLong("last_step",accepted);
-        }else{
-            int n=failures+1;edit.putInt("failures",n).putLong("blocked",n>=3?elapsed+LOCK:0);
-        }
-        if(!edit.commit())throw new IllegalStateException("OTP result persist failed");
-        return valid;
+        UnifiedOtpVerifier.Result res=UnifiedOtpVerifier.verify(
+            c,UnifiedOtpVerifier.Purpose.ADMIN,supplied,recoveryMode,"","","");
+        return res.valid;
     }
 }

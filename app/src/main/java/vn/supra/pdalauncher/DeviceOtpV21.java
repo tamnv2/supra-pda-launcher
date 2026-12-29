@@ -272,6 +272,10 @@ final class DeviceOtpV21 {
         return k;
     }
 
+    static SecretKey loadKeyForVerifier(long version) throws Exception {
+        return loadKey(version);
+    }
+
     private static void storeProvisionedKey(Context c, long nextVersion, byte[] rawKey32, KeyState nextState, boolean needsAck)
             throws Exception {
         if (nextVersion < 1 || rawKey32 == null || rawKey32.length != 32) {
@@ -427,7 +431,7 @@ final class DeviceOtpV21 {
         return "";
     }
 
-    private static String deviceSerial(Context c) {
+    static String deviceSerial(Context c) {
         String serverSerial = prefs(c).getString("server_serial", "");
         return resolveCanonicalSerial(serverSerial, DeviceIdentifier.resolve(c));
     }

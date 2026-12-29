@@ -193,6 +193,7 @@ final class LauncherUiDecisions {
         SESSION_INACTIVE,
         ANDROID_SUSPENDED_BY_LAUNCHER,
         ANDROID_SUSPENDED_EXTERNAL,
+        ANDROID_SUSPENDED_UNKNOWN,
         ANDROID_DISABLED_OR_MISSING,
         ANDROID_UNVERIFIED,
         POLICY_DENIED,
@@ -230,6 +231,25 @@ final class LauncherUiDecisions {
             boolean approvedByPolicy,
             Set<String> packageDeny,
             boolean systemTimeInvalid) {
+        return classifyLaunchDecision(
+                packageName, enrolled, activeSession, sessionConflict, locked,
+                maintenanceOrReapproval, launchStateCode, trackedSuspendedByLauncher,
+                true, approvedByPolicy, packageDeny, systemTimeInvalid);
+    }
+
+    static LaunchDecision classifyLaunchDecision(
+            String packageName,
+            boolean enrolled,
+            boolean activeSession,
+            boolean sessionConflict,
+            boolean locked,
+            boolean maintenanceOrReapproval,
+            int launchStateCode,
+            boolean trackedSuspendedByLauncher,
+            boolean verifiedExternalSuspension,
+            boolean approvedByPolicy,
+            Set<String> packageDeny,
+            boolean systemTimeInvalid) {
         boolean sessionAllows = !locked
                 && !maintenanceOrReapproval
                 && (!enrolled || (activeSession && !sessionConflict));
@@ -257,10 +277,14 @@ final class LauncherUiDecisions {
                     if (launchStateCode == LAUNCH_STATE_SUSPENDED) {
                         if (trackedSuspendedByLauncher) {
                             return new LaunchDecision(false, LaunchBlockCode.ANDROID_SUSPENDED_BY_LAUNCHER,
-                                    core.reason, "Ứng dụng đang đồng bộ trạng thái khóa từ Launcher, thử lại sau.", " — đang đồng bộ khóa");
+                                    core.reason, "Ứng dụng chưa gỡ được khóa Launcher, hãy đồng bộ lại.", " — đang đồng bộ khóa");
                         }
-                        return new LaunchDecision(false, LaunchBlockCode.ANDROID_SUSPENDED_EXTERNAL,
-                                core.reason, "Ứng dụng đang bị đình chỉ bởi hệ thống/quản trị khác.", " — bị đình chỉ");
+                        if (verifiedExternalSuspension) {
+                            return new LaunchDecision(false, LaunchBlockCode.ANDROID_SUSPENDED_EXTERNAL,
+                                    core.reason, "Ứng dụng đang bị đình chỉ ngoài Launcher (hệ thống/quản trị khác).", " — bị đình chỉ");
+                        }
+                        return new LaunchDecision(false, LaunchBlockCode.ANDROID_SUSPENDED_UNKNOWN,
+                                core.reason, "Ứng dụng đang bị đình chỉ trên Android (chưa rõ nguồn), thử đồng bộ lại.", " — bị đình chỉ");
                     }
                     if (launchStateCode == LAUNCH_STATE_UNVERIFIED) {
                         return new LaunchDecision(false, LaunchBlockCode.ANDROID_UNVERIFIED,

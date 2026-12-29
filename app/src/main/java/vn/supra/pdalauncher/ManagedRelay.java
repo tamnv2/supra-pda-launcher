@@ -170,6 +170,15 @@ final class ManagedRelay {
             &&OfflineSessionJournal.pending(c).length()==0;
         long ackedDeptRev=LauncherOperationalState.ackedDepartmentLoanRev(c);
         if(localIdleForDeptAck&&ackedDeptRev>0L)request.put("department_loan_ack_rev",ackedDeptRev);
+        OfflineSessionJournal.ClosureAck sentClosureAck=null;
+        try{
+            OfflineSessionJournal.ClosureAck candidate=OfflineSessionJournal.pendingClosureAck(c);
+            if(candidate!=null&&ManagedAccess.enforcementReady(c)&&!EnterprisePolicy.hasPendingPolicyError(c)){
+                request.put("session_ack_revision",candidate.revision);
+                request.put("closed_session_ack",candidate.session);
+                sentClosureAck=candidate;
+            }
+        }catch(Exception ignored){}
         // Offline EXIT/HANDOVER entries block non-security commands on the relay
         // until they are flushed; SECURITY_LOCK is still returned first.
         if(!LockController.securityLocked(c)&&(OfflineSessionJournal.offlineJournalPending(c)||OfflineSessionJournal.pending(c).length()>0))request.put("journal_pending",true);
@@ -204,6 +213,9 @@ final class ManagedRelay {
             revoke(c);
             throw new Rejected(401,"PDA_CREDENTIAL_REVOKED");
         }
+        if(sentClosureAck!=null){
+            try{OfflineSessionJournal.reconcileClosureAckAfterSync(c,sentClosureAck,value);}catch(Exception ignored){}
+        }
         if(value.optBoolean("repair_retired")){
             if(maintenance==null||!maintenance.optBoolean("repair_v2")||!maintenance.getString("requestId").equals(value.optString("request_id")))throw new IllegalStateException("Repair receipt mismatch");
             return value;
@@ -214,6 +226,36 @@ final class ManagedRelay {
         OfflineSessionJournal.reconcileConditionalHolds(c,value);
         boolean conditionalHold=V2Commands.hasConditionalRevocation(value)||OfflineSessionJournal.conditionalHeld(c);
         conditionalHold=conditionalHold||OfflineSessionJournal.hasPendingCommandResults(c);
+        if(!conditionalHold){
+            boolean serverClosed=OfflineSessionJournal.applyServerClosure(c,value);
+            if(serverClosed){
+                try{
+                    if(EnterprisePolicy.isOwner(c))EnterprisePolicy.sync(c);
+                }catch(RuntimeException policyErr){
+                    LauncherDiagnostics.recordOperationalEvent(c,"closure_ack","policy_enforcement_failed");
+                }
+                OfflineSessionJournal.ClosureAck immediateAck=OfflineSessionJournal.pendingClosureAck(c);
+                if(immediateAck!=null){
+                    if(ManagedAccess.enforcementReady(c)&&!EnterprisePolicy.hasPendingPolicyError(c)){
+                        try{
+                            JSONObject ackReply=call(c,"sync",new JSONObject()
+                                .put("policy_rev",local.optLong("policy_rev",-1))
+                                .put("session_ack_revision",immediateAck.revision)
+                                .put("closed_session_ack",immediateAck.session)
+                                .put("journal_pending",false));
+                            if(local.getString("device").equals(ackReply.optString("device_key",""))){
+                                OfflineSessionJournal.reconcileClosureAckAfterSync(c,immediateAck,ackReply);
+                                value=ackReply;
+                            }
+                        }catch(Exception ignored){
+                            LauncherDiagnostics.recordOperationalEvent(c,"closure_ack","retry_on_next_sync");
+                        }
+                    }else{
+                        LauncherDiagnostics.recordOperationalEvent(c,"closure_ack","policy_enforcement_pending");
+                    }
+                }
+            }
+        }
         if(value.optBoolean("deleted")){
             // The deletion receipt may arrive with stale local work; drop the old
             // generation first so the durable local gate can accept it, unless a

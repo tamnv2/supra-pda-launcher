@@ -70,7 +70,10 @@ final class ManagedAccess {
         boolean maintenanceOrReapproval=OfflineSessionJournal.reapprovalPending(c)||OfflineSessionJournal.maintenanceLocked(c);
         AndroidAppState.LaunchState state=AndroidAppState.launchState(c,pkg);
         boolean trackedSuspended=state==AndroidAppState.LaunchState.SUSPENDED
-            &&EnterprisePolicy.isTrackedSuspendedByLauncher(c,pkg);
+            &&(EnterprisePolicy.isTrackedSuspendedByLauncher(c,pkg)
+               ||EnterprisePolicy.isOwnPolicyFailed(c,pkg));
+        boolean verifiedExternalSuspended=state==AndroidAppState.LaunchState.SUSPENDED
+            &&EnterprisePolicy.isVerifiedExternalSuspension(c,pkg);
         boolean approvedByPolicy=enrolled
             ?ManagedApps.stillMatches(c,pkg,OfflineSessionJournal.approved(c))
             :Prefs.getAllowed(c).contains(pkg);
@@ -84,6 +87,7 @@ final class ManagedAccess {
             maintenanceOrReapproval,
             state.code(),
             trackedSuspended,
+            verifiedExternalSuspended,
             approvedByPolicy,
             deny,
             systemTimeInvalid

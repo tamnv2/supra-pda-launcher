@@ -326,7 +326,20 @@ impl Store {
                         && resp.get("loan_rev").and_then(serde_json::Value::as_i64).unwrap_or(0) > 0;
                     if returned {
                         batch.items[idx].state = "returned".into();
-                        batch.items[idx].detail = "Đã thoát trên server (chờ PDA đồng bộ)".into();
+                        let synced = resp.get("device_synced").and_then(serde_json::Value::as_bool) == Some(true);
+                        let picker_st = resp.get("picker_revoke_status").and_then(serde_json::Value::as_str).unwrap_or("");
+                        let launcher_txt = if synced { "Launcher đã đồng bộ" } else { "Launcher chờ đồng bộ" };
+                        let picker_txt = match picker_st {
+                            "COMPLETED" => "Báo hàng: Đã gửi yêu cầu",
+                            "PENDING" | "FENCE_PENDING" => "Báo hàng: Đang chờ gửi",
+                            "FAILED_RETRYABLE" => "Báo hàng: Đang thử lại",
+                            "FAILED_PERMANENT" => "Báo hàng: Lỗi gửi yêu cầu",
+                            "SKIPPED_NEWER_SESSION" => "Báo hàng: Bỏ qua (phiên mới)",
+                            "SKIPPED_NO_BINDING" => "Báo hàng: Không gắn phiên",
+                            "DISABLED" => "Báo hàng: Đã tắt",
+                            _ => "Báo hàng: Chưa rõ",
+                        };
+                        batch.items[idx].detail = format!("Service đã đóng • {launcher_txt} • {picker_txt}");
                     } else {
                         batch.items[idx].state = "failed".into();
                         batch.items[idx].detail = "Service chưa xác nhận thoát MNV trên server".into();

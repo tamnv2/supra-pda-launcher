@@ -412,6 +412,53 @@ pub fn launcher_column_display(v:&Value,at_ms:i64,live_locked:bool,target:Option
     LauncherCellInfo{label,version_label,mode_label:mode_prefix,ota_status,ota_outdated,locked,health_warning,capabilities}
 }
 
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum VersionTone{
+    CurrentFresh,
+    Outdated,
+    Neutral,
+}
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct VersionCellDisplay{
+    pub text:String,
+    pub tone:VersionTone,
+    pub owner_tooltip:Option<&'static str>,
+}
+
+/// PACK8 G4 §5: Minimal Version cell (actual version text only, no bullet/exclamation/lock icon).
+/// - Current verified fresh OTA target (!stale && cur == target) => CurrentFresh (green)
+/// - Older than verified fresh OTA target (!stale && cur < target) => Outdated (orange)
+/// - Unknown, uninstalled ("Chưa cài"), stale target, or ahead of target => Neutral
+/// - Hover tooltip ONLY shows verified "Launcher Owner" / "Launcher thường", or "Chưa xác minh" when unknown (None if Chưa cài).
+pub fn version_cell_display(v:&Value,target:Option<&OtaTarget>)->VersionCellDisplay{
+    if is_unenrolled_asset(v){
+        return VersionCellDisplay{
+            text:"Chưa cài".into(),
+            tone:VersionTone::Neutral,
+            owner_tooltip:None,
+        };
+    }
+    let ver=row_launcher_version(v);
+    let clean_ver=ver.trim().trim_start_matches(['v','V']);
+    let text=if clean_ver.is_empty(){"—".into()}else{format!("v{clean_ver}")};
+    let tone=match (parse_strict_semver3(&ver),target){
+        (Some(cur),Some(t)) if !t.stale&&!pending(v)=>{
+            if cur==t.semver{VersionTone::CurrentFresh}
+            else if cur<t.semver{VersionTone::Outdated}
+            else{VersionTone::Neutral}
+        }
+        _=>VersionTone::Neutral,
+    };
+    let caps=supra_pda_manager_core::v2_contract::LauncherCapabilities::from_row(v);
+    let owner_tooltip=match caps.verified_owner_mode(v){
+        Some(true)=>Some("Launcher Owner"),
+        Some(false)=>Some("Launcher thường"),
+        None=>Some("Chưa xác minh"),
+    };
+    VersionCellDisplay{text,tone,owner_tooltip}
+}
+
 pub fn version_sort_key(v:&Value)->String{
     if is_unenrolled_asset(v){return "0:00000.00000.00000:chua cai".into();}
     let ver=row_launcher_version(v);
@@ -1310,6 +1357,299 @@ pub fn force_return_batch_item_idempotency_key(batch_id:&str,device_key:&str)->S
     let raw=format!("fr:{batch_id}:{device_key}");
     if raw.len()<=128{raw}else{raw[..128].to_owned()}
 }
+
+// ============================================================================
+// PACK8 G4 §1: B2 Immediate Server Close Status (3 independent outcomes)
+// ============================================================================
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct B2TrackedClosure{
+    pub device_key:String,
+    pub serial:String,
+    pub closed_session:String,
+    pub closed_employee:String,
+    pub session_revision:i64,
+    pub server_closed:bool,
+    pub initial_device_synced:bool,
+    pub initial_picker_status:String,
+    pub initial_picker_error:String,
+}
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct B2ClosureStatusView{
+    pub closed_session:String,
+    pub closed_employee:String,
+    pub service_label:&'static str,
+    pub launcher_label:&'static str,
+    pub picker_label:&'static str,
+    pub launcher_synced:bool,
+    pub picker_is_error:bool,
+    pub superseded_by_new_loan:bool,
+}
+
+pub fn picker_revoke_status_label(status:&str)->(&'static str,bool){
+    match status.trim().to_ascii_uppercase().as_str(){
+        "COMPLETED"=>("Báo hàng: Đã gửi yêu cầu",false),
+        "PENDING"|"FENCE_PENDING"=>("Báo hàng: Đang chờ gửi",false),
+        "FAILED_RETRYABLE"=>("Báo hàng: Đang thử lại",true),
+        "FAILED_PERMANENT"=>("Báo hàng: Lỗi gửi yêu cầu",true),
+        "SKIPPED_NEWER_SESSION"=>("Báo hàng: Đã bỏ qua (phiên mới)",false),
+        "SKIPPED_NO_BINDING"=>("Báo hàng: Không gắn phiên",false),
+        "DISABLED"=>("Báo hàng: Đã tắt",false),
+        _=>("Báo hàng: Chưa rõ",false),
+    }
+}
+
+/// Reconciles a tracked B2 closure against the latest live device row from sync/WS delta.
+/// Strictly tied to exact `closed_session`; never labels a newer loan as closed.
+pub fn reconcile_b2_closure(tracked:&B2TrackedClosure,row:Option<&Value>)->B2ClosureStatusView{
+    let service_label=if tracked.server_closed{"Service đã đóng"}else{"Đang chờ đóng trên Service"};
+    let mut launcher_synced=tracked.initial_device_synced;
+    let mut online=false;
+    let mut picker_status=tracked.initial_picker_status.clone();
+    let mut superseded_by_new_loan=false;
+
+    if let Some(r)=row{
+        online=r.get("online").and_then(Value::as_bool).unwrap_or(false)
+            ||text(r,"connectivity").eq_ignore_ascii_case("ONLINE");
+        let current_sess=text(r,"session");
+        let last_ret=text(r,"last_returned_session");
+        let sess_rev=r.get("session_revision").and_then(Value::as_i64).unwrap_or(0);
+        let synced_rev=r.get("session_synced_revision").and_then(Value::as_i64).unwrap_or(0);
+
+        if !current_sess.is_empty()&&current_sess!=tracked.closed_session{
+            superseded_by_new_loan=true;
+        }
+        if last_ret==tracked.closed_session{
+            if r.get("device_synced").and_then(Value::as_bool)==Some(true)
+                ||(tracked.session_revision>0&&synced_rev>=tracked.session_revision)
+                ||(sess_rev>0&&synced_rev>=sess_rev)
+            {
+                launcher_synced=true;
+            }
+            let row_picker_st=text(r,"picker_revoke_status");
+            let nested_picker_st=r.pointer("/picker_revoke/status").and_then(Value::as_str).unwrap_or("");
+            let live_st=if !row_picker_st.is_empty(){row_picker_st}else{nested_picker_st};
+            if !live_st.is_empty(){
+                picker_status=live_st.to_owned();
+            }
+        }
+    }
+
+    let launcher_label=if launcher_synced{
+        "Launcher đã đồng bộ"
+    }else if row.is_none(){
+        "Launcher chưa rõ"
+    }else if online{
+        "Launcher đang chờ đồng bộ"
+    }else{
+        "Launcher ngoại tuyến"
+    };
+    let (picker_label,picker_is_error)=picker_revoke_status_label(&picker_status);
+
+    B2ClosureStatusView{
+        closed_session:tracked.closed_session.clone(),
+        closed_employee:tracked.closed_employee.clone(),
+        service_label,
+        launcher_label,
+        picker_label,
+        launcher_synced,
+        picker_is_error,
+        superseded_by_new_loan,
+    }
+}
+
+// ============================================================================
+// PACK8 G4 §2: PDA-Specific Notice Blink & Local Double-Click Mute State
+// ============================================================================
+
+#[derive(Clone,Debug,Default,PartialEq,Eq)]
+pub struct NoticeSummary{
+    pub backend_supported:bool,
+    pub unread_count:u64,
+    pub latest_unread_message_id:String,
+    pub latest_unread_created_at:i64,
+    pub latest_unread_expires_at:i64,
+    pub latest_unread_status:String,
+    pub unread_message_ids:Vec<String>,
+}
+
+pub fn extract_notice_summary(row:&Value)->NoticeSummary{
+    let Some(obj)=row.get("notice_summary").and_then(Value::as_object) else {
+        return NoticeSummary::default();
+    };
+    let unread_count=obj.get("unread_count").and_then(Value::as_u64).unwrap_or(0);
+    let latest_unread_message_id=obj.get("latest_unread_message_id").and_then(Value::as_str).unwrap_or("").trim().to_owned();
+    let latest_unread_created_at=obj.get("latest_unread_created_at").and_then(Value::as_i64).unwrap_or(0);
+    let latest_unread_expires_at=obj.get("latest_unread_expires_at").and_then(Value::as_i64).unwrap_or(0);
+    let latest_unread_status=obj.get("latest_unread_status").and_then(Value::as_str).unwrap_or("").trim().to_owned();
+    let unread_message_ids=obj.get("unread_message_ids").and_then(Value::as_array)
+        .map(|arr|arr.iter().filter_map(Value::as_str).map(|s|s.trim().to_owned()).filter(|s|!s.is_empty()).collect())
+        .unwrap_or_default();
+    NoticeSummary{
+        backend_supported:true,
+        unread_count,
+        latest_unread_message_id,
+        latest_unread_created_at,
+        latest_unread_expires_at,
+        latest_unread_status,
+        unread_message_ids,
+    }
+}
+
+#[derive(Clone,Debug,Default,PartialEq,Eq)]
+struct DeviceNoticeMuteState{
+    muted_ids:std::collections::BTreeSet<String>,
+    muted_latest_id:String,
+    /// Known per-message expiry timestamps (ms) from accepted sends or latest_unread_expires_at.
+    known_expires:std::collections::BTreeMap<String,i64>,
+    /// Optimistic unread entries from accepted sends before next sync or on legacy backends.
+    optimistic_unread:std::collections::BTreeMap<String,i64>,
+}
+
+/// Tracks per-actor, per-device, per-message local mute state & optimistic accepted sends.
+/// Local mute NEVER sends READ/ACK/revoke; new unread IDs immediately re-enable blink.
+#[derive(Clone,Debug,Default)]
+pub struct NoticeBlinkTracker{
+    actor:String,
+    devices:std::collections::BTreeMap<String,DeviceNoticeMuteState>,
+}
+
+impl NoticeBlinkTracker{
+    pub const MAX_MUTED_PER_DEVICE:usize=64;
+
+    pub fn set_actor(&mut self,actor:&str){
+        let norm=actor.trim().to_ascii_lowercase();
+        if self.actor!=norm{
+            self.actor=norm;
+            self.devices.clear();
+        }
+    }
+
+    pub fn clear(&mut self){
+        self.devices.clear();
+    }
+
+    pub fn record_accepted_send(&mut self,device_keys:&[String],message_id:&str,expires_at_ms:i64){
+        let mid=message_id.trim();
+        if mid.is_empty(){return;}
+        for dk in device_keys{
+            if dk.is_empty(){continue;}
+            let st=self.devices.entry(dk.clone()).or_default();
+            st.muted_ids.remove(mid);
+            st.optimistic_unread.insert(mid.to_owned(),expires_at_ms);
+            if expires_at_ms>0{
+                st.known_expires.insert(mid.to_owned(),expires_at_ms);
+            }
+        }
+    }
+
+    pub fn prune_devices(&mut self,valid_device_keys:&std::collections::BTreeSet<String>,now_ms:i64){
+        self.devices.retain(|dk,st|{
+            if !valid_device_keys.contains(dk){return false;}
+            st.optimistic_unread.retain(|_,exp|*exp<=0||now_ms<*exp);
+            st.known_expires.retain(|_,exp|*exp<=0||now_ms<*exp);
+            !st.muted_ids.is_empty()||!st.optimistic_unread.is_empty()
+        });
+    }
+
+    /// Observe projection summary to retire optimistic sends once server reports them
+    /// or once unread_count reaches 0, and record exact expiry for latest_unread_message_id ONLY.
+    pub fn observe_projection(&mut self,device_key:&str,summary:&NoticeSummary,now_ms:i64){
+        if !summary.backend_supported{return;}
+        let Some(st)=self.devices.get_mut(device_key) else {return;};
+        if !summary.latest_unread_message_id.is_empty()&&summary.latest_unread_expires_at>0{
+            st.known_expires.insert(summary.latest_unread_message_id.clone(),summary.latest_unread_expires_at);
+        }
+        st.optimistic_unread.retain(|id,exp|{
+            if *exp>0&&now_ms>=*exp{return false;}
+            if summary.unread_count==0{return false;}
+            // Keep optimistic entry only if server hasn't caught up yet; if already in server list, server owns it
+            !summary.unread_message_ids.iter().any(|s|s==id)&&summary.latest_unread_message_id!=*id
+        });
+        if summary.unread_count==0{
+            st.muted_ids.clear();
+            st.muted_latest_id.clear();
+        }
+    }
+
+    pub fn is_blinking(&self,device_key:&str,summary:&NoticeSummary,now_ms:i64)->bool{
+        let st=self.devices.get(device_key);
+        let is_known_expired=|id:&str|->bool{
+            if !summary.latest_unread_message_id.is_empty()
+                &&id==summary.latest_unread_message_id
+                &&summary.latest_unread_expires_at>0
+                &&now_ms>=summary.latest_unread_expires_at
+            {
+                return true;
+            }
+            st.and_then(|s|s.known_expires.get(id)).is_some_and(|exp|*exp>0&&now_ms>=*exp)
+        };
+        let is_muted=|id:&str|->bool{
+            st.is_some_and(|s|s.muted_ids.contains(id))
+        };
+
+        if summary.backend_supported{
+            if summary.unread_count>0{
+                if !summary.latest_unread_message_id.is_empty()
+                    &&!is_known_expired(&summary.latest_unread_message_id)
+                    &&!is_muted(&summary.latest_unread_message_id)
+                {
+                    return true;
+                }
+                for id in &summary.unread_message_ids{
+                    if !is_known_expired(id)&&!is_muted(id){
+                        return true;
+                    }
+                }
+                // If API capped unread_message_ids at 20 and unread_count > listed IDs,
+                // only treat as muted if latest_unread_message_id matches muted_latest_id.
+                if (summary.unread_count as usize)>summary.unread_message_ids.len(){
+                    let latest_muted=!summary.latest_unread_message_id.is_empty()
+                        &&st.is_some_and(|s|s.muted_latest_id==summary.latest_unread_message_id);
+                    if !latest_muted{
+                        return true;
+                    }
+                }
+            }
+        }
+        // Fallback / pre-sync optimistic accepted sends (never fake READ)
+        if let Some(s)=st{
+            for (id,exp) in &s.optimistic_unread{
+                if (*exp<=0||now_ms<*exp)&&!s.muted_ids.contains(id){
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Double-click on blinking icon: locally mutes ONLY the currently live unread set.
+    /// Does NOT send READ/ACK or revoke; any future new message ID re-enables blink.
+    pub fn mute_current_unread(&mut self,device_key:&str,summary:&NoticeSummary,now_ms:i64)->bool{
+        if !self.is_blinking(device_key,summary,now_ms){return false;}
+        let st=self.devices.entry(device_key.to_owned()).or_default();
+        if !summary.latest_unread_message_id.is_empty(){
+            st.muted_ids.insert(summary.latest_unread_message_id.clone());
+            st.muted_latest_id=summary.latest_unread_message_id.clone();
+            if summary.latest_unread_expires_at>0{
+                st.known_expires.insert(summary.latest_unread_message_id.clone(),summary.latest_unread_expires_at);
+            }
+        }
+        for id in &summary.unread_message_ids{
+            st.muted_ids.insert(id.clone());
+        }
+        for id in st.optimistic_unread.keys().cloned().collect::<Vec<_>>(){
+            st.muted_ids.insert(id);
+        }
+        while st.muted_ids.len()>Self::MAX_MUTED_PER_DEVICE{
+            if let Some(first)=st.muted_ids.iter().next().cloned(){
+                st.muted_ids.remove(&first);
+            }else{break;}
+        }
+        true
+    }
+}
 /// Client-side UI guard before staging a package into `package_deny`.
 pub fn can_deny_package_ui(package_name:&str)->Result<String,String>{
     let pkg=package_name.trim();
@@ -2163,5 +2503,146 @@ mod tests{
         let grid_feb24=calendar_month_grid(2024,2);
         assert_eq!(grid_feb24.iter().flatten().count(),29);
         assert_eq!(grid_feb24.iter().flatten().last().copied(),chrono::NaiveDate::from_ymd_opt(2024,2,29));
+    }
+
+    #[test]
+    fn g4_version_cell_colors_stale_ahead_and_verified_owner_tooltip(){
+        let fresh_target=OtaTarget{version:"0.4.22".into(),semver:(0,4,22),stale:false};
+        let stale_target=OtaTarget{version:"0.4.22".into(),semver:(0,4,22),stale:true};
+
+        let r_cur_owner=json!({"device_key":"a".repeat(64),"launcher_version":"0.4.22","launcher_mode":"DEVICE_OWNER"});
+        let v_cur=version_cell_display(&r_cur_owner,Some(&fresh_target));
+        assert_eq!(v_cur.text,"v0.4.22");
+        assert_eq!(v_cur.tone,VersionTone::CurrentFresh);
+        assert_eq!(v_cur.owner_tooltip,Some("Launcher Owner"));
+
+        let r_old_normal=json!({"device_key":"b".repeat(64),"launcher_version":"0.4.21","launcher_mode":"NORMAL","lock_until_ms":9999999999999i64});
+        let v_old=version_cell_display(&r_old_normal,Some(&fresh_target));
+        assert_eq!(v_old.text,"v0.4.21");
+        assert_eq!(v_old.tone,VersionTone::Outdated);
+        assert_eq!(v_old.owner_tooltip,Some("Launcher thường"));
+
+        // Stale target => Neutral (never green/orange from stale target)
+        assert_eq!(version_cell_display(&r_cur_owner,Some(&stale_target)).tone,VersionTone::Neutral);
+        assert_eq!(version_cell_display(&r_old_normal,Some(&stale_target)).tone,VersionTone::Neutral);
+
+        // Ahead of target => Neutral
+        let r_ahead=json!({"device_key":"c".repeat(64),"launcher_version":"0.4.23"});
+        let v_ahead=version_cell_display(&r_ahead,Some(&fresh_target));
+        assert_eq!(v_ahead.tone,VersionTone::Neutral);
+        assert_eq!(v_ahead.owner_tooltip,Some("Chưa xác minh"));
+
+        // Unenrolled / manual asset => Chưa cài, Neutral, no tooltip
+        let r_manual=json!({"manual_asset":true,"serial":"PDA-M1"});
+        let v_man=version_cell_display(&r_manual,Some(&fresh_target));
+        assert_eq!(v_man.text,"Chưa cài");
+        assert_eq!(v_man.tone,VersionTone::Neutral);
+        assert_eq!(v_man.owner_tooltip,None);
+    }
+
+    #[test]
+    fn g4_b2_closure_reconciles_independently_and_never_labels_newer_loan_closed(){
+        let dk="a".repeat(64);
+        let tracked=B2TrackedClosure{
+            device_key:dk.clone(),
+            serial:"PDA-01".into(),
+            closed_session:"sess-old".into(),
+            closed_employee:"NV101".into(),
+            session_revision:2,
+            server_closed:true,
+            initial_device_synced:false,
+            initial_picker_status:"PENDING".into(),
+            initial_picker_error:String::new(),
+        };
+        // 1. Offline device before sync ACK, picker still PENDING
+        let row_offline=json!({
+            "device_key":dk,"online":false,"session":"","last_returned_session":"sess-old",
+            "session_revision":2,"session_synced_revision":1,"picker_revoke_status":"PENDING"
+        });
+        let st1=reconcile_b2_closure(&tracked,Some(&row_offline));
+        assert_eq!(st1.service_label,"Service đã đóng");
+        assert_eq!(st1.launcher_label,"Launcher ngoại tuyến");
+        assert_eq!(st1.picker_label,"Báo hàng: Đang chờ gửi");
+        assert!(!st1.superseded_by_new_loan);
+
+        // 2. WS delta updates picker_revoke_status to COMPLETED independently while device still offline
+        let row_picker_done=json!({
+            "device_key":dk,"online":false,"session":"","last_returned_session":"sess-old",
+            "session_revision":2,"session_synced_revision":1,"picker_revoke_status":"COMPLETED"
+        });
+        let st2=reconcile_b2_closure(&tracked,Some(&row_picker_done));
+        assert_eq!(st2.picker_label,"Báo hàng: Đã gửi yêu cầu");
+        assert!(!st2.launcher_synced);
+
+        // 3. Same MNV reborrows newer session sess-new -> prior closure stays tied to sess-old, marks superseded_by_new_loan
+        let row_reborrow=json!({
+            "device_key":dk,"online":true,"session":"sess-new","employee":"NV101",
+            "last_returned_session":"sess-old","session_revision":3,"session_synced_revision":2,
+            "picker_revoke_status":"COMPLETED"
+        });
+        let st3=reconcile_b2_closure(&tracked,Some(&row_reborrow));
+        assert!(st3.superseded_by_new_loan);
+        assert!(st3.launcher_synced);
+        assert_eq!(st3.closed_session,"sess-old");
+    }
+
+    #[test]
+    fn g4_notice_blink_mute_expiry_auth_switch_and_capped_list(){
+        let dk1="1".repeat(64);
+        let dk2="2".repeat(64);
+        let mut tracker=NoticeBlinkTracker::default();
+        tracker.set_actor("op1");
+
+        // DISPLAYED is NOT READ -> still blinks on target PDA only
+        let row1=json!({
+            "device_key":dk1,
+            "notice_summary":{
+                "unread_count":2,
+                "latest_unread_message_id":"msg-b",
+                "latest_unread_created_at":1000,
+                "latest_unread_expires_at":5000,
+                "latest_unread_status":"DISPLAYED",
+                "unread_message_ids":["msg-b","msg-a"]
+            }
+        });
+        let s1=extract_notice_summary(&row1);
+        let s_empty=NoticeSummary::default();
+        assert!(tracker.is_blinking(&dk1,&s1,2000));
+        assert!(!tracker.is_blinking(&dk2,&s_empty,2000));
+
+        // Double-click mutes A+B locally
+        assert!(tracker.mute_current_unread(&dk1,&s1,2000));
+        assert!(!tracker.is_blinking(&dk1,&s1,2000));
+
+        // New message C reactivates blink immediately!
+        let row1_c=json!({
+            "device_key":dk1,
+            "notice_summary":{
+                "unread_count":3,
+                "latest_unread_message_id":"msg-c",
+                "latest_unread_created_at":2500,
+                "latest_unread_expires_at":8000,
+                "latest_unread_status":"DELIVERED_UNREPORTED",
+                "unread_message_ids":["msg-c","msg-b","msg-a"]
+            }
+        });
+        let s1_c=extract_notice_summary(&row1_c);
+        assert!(tracker.is_blinking(&dk1,&s1_c,3000));
+
+        // Latest expiry (5000) only retires msg-b, NOT msg-a when unmuted
+        let mut t2=NoticeBlinkTracker::default();
+        t2.set_actor("op1");
+        assert!(t2.is_blinking(&dk1,&s1,6000),"msg-a still live even if latest msg-b expired at 5000");
+
+        // Auth switch clears actor-scoped mutes
+        tracker.set_actor("op2");
+        assert!(tracker.is_blinking(&dk1,&s1,2000));
+
+        // Old backend without notice_summary: accepted send blinks until expiry or mute
+        let mut t_old=NoticeBlinkTracker::default();
+        t_old.set_actor("op1");
+        t_old.record_accepted_send(&[dk2.clone()],"legacy-1",10_000);
+        assert!(t_old.is_blinking(&dk2,&s_empty,5_000));
+        assert!(!t_old.is_blinking(&dk2,&s_empty,10_001));
     }
 }

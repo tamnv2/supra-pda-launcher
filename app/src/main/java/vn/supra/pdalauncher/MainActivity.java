@@ -372,6 +372,11 @@ public class MainActivity extends Activity {
         refreshManagedSession();
         ChargeEvents.initialize(this);
         ScreenPresence.reconcile(this,true);
+        ManagedSync.setOnSyncCompleted(() -> runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            refreshManagedSession();
+            loadAllowedApps();
+        }));
         ManagedSync.schedule(this);
         syncManaged(false);
         ManagedNetworkPolicy.triggerRecovery(this, "resume");
@@ -428,6 +433,7 @@ public class MainActivity extends Activity {
         if(packageReceiverRegistered){unregisterReceiver(packageReceiver);packageReceiverRegistered=false;}
         if(ringerReceiverRegistered){try{unregisterReceiver(ringerReceiver);}catch(Exception ignored){}ringerReceiverRegistered=false;}
         LocateController.setListener(null);
+        ManagedSync.setOnSyncCompleted(null);
         handler.removeCallbacks(clockTick);handler.removeCallbacks(managedTick);handler.removeCallbacks(lockUiTick);ManagedEvents.clearDiscovery();
         if (timeReceiverRegistered) {
             try { unregisterReceiver(timeReceiver); } catch (Exception ignored) { }
@@ -1545,20 +1551,30 @@ public class MainActivity extends Activity {
             OfflineSessionState state=OfflineSessionJournal.current(this);
             if(!state.active()){refreshManagedSession();return;}
             String challenge=OfflineSessionJournal.exitChallenge(this);
+            boolean clockUntrusted=UnifiedOtpVerifier.isClockUntrusted(this);
             String purposeCh4="";
-            if(DeviceOtpV21.available(this)){
-                try{purposeCh4=DeviceOtpV21.recoveryChallengeForPurpose(this,DeviceOtpV21.Purpose.EXIT_SESSION);}catch(Exception ignored){}
+            if(clockUntrusted){
+                if(DeviceOtpV21.available(this)){
+                    try{purposeCh4=DeviceOtpV21.recoveryChallengeForPurpose(this,DeviceOtpV21.Purpose.EXIT_SESSION);}catch(Exception ignored){}
+                }else if(AdminOtp.available(this)){
+                    try{purposeCh4=AdminOtp.recoveryChallenge(this);}catch(Exception ignored){}
+                }
             }
             LinearLayout box=new LinearLayout(this);box.setOrientation(LinearLayout.VERTICAL);
             box.setPadding(dp(20),dp(8),dp(20),dp(4));
             TextView hint=new TextView(this);hint.setTextSize(14f);
-            if(!purposeCh4.isEmpty()){
-                hint.setText("Mục đích: Thoát phiên nhân viên\nNhân viên: "+state.employee
+            if(clockUntrusted&&!purposeCh4.isEmpty()){
+                hint.setText("Mục đích: Thoát phiên nhân viên (giờ máy chưa xác minh)\nNhân viên: "+state.employee
                     +"\nMã thử thách (4 số): "+purposeCh4
-                    +"\n\nNhập mã OTP 6 số cấp từ Manager cho mục đích Thoát phiên (hoặc mã phản hồi EXE 8 số). OTP chỉ dùng một lần.");
+                    +"\nMã thách thức EXE: "+challenge
+                    +"\n\nNhập mã khôi phục 6 số cấp từ Manager cho mục đích Thoát phiên (hoặc mã phản hồi EXE 8 số). OTP chỉ dùng một lần.");
+            }else if(clockUntrusted){
+                hint.setText("Giờ máy chưa xác minh.\nNhân viên: "+state.employee
+                    +"\nMã thách thức EXE: "+challenge
+                    +"\n\nNhập mã phản hồi EXE (8 số) để thoát phiên.");
             }else{
                 hint.setText("Nhân viên: "+state.employee+"\nMã thách thức EXE: "+challenge+
-                    "\n\nNhập OTP Google Authenticator (6 số) hoặc mã phản hồi EXE (8 số). \nOTP chỉ dùng một lần.");
+                    "\n\nNhập OTP 6 số (Manager / Business Google Authenticator) hoặc mã phản hồi EXE (8 số).\nOTP chỉ dùng một lần.");
             }
             EditText otp=new EditText(this);otp.setHint("OTP 6 số hoặc mã EXE 8 số");
             otp.setInputType(InputType.TYPE_CLASS_NUMBER);otp.setSingleLine(true);
@@ -1581,9 +1597,12 @@ public class MainActivity extends Activity {
         managedBusy=true;
         MANAGED_IO.execute(()->{
             try{
-                boolean ok=OfflineSessionJournal.confirmOfflineExit(getApplicationContext(),code);
-                if(!ok){
-                    runOnUiThread(()->{managedBusy=false;if(!isFinishing()&&!isDestroyed())otp.setError("OTP không đúng, đã dùng hoặc đang tạm khóa");});
+                UnifiedOtpVerifier.Result res=OfflineSessionJournal.confirmOfflineExitDetailed(getApplicationContext(),code);
+                if(!res.valid){
+                    final String err=res.userMessage.isEmpty()
+                        ?"OTP không đúng, đã dùng hoặc đang tạm khóa"
+                        :res.userMessage;
+                    runOnUiThread(()->{managedBusy=false;if(!isFinishing()&&!isDestroyed())otp.setError(err);});
                     return;
                 }
                 try{EnterprisePolicy.sync(getApplicationContext());}catch(RuntimeException ignored){}

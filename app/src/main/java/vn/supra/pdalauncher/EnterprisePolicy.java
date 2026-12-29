@@ -13,6 +13,8 @@ final class EnterprisePolicy {
     private static final String OWNED = "suspended_by_launcher";
     private static final String APPROVED = "approved_packages";
     private static final String ERROR = "policy_error";
+    private static final String FAILED_PKGS = "policy_failed_packages";
+    private static final String EXTERNAL_PKGS = "external_suspended_packages";
     private static final java.util.concurrent.atomic.AtomicLong STATE_EPOCH = new java.util.concurrent.atomic.AtomicLong();
     private EnterprisePolicy() {}
     private static DevicePolicyManager dpm(Context c) {
@@ -21,9 +23,22 @@ final class EnterprisePolicy {
     private static ComponentName admin(Context c) { return new ComponentName(c, LauncherAdminReceiver.class); }
     static SharedPreferences prefs(Context c) { return c.getSharedPreferences(PREF, Context.MODE_PRIVATE); }
     static long stateEpoch() { return STATE_EPOCH.get(); }
+    static long bumpStateEpoch() { return STATE_EPOCH.incrementAndGet(); }
     static boolean isTrackedSuspendedByLauncher(Context c, String pkg) {
         if (pkg == null || pkg.isEmpty()) return false;
         return journal(c).contains(pkg);
+    }
+    static boolean isOwnPolicyFailed(Context c, String pkg) {
+        if (pkg == null || pkg.isEmpty()) return false;
+        return prefs(c).getStringSet(FAILED_PKGS, Collections.emptySet()).contains(pkg);
+    }
+    static boolean isVerifiedExternalSuspension(Context c, String pkg) {
+        if (pkg == null || pkg.isEmpty()) return false;
+        return prefs(c).getStringSet(EXTERNAL_PKGS, Collections.emptySet()).contains(pkg);
+    }
+    static boolean hasPendingPolicyError(Context c) {
+        SharedPreferences p = prefs(c);
+        return p.getBoolean(ERROR, false) || !p.getStringSet(FAILED_PKGS, Collections.emptySet()).isEmpty();
     }
     static boolean isOwner(Context c) {
         try { return Build.VERSION.SDK_INT >= 29 && dpm(c) != null && dpm(c).isDeviceOwnerApp(c.getPackageName()); }
@@ -150,39 +165,241 @@ final class EnterprisePolicy {
     static void clearHome(Context c) {
         requireAdmin(c);dpm(c).clearPackagePersistentPreferredActivities(admin(c),c.getPackageName());
     }
+    interface ReconcileOps {
+        boolean isOwner();
+        boolean isPackageInstalled(String pkg);
+        boolean isPackageSuspended(String pkg) throws PackageManager.NameNotFoundException;
+        boolean setPackageSuspended(String pkg, boolean suspended);
+        void saveTracked(Set<String> tracked);
+        void saveDiagnostics(Set<String> failedPkgs, Set<String> externalPkgs, boolean hadError);
+        void recordEvent(String event, String detail);
+        long currentEpoch();
+    }
+
+    static final class ReconcileResult {
+        final Set<String> tracked;
+        final Set<String> failed;
+        final Set<String> externalSuspended;
+        final Set<String> recoveredUntracked;
+        final boolean abortedStaleEpoch;
+
+        ReconcileResult(Set<String> tracked, Set<String> failed, Set<String> externalSuspended,
+                        Set<String> recoveredUntracked, boolean abortedStaleEpoch) {
+            this.tracked = tracked;
+            this.failed = failed;
+            this.externalSuspended = externalSuspended;
+            this.recoveredUntracked = recoveredUntracked;
+            this.abortedStaleEpoch = abortedStaleEpoch;
+        }
+    }
+
+    /**
+     * Pure, epoch-checked reconciliation core comparing authoritative desired policy,
+     * own tracked journal, eligible packages, and actual PackageManager state.
+     * For Owner devices, attempts supported DPM unsuspend of own restrictions on eligible
+     * allowed packages even when tracking was lost, then verifies via readback.
+     */
+    static ReconcileResult reconcileCore(
+            long expectedEpoch,
+            Set<String> eligibleCandidates,
+            Set<String> desiredToSuspend,
+            Set<String> initialTracked,
+            boolean guardPausedNoTimedLock,
+            ReconcileOps ops) {
+        Set<String> tracked = new HashSet<>(initialTracked);
+        Set<String> failed = new HashSet<>();
+        Set<String> externalSuspended = new HashSet<>();
+        Set<String> recoveredUntracked = new HashSet<>();
+
+        if (!ops.isOwner()) {
+            return new ReconcileResult(tracked, failed, externalSuspended, recoveredUntracked, false);
+        }
+        if (ops.currentEpoch() != expectedEpoch) {
+            return new ReconcileResult(tracked, failed, externalSuspended, recoveredUntracked, true);
+        }
+
+        // Filter out protected packages unconditionally from both suspend and unsuspend sets.
+        Set<String> safeEligible = new HashSet<>();
+        for (String pkg : eligibleCandidates) {
+            if (pkg != null && !pkg.isEmpty() && !AppAccessDecision.isProtectedPackage(pkg)) {
+                safeEligible.add(pkg);
+            }
+        }
+        Set<String> safeDesiredSuspend = new HashSet<>();
+        if (!guardPausedNoTimedLock) {
+            for (String pkg : desiredToSuspend) {
+                if (safeEligible.contains(pkg)) safeDesiredSuspend.add(pkg);
+            }
+        }
+
+        // 1. Release all tracked packages that are no longer desired to be suspended.
+        for (String pkg : new HashSet<>(tracked)) {
+            if (ops.currentEpoch() != expectedEpoch) {
+                return new ReconcileResult(tracked, failed, externalSuspended, recoveredUntracked, true);
+            }
+            if (safeDesiredSuspend.contains(pkg)) continue;
+            if (!ops.isPackageInstalled(pkg)) {
+                tracked.remove(pkg);
+                ops.saveTracked(tracked);
+                continue;
+            }
+            boolean ok = false;
+            try {
+                ok = ops.setPackageSuspended(pkg, false);
+            } catch (RuntimeException ignored) {
+                ok = false;
+            }
+            if (!ok) {
+                failed.add(pkg);
+                ops.recordEvent("enterprise_policy", "unsuspend_tracked_failed");
+                continue;
+            }
+            try {
+                boolean stillSuspended = ops.isPackageSuspended(pkg);
+                tracked.remove(pkg);
+                ops.saveTracked(tracked);
+                if (stillSuspended) {
+                    externalSuspended.add(pkg);
+                    ops.recordEvent("enterprise_policy", "still_suspended_after_owner_unsuspend");
+                }
+            } catch (PackageManager.NameNotFoundException e) {
+                tracked.remove(pkg);
+                ops.saveTracked(tracked);
+            } catch (RuntimeException e) {
+                failed.add(pkg);
+                ops.recordEvent("enterprise_policy", "unsuspend_readback_failed");
+            }
+        }
+
+        // 2. Reconcile eligible allowed packages that are STILL actually suspended (lost/stale tracking).
+        for (String pkg : safeEligible) {
+            if (ops.currentEpoch() != expectedEpoch) {
+                return new ReconcileResult(tracked, failed, externalSuspended, recoveredUntracked, true);
+            }
+            if (safeDesiredSuspend.contains(pkg) || tracked.contains(pkg) || failed.contains(pkg)) continue;
+            boolean actualSuspended;
+            try {
+                actualSuspended = ops.isPackageSuspended(pkg);
+            } catch (PackageManager.NameNotFoundException e) {
+                continue;
+            } catch (RuntimeException e) {
+                continue;
+            }
+            if (!actualSuspended) continue;
+
+            // Attempt Owner-only DPM unsuspend of our own restriction; never alters other admin/system authority.
+            boolean ok = false;
+            try {
+                ok = ops.setPackageSuspended(pkg, false);
+            } catch (RuntimeException ignored) {
+                ok = false;
+            }
+            if (!ok) {
+                failed.add(pkg);
+                ops.recordEvent("enterprise_policy", "unsuspend_untracked_failed");
+                continue;
+            }
+            try {
+                boolean stillSuspended = ops.isPackageSuspended(pkg);
+                if (stillSuspended) {
+                    externalSuspended.add(pkg);
+                    ops.recordEvent("enterprise_policy", "untracked_still_suspended_external");
+                } else {
+                    recoveredUntracked.add(pkg);
+                    ops.recordEvent("enterprise_policy", "untracked_unsuspend_recovered");
+                }
+            } catch (PackageManager.NameNotFoundException ignored) {
+            } catch (RuntimeException e) {
+                failed.add(pkg);
+                ops.recordEvent("enterprise_policy", "unsuspend_untracked_readback_failed");
+            }
+        }
+
+        // 3. Apply desired suspensions for eligible blocked packages.
+        for (String pkg : safeDesiredSuspend) {
+            if (ops.currentEpoch() != expectedEpoch) {
+                return new ReconcileResult(tracked, failed, externalSuspended, recoveredUntracked, true);
+            }
+            try {
+                if (ops.isPackageSuspended(pkg)) {
+                    // Already suspended; do not claim external suspension unless already tracked.
+                    continue;
+                }
+                tracked.add(pkg);
+                ops.saveTracked(tracked); // durable journal before mutation
+                boolean ok = false;
+                try {
+                    ok = ops.setPackageSuspended(pkg, true);
+                } catch (RuntimeException ignored) {
+                    ok = false;
+                }
+                if (!ok) {
+                    tracked.remove(pkg);
+                    ops.saveTracked(tracked);
+                    failed.add(pkg);
+                    ops.recordEvent("enterprise_policy", "suspend_failed");
+                }
+            } catch (PackageManager.NameNotFoundException e) {
+                tracked.remove(pkg);
+                ops.saveTracked(tracked);
+            } catch (RuntimeException e) {
+                failed.add(pkg);
+                ops.recordEvent("enterprise_policy", "suspend_check_failed");
+            }
+        }
+
+        ops.saveDiagnostics(failed, externalSuspended, !failed.isEmpty());
+        return new ReconcileResult(tracked, failed, externalSuspended, recoveredUntracked, false);
+    }
+
     static synchronized void sync(Context c) {
         if(OfflineSessionJournal.revoked(c))return;
         if(!enabled(c))return;
         if(OfflineSessionJournal.maintenanceLocked(c))return;
-        try { reconcile(c); }
-        catch(RuntimeException e) {
-            prefs(c).edit().putBoolean(ENABLED,false).putBoolean(ERROR,true).commit();
-            try { releasePackages(c); } catch(RuntimeException cleanup) { e.addSuppressed(cleanup); }
-            throw e;
-        }
+        reconcile(c);
     }
     private static void reconcile(Context c) {
-        if(Prefs.isGuardPaused(c)&&!TimedLock.active(c)) { releasePackages(c);return; }
-        Set<String> desired=new HashSet<>(prefs(c).getStringSet(APPROVED,Collections.emptySet()));
-        desired.retainAll(candidates(c));desired.removeAll(Prefs.getAllowed(c));
-        if(OfflineSessionJournal.enrolled(c)||OfflineSessionJournal.reapprovalPending(c)) {
-            // Enrollment is authenticated opt-in. The managed session policy
-            // applies only to eligible user-installed packages; critical
-            // Android components remain excluded by candidates().
-            desired=candidates(c);
+        long epoch = STATE_EPOCH.incrementAndGet();
+        boolean guardPausedNoTimedLock = Prefs.isGuardPaused(c) && !TimedLock.active(c);
+        Set<String> eligible = candidates(c);
+        Set<String> desired = new HashSet<>(prefs(c).getStringSet(APPROVED, Collections.emptySet()));
+        desired.retainAll(eligible);
+        desired.removeAll(Prefs.getAllowed(c));
+        if (OfflineSessionJournal.enrolled(c) || OfflineSessionJournal.reapprovalPending(c)) {
+            desired = new HashSet<>(eligible);
             desired.removeAll(ManagedAccess.effectivePackages(c));
         }
-        Set<String> tracked=journal(c);
-        for(String pkg:new HashSet<>(tracked)) if(!desired.contains(pkg)) releaseOne(c,tracked,pkg);
-        for(String pkg:desired) {
-            try {
-                // Do not claim a suspension previously applied by another authority.
-                if(c.getPackageManager().isPackageSuspended(pkg))continue;
-                tracked.add(pkg);save(c,tracked); // journal before mutation for recovery
-                String[] failures=dpm(c).setPackagesSuspended(admin(c),new String[]{pkg},true);
-                if(failures.length!=0) {tracked.remove(pkg);save(c,tracked);throw new IllegalStateException("Android từ chối khóa "+pkg);}
-            } catch(PackageManager.NameNotFoundException e) {tracked.remove(pkg);save(c,tracked);}
-        }
+        ReconcileOps ops = new ReconcileOps() {
+            @Override public boolean isOwner() { return EnterprisePolicy.isOwner(c); }
+            @Override public boolean isPackageInstalled(String pkg) {
+                try { c.getPackageManager().getPackageInfo(pkg, 0); return true; }
+                catch (PackageManager.NameNotFoundException | RuntimeException e) { return false; }
+            }
+            @Override public boolean isPackageSuspended(String pkg) throws PackageManager.NameNotFoundException {
+                return c.getPackageManager().isPackageSuspended(pkg);
+            }
+            @Override public boolean setPackageSuspended(String pkg, boolean suspended) {
+                String[] failures = dpm(c).setPackagesSuspended(admin(c), new String[]{pkg}, suspended);
+                return failures == null || failures.length == 0;
+            }
+            @Override public void saveTracked(Set<String> tracked) {
+                if (!prefs(c).edit().putStringSet(OWNED, new HashSet<>(tracked)).commit()) {
+                    throw new IllegalStateException("Không ghi được nhật ký hoàn tác");
+                }
+            }
+            @Override public void saveDiagnostics(Set<String> failedPkgs, Set<String> externalPkgs, boolean hadError) {
+                prefs(c).edit()
+                        .putStringSet(FAILED_PKGS, new HashSet<>(failedPkgs))
+                        .putStringSet(EXTERNAL_PKGS, new HashSet<>(externalPkgs))
+                        .putBoolean(ERROR, hadError)
+                        .commit();
+            }
+            @Override public void recordEvent(String event, String detail) {
+                LauncherDiagnostics.recordOperationalEvent(c, event, detail);
+            }
+            @Override public long currentEpoch() { return STATE_EPOCH.get(); }
+        };
+        reconcileCore(epoch, eligible, desired, journal(c), guardPausedNoTimedLock, ops);
     }
     private static void releaseOne(Context c,Set<String> tracked,String pkg) {
         try {

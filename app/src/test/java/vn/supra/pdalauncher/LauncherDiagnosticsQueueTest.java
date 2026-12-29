@@ -1,5 +1,6 @@
 package vn.supra.pdalauncher;
 
+import org.json.JSONObject;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -19,6 +20,8 @@ import static org.junit.Assert.assertTrue;
 public class LauncherDiagnosticsQueueTest {
     private static final String DEVICE_KEY =
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    private static final String VECTOR_DEVICE_KEY =
+            "1111111111111111111111111111111111111111111111111111111111111111";
     private static final long TRUSTED_NOW_MS = 1798100000000L; // 2026-12-24
 
     @Rule
@@ -32,171 +35,312 @@ public class LauncherDiagnosticsQueueTest {
         return f;
     }
 
-    @Test
-    public void conflict409NeverDeletesOrBuffersCollidingFileBAfterRestart() throws Exception {
-        File dirA = tmp.newFolder("dirA");
-        File dirB = tmp.newFolder("dirB");
-        String fileName = "launcher-log-2026-12-23-s1230.jsonl";
-        String contentA = "{\"ts\":\"2026-12-23T05:30:00.000Z\",\"event\":\"alpha_1\",\"clock_verified\":true}\n";
-        String contentB = "{\"ts\":\"2026-12-23T05:30:00.000Z\",\"event\":\"bravo_2\",\"clock_verified\":true}\n";
-        assertEquals(contentA.getBytes(StandardCharsets.UTF_8).length,
-                contentB.getBytes(StandardCharsets.UTF_8).length);
+    private void writeMarker(File dir, String name, String content) throws Exception {
+        try (FileOutputStream out = new FileOutputStream(new File(dir, name))) {
+            out.write(content.getBytes(StandardCharsets.UTF_8));
+        }
+    }
 
-        File fileA = writeLog(dirA, fileName, contentA);
-        File fileB = writeLog(dirB, fileName, contentB);
-        String bundleA = LauncherDiagnostics.bundleIdFor(fileA, DEVICE_KEY, "2026-12-23");
-        String bundleB = LauncherDiagnostics.bundleIdFor(fileB, DEVICE_KEY, "2026-12-23");
-        assertEquals("Same device, date, segment and byte length collide on bundle_id", bundleA, bundleB);
+    @Test
+    public void g2SyntheticHashVectorsMatchExactlyAndSeparateSameLengthContent() throws Exception {
+        File dirA = tmp.newFolder("vecA");
+        File dirB = tmp.newFolder("vecB");
+        String fileName = "launcher-log-2026-12-28-s1230.jsonl";
+        String vecA = "{\"ts\":\"2026-12-28T05:30:00Z\",\"event\":\"boot\"}\n";
+        String vecB = "{\"ts\":\"2026-12-28T05:30:00Z\",\"event\":\"sync\"}\n";
+        assertEquals(vecA.getBytes(StandardCharsets.UTF_8).length,
+                vecB.getBytes(StandardCharsets.UTF_8).length);
+
+        File fA = writeLog(dirA, fileName, vecA);
+        File fB = writeLog(dirB, fileName, vecB);
+
+        assertEquals("16391fff831cf15bff00bce68e368201fe86c5aa9181955653d8daa0192f75d6",
+                LauncherDiagnostics.contentSha256For(fA));
+        assertEquals("fd2dbdfe35cb3f3b2478a0c23bebbb78a6926b00a47b88ee2cbe1fd22c7267b3",
+                LauncherDiagnostics.bundleIdFor(fA, VECTOR_DEVICE_KEY, "2026-12-28"));
+
+        assertEquals("94fd0bf5102b63cc107604f9a3b9c84e87fbe623b64716a76244fda5cc4c3f87",
+                LauncherDiagnostics.contentSha256For(fB));
+        assertEquals("bebfd589422eb6e190ec7ee1d4a4792bb3bd4a57ade395a5d2cf4ae5aac0ca28",
+                LauncherDiagnostics.bundleIdFor(fB, VECTOR_DEVICE_KEY, "2026-12-28"));
+
         assertNotEquals(
-                LauncherDiagnostics.contentSha256For(fileA),
-                LauncherDiagnostics.contentSha256For(fileB));
-
-        AtomicInteger postCalls = new AtomicInteger();
-        AtomicInteger receiptCalls = new AtomicInteger();
-        List<String> statuses = new ArrayList<>();
-        LauncherDiagnostics.UploadTransport transport = new LauncherDiagnostics.UploadTransport() {
-            @Override
-            public int postBundle(File file, String dk, String date, boolean manual, String bid, String sha) {
-                postCalls.incrementAndGet();
-                return LauncherDiagnostics.classifyHttpError(409, "LAUNCHER_LOG_BUNDLE_CONFLICT");
-            }
-
-            @Override
-            public int checkReceipt(File file, String dk, String bid, String sha) {
-                receiptCalls.incrementAndGet();
-                // Even if a buggy/legacy receipt endpoint returned A's DRIVE_SYNCED, 409 must never consult it.
-                return LauncherDiagnostics.UPLOAD_DRIVE_SYNCED;
-            }
-        };
-
-        // Run 1: POST B returns 409 LAUNCHER_LOG_BUNDLE_CONFLICT
-        LauncherDiagnostics.processUploadQueue(dirB, DEVICE_KEY, TRUSTED_NOW_MS, false, transport,
-                (code, st) -> statuses.add(code + ":" + st));
-
-        assertEquals(1, postCalls.get());
-        assertEquals("409 conflict must not clear via /status receipt", 0, receiptCalls.get());
-        assertTrue("File B must remain intact", fileB.exists());
-        assertTrue("File B must be marked .conflict", new File(dirB, fileName + ".conflict").exists());
-        assertFalse("File B must not be marked .buffered", new File(dirB, fileName + ".buffered").exists());
-        assertFalse("File B must not be marked .sent", new File(dirB, fileName + ".sent").exists());
-        assertTrue(statuses.contains("409:HTTP_409_LAUNCHER_LOG_BUNDLE_CONFLICT"));
-
-        // Run 2 (simulated restart): File B stays intact and is not re-POSTed or deleted
-        LauncherDiagnostics.processUploadQueue(dirB, DEVICE_KEY, TRUSTED_NOW_MS, false, transport,
-                (code, st) -> statuses.add(code + ":" + st));
-        assertEquals(1, postCalls.get());
-        assertTrue("File B must still exist after restart", fileB.exists());
+                LauncherDiagnostics.bundleIdFor(fA, VECTOR_DEVICE_KEY, "2026-12-28"),
+                LauncherDiagnostics.bundleIdFor(fB, VECTOR_DEVICE_KEY, "2026-12-28"));
     }
 
     @Test
-    public void lostResponseAndStaleBufferedMarkerRequireContentVerifiedReceipt() throws Exception {
-        File dir = tmp.newFolder("lostResp");
+    public void legacyConflictMigratesOnceTo64HexAfterMismatchAndNeverOverwrites() throws Exception {
+        File dir = tmp.newFolder("legacyConflict");
         String fileName = "launcher-log-2026-12-23-s1230.jsonl";
-        File fileB = writeLog(dir, fileName,
+        File file = writeLog(dir, fileName,
                 "{\"ts\":\"2026-12-23T05:30:00.000Z\",\"event\":\"bravo_2\",\"clock_verified\":true}\n");
+        String legacyId = LauncherDiagnostics.legacyBundleIdFor(file, DEVICE_KEY, "2026-12-23");
+        String canonicalId = LauncherDiagnostics.bundleIdFor(file, DEVICE_KEY, "2026-12-23");
+        writeMarker(dir, fileName + ".conflict", legacyId);
 
-        // Legacy receipt without content_verified=true must NOT delete file
-        assertEquals(LauncherDiagnostics.RECEIPT_UNVERIFIED,
-                LauncherDiagnostics.parseReceiptResponse(200, "{\"status\":\"DRIVE_SYNCED\",\"archived\":true}"));
-        assertEquals(LauncherDiagnostics.UPLOAD_CONTENT_MISMATCH,
-                LauncherDiagnostics.parseReceiptResponse(409, "{\"status\":\"CONFLICT\"}"));
-        assertEquals(LauncherDiagnostics.UPLOAD_DRIVE_SYNCED,
-                LauncherDiagnostics.parseReceiptResponse(200,
-                        "{\"status\":\"DRIVE_SYNCED\",\"archived\":true,\"content_verified\":true}"));
-
-        // Lost response on B when server has A -> receipt returns UPLOAD_CONTENT_MISMATCH -> B kept & quarantined
-        LauncherDiagnostics.UploadTransport mismatchTransport = new LauncherDiagnostics.UploadTransport() {
-            @Override
-            public int postBundle(File f, String dk, String date, boolean manual, String bid, String sha) {
-                return LauncherDiagnostics.UPLOAD_TRANSPORT_ERROR;
-            }
-
-            @Override
-            public int checkReceipt(File f, String dk, String bid, String sha) {
-                return LauncherDiagnostics.UPLOAD_CONTENT_MISMATCH;
-            }
-        };
-        LauncherDiagnostics.processUploadQueue(dir, DEVICE_KEY, TRUSTED_NOW_MS, false, mismatchTransport,
-                (code, st) -> { });
-        assertTrue("File B must not be deleted on content mismatch", fileB.exists());
-        assertTrue(new File(dir, fileName + ".conflict").exists());
-    }
-
-    @Test
-    public void automaticWindowStopsAfterOnePostAndQuarantinedFileDoesNotBlockNextWindow() throws Exception {
-        File dir = tmp.newFolder("windowLimit");
-        File file1 = writeLog(dir, "launcher-log-2026-12-22-s1230.jsonl",
-                "{\"ts\":\"2026-12-22T05:30:00.000Z\",\"event\":\"first\",\"clock_verified\":true}\n");
-        File file2 = writeLog(dir, "launcher-log-2026-12-23-s1230.jsonl",
-                "{\"ts\":\"2026-12-23T05:30:00.000Z\",\"event\":\"second\",\"clock_verified\":true}\n");
-
-        AtomicInteger postCalls = new AtomicInteger();
+        List<String> receiptBids = new ArrayList<>();
+        List<String> postBids = new ArrayList<>();
         LauncherDiagnostics.UploadTransport transport = new LauncherDiagnostics.UploadTransport() {
             @Override
-            public int postBundle(File f, String dk, String date, boolean manual, String bid, String sha) {
-                postCalls.incrementAndGet();
-                if (f.getName().contains("2026-12-22")) {
-                    return LauncherDiagnostics.UPLOAD_CONFLICT;
-                }
-                return LauncherDiagnostics.UPLOAD_DRIVE_SYNCED;
+            public LauncherDiagnostics.PostResult postBundle(
+                    File f, String dk, String date, boolean manual, String bid, String sha) {
+                postBids.add(bid);
+                return new LauncherDiagnostics.PostResult(LauncherDiagnostics.UPLOAD_DRIVE_SYNCED, 200, 0L, "DRIVE_SYNCED");
             }
 
             @Override
-            public int checkReceipt(File f, String dk, String bid, String sha) {
-                return LauncherDiagnostics.RECEIPT_MISSING;
+            public LauncherDiagnostics.ReceiptResult checkReceipt(File f, String dk, String bid, String sha) {
+                receiptBids.add(bid);
+                if (legacyId.equals(bid)) {
+                    return LauncherDiagnostics.parseReceiptResult(409, "");
+                }
+                return LauncherDiagnostics.parseReceiptResult(200,
+                        "{\"status\":\"DRIVE_SYNCED\",\"archived\":true,\"content_verified\":true,\"drive_evidence\":\"DRIVE_SYNCED\"}");
             }
         };
 
-        // Window 1: file1 gets 409 -> quarantined and stops (strictly 1 POST)
-        LauncherDiagnostics.processUploadQueue(dir, DEVICE_KEY, TRUSTED_NOW_MS, false, transport,
-                (code, st) -> { });
-        assertEquals("At most 1 POST per automatic window", 1, postCalls.get());
-        assertTrue(file1.exists());
-        assertTrue(file2.exists());
+        LauncherDiagnostics.QueueSummary s = LauncherDiagnostics.processUploadQueue(
+                dir, DEVICE_KEY, TRUSTED_NOW_MS, true, false, true, transport, (c, st) -> { });
 
-        // Window 2: file1 is skipped (quarantined), file2 uploads and is deleted
-        LauncherDiagnostics.processUploadQueue(dir, DEVICE_KEY, TRUSTED_NOW_MS, false, transport,
-                (code, st) -> { });
-        assertEquals(2, postCalls.get());
-        assertTrue("Quarantined file1 still preserved", file1.exists());
-        assertFalse("Valid file2 uploaded and deleted after DRIVE_SYNCED", file2.exists());
+        assertEquals("Legacy ID must be probed via GET /status first", legacyId, receiptBids.get(0));
+        assertEquals("Must transition once to canonical 64-hex ID for POST", 1, postBids.size());
+        assertEquals(canonicalId, postBids.get(0));
+        assertEquals("Must confirm via GET /status before deleting", canonicalId, receiptBids.get(1));
+        assertEquals(1, s.verifiedInPass);
+        assertFalse("File removed only after GET /status DRIVE_SYNCED+content_verified", file.exists());
     }
 
     @Test
-    public void failedFileIsNotAbandonedForeverAndValidRetryCompletes() throws Exception {
-        File dir = tmp.newFolder("failedRecovery");
+    public void get503RetriesSameLegacyIdNeverTreatedAsNotFound() throws Exception {
+        File dir = tmp.newFolder("legacy503");
+        String fileName = "launcher-log-2026-12-23-s1230.jsonl";
+        File file = writeLog(dir, fileName,
+                "{\"ts\":\"2026-12-23T05:30:00.000Z\",\"event\":\"alpha\",\"clock_verified\":true}\n");
+        String legacyId = LauncherDiagnostics.legacyBundleIdFor(file, DEVICE_KEY, "2026-12-23");
+        writeMarker(dir, fileName + ".buffered", legacyId);
+
+        AtomicInteger posts = new AtomicInteger();
+        List<String> checked = new ArrayList<>();
+        LauncherDiagnostics.UploadTransport transport = new LauncherDiagnostics.UploadTransport() {
+            @Override
+            public LauncherDiagnostics.PostResult postBundle(File f, String dk, String date, boolean manual, String bid, String sha) {
+                posts.incrementAndGet();
+                return LauncherDiagnostics.PostResult.of(LauncherDiagnostics.UPLOAD_BUFFERED);
+            }
+
+            @Override
+            public LauncherDiagnostics.ReceiptResult checkReceipt(File f, String dk, String bid, String sha) {
+                checked.add(bid);
+                return LauncherDiagnostics.parseReceiptResult(503,
+                        "{\"status\":\"UNAVAILABLE\",\"error\":\"LAUNCHER_LOG_STATUS_UNAVAILABLE\",\"retryable\":true}");
+            }
+        };
+
+        LauncherDiagnostics.QueueSummary s = LauncherDiagnostics.processUploadQueue(
+                dir, DEVICE_KEY, TRUSTED_NOW_MS, true, false, true, transport, (c, st) -> { });
+
+        assertEquals(0, posts.get());
+        assertEquals(1, checked.size());
+        assertEquals(legacyId, checked.get(0));
+        assertTrue(file.exists());
+        JSONObject meta = LauncherDiagnostics.readMeta(file);
+        assertFalse("503 must NOT mark legacy_probed=true", meta.getBoolean("legacy_probed"));
+        assertTrue("Must schedule retry wakeup", s.nextWakeupDelayMs > 0 && s.nextWakeupDelayMs < Long.MAX_VALUE);
+    }
+
+    @Test
+    public void missingStoredHashReplaysSameLegacyIdIdempotentlyNeverBlindDeletes() throws Exception {
+        File dir = tmp.newFolder("missingHash");
+        String fileName = "launcher-log-2026-12-23-s1230.jsonl";
+        File file = writeLog(dir, fileName,
+                "{\"ts\":\"2026-12-23T05:30:00.000Z\",\"event\":\"alpha\",\"clock_verified\":true}\n");
+        String legacyId = LauncherDiagnostics.legacyBundleIdFor(file, DEVICE_KEY, "2026-12-23");
+        writeMarker(dir, fileName + ".buffered", legacyId);
+
+        List<String> postIds = new ArrayList<>();
+        AtomicInteger checks = new AtomicInteger();
+        LauncherDiagnostics.UploadTransport transport = new LauncherDiagnostics.UploadTransport() {
+            @Override
+            public LauncherDiagnostics.PostResult postBundle(File f, String dk, String date, boolean manual, String bid, String sha) {
+                postIds.add(bid);
+                return new LauncherDiagnostics.PostResult(LauncherDiagnostics.UPLOAD_BUFFERED, 202, 0L, "BUFFERED");
+            }
+
+            @Override
+            public LauncherDiagnostics.ReceiptResult checkReceipt(File f, String dk, String bid, String sha) {
+                int n = checks.incrementAndGet();
+                if (n == 1) {
+                    return LauncherDiagnostics.parseReceiptResult(200,
+                            "{\"status\":\"BUFFERED\",\"archived\":false,\"content_verified\":false,\"content_hash_state\":\"MISSING_STORED_HASH\"}");
+                }
+                return LauncherDiagnostics.parseReceiptResult(200,
+                        "{\"status\":\"BUFFERED\",\"archived\":false,\"content_verified\":true,\"content_hash_state\":\"MATCHED\"}");
+            }
+        };
+
+        LauncherDiagnostics.processUploadQueue(dir, DEVICE_KEY, TRUSTED_NOW_MS, true, false, true, transport, (c, st) -> { });
+
+        assertEquals(1, postIds.size());
+        assertEquals("Idempotent replay must use SAME legacy ID", legacyId, postIds.get(0));
+        assertTrue("File must remain until DRIVE_SYNCED verified", file.exists());
+    }
+
+    @Test
+    public void post200WithoutVerifiedGetStatusNeverDeletesRawFile() throws Exception {
+        File dir = tmp.newFolder("strictGetStatus");
         File file = writeLog(dir, "launcher-log-2026-12-23-s1230.jsonl",
                 "{\"ts\":\"2026-12-23T05:30:00.000Z\",\"event\":\"ok\",\"clock_verified\":true}\n");
 
-        AtomicInteger postCalls = new AtomicInteger();
-        LauncherDiagnostics.UploadTransport firstFailThenOk = new LauncherDiagnostics.UploadTransport() {
+        LauncherDiagnostics.UploadTransport transport = new LauncherDiagnostics.UploadTransport() {
             @Override
-            public int postBundle(File f, String dk, String date, boolean manual, String bid, String sha) {
-                int n = postCalls.incrementAndGet();
-                return n == 1 ? LauncherDiagnostics.UPLOAD_LOCAL_INVALID : LauncherDiagnostics.UPLOAD_DRIVE_SYNCED;
+            public LauncherDiagnostics.PostResult postBundle(File f, String dk, String date, boolean manual, String bid, String sha) {
+                return new LauncherDiagnostics.PostResult(LauncherDiagnostics.UPLOAD_DRIVE_SYNCED, 200, 0L, "DRIVE_SYNCED");
             }
 
             @Override
-            public int checkReceipt(File f, String dk, String bid, String sha) {
-                return LauncherDiagnostics.RECEIPT_MISSING;
+            public LauncherDiagnostics.ReceiptResult checkReceipt(File f, String dk, String bid, String sha) {
+                // Legacy/partial receipt missing content_verified=true
+                return LauncherDiagnostics.parseReceiptResult(200,
+                        "{\"status\":\"DRIVE_SYNCED\",\"archived\":true,\"content_verified\":false}");
             }
         };
 
-        // Auto run 1: local invalid -> marked .failed
-        LauncherDiagnostics.processUploadQueue(dir, DEVICE_KEY, TRUSTED_NOW_MS, false, firstFailThenOk,
-                (code, st) -> { });
-        assertTrue(file.exists());
-        assertTrue(new File(dir, file.getName() + ".failed").exists());
+        LauncherDiagnostics.QueueSummary s = LauncherDiagnostics.processUploadQueue(
+                dir, DEVICE_KEY, TRUSTED_NOW_MS, true, false, true, transport, (c, st) -> { });
 
-        // Auto run 2 (unchanged): skipped without blocking
-        LauncherDiagnostics.processUploadQueue(dir, DEVICE_KEY, TRUSTED_NOW_MS, false, firstFailThenOk,
-                (code, st) -> { });
-        assertEquals(1, postCalls.get());
+        assertTrue("Raw log must survive when GET /status does not confirm content_verified=true", file.exists());
+        assertEquals(0, s.verifiedInPass);
+        assertEquals(1, s.buffered);
+    }
 
-        // Manual retry clears .failed and completes valid upload
-        LauncherDiagnostics.processUploadQueue(dir, DEVICE_KEY, TRUSTED_NOW_MS, true, firstFailThenOk,
-                (code, st) -> { });
-        assertEquals(2, postCalls.get());
-        assertFalse("File uploaded and removed on manual retry", file.exists());
+    @Test
+    public void rateLimit429HonorsRetryAfterAndPausesDrain() throws Exception {
+        File dir = tmp.newFolder("rateLimit");
+        File f1 = writeLog(dir, "launcher-log-2026-12-22-s1230.jsonl",
+                "{\"ts\":\"2026-12-22T05:30:00.000Z\",\"event\":\"a\",\"clock_verified\":true}\n");
+        File f2 = writeLog(dir, "launcher-log-2026-12-23-s1230.jsonl",
+                "{\"ts\":\"2026-12-23T05:30:00.000Z\",\"event\":\"b\",\"clock_verified\":true}\n");
+
+        AtomicInteger postCount = new AtomicInteger();
+        LauncherDiagnostics.UploadTransport transport = new LauncherDiagnostics.UploadTransport() {
+            @Override
+            public LauncherDiagnostics.PostResult postBundle(File f, String dk, String date, boolean manual, String bid, String sha) {
+                postCount.incrementAndGet();
+                return new LauncherDiagnostics.PostResult(LauncherDiagnostics.UPLOAD_RATE_LIMITED, 429, 25_000L, "HTTP_429");
+            }
+
+            @Override
+            public LauncherDiagnostics.ReceiptResult checkReceipt(File f, String dk, String bid, String sha) {
+                return LauncherDiagnostics.ReceiptResult.of(LauncherDiagnostics.RECEIPT_MISSING);
+            }
+        };
+
+        LauncherDiagnostics.QueueSummary s = LauncherDiagnostics.processUploadQueue(
+                dir, DEVICE_KEY, TRUSTED_NOW_MS, true, false, true, transport, (c, st) -> { });
+
+        assertEquals("429 must immediately stop further POSTs in pass", 1, postCount.get());
+        assertTrue(s.rateLimited);
+        assertTrue("Wakeup delay must honor Retry-After >= 25s", s.nextWakeupDelayMs >= 25_000L);
+        assertTrue(f1.exists() && f2.exists());
+    }
+
+    @Test
+    public void oversizedOver180EventsSplitsSafelyPreservingAllLinesAndOrder() throws Exception {
+        File dir = tmp.newFolder("oversized");
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < 250; i++) {
+            sb.append("{\"ts\":\"2026-12-23T05:30:00.000Z\",\"event\":\"e_").append(i)
+                    .append("\",\"clock_verified\":true}\n");
+        }
+        File parent = writeLog(dir, "launcher-log-2026-12-23-s1230.jsonl", sb.toString());
+
+        boolean split = LauncherDiagnostics.splitOversizedSegmentIfNeeded(parent, DEVICE_KEY, "2026-12-23", TRUSTED_NOW_MS);
+        assertTrue("Oversized >180 file must split", split);
+        assertFalse("Parent removed only after all parts verified", parent.exists());
+
+        File[] parts = dir.listFiles((d, name) -> name.endsWith(".jsonl"));
+        assertEquals("250 lines at max 140/part -> 2 parts", 2, parts.length);
+
+        int total = 0;
+        for (File part : parts) {
+            assertTrue(new File(dir, part.getName() + ".closed").exists());
+            assertTrue(new File(dir, part.getName() + ".meta").exists());
+            String content = new String(java.nio.file.Files.readAllBytes(part.toPath()), StandardCharsets.UTF_8);
+            String[] lines = content.trim().split("\n");
+            assertTrue(lines.length <= 140);
+            total += lines.length;
+        }
+        assertEquals("Zero events dropped during split", 250, total);
+    }
+
+    @Test
+    public void fairInterleavingAndInvalidSegmentIsolationWithUntrustedClock() throws Exception {
+        File dir = tmp.newFolder("fairness");
+        File old1 = writeLog(dir, "launcher-log-2026-12-20-s1230.jsonl",
+                "{\"ts\":\"2026-12-20T05:30:00.000Z\",\"event\":\"old1\",\"clock_verified\":false}\n");
+        File bad = writeLog(dir, "launcher-log-2026-12-21-s1230.jsonl",
+                "NOT_VALID_JSON\n");
+        File newest = writeLog(dir, "launcher-log-2026-12-23-s1230.jsonl",
+                "{\"ts\":\"2026-12-23T05:30:00.000Z\",\"event\":\"new1\",\"clock_verified\":false}\n");
+        writeMarker(dir, old1.getName() + ".closed", "2026-12-20");
+        writeMarker(dir, bad.getName() + ".closed", "2026-12-21");
+        writeMarker(dir, newest.getName() + ".closed", "2026-12-23");
+
+        List<String> postOrder = new ArrayList<>();
+        LauncherDiagnostics.UploadTransport transport = new LauncherDiagnostics.UploadTransport() {
+            @Override
+            public LauncherDiagnostics.PostResult postBundle(File f, String dk, String date, boolean manual, String bid, String sha) {
+                postOrder.add(f.getName());
+                if (f.getName().contains("2026-12-21")) {
+                    return new LauncherDiagnostics.PostResult(LauncherDiagnostics.UPLOAD_LOCAL_INVALID, 0, 0L, "INVALID_LOCAL_JSONL");
+                }
+                return new LauncherDiagnostics.PostResult(LauncherDiagnostics.UPLOAD_DRIVE_SYNCED, 200, 0L, "DRIVE_SYNCED");
+            }
+
+            @Override
+            public LauncherDiagnostics.ReceiptResult checkReceipt(File f, String dk, String bid, String sha) {
+                return LauncherDiagnostics.parseReceiptResult(200,
+                        "{\"status\":\"DRIVE_SYNCED\",\"archived\":true,\"content_verified\":true,\"drive_evidence\":\"DRIVE_SYNCED\"}");
+            }
+        };
+
+        // Untrusted clock (clockTrusted=false) still drains sealed backlog fairly!
+        LauncherDiagnostics.QueueSummary s = LauncherDiagnostics.processUploadQueue(
+                dir, DEVICE_KEY, TRUSTED_NOW_MS, false, false, true, transport, (c, st) -> { });
+
+        assertEquals(2, s.verifiedInPass);
+        assertEquals(1, s.blocked);
+        assertEquals("Newest due segment prioritized first", newest.getName(), postOrder.get(0));
+        assertEquals("Oldest backlog interleaved second", old1.getName(), postOrder.get(1));
+        assertFalse(newest.exists());
+        assertFalse(old1.exists());
+        assertTrue("Invalid segment isolated and preserved for export", bad.exists());
+    }
+
+    @Test
+    public void lostResponseAfterCommitRecoversViaGetStatusWithoutDuplicateDelete() throws Exception {
+        File dir = tmp.newFolder("lostResp");
+        File file = writeLog(dir, "launcher-log-2026-12-23-s1230.jsonl",
+                "{\"ts\":\"2026-12-23T05:30:00.000Z\",\"event\":\"lost\",\"clock_verified\":true}\n");
+
+        LauncherDiagnostics.UploadTransport transport = new LauncherDiagnostics.UploadTransport() {
+            @Override
+            public LauncherDiagnostics.PostResult postBundle(File f, String dk, String date, boolean manual, String bid, String sha) {
+                return new LauncherDiagnostics.PostResult(LauncherDiagnostics.UPLOAD_TRANSPORT_ERROR, 0, 0L, "SocketTimeoutException");
+            }
+
+            @Override
+            public LauncherDiagnostics.ReceiptResult checkReceipt(File f, String dk, String bid, String sha) {
+                return LauncherDiagnostics.parseReceiptResult(200,
+                        "{\"status\":\"DRIVE_SYNCED\",\"archived\":true,\"content_verified\":true,\"drive_evidence\":\"DRIVE_SYNCED\"}");
+            }
+        };
+
+        LauncherDiagnostics.QueueSummary s = LauncherDiagnostics.processUploadQueue(
+                dir, DEVICE_KEY, TRUSTED_NOW_MS, true, false, true, transport, (c, st) -> { });
+
+        assertEquals(1, s.verifiedInPass);
+        assertFalse("Recovered verified receipt cleans local file safely", file.exists());
     }
 }

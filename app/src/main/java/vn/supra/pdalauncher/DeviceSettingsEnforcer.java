@@ -697,6 +697,7 @@ final class DeviceSettingsEnforcer {
             }
 
             // 1. Toggles: turn OFF unapproved toggles where permitted & apply narrow DPM blocks when Owner.
+            boolean btExportLeaseValid = BluetoothDiagnosticExport.isBluetoothTemporarilyPermitted(c);
             Map<DeviceSettingsPolicy.Toggle, DeviceSettingsPolicy.ControlLevel> controls =
                     new EnumMap<>(DeviceSettingsPolicy.Toggle.class);
             PackageManager pm = c.getPackageManager();
@@ -707,6 +708,12 @@ final class DeviceSettingsEnforcer {
                 if (t == DeviceSettingsPolicy.Toggle.BLUETOOTH) {
                     hw = pm != null && pm.hasSystemFeature(PackageManager.FEATURE_BLUETOOTH);
                     perm = hasBluetoothConnectPerm(c);
+                    if (btExportLeaseValid) {
+                        // A1 temporary Bluetooth export lease: lift ONLY our own Bluetooth restriction.
+                        if (isOwner) setManagedDpmRestriction(c, t, false);
+                        controls.put(t, DeviceSettingsPolicy.ControlLevel.OK);
+                        continue;
+                    }
                 } else if (t == DeviceSettingsPolicy.Toggle.FLASHLIGHT) {
                     hw = pm != null && pm.hasSystemFeature(PackageManager.FEATURE_CAMERA_FLASH);
                 } else if (t == DeviceSettingsPolicy.Toggle.DND) {
