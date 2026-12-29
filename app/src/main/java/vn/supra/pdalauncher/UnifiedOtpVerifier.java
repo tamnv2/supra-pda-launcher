@@ -516,6 +516,43 @@ final class UnifiedOtpVerifier {
             }
         }
 
+        // 3. If no TOTP matched in trusted-time mode, still accept a valid active purpose-bound
+        // V2.1 REC4P code when an unexpired session-bound 4-digit challenge is present (preserves
+        // Manager "Cấp Offline OTP" 4-digit challenge workflow even when clock is trusted).
+        if (in.deviceV21Available && in.deviceV21Key != null && in.deviceKeyVersion > 0L
+                && in.recoveryChallenge != null && in.recoveryChallenge.matches("[0-9]{4}")
+                && in.serial != null && !in.serial.trim().isEmpty()) {
+            boolean sessionOk = in.purpose != Purpose.EXIT_SESSION
+                    || (in.activeSession != null && !in.activeSession.isEmpty()
+                    && in.activeSession.equals(in.recoveryChallengeSession));
+            long delta = in.nowElapsed - in.recoveryChallengeElapsed;
+            boolean challengeValid = sessionOk
+                    && in.recoveryChallengeKeyVer == in.deviceKeyVersion
+                    && in.recoveryChallengeBoot == in.currentBoot
+                    && in.recoveryChallengeElapsed >= 0L
+                    && delta >= 0L && delta <= LOCK_MS;
+            if (challengeValid) {
+                String digest = rec4pReplayDigest(in.deviceKey, in.purpose, in.deviceKeyVersion, in.recoveryChallenge);
+                try {
+                    DeviceOtpV21.Purpose v21Purpose = in.purpose == Purpose.EXIT_SESSION
+                            ? DeviceOtpV21.Purpose.EXIT_SESSION : DeviceOtpV21.Purpose.ADMIN;
+                    String expected = DeviceOtpV21.recoveryPurpose4To6(
+                            in.deviceV21Key, v21Purpose, in.deviceKey, in.serial,
+                            in.deviceKeyVersion, in.recoveryChallenge);
+                    if (ctEq(expected, code)) {
+                        if (in.usedDigests.contains(digest)) {
+                            sawReplay = true;
+                        } else {
+                            return new EvalOutcome(
+                                    new Result(true, Status.VALID_REC4P, "REC4P_" + in.purpose.name(), -1L, digest, ""),
+                                    true, true, 0, 0L, true,
+                                    in.lastDeviceTotpStep, in.lastFleetTotpStep, digest);
+                        }
+                    }
+                } catch (Exception ignored) { }
+            }
+        }
+
         if (sawReplay) {
             return failMutate(Status.REPLAY,
                     "Mã OTP ở khung giờ này đã được sử dụng. Chờ mã mới sau 30 giây.", failures, in);

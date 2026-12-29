@@ -19,7 +19,7 @@ require('&& "DRIVE_SYNCED".equals(reply.optString("archive_status", ""))',
 require('&& "DRIVE_SYNCED".equals(receipt.optString("status", ""))',
         diagnostics, "recovery uses scoped Drive receipt")
 require('deleteAfterDriveReceipt(file);', diagnostics, "archive-confirmed cleanup")
-require('markBuffered(file, bundleId);', diagnostics, "retain pending logs")
+require('markBuffered(file, activeBundleId);', diagnostics, "retain pending logs")
 require('NEVER auto-delete an unsent JSONL', diagnostics, "no age-based data loss")
 require('if (allowUpload) uploadPendingSync(context);', diagnostics, "DT50 samples no network")
 require('if (full && isDt50()) out.put("dt50_sysfs_probe"', diagnostics,
@@ -42,16 +42,13 @@ require('getActiveNetwork()', diagnostics,
 require('if (required)', update, "mandatory updates preserved")
 require('checkOnLaunch(MainActivity.this)', main, "active Launcher update discovery")
 require('params.getJobId() == 12910330', service, "scheduled upload job wiring")
-# L2: Strictly 1 auto attempt per 12:30-13:00 / 20:30-21:00 VN window;
-# no opportunistic foreground catch-up outside scheduled windows.
-require('static void onLauncherForeground(Context context) { }', diagnostics,
-        "no opportunistic foreground log drain outside scheduled windows")
-require('prefs.getString("last_auto_window_token", "")', diagnostics,
-        "auto upload dedupes per Vietnam window")
-require('prefs.edit().putString("last_auto_window_token", windowToken).apply();', diagnostics,
-        "window token is persisted before network upload")
-require('activeScheduledWindowId(minuteOfDay)', diagnostics,
-        "auto upload enforces 12:30-13:00 / 20:30-21:00 VN window")
+# L2/PACK8: No direct foreground log upload; throttled foreground hook may only schedule deferred backlog resume.
+require('IO.execute(() -> scheduleResumeIfDue(app));', diagnostics,
+        "foreground hook only schedules deferred backlog resume")
+require('.setPersisted(true)', diagnostics,
+        "upload job persists across reboot for backlog recovery")
+require('activeScheduledWindowId(int minuteOfDayVn)', diagnostics,
+        "scheduled upload defines 12:30-13:00 / 20:30-21:00 VN windows")
 assert diagnostics.count('static void onLauncherForeground(') == 1
 assert diagnostics.count('static void tick(Context context) { }') == 1
 
