@@ -64,12 +64,25 @@ class PdaV2LauncherTests(unittest.TestCase):
         self.assertIn("static void sendBattery", events)
 
     def test_exit_journal_and_used_otps_commit_atomically(self):
-        journal = (JAVA / "OfflineSessionJournal.java").read_text()
-        self.assertIn('AdminOtp.verify(c,code,false)', journal)
-        self.assertIn("OfflineUnlockCode.response(key", journal)
-        self.assertIn('j.put("v2_journal",pendingJournal).put("journal_seq",seq).put("used_otps",used)', journal)
-        self.assertIn("OfflineSessionState.empty(s.deviceKey)", journal)
-        self.assertIn('j.remove("exit_challenge")', journal)
+        journal = (JAVA / "OfflineSessionJournal.java").read_text(encoding="utf-8")
+        verifier = (JAVA / "UnifiedOtpVerifier.java").read_text(encoding="utf-8")
+        exit_block = journal[
+            journal.index("static synchronized UnifiedOtpVerifier.Result confirmOfflineExitDetailed"):
+            journal.index("static synchronized boolean revokeSessionIfMatches")
+        ]
+        self.assertIn("UnifiedOtpVerifier.verify(", exit_block)
+        self.assertIn("UnifiedOtpVerifier.Purpose.EXIT_SESSION", exit_block)
+        self.assertIn('s.session.equals(j.optString("exit_session",""))', exit_block)
+        self.assertIn('s.employee.equals(j.optString("exit_employee",""))', exit_block)
+        self.assertLess(exit_block.index("if(!res.valid)return res;"),
+                        exit_block.index('j.put("v2_journal",pendingJournal).put("journal_seq",seq).put("used_otps",used)'))
+        self.assertIn('j.put("v2_journal",pendingJournal).put("journal_seq",seq).put("used_otps",used)', exit_block)
+        self.assertIn("OfflineSessionState.empty(s.deviceKey)", exit_block)
+        self.assertIn('j.remove("exit_challenge")', exit_block)
+        self.assertIn('boolean is8DigitExe = (in.purpose == Purpose.EXIT_SESSION) && code.matches("[0-9]{8}");', verifier)
+        self.assertIn("OfflineUnlockCode.response(", verifier)
+        self.assertIn("exeReplayDigest(in.deviceKey, in.exeChallenge, in.activeEmployee)", verifier)
+        self.assertIn("in.activeSession.equals(in.recoveryChallengeSession)", verifier)
 
     def test_manifest_declares_two_layer_lock(self):
         ns = "{http://schemas.android.com/apk/res/android}"
@@ -289,9 +302,23 @@ class PdaV2LauncherTests(unittest.TestCase):
         self.assertNotIn('j.put("pending",new JSONArray())', exit_block)
 
     def test_p1_totp_window_covers_minus_two_to_plus_two_steps(self):
-        otp = (JAVA / "AdminOtp.java").read_text()
-        self.assertIn("for(long n=step-2;n<=step+2;n++)", otp)
+        otp = (JAVA / "AdminOtp.java").read_text(encoding="utf-8")
+        verifier = (JAVA / "UnifiedOtpVerifier.java").read_text(encoding="utf-8")
+        self.assertIn("UnifiedOtpVerifier.verify(", otp)
+        self.assertIn("UnifiedOtpVerifier.Purpose.ADMIN", otp)
         self.assertNotIn("for(long n=step-1;n<=step+1;n++)", otp)
+        self.assertIn("static final long STEP_MS = 30_000L;", verifier)
+        self.assertIn("static final long WINDOW_STEPS = 2L;", verifier)
+        self.assertIn("long startStep = Math.max(0L, centerStep - WINDOW_STEPS);", verifier)
+        self.assertIn("long endStep = centerStep + WINDOW_STEPS;", verifier)
+        self.assertIn("for (long n = startStep; n <= endStep; n++)", verifier)
+        self.assertNotIn("WINDOW_STEPS = 3L", verifier)
+        self.assertIn("in.recoveryChallengeKeyVer == in.deviceKeyVersion", verifier)
+        self.assertIn("in.recoveryChallengeBoot == in.currentBoot", verifier)
+        self.assertIn("delta >= 0L && delta <= LOCK_MS", verifier)
+        self.assertIn("mergeStrongestLockout(", verifier)
+        self.assertIn("static final int MAX_FAILURES = 3;", verifier)
+        self.assertIn("static final long LOCK_MS = 300_000L;", verifier)
 
     def test_p1_security_lock_reapplied_after_journal_flush(self):
         relay = (JAVA / "ManagedRelay.java").read_text()

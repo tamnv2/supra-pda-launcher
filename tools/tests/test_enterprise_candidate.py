@@ -141,13 +141,26 @@ class EnterpriseCandidate(unittest.TestCase):
     def test_approved_targets_and_rollback(self):
         p=src("EnterprisePolicy.java")
         self.assertIn("eligible.retainAll(approved)",p)
-        self.assertIn("desired.retainAll(candidates(c))",p)
+        self.assertIn("Set<String> eligible = candidates(c);",p)
+        self.assertIn("desired.retainAll(eligible);",p)
+        self.assertIn("!AppAccessDecision.isProtectedPackage(pkg)",p)
+        self.assertIn("if (safeEligible.contains(pkg)) safeDesiredSuspend.add(pkg);",p)
         self.assertIn("FLAG_SYSTEM|ApplicationInfo.FLAG_UPDATED_SYSTEM_APP",p)
         self.assertIn("getActiveAdmins()",p)
         self.assertIn("getInputMethodList()",p)
-        self.assertIn("tracked.add(pkg);save(c,tracked)",p)
-        self.assertIn("isPackageSuspended(pkg))continue",p)
-        self.assertIn("putBoolean(ENABLED,false).putBoolean(ERROR,true)",p)
+        core=p[p.index("static ReconcileResult reconcileCore("):p.index("static synchronized void sync(")]
+        suspend_loop=core[core.index("// 3. Apply desired suspensions"):]
+        self.assertIn("if (ops.isPackageSuspended(pkg))",suspend_loop)
+        self.assertIn("continue;",suspend_loop)
+        self.assertLess(suspend_loop.index("tracked.add(pkg);"),suspend_loop.index("ops.saveTracked(tracked);"))
+        self.assertLess(suspend_loop.index("ops.saveTracked(tracked);"),suspend_loop.index("ops.setPackageSuspended(pkg, true)"))
+        self.assertIn("tracked.remove(pkg);",suspend_loop)
+        self.assertIn("failed.add(pkg);",suspend_loop)
+        self.assertIn("boolean stillSuspended = ops.isPackageSuspended(pkg);",core)
+        self.assertIn("externalSuspended.add(pkg);",core)
+        self.assertIn("ops.saveDiagnostics(failed, externalSuspended, !failed.isEmpty());",core)
+        self.assertIn(".putBoolean(ERROR, hadError)",p)
+        self.assertIn("putBoolean(ENABLED,false)",p)
     def test_manifest(self):
         root=ET.parse("app/src/main/AndroidManifest.xml").getroot()
         ns="{http://schemas.android.com/apk/res/android}"
