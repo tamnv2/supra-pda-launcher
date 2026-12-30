@@ -44,10 +44,30 @@ final class AndroidAppState {
         }catch(RuntimeException ignored){}
         return false;
     }
+    enum LaunchState {
+        LAUNCHABLE,
+        DISABLED_OR_MISSING,
+        SUSPENDED,
+        UNVERIFIED;
+
+        int code(){
+            switch(this){
+                case LAUNCHABLE: return LauncherUiDecisions.LAUNCH_STATE_LAUNCHABLE;
+                case SUSPENDED: return LauncherUiDecisions.LAUNCH_STATE_SUSPENDED;
+                case UNVERIFIED: return LauncherUiDecisions.LAUNCH_STATE_UNVERIFIED;
+                default: return LauncherUiDecisions.LAUNCH_STATE_DISABLED_OR_MISSING;
+            }
+        }
+    }
+    static LaunchState launchState(Context c,String pkg){
+        if(!hasEnabledLauncher(c,pkg))return LaunchState.DISABLED_OR_MISSING;
+        if(Build.VERSION.SDK_INT<24)return LaunchState.LAUNCHABLE;
+        try{return c.getPackageManager().isPackageSuspended(pkg)?LaunchState.SUSPENDED:LaunchState.LAUNCHABLE;}
+        catch(PackageManager.NameNotFoundException e){return LaunchState.DISABLED_OR_MISSING;}
+        catch(RuntimeException e){return LaunchState.UNVERIFIED;}
+    }
     static boolean launchable(Context c,String pkg){
-        if(!hasEnabledLauncher(c,pkg))return false;
-        try{return Build.VERSION.SDK_INT<24||!c.getPackageManager().isPackageSuspended(pkg);}
-        catch(PackageManager.NameNotFoundException|RuntimeException e){return false;}
+        return launchState(c,pkg)==LaunchState.LAUNCHABLE;
     }
     static IntentFilter changes(){
         IntentFilter filter=new IntentFilter();
