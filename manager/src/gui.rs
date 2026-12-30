@@ -10,6 +10,25 @@ mod adb_panel;
 const REMOTE_APK_UI_ENABLED:bool=false;
 const ROW_H1:f32=30.0;
 const ROW_H2:f32=34.0;
+const AUTO_REASON_FORCE_RETURN:&str="[Manager tự ghi] Xác nhận buộc trả PDA";
+const AUTO_REASON_FORCE_RECALL:&str="[Manager tự ghi] Xác nhận gọi PDA về chờ duyệt lại";
+const AUTO_REASON_SOFT_DELETE:&str="[Manager tự ghi] Xác nhận xóa PDA thành tombstone";
+const AUTO_REASON_LAUNCHER_HANDOVER:&str="[Manager tự ghi] Xác nhận bàn giao Launcher";
+const AUTO_REASON_LAUNCHER_REVOKE:&str="[Manager tự ghi] Xác nhận thu hồi Launcher";
+const AUTO_REASON_EMERGENCY_DELETE:&str="[Manager tự ghi] Xác nhận thu hồi khẩn cấp PDA";
+const AUTO_REASON_FORCE_RETURN_IMMEDIATE:&str="[Manager tự ghi] Xác nhận thoát phiên mượn ngay trên server";
+const AUTO_REASON_RECALL_BATCH:&str="[Manager tự ghi] Xác nhận thu hồi phiên mượn hàng loạt";
+const AUTO_REASON_REASSIGN:&str="[Manager tự ghi] Xác nhận chuyển máy cưỡng chế";
+const AUTO_REASON_NOTICE_REVOKE:&str="[Manager tự ghi] Xác nhận thu hồi thông báo";
+fn auto_reason_for_force_op(op:&str)->&'static str{
+    match op{
+        "force-return"=>AUTO_REASON_FORCE_RETURN,
+        "force-recall"=>AUTO_REASON_FORCE_RECALL,
+        "soft-delete"=>AUTO_REASON_SOFT_DELETE,
+        "launcher-handover"=>AUTO_REASON_LAUNCHER_HANDOVER,
+        _=>AUTO_REASON_LAUNCHER_REVOKE,
+    }
+}
 use model::{AppRow,AppState,KpiFilter,apps_for,asset_selection_id,stage,identity,pending};
 use egui::{Color32 as C,RichText as T,Vec2,Align,Layout,Stroke,Sense};
 use crate::lock::{AttemptResult,UnlockMethod};
@@ -977,6 +996,10 @@ struct ShiftChangeDialogState{
     pending_op_id:Option<u64>,
     resolve_keys_selected:BTreeSet<String>,
     resolve_date_input:String,
+    resolve_cal_open:bool,
+    resolve_cal_year:i32,
+    resolve_cal_month:u32,
+    date_changed_needs_preview:bool,
     loading:bool,
     submitting:bool,
     preview:Option<Value>,
@@ -988,7 +1011,49 @@ struct ShiftChangeDialogState{
     pending_retry_payload:Option<(String,Vec<Value>,String,String)>,
     submit_error:String,
     submit_uncertain:bool,
+    /// Inline two-step close confirmation for an unresolved uncertain change.
+    confirm_discard_retry:bool,
     result:Option<Value>,
+}
+impl ShiftChangeDialogState{
+    /// Shared close path for the title-bar X and the Đóng button. When a change
+    /// result is unresolved, the first request only asks for confirmation; only
+    /// an explicit discard confirmation may close it, and an in-flight retry
+    /// cannot be discarded.
+    fn request_close(&mut self, explicit_discard: bool) -> bool {
+        if !self.submit_uncertain { return true; }
+        if self.submitting { return false; }
+        if self.confirm_discard_retry { return explicit_discard; }
+        self.confirm_discard_retry = true;
+        false
+    }
+    fn select_resolve_date(&mut self,date:chrono::NaiveDate)->bool{
+        use chrono::Datelike;
+        if self.submit_uncertain{
+            // Result of the last change is still unknown: keep the exact retry payload/key.
+            self.resolve_cal_open=false;
+            return false;
+        }
+        let iso=model::format_iso_date(date);
+        let changed=self.resolve_date_input!=iso;
+        self.resolve_date_input=iso.clone();
+        self.resolve_cal_year=date.year();
+        self.resolve_cal_month=date.month();
+        self.resolve_cal_open=false;
+        let differs_from_active=self.active_resolve_date.as_deref()!=Some(iso.as_str());
+        if (changed||differs_from_active)&&(self.preview_matches_active||self.active_resolve_date.is_some()){
+            self.preview_matches_active=false;
+            self.date_changed_needs_preview=true;
+            self.result=None;
+            self.submit_error.clear();
+            self.submit_uncertain=false;
+            self.confirm_discard_retry=false;
+            self.pending_retry_payload=None;
+            self.last_intent_sig.clear();
+            self.idempotency_key.clear();
+        }
+        changed||differs_from_active
+    }
 }
 fn normalize_shift_device_keys(raw:&[String])->Vec<String>{
     let mut keys:Vec<String>=raw.iter().filter(|k|k.len()==64).cloned().collect();
@@ -1049,7 +1114,7 @@ struct Dashboard{
     fleet_cache:Arc<FleetKeyCache<Dpapi>>,gate:Arc<SessionGate>,
     ws_live:bool,live_batteries:BTreeMap<String,Battery>,live_presence:BTreeMap<String,Presence>,live_screen:BTreeMap<String,ScreenPresence>,live_commands:BTreeMap<String,CommandView>,
     rows:Vec<Value>,stats:Option<Value>,auth_delivery:Option<Value>,auth_cooldown_until:Option<Instant>,manual_open:bool,manual_serial:String,manual_condition:String,manual_note:String,manual_assets:Option<Value>,manual_error:String,policy_preview:Option<Value>,audit_open:bool,audit:Option<Value>,force_target:Option<ForceTarget>,condition_review_target:Option<(String,String,i64)>,condition_review_state:String,condition_review_required:bool,condition_review_reason:String,history:Vec<Value>,history_offset:u32,history_query:String,history_from:String,history_to:String,history_condition:u8,history_sort:(usize,bool),condition_target:Option<(String,String,i64)>,condition_broken:bool,condition_damaged:bool,condition_proof:String,approval_broken:bool,approval_damaged:bool,selected:BTreeSet<String>,app_selected:BTreeSet<model::AppKey>,
-    focused_device:Option<String>,focused_app:Option<model::AppKey>,device_sort:(usize,bool),app_sort:(usize,bool),apps:Vec<AppRow>,drafts:BTreeMap<RuleKey,bool>,draft_rev:Option<i64>,revision:i64,
+    focused_device:Option<String>,focused_app:Option<model::AppKey>,device_sort:(usize,bool),multi_sort_enabled:bool,device_sort_chain:Vec<(usize,bool)>,device_sort_user_picked:bool,app_sort:(usize,bool),apps:Vec<AppRow>,drafts:BTreeMap<RuleKey,bool>,draft_rev:Option<i64>,revision:i64,
     online:bool,authenticated:bool,busy:bool,sync_degraded:bool,service_unreachable:bool,history_incomplete:bool,common_only:bool,active_only:bool,filter_status:u8,kpi_filter:KpiFilter,page:Page,
     user:String,proof:String,search:String,app_search:String,status:String,latency:Option<u128>,last_sync:Option<Instant>,
     challenge:String,recovery:String,confirm:Option<(String,String)>,global_scope:bool,review:bool,maintenance_proof:String,maintenance_results:BTreeMap<String,Value>,
@@ -1138,7 +1203,7 @@ impl Dashboard{
             reassign_from:None,reassign_to:String::new(),reassign_reason:String::new(),
             v2_cond_target:None,v2_cond_state:Condition::Intact,v2_cond_code:String::new(),
             asset_update_dialog:None,
-            apk_panel:RemotePanel::default(),ota_rx:None,ota_candidate:None,ota_staged:None,ota_status:String::new(),ota_checked:None,tx:None,rx:None,fleet,rows:Vec::new(),stats:None,auth_delivery:None,auth_cooldown_until:None,manual_open:false,manual_serial:String::new(),manual_condition:"INTACT".into(),manual_note:String::new(),manual_assets:None,manual_error:String::new(),policy_preview:None,audit_open:false,audit:None,force_target:None,condition_review_target:None,condition_review_state:"INTACT".into(),condition_review_required:false,condition_review_reason:String::new(),history:Vec::new(),history_offset:0,history_query:String::new(),history_from:String::new(),history_to:String::new(),history_condition:0,history_sort:(4,false),condition_target:None,condition_broken:false,condition_damaged:false,condition_proof:String::new(),approval_broken:false,approval_damaged:false,selected:BTreeSet::new(),app_selected:BTreeSet::new(),focused_device:None,focused_app:None,device_sort:(0,true),app_sort:(0,true),apps:Vec::new(),drafts:BTreeMap::new(),draft_rev:None,revision:-1,online:false,authenticated:false,busy:false,sync_degraded:false,service_unreachable:false,history_incomplete:false,common_only:true,active_only:false,filter_status:0,kpi_filter:KpiFilter::All,page:Page::Pda,user:String::new(),proof:String::new(),search:String::new(),app_search:String::new(),status:"Chưa đăng nhập".into(),latency:None,last_sync:None,challenge:String::new(),recovery:String::new(),confirm:None,global_scope:false,review:false,maintenance_proof:String::new(),maintenance_results:BTreeMap::new(),lock_targets:Vec::new(),lock_minutes:15,lock_unlock_dialog:None,lock_dialog_session_gen:0,locate_confirm:None,shift_change_dialog:None,shift_req_seq:0,reapproval_target:None,reapproval_batch:Vec::new(),delete_target:None,delete_batch_targets:Vec::new(),pending_delete_batch:None,delete_proof:String::new(),delete_reason:String::new(),delete_emergency_ack:false,delete_idem_key:String::new(),maintenance_target:None,row_action:None,detail_target:None,approval_target:None,return_targets:Vec::new(),panel_fraction:ui_prefs::DEFAULT_FRACTION,pda_cols:ui_prefs::DEFAULT_PDA.to_vec(),app_cols:ui_prefs::DEFAULT_APP.to_vec(),auto_size_pda:false,layout_saved:ui_prefs::Layout::default(),diag_log_open:false,diag_log_lines:Vec::new(),diag_log_msg:String::new(),otp_copied:None,lock_dialog_kind:2,lock_dur:2,lock_custom:String::new(),manual_add_open:false,manual_model:String::new(),manual_state:v2_contract::AssetState::Available,adb_panel:adb_panel::Panel::default(),notice_targets:Vec::new(),notice_session_gen:0,notice_text:String::new(),notice_id:String::new(),notice_ttl:60,notice_result:None,notice_open:false,notice_sent:false,notice_attempted:false,notice_tab:0,notice_list:Vec::new(),notice_list_state:NoticeListState::Unloaded,notice_list_scope:"active".into(),notice_list_req_id:0,notice_list_has_more:false,notice_list_loading_more:false,notice_history_window_days:7,notice_revoke_id:String::new(),notice_revoke_targets:BTreeSet::new(),notice_revoke_all:true,notice_revoke_reason:String::new(),notice_revoke_confirm:None,notice_revoke_intent:None,tray:None,window_hwnd:0,hidden:false,initial_hide:false,exiting:false,startup:false,ui_mode:UiMode::Light,ota_open:false,capture:None,capture_requested:false,capture_start:Instant::now(),lifecycle_marker:None,lifecycle_frames:0,#[cfg(test)] approval_bounds:None,#[cfg(test)] test_rects:BTreeMap::new(),
+            apk_panel:RemotePanel::default(),ota_rx:None,ota_candidate:None,ota_staged:None,ota_status:String::new(),ota_checked:None,tx:None,rx:None,fleet,rows:Vec::new(),stats:None,auth_delivery:None,auth_cooldown_until:None,manual_open:false,manual_serial:String::new(),manual_condition:"INTACT".into(),manual_note:String::new(),manual_assets:None,manual_error:String::new(),policy_preview:None,audit_open:false,audit:None,force_target:None,condition_review_target:None,condition_review_state:"INTACT".into(),condition_review_required:false,condition_review_reason:String::new(),history:Vec::new(),history_offset:0,history_query:String::new(),history_from:String::new(),history_to:String::new(),history_condition:0,history_sort:(4,false),condition_target:None,condition_broken:false,condition_damaged:false,condition_proof:String::new(),approval_broken:false,approval_damaged:false,selected:BTreeSet::new(),app_selected:BTreeSet::new(),focused_device:None,focused_app:None,device_sort:(0,true),multi_sort_enabled:false,device_sort_chain:Vec::new(),device_sort_user_picked:false,app_sort:(0,true),apps:Vec::new(),drafts:BTreeMap::new(),draft_rev:None,revision:-1,online:false,authenticated:false,busy:false,sync_degraded:false,service_unreachable:false,history_incomplete:false,common_only:true,active_only:false,filter_status:0,kpi_filter:KpiFilter::All,page:Page::Pda,user:String::new(),proof:String::new(),search:String::new(),app_search:String::new(),status:"Chưa đăng nhập".into(),latency:None,last_sync:None,challenge:String::new(),recovery:String::new(),confirm:None,global_scope:false,review:false,maintenance_proof:String::new(),maintenance_results:BTreeMap::new(),lock_targets:Vec::new(),lock_minutes:15,lock_unlock_dialog:None,lock_dialog_session_gen:0,locate_confirm:None,shift_change_dialog:None,shift_req_seq:0,reapproval_target:None,reapproval_batch:Vec::new(),delete_target:None,delete_batch_targets:Vec::new(),pending_delete_batch:None,delete_proof:String::new(),delete_reason:String::new(),delete_emergency_ack:false,delete_idem_key:String::new(),maintenance_target:None,row_action:None,detail_target:None,approval_target:None,return_targets:Vec::new(),panel_fraction:ui_prefs::DEFAULT_FRACTION,pda_cols:ui_prefs::DEFAULT_PDA.to_vec(),app_cols:ui_prefs::DEFAULT_APP.to_vec(),auto_size_pda:false,layout_saved:ui_prefs::Layout::default(),diag_log_open:false,diag_log_lines:Vec::new(),diag_log_msg:String::new(),otp_copied:None,lock_dialog_kind:2,lock_dur:2,lock_custom:String::new(),manual_add_open:false,manual_model:String::new(),manual_state:v2_contract::AssetState::Available,adb_panel:adb_panel::Panel::default(),notice_targets:Vec::new(),notice_session_gen:0,notice_text:String::new(),notice_id:String::new(),notice_ttl:60,notice_result:None,notice_open:false,notice_sent:false,notice_attempted:false,notice_tab:0,notice_list:Vec::new(),notice_list_state:NoticeListState::Unloaded,notice_list_scope:"active".into(),notice_list_req_id:0,notice_list_has_more:false,notice_list_loading_more:false,notice_history_window_days:7,notice_revoke_id:String::new(),notice_revoke_targets:BTreeSet::new(),notice_revoke_all:true,notice_revoke_reason:String::new(),notice_revoke_confirm:None,notice_revoke_intent:None,tray:None,window_hwnd:0,hidden:false,initial_hide:false,exiting:false,startup:false,ui_mode:UiMode::Light,ota_open:false,capture:None,capture_requested:false,capture_start:Instant::now(),lifecycle_marker:None,lifecycle_frames:0,#[cfg(test)] approval_bounds:None,#[cfg(test)] test_rects:BTreeMap::new(),
         }
     }
     fn production(ctx:&egui::Context,path:PathBuf)->Self{
@@ -1388,9 +1453,9 @@ impl Dashboard{
                         if let Some(i)=remove_idx{self.policy_batch_selected_pkgs.remove(i);self.policy_batch_session=None;}
                     }
                 });
-                // Right pane: Scope & reason
+                // Right pane: Scope
                 egui::Frame::new().fill(panel()).stroke(Stroke::new(1.0_f32,border())).corner_radius(5).inner_margin(8).show(&mut cols[1],|ui|{
-                    ui.label(bold_text("2. Phạm vi PDA & lý do"));
+                    ui.label(bold_text("2. Phạm vi PDA"));
                     let prev_scope=self.policy_batch_scope;
                     let prev_skip=self.policy_batch_skip_unavailable;
                     ui.horizontal_wrapped(|ui|{
@@ -1410,8 +1475,6 @@ impl Dashboard{
                     if target_count>200{
                         ui.label(T::new("Tối đa 200 thiết bị mỗi lượt áp dụng hàng loạt.").color(red()));
                     }
-                    ui.add_space(6.0);
-                    ui.add(egui::TextEdit::singleline(&mut self.policy_batch_reason).char_limit(300).hint_text("Lý do cập nhật chính sách (tùy chọn)").desired_width(f32::INFINITY));
                     ui.add_space(4.0);
                     muted(ui,"Các ứng dụng cốt lõi (Launcher, 1291 Báo hàng cd.cc.supra.inventory.beta, Cài đặt Android) được khóa bảo vệ ở cả 3 lớp.");
                 });
@@ -1576,7 +1639,7 @@ impl Dashboard{
             if self.service_unreachable{ui.label(T::new("Không kết nối được dịch vụ — không thể xem trước hoặc áp dụng lúc này.").size(12.0).color(red()));}
         });
         if run_preview{
-            match v2_contract::PolicyBatchSession::new(targets,self.policy_batch_reason.trim()){
+            match v2_contract::PolicyBatchSession::new(targets,""){
                 Ok(session)=>{
                     self.policy_batch_error.clear();
                     self.policy_batch_last_refresh=None;
@@ -2631,6 +2694,8 @@ impl Dashboard{
         let keys=normalize_shift_device_keys(&raw_keys);
         if keys.is_empty()||keys.len()>200{return false;}
         let session_gen=self.cmd_queue.session_gen();
+        let today_vn=model::vn_today();
+        let (today_y,today_m)={use chrono::Datelike;(today_vn.year(),today_vn.month())};
         self.shift_change_dialog=Some(ShiftChangeDialogState{
             session_gen,
             req_id:0,
@@ -2641,7 +2706,11 @@ impl Dashboard{
             preview_matches_active:false,
             pending_op_id:None,
             resolve_keys_selected:BTreeSet::new(),
-            resolve_date_input:String::new(),
+            resolve_date_input:model::format_iso_date(today_vn),
+            resolve_cal_open:false,
+            resolve_cal_year:today_y,
+            resolve_cal_month:today_m,
+            date_changed_needs_preview:false,
             loading:false,
             submitting:false,
             preview:None,
@@ -2653,6 +2722,7 @@ impl Dashboard{
             pending_retry_payload:None,
             submit_error:String::new(),
             submit_uncertain:false,
+            confirm_discard_retry:false,
             result:None,
         });
         self.dispatch_shift_preview(keys,None)
@@ -2661,6 +2731,11 @@ impl Dashboard{
         let keys=normalize_shift_device_keys(&raw_keys);
         let norm_date=resolve_date.map(|s|s.trim().to_owned()).filter(|s|!s.is_empty());
         let Some(dlg)=self.shift_change_dialog.as_mut() else {return false;};
+        if dlg.submit_uncertain{
+            // A preview would replace the unresolved change request; block it until retry resolves.
+            dlg.resolve_cal_open=false;
+            return false;
+        }
         if dlg.loading||dlg.submitting{return false;}
         if keys.is_empty()||keys.len()>200{
             dlg.preview_matches_active=false;
@@ -2682,6 +2757,8 @@ impl Dashboard{
         dlg.active_resolve_date=norm_date.clone();
         dlg.active_preview_req=ShiftPreviewContext{device_keys:keys.clone(),resolve_business_date:norm_date.clone()};
         dlg.preview_matches_active=false;
+        dlg.date_changed_needs_preview=false;
+        dlg.resolve_cal_open=false;
         dlg.pending_op_id=None;
         dlg.loading=true;
         dlg.preview=None;
@@ -2689,6 +2766,7 @@ impl Dashboard{
         dlg.result=None;
         dlg.submit_error.clear();
         dlg.submit_uncertain=false;
+        dlg.confirm_discard_retry=false;
         dlg.pending_retry_payload=None;
         dlg.last_intent_sig.clear();
         dlg.idempotency_key.clear();
@@ -2728,7 +2806,22 @@ impl Dashboard{
     fn dispatch_shift_change(&mut self,shift_code:String,groups:Vec<Value>,reason:String,idempotency_key:String,is_retry:bool)->bool{
         let Some(dlg)=self.shift_change_dialog.as_mut() else {return false;};
         if dlg.loading||dlg.submitting{return false;}
-        if !is_retry&&!dlg.preview_matches_active{
+        if is_retry{
+            let exact=dlg.pending_retry_payload.as_ref().is_some_and(|(sc,gr,rs,ik)|{
+                dlg.submit_uncertain&&!dlg.idempotency_key.is_empty()
+                    &&sc.as_str()==shift_code.as_str()
+                    &&gr.as_slice()==groups.as_slice()
+                    &&rs.as_str()==reason.as_str()
+                    &&ik.as_str()==idempotency_key.as_str()
+            });
+            if !exact{
+                dlg.submit_error="Yêu cầu thử lại không khớp chính xác yêu cầu đang chờ — đã từ chối.".into();
+                return false;
+            }
+        }else if dlg.submit_uncertain{
+            dlg.submit_error="Kết quả yêu cầu trước chưa rõ — chỉ có thể thử lại cùng yêu cầu.".into();
+            return false;
+        }else if !dlg.preview_matches_active{
             dlg.submit_error="Cần tải xem trước hợp lệ trước khi áp dụng đổi Ca.".into();
             return false;
         }
@@ -2736,6 +2829,7 @@ impl Dashboard{
         let session_gen=dlg.session_gen;
         let prev_uncertain=dlg.submit_uncertain;
         if !is_retry{
+            dlg.confirm_discard_retry=false;
             dlg.last_intent_sig=format!("{}|{}|{}",shift_code,reason,Value::Array(groups.clone()));
             dlg.idempotency_key=idempotency_key.clone();
             dlg.pending_retry_payload=Some((shift_code.clone(),groups.clone(),reason.clone(),idempotency_key.clone()));
@@ -2780,6 +2874,10 @@ impl Dashboard{
         if session_gen.is_some_and(|g|g!=self.cmd_queue.session_gen()){return false;}
         let Some(dlg)=self.shift_change_dialog.as_mut() else {return false;};
         if dlg.session_gen!=self.cmd_queue.session_gen()||dlg.req_id!=upd.req_id{return false;}
+        if dlg.submit_uncertain{
+            // Never let a (late/duplicate) preview update clear the pending uncertain change retry.
+            return false;
+        }
         if let Some(op_id)=dlg.pending_op_id.take(){self.shift_op_meta.remove(&op_id);}
         dlg.loading=false;
         match upd.result{
@@ -2793,6 +2891,7 @@ impl Dashboard{
                 dlg.result=None;
                 dlg.submit_error.clear();
                 dlg.submit_uncertain=false;
+                dlg.confirm_discard_retry=false;
                 dlg.pending_retry_payload=None;
                 dlg.last_intent_sig.clear();
                 dlg.idempotency_key.clear();
@@ -2818,17 +2917,21 @@ impl Dashboard{
             Ok(val)=>{
                 dlg.submit_error.clear();
                 dlg.submit_uncertain=false;
+                dlg.confirm_discard_retry=false;
                 dlg.pending_retry_payload=None;
                 dlg.result=Some(val);
             }
             Err(msg)=>{
                 dlg.submit_error=msg;
                 dlg.submit_uncertain=upd.uncertain;
-                if !upd.uncertain{
+                if upd.uncertain{
+                    dlg.resolve_cal_open=false;
+                }else{
                     // Definite server rejection -> mint new key on next attempt
                     dlg.last_intent_sig.clear();
                     dlg.idempotency_key.clear();
                     dlg.pending_retry_payload=None;
+                    dlg.confirm_discard_retry=false;
                 }
             }
         }
@@ -3845,11 +3948,50 @@ impl Dashboard{
             });
         });
     }
+    fn set_multi_sort_enabled(&mut self,enabled:bool){
+        if enabled==self.multi_sort_enabled{return;}
+        self.multi_sort_enabled=enabled;
+        if enabled{
+            self.device_sort_chain.clear();
+            if self.device_sort_user_picked||self.device_sort!=(0,true){
+                self.device_sort_chain.push(self.device_sort);
+            }
+        }else{
+            self.device_sort_chain.clear();
+            self.device_sort=(0,true);
+            self.device_sort_user_picked=false;
+        }
+    }
+    fn click_device_sort_column(&mut self,col:usize){
+        if col>=11{return;}
+        self.device_sort_user_picked=true;
+        if !self.multi_sort_enabled{
+            self.device_sort=(col,if self.device_sort.0==col{!self.device_sort.1}else{true});
+            return;
+        }
+        if let Some(pos)=self.device_sort_chain.iter().position(|(c,_)|*c==col){
+            let (_,asc)=self.device_sort_chain.remove(pos);
+            self.device_sort_chain.insert(0,(col,!asc));
+        }else{
+            self.device_sort_chain.insert(0,(col,true));
+        }
+        self.device_sort=self.device_sort_chain[0];
+    }
+    fn device_sort_header_label(&self,name:&str,col:usize)->String{
+        if col==11{return name.to_owned();}
+        if !self.multi_sort_enabled{return sort_label(name,col,self.device_sort);}
+        if let Some((idx,&(_,asc)))=self.device_sort_chain.iter().enumerate().find(|(_,(c,_))|*c==col){
+            format!("{name} {}{}",idx+1,if asc{"↑"}else{"↓"})
+        }else{
+            name.to_owned()
+        }
+    }
     fn visible(&self)->Vec<usize>{
         let q=self.search.trim().to_lowercase();
         let at=now();
         let locked_keys=self.live_locked_keys();
         let ota_target=model::extract_ota_target(self.stats.as_ref());
+        let srv_shift=self.server_shift_v1();
         let mut result:Vec<usize>=self.rows.iter().enumerate().filter(|(_,r)|{
             let status=device_status(r,at).0;
             let dk=string(r,"device_key");
@@ -3859,28 +4001,109 @@ impl Dashboard{
                 &&(!self.active_only||pending(r)||!string(r,"session").is_empty())
                 &&(q.is_empty()||["serial","employee","full_name","contractor","model"].iter().any(|k|string(r,k).to_lowercase().contains(&q)))
         }).map(|(i,_)|i).collect();
-        let key=|r:&Value|match self.device_sort.0{
-            0=>string(r,"serial").to_lowercase(),
-            1=>model::classify_row(r,at,false,ota_target.as_ref()).map_or("z",|c|if c.asset_available{"a"}else{"b"}).to_owned(),
-            2=>format!("{}:{}",model::exterior_column_display(r).0.to_lowercase(),if model::review_flag(r){"1"}else{"0"}),
-            3=>model::classify_row(r,at,false,ota_target.as_ref()).map_or_else(||device_status(r,at).1.to_lowercase(),|c|c.status.table_label().to_lowercase()),
-            4=>model::version_sort_key(r),
-            5=>v2_presence_cell(r,at,self.online,&self.live_presence,&self.live_screen).0.to_lowercase(),
-            6=>format!("{:03}",v2_battery_cell(r,true,&self.live_batteries).0.trim_start_matches("Sạc ").trim_end_matches('%').parse::<u32>().unwrap_or(999)),
-            7=>model::shift_column_display(r,self.server_shift_v1()).sort_key,
-            8=>string(r,"employee").to_lowercase(),
-            9=>string(r,"contractor").to_lowercase(),
-            10=>string(r,"full_name").to_lowercase(),
-            _=>device_status(r,at).1.to_lowercase(),
+        let cmp_opt_str=|a:&str,b:&str,asc:bool|->std::cmp::Ordering{
+            let at=a.trim();let bt=b.trim();
+            match (at.is_empty(),bt.is_empty()){
+                (true,true)=>std::cmp::Ordering::Equal,
+                (true,false)=>std::cmp::Ordering::Greater,
+                (false,true)=>std::cmp::Ordering::Less,
+                (false,false)=>{
+                    let ord=at.to_lowercase().cmp(&bt.to_lowercase());
+                    if asc{ord}else{ord.reverse()}
+                }
+            }
+        };
+        let cmp_col=|col:usize,ra:&Value,rb:&Value,asc:bool|->std::cmp::Ordering{
+            match col{
+                0=>cmp_opt_str(string(ra,"serial"),string(rb,"serial"),asc),
+                1=>{
+                    let ka=model::classify_row(ra,at,false,ota_target.as_ref()).map_or("z",|c|if c.asset_available{"a"}else{"b"});
+                    let kb=model::classify_row(rb,at,false,ota_target.as_ref()).map_or("z",|c|if c.asset_available{"a"}else{"b"});
+                    let ord=ka.cmp(kb);if asc{ord}else{ord.reverse()}
+                }
+                2=>{
+                    let ka=format!("{}:{}",model::exterior_column_display(ra).0.to_lowercase(),if model::review_flag(ra){"1"}else{"0"});
+                    let kb=format!("{}:{}",model::exterior_column_display(rb).0.to_lowercase(),if model::review_flag(rb){"1"}else{"0"});
+                    let ord=ka.cmp(&kb);if asc{ord}else{ord.reverse()}
+                }
+                3=>{
+                    let ka=model::classify_row(ra,at,false,ota_target.as_ref()).map_or_else(||device_status(ra,at).1.to_lowercase(),|c|c.status.table_label().to_lowercase());
+                    let kb=model::classify_row(rb,at,false,ota_target.as_ref()).map_or_else(||device_status(rb,at).1.to_lowercase(),|c|c.status.table_label().to_lowercase());
+                    let ord=ka.cmp(&kb);if asc{ord}else{ord.reverse()}
+                }
+                4=>{
+                    let ka=model::version_sort_key(ra);
+                    let kb=model::version_sort_key(rb);
+                    match (ka=="~",kb=="~"){
+                        (true,true)=>std::cmp::Ordering::Equal,
+                        (true,false)=>std::cmp::Ordering::Greater,
+                        (false,true)=>std::cmp::Ordering::Less,
+                        (false,false)=>{let ord=ka.cmp(&kb);if asc{ord}else{ord.reverse()}}
+                    }
+                }
+                5=>{
+                    let ka=v2_presence_cell(ra,at,self.online,&self.live_presence,&self.live_screen).0.to_lowercase();
+                    let kb=v2_presence_cell(rb,at,self.online,&self.live_presence,&self.live_screen).0.to_lowercase();
+                    let ord=ka.cmp(&kb);if asc{ord}else{ord.reverse()}
+                }
+                6=>{
+                    let pa=v2_battery_cell(ra,true,&self.live_batteries).0.trim_start_matches("Sạc ").trim_end_matches('%').parse::<u32>().ok();
+                    let pb=v2_battery_cell(rb,true,&self.live_batteries).0.trim_start_matches("Sạc ").trim_end_matches('%').parse::<u32>().ok();
+                    match (pa,pb){
+                        (None,None)=>std::cmp::Ordering::Equal,
+                        (None,Some(_))=>std::cmp::Ordering::Greater,
+                        (Some(_),None)=>std::cmp::Ordering::Less,
+                        (Some(va),Some(vb))=>{let ord=va.cmp(&vb);if asc{ord}else{ord.reverse()}}
+                    }
+                }
+                7=>{
+                    let ka=model::shift_column_display(ra,srv_shift).sort_key;
+                    let kb=model::shift_column_display(rb,srv_shift).sort_key;
+                    let ord=ka.cmp(&kb);if asc{ord}else{ord.reverse()}
+                }
+                8=>cmp_opt_str(string(ra,"employee"),string(rb,"employee"),asc),
+                9=>cmp_opt_str(string(ra,"contractor"),string(rb,"contractor"),asc),
+                10=>cmp_opt_str(string(ra,"full_name"),string(rb,"full_name"),asc),
+                _=>{
+                    let ord=device_status(ra,at).1.to_lowercase().cmp(&device_status(rb,at).1.to_lowercase());
+                    if asc{ord}else{ord.reverse()}
+                }
+            }
+        };
+        let tie_break=|ra:&Value,rb:&Value|->std::cmp::Ordering{
+            let dka=string(ra,"device_key");
+            let dkb=string(rb,"device_key");
+            if !dka.is_empty()||!dkb.is_empty(){
+                dka.cmp(dkb).then_with(||asset_selection_id(ra).cmp(&asset_selection_id(rb)))
+            }else{
+                asset_selection_id(ra).cmp(&asset_selection_id(rb))
+            }
         };
         // M11: Always pin pending-approval devices on top of the filtered result set,
-        // preserving the user's chosen column sort inside each group.
+        // preserving the user's chosen column sort (single or multi-column) inside each group.
         result.sort_by(|a,b|{
-            let pa=pending(&self.rows[*a]);
-            let pb=pending(&self.rows[*b]);
+            let ra=&self.rows[*a];
+            let rb=&self.rows[*b];
+            let pa=pending(ra);
+            let pb=pending(rb);
             pb.cmp(&pa).then_with(||{
-                let ord=key(&self.rows[*a]).cmp(&key(&self.rows[*b])).then_with(||asset_selection_id(&self.rows[*a]).cmp(&asset_selection_id(&self.rows[*b])));
-                if self.device_sort.1{ord}else{ord.reverse()}
+                if self.multi_sort_enabled{
+                    let criteria:&[(usize,bool)]=if self.device_sort_chain.is_empty(){&[(0,true)]}else{&self.device_sort_chain[..]};
+                    for &(col,asc) in criteria{
+                        let ord=cmp_col(col,ra,rb,asc);
+                        if ord!=std::cmp::Ordering::Equal{return ord;}
+                    }
+                    tie_break(ra,rb)
+                }else{
+                    let (col,asc)=self.device_sort;
+                    let ord=cmp_col(col,ra,rb,asc);
+                    if ord!=std::cmp::Ordering::Equal{
+                        ord
+                    }else{
+                        let tb=tie_break(ra,rb);
+                        if asc{tb}else{tb.reverse()}
+                    }
+                }
             })
         });result
     }
@@ -3962,7 +4185,7 @@ impl Dashboard{
             let item_gap=ui.spacing().item_spacing.x;
             let sel_text_w=ui.painter().layout_no_wrap(sel_label.clone(),egui::FontId::proportional(12.5),white()).size().x;
             let hidden_text_w=hidden_label.as_ref().map_or(0.0,|s|ui.painter().layout_no_wrap(s.clone(),egui::FontId::proportional(11.5),amber()).size().x+item_gap);
-            let left_w=68.0+sel_text_w+hidden_text_w+86.0+item_gap*2.0;
+            let left_w=68.0+sel_text_w+hidden_text_w+86.0+136.0+item_gap*3.0;
             let menu_w=ui.painter().layout_no_wrap("Nghiệp vụ    ".into(),egui::FontId::proportional(13.0),white()).size().x+16.0;
             let mut right_w=icon_text_button_w(ui,"Bỏ chọn")
                 +icon_text_button_w(ui,lock_label)
@@ -3975,7 +4198,8 @@ impl Dashboard{
             if let Some(plbl)=pending_single_lbl{right_w+=icon_text_button_w(ui,plbl)+item_gap;}
             let avail_tb_w=ui.available_width();
             let wrap_toolbar=left_w+right_w+10.0>avail_tb_w;
-            let render_left=|ui:&mut egui::Ui,active_only:&mut bool,auto_size:&mut bool,test_rects:&mut BTreeMap<String,egui::Rect>|{
+            let mut multi_sort_next=self.multi_sort_enabled;
+            let render_left=|ui:&mut egui::Ui,active_only:&mut bool,auto_size:&mut bool,multi_sort:&mut bool,test_rects:&mut BTreeMap<String,egui::Rect>|{
                 let _r_mnv=ui.checkbox(active_only,"Có MNV").on_hover_text("Hiện PDA đang có nhân viên sử dụng và PDA chờ duyệt");
                 #[cfg(test)] {test_rects.insert("tb:co_mnv".into(),_r_mnv.rect);}
                 let _r_sel=ui.label(bold_text(&sel_label).size(12.5).color(if caps.total_selected>0{accent()}else{ui_muted()}));
@@ -3985,6 +4209,8 @@ impl Dashboard{
                 }
                 let _r_auto=ui.checkbox(auto_size,"Auto size").on_hover_text("Tự cân đối độ rộng cột theo nội dung (cuộn ngang nếu hẹp)");
                 #[cfg(test)] {test_rects.insert("tb:auto_size".into(),_r_auto.rect);}
+                let _r_ms=ui.checkbox(multi_sort,"Sắp xếp nhiều cột").on_hover_text("Bấm nhiều tiêu đề cột để sắp xếp theo thứ tự ưu tiên (cột vừa bấm ưu tiên 1); tắt để đặt lại về mặc định");
+                #[cfg(test)] {test_rects.insert("tb:multi_sort".into(),_r_ms.rect);}
                 #[cfg(not(test))] let _=test_rects;
             };
             let clear_en=!self.selected.is_empty()||self.focused_device.is_some();
@@ -4110,7 +4336,7 @@ impl Dashboard{
             #[cfg(not(test))] let mut tb_rects:BTreeMap<String,egui::Rect>=BTreeMap::new();
             if wrap_toolbar{
                 ui.allocate_ui_with_layout(Vec2::new(avail_tb_w,ROW_H2),Layout::left_to_right(Align::Center),|ui|{
-                    render_left(ui,&mut self.active_only,&mut self.auto_size_pda,&mut tb_rects);
+                    render_left(ui,&mut self.active_only,&mut self.auto_size_pda,&mut multi_sort_next,&mut tb_rects);
                 });
                 ui.allocate_ui_with_layout(Vec2::new(avail_tb_w,ROW_H2),Layout::left_to_right(Align::Center),|ui|{
                     let pad=(ui.available_width()-right_w).max(0.0);
@@ -4119,11 +4345,14 @@ impl Dashboard{
                 });
             }else{
                 ui.allocate_ui_with_layout(Vec2::new(avail_tb_w,ROW_H2),Layout::left_to_right(Align::Center),|ui|{
-                    render_left(ui,&mut self.active_only,&mut self.auto_size_pda,&mut tb_rects);
+                    render_left(ui,&mut self.active_only,&mut self.auto_size_pda,&mut multi_sort_next,&mut tb_rects);
                     let rem=(ui.available_width()-right_w).max(0.0);
                     if rem>0.0{ui.add_space(rem);}
                     render_right(ui,&mut tb_rects);
                 });
+            }
+            if multi_sort_next!=self.multi_sort_enabled{
+                self.set_multi_sort_enabled(multi_sort_next);
             }
             #[cfg(test)] {self.test_rects.extend(tb_rects);}
             if do_clear{
@@ -4181,7 +4410,7 @@ impl Dashboard{
             ui.add_space(2.0);
             // Pack 6 G4: 12 columns (Checkbox + 11 data columns incl. Ca + non-sortable 6-icon "Nghiệp vụ" column)
             let names=["Serial / ID","Tài sản","Ngoại quan","Tình trạng","Version","Kết nối","Pin","Ca","Mã nhân viên","NCC","Họ và tên","Nghiệp vụ"];
-            let labels:Vec<_>=names.iter().enumerate().map(|(i,v)|if i==11{(*v).to_owned()}else{sort_label(v,i,self.device_sort)}).collect();
+            let labels:Vec<_>=names.iter().enumerate().map(|(i,v)|self.device_sort_header_label(v,i)).collect();
             let mut auto_need_w=0.0_f32;
             let mut widths=if self.auto_size_pda{
                 // Content-balanced column fractions when Auto size is active (compact Version/Pin/Ca/NCC + 6-icon Nghiệp vụ).
@@ -4243,9 +4472,7 @@ impl Dashboard{
                 self.focused_device=None;self.app_selected.clear();self.rebuild_apps();
             }else if header.clicked(){
                 if let Some(col)=header_column(&header,&widths){
-                    if col<11{
-                        self.device_sort=(col,if self.device_sort.0==col{!self.device_sort.1}else{true});
-                    }
+                    self.click_device_sort_column(col);
                 }
             }
             let locked_keys=self.live_locked_keys();
@@ -5226,20 +5453,18 @@ impl Dashboard{
         }
         if let Some(t)=self.force_target.clone(){
             let mut open=true;let mut close=false;let mut confirm=false;
-            let mut reason=t.reason.clone();let mut to_actor=t.to_actor.clone();
+            let mut to_actor=t.to_actor.clone();
             let owner=self.user.trim().eq_ignore_ascii_case("tamnv2");
             let needs_owner=matches!(t.operation,"soft-delete"|"launcher-handover"|"launcher-revoke");
             let needs_identity=matches!(t.operation,"launcher-handover"|"launcher-revoke");
             let handover=matches!(t.operation,"launcher-handover");
             let row_ok=self.rows.iter().any(|r|string(r,"device_key")==t.device_key&&!pending(r)&&number(r,"state_rev")==t.revision&&(!needs_identity||(string(r,"serial")==t.serial&&string(r,"model")==t.model)));
-            let reason_text=reason.trim().to_owned();
-            let reason_ok=!reason_text.is_empty()&&reason_text.encode_utf16().count()<=500&&!reason_text.chars().any(|c|matches!(c as u32,0..=8|11|12|14..=31|127));
-            let valid=self.service_ready()&&!self.busy&&!self.adb_panel.busy()&&self.drafts.is_empty()&&(!needs_owner||owner)&&row_ok&&reason_ok;
+            let valid=self.service_ready()&&!self.busy&&!self.adb_panel.busy()&&self.drafts.is_empty()&&(!needs_owner||owner)&&row_ok;
             let (title_text,lead,tail)=match t.operation{
                 "force-return"=>("Buộc trả PDA","Buộc trả PDA đang cho mượn; dùng khi không thể trả qua quy trình thường.","Ghi nhận trả theo quyền quản trị và không thể hoàn tác từ Manager; đối chiếu biên bản với người đang giữ máy."),
                 "force-recall"=>("Gọi PDA về chờ duyệt lại","Đưa PDA về trạng thái chờ duyệt để xác minh lại thiết bị.","PDA phải được duyệt lại trước khi sử dụng; serial và lịch sử được giữ nguyên."),
                 "soft-delete"=>("Xóa PDA thành tombstone","Xóa mềm thiết bị, thu hồi credential và giữ serial/lịch sử để đối soát.","Không reset Android, không gỡ APK. Không thể hoàn tác từ Manager; PDA muốn dùng lại phải đăng ký như máy mới."),
-                "launcher-handover"=>("Bàn giao Launcher (hợp đồng)","Ghi nhận bàn giao Launcher cho người nhận; PDA nhận yêu cầu thu hồi quyền quản trị Launcher hiện tại.","Cần khớp đúng serial/model hiện tại. Người bàn giao, người nhận, thời điểm và lý do được lưu vào audit; PDA nhận yêu cầu thu hồi ở lần đồng bộ kế tiếp."),
+                "launcher-handover"=>("Bàn giao Launcher (hợp đồng)","Ghi nhận bàn giao Launcher cho người nhận; PDA nhận yêu cầu thu hồi quyền quản trị Launcher hiện tại.","Cần khớp đúng serial/model hiện tại. Người bàn giao, người nhận và thời điểm được lưu vào audit; PDA nhận yêu cầu thu hồi ở lần đồng bộ kế tiếp."),
                 _=>("Thu hồi Launcher (hợp đồng)","Thu hồi quyền quản trị Launcher trên PDA và tăng session revision.","PDA sẽ nhận yêu cầu thu hồi ở lần đồng bộ kế tiếp."),
             };
             centered_window(ctx,title_text,460.0).open(&mut open).resizable(false).show(ctx,|ui|{
@@ -5251,17 +5476,19 @@ impl Dashboard{
                     ui.label("Người nhận (tùy chọn, tối đa 120 ký tự)");
                     ui.add(egui::TextEdit::singleline(&mut to_actor).char_limit(120).hint_text("Tên / mã người nhận").desired_width(f32::INFINITY));
                 }
-                ui.label("Lý do (bắt buộc, tối đa 500 ký tự)");
-                ui.add(egui::TextEdit::multiline(&mut reason).desired_rows(3).char_limit(500).hint_text("Nêu rõ căn cứ xử lý; biên bản lưu cùng tài khoản quản trị"));
-                if !reason_ok{muted(ui,"Lý do không được để trống và tối đa 500 ký tự.");}
                 if needs_owner&&!owner{muted(ui,"Chỉ OWNER (tamnv2) được thực hiện thao tác này.");}
                 if !row_ok{muted(ui,"PDA đã thay đổi hoặc không còn trong danh sách; hủy và chọn lại.");}
                 ui.horizontal(|ui|{
-                    if button(ui,"Xác nhận",valid,true){confirm=true;}
-                    if button(ui,"Hủy",true,false){close=true;}
+                    let r_ok=ui.scope(|ui|button(ui,"Xác nhận",valid,true));
+                    #[cfg(test)] {self.test_rects.insert("force:confirm".into(),r_ok.response.rect);}
+                    if r_ok.inner{confirm=true;}
+                    let r_no=ui.scope(|ui|button(ui,"Hủy",true,false));
+                    #[cfg(test)] {self.test_rects.insert("force:cancel".into(),r_no.response.rect);}
+                    if r_no.inner{close=true;}
                 });
             });
             if confirm{
+                let reason_text=auto_reason_for_force_op(t.operation).to_owned();
                 match t.operation{
                     "force-return"=>{self.send(Cmd::ForceReturn(t.device_key.clone(),t.revision,reason_text));}
                     "force-recall"=>{self.send(Cmd::ForceRecall(t.device_key.clone(),t.revision,reason_text));}
@@ -5271,17 +5498,15 @@ impl Dashboard{
                 }
                 self.force_target=None;
             }else if !open||close{self.force_target=None;}
-            else{self.force_target=Some(ForceTarget{reason,to_actor,..t});}
+            else{self.force_target=Some(ForceTarget{reason:String::new(),to_actor,..t});}
         }
         if let Some((key,serial,revision))=self.condition_review_target.clone(){
             let mut open=true;let mut close=false;let mut confirm=false;
-            let mut state=self.condition_review_state.clone();let mut review_required=self.condition_review_required;let mut reason=self.condition_review_reason.clone();
+            let mut state=self.condition_review_state.clone();let mut review_required=self.condition_review_required;
             let row=self.rows.iter().find(|r|string(r,"device_key")==key&&!pending(r)).cloned();
             let row_ok=row.as_ref().is_some_and(|r|number(r,"state_rev")==revision);
             let current=row.as_ref().map(model::condition_text).unwrap_or_else(||"—".into());
-            let reason_text=reason.trim().to_owned();
-            let reason_ok=reason_text.encode_utf16().count()<=500&&!reason_text.chars().any(|c|matches!(c as u32,0..=8|11|12|14..=31|127));
-            let valid=self.service_ready()&&!self.busy&&!self.adb_panel.busy()&&self.drafts.is_empty()&&row_ok&&reason_ok;
+            let valid=self.service_ready()&&!self.busy&&!self.adb_panel.busy()&&self.drafts.is_empty()&&row_ok;
             centered_window(ctx,"Sửa tình trạng (không OTP)",440.0).open(&mut open).resizable(false).show(ctx,|ui|{
                 title(ui,&serial);
                 muted(ui,format!("Tình trạng hiện tại: {}",current));
@@ -5290,19 +5515,16 @@ impl Dashboard{
                     ui.selectable_value(&mut state,code.to_owned(),label);
                 }
                 ui.checkbox(&mut review_required,"Cần xem lại tình trạng");
-                ui.label("Lý do (không bắt buộc, tối đa 500 ký tự)");
-                ui.add(egui::TextEdit::multiline(&mut reason).desired_rows(2).char_limit(500).hint_text("Ví dụ: rơi vỡ tại kho, cần thay màn hình"));
                 ui.label(T::new("Đánh dấu hư hỏng khi PDA đang cho mượn sẽ bị hệ thống từ chối; cần thu hồi phiên mượn trước.").color(amber()));
                 if !row_ok{muted(ui,"PDA đã thay đổi hoặc không còn trong danh sách; hủy và chọn lại.");}
-                if !reason_ok{muted(ui,"Lý do tối đa 500 ký tự.");}
                 ui.horizontal(|ui|{
                     if button(ui,"Lưu tình trạng",valid,true){confirm=true;}
                     if button(ui,"Hủy",true,false){close=true;}
                 });
             });
-            if confirm{self.send(Cmd::ConditionReview(key,revision,state,review_required,reason_text));self.condition_review_target=None;}
+            if confirm{self.send(Cmd::ConditionReview(key,revision,state,review_required,String::new()));self.condition_review_target=None;}
             else if !open||close{self.condition_review_target=None;}
-            else{self.condition_review_state=state;self.condition_review_required=review_required;self.condition_review_reason=reason;}
+            else{self.condition_review_state=state;self.condition_review_required=review_required;self.condition_review_reason.clear();}
         }
         if self.manual_open{
             let mut open=true;let mut close=false;let mut add=false;
@@ -5454,11 +5676,9 @@ impl Dashboard{
             let eligibility=row.as_ref().map(|r|model::classify_delete_eligibility(r,is_owner,now())).unwrap_or(model::DeleteEligibility::Denied("PDA đã thay đổi trạng thái hoặc không còn trong danh sách; hủy và chọn lại."));
             let is_manual=row.as_ref().is_some_and(model::manual_asset_only);
             let is_emergency=matches!(eligibility,model::DeleteEligibility::RequiresEmergency(_));
-            let reason_trim=self.delete_reason.trim().to_owned();
-            let reason_ok=!reason_trim.is_empty()&&reason_trim.encode_utf16().count()<=500&&!reason_trim.chars().any(|c|matches!(c as u32,0..=8|11|12|14..=31|127));
             let can_submit=base_ready&&!self.delete_proof.trim().is_empty()&&match &eligibility{
                 model::DeleteEligibility::EligibleNormal=>true,
-                model::DeleteEligibility::RequiresEmergency(_)=>reason_ok&&self.delete_emergency_ack,
+                model::DeleteEligibility::RequiresEmergency(_)=>self.delete_emergency_ack,
                 model::DeleteEligibility::Denied(_)=>false,
             };
             let mut close=false;
@@ -5477,8 +5697,6 @@ impl Dashboard{
                         }
                         muted(ui,"Hậu quả: đóng phiên mượn trên máy chủ, thu hồi credential cũ, giữ tài sản vật lý và lịch sử. Không reset Android, không gỡ APK. Máy chủ thu hồi ngay; PDA sẽ nhận khi trực tuyến và phải đăng ký mới.");
                         ui.add_space(4.0);
-                        ui.label("Lý do thu hồi khẩn cấp (bắt buộc, tối đa 500 ký tự):");
-                        ui.add(egui::TextEdit::multiline(&mut self.delete_reason).desired_rows(2).char_limit(500).hint_text("Ví dụ: PDA mất kết nối / hỏng / thất lạc").desired_width(f32::INFINITY));
                         ui.checkbox(&mut self.delete_emergency_ack,"Tôi xác nhận thực hiện Thu hồi khẩn cấp cho thiết bị này");
                     }else if let model::DeleteEligibility::Denied(why)=eligibility{
                         ui.label(T::new(why).color(red()));
@@ -5495,15 +5713,19 @@ impl Dashboard{
                 });
                 ui.horizontal(|ui|{
                     let confirm_label=if is_emergency{"Xác nhận thu hồi khẩn cấp"}else{"Xác nhận xóa"};
-                    if button(ui,confirm_label,can_submit,true){
+                    let r_del=ui.scope(|ui|button(ui,confirm_label,can_submit,true));
+                    #[cfg(test)] {self.test_rects.insert("delete:confirm".into(),r_del.response.rect);}
+                    if r_del.inner{
                         let proof=Zeroizing::new(std::mem::take(&mut self.delete_proof));
                         let mode=if is_emergency{"emergency"}else{"normal"}.to_owned();
-                        let reason=if is_emergency{reason_trim.clone()}else{String::new()};
+                        let reason=if is_emergency{AUTO_REASON_EMERGENCY_DELETE.to_owned()}else{String::new()};
                         let idem=if self.delete_idem_key.is_empty(){format!("del-{}",uuid::Uuid::new_v4())}else{self.delete_idem_key.clone()};
                         self.send(Cmd::DeleteDevice{device:key.clone(),serial:serial.clone(),revision,mode,reason,idempotency_key:idem,proof});
                         close=true;
                     }
-                    if button(ui,"Hủy",true,false){close=true;}
+                    let r_can=ui.scope(|ui|button(ui,"Hủy",true,false));
+                    #[cfg(test)] {self.test_rects.insert("delete:cancel".into(),r_can.response.rect);}
+                    if r_can.inner{close=true;}
                 });
             });
             if close{self.delete_target=None;self.delete_proof.zeroize();self.delete_reason.clear();self.delete_emergency_ack=false;self.delete_idem_key.clear();}
@@ -5813,8 +6035,6 @@ impl Dashboard{
                                     });
                                     actionable_keys.sort();
                                     actionable_keys.dedup();
-                                    let reason_edit=ui.add(egui::TextEdit::singleline(&mut self.notice_revoke_reason).char_limit(200).hint_text("Lý do thu hồi thông báo (tùy chọn)").desired_width(f32::INFINITY));
-                                    if reason_edit.changed(){self.notice_revoke_confirm=None;}
                                     let chosen_keys:Vec<String>=if self.notice_revoke_all{
                                         actionable_keys.clone()
                                     }else{
@@ -5822,7 +6042,7 @@ impl Dashboard{
                                         v.sort();v.dedup();v
                                     };
                                     let chosen_count=chosen_keys.len();
-                                    let normalized_reason=if self.notice_revoke_reason.trim().is_empty(){"Thu hồi từ Manager".to_owned()}else{self.notice_revoke_reason.trim().to_owned()};
+                                    let normalized_reason=AUTO_REASON_NOTICE_REVOKE.to_owned();
                                     let binding=NoticeRevokeBinding{
                                         session_gen:self.cmd_queue.session_gen(),
                                         message_id:mid.clone(),
@@ -6086,20 +6306,19 @@ impl Dashboard{
                 ui.add_space(4.0);
                 ui.collapsing("Quản lý khóa tự động trên thiết bị",|ui|{
                     muted(ui,"Chuẩn bị khóa mới cho thiết bị, xoay khóa định kỳ hoặc thu hồi khi cần. Thiết bị sẽ tự nhận khóa ở lần đồng bộ kế tiếp.");
-                    ui.add(egui::TextEdit::singleline(&mut self.v21_otp_reason).char_limit(200).hint_text("Lý do (tùy chọn)").desired_width(f32::INFINITY));
                     let can_prov=dev_valid&&self.service_ready()&&self.authenticated&&!self.locked&&!self.logout_pending&&!self.busy;
                     ui.horizontal_wrapped(|ui|{
                         if button(ui,"Chuẩn bị khóa mới",can_prov,false){
                             self.v21_otp_outcome=None;
-                            self.send(Cmd::V21OtpProvision{device_key:self.offline_otp_device.clone(),serial:dev_serial.clone(),action:v2_contract::OtpProvisionAction::Prepare,reason:self.v21_otp_reason.trim().to_owned()});
+                            self.send(Cmd::V21OtpProvision{device_key:self.offline_otp_device.clone(),serial:dev_serial.clone(),action:v2_contract::OtpProvisionAction::Prepare,reason:String::new()});
                         }
                         if button(ui,"Xoay khóa mới",can_prov,false){
                             self.v21_otp_outcome=None;
-                            self.send(Cmd::V21OtpProvision{device_key:self.offline_otp_device.clone(),serial:dev_serial.clone(),action:v2_contract::OtpProvisionAction::Rotate,reason:self.v21_otp_reason.trim().to_owned()});
+                            self.send(Cmd::V21OtpProvision{device_key:self.offline_otp_device.clone(),serial:dev_serial.clone(),action:v2_contract::OtpProvisionAction::Rotate,reason:String::new()});
                         }
                         if button(ui,"Thu hồi khóa",can_prov,false){
                             self.v21_otp_outcome=None;
-                            self.send(Cmd::V21OtpProvision{device_key:self.offline_otp_device.clone(),serial:dev_serial.clone(),action:v2_contract::OtpProvisionAction::Revoke,reason:self.v21_otp_reason.trim().to_owned()});
+                            self.send(Cmd::V21OtpProvision{device_key:self.offline_otp_device.clone(),serial:dev_serial.clone(),action:v2_contract::OtpProvisionAction::Revoke,reason:String::new()});
                         }
                     });
                 });
@@ -6122,12 +6341,13 @@ impl Dashboard{
             centered_window(ctx,"Khóa bảo mật thiết bị",440.0).id(egui::Id::new("v2-sec-lock")).resizable(false).show(ctx,|ui|{
                 ui.label(bold_text(format!("Áp dụng cho {count} PDA đã chọn")).color(red()));
                 muted(ui,"Khóa vô điều kiện (không phụ thuộc phiên mượn). Thiết bị sẽ áp dụng khóa toàn phần hoặc khóa hạn chế và báo trạng thái thực thi.");
-                ui.add(egui::TextEdit::singleline(&mut self.sec_lock_reason).char_limit(500).hint_text("Lý do khóa bảo mật (tùy chọn)").desired_width(f32::INFINITY));
                 if count>100{muted(ui,"Thao tác hàng loạt hỗ trợ tối đa 100 PDA mỗi lượt.");}
                 ui.horizontal(|ui|{
-                    if button(ui,"Xác nhận khóa bảo mật",self.service_ready()&&!self.barrier_busy()&&count<=100,true){
+                    let r_ok=ui.scope(|ui|button(ui,"Xác nhận khóa bảo mật",self.service_ready()&&!self.barrier_busy()&&count<=100,true));
+                    #[cfg(test)] {self.test_rects.insert("sec_lock:confirm".into(),r_ok.response.rect);}
+                    if r_ok.inner{
                         let targets=std::mem::take(&mut self.sec_lock_targets);
-                        let reason=std::mem::take(&mut self.sec_lock_reason);
+                        let reason=String::new();
                         if targets.len()==1{
                             self.send(Cmd::V2SecurityLock(targets[0].clone(),reason));
                         }else{
@@ -6332,22 +6552,37 @@ impl Dashboard{
         }
         if let Some(mut dlg)=self.shift_change_dialog.clone(){
             let svc_ok=self.service_ready();
+            if dlg.submit_uncertain{ dlg.resolve_cal_open=false; }
             let svc_reason=self.service_block_reason();
             let srv_shift=self.server_shift_v1();
             let mut open=true;
             let mut close=false;
+            let mut explicit_discard=false;
             let mut send_preview:Option<(Vec<String>,Option<String>)>=None;
             let mut send_change:Option<(String,Vec<Value>,String,String,bool)>=None;
             let key_to_serial=|dk:&str|->String{
                 self.rows.iter().find(|r|string(r,"device_key")==dk).map(|r|string(r,"serial").to_owned()).filter(|s|!s.is_empty()).unwrap_or_else(||dk.chars().take(10).collect())
             };
-            let scope_keys=if dlg.active_scope.is_empty(){&dlg.selected_keys}else{&dlg.active_scope};
+            let scope_keys:Vec<String>=if dlg.active_scope.is_empty(){dlg.selected_keys.clone()}else{dlg.active_scope.clone()};
             let title_text=if scope_keys.len()==1{
                 format!("Đổi Ca làm việc • {}",key_to_serial(&scope_keys[0]))
             }else{
                 format!("Đổi Ca làm việc ({} PDA)",scope_keys.len())
             };
             centered_window(ctx,&title_text,640.0).id(egui::Id::new("pack6-shift-change-modal")).open(&mut open).resizable(false).show(ctx,|ui|{
+                if dlg.confirm_discard_retry{
+                    ui.label(bold_text("Chưa rõ kết quả đổi ca. Đóng sẽ mất khả năng thử lại yêu cầu này.").color(amber()));
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui|{
+                        let r_back=ui.scope(|ui|button(ui,"Quay lại",true,true));
+                        #[cfg(test)] {self.test_rects.insert("shift:discard_back".into(),r_back.response.rect);}
+                        if r_back.inner{dlg.confirm_discard_retry=false;}
+                        let r_discard=ui.scope(|ui|button(ui,"Vẫn đóng",true,false));
+                        #[cfg(test)] {self.test_rects.insert("shift:discard_confirm".into(),r_discard.response.rect);}
+                        if r_discard.inner{explicit_discard=true;close=true;}
+                    });
+                    return;
+                }
                 if !svc_ok{
                     egui::Frame::new().fill(status_background(red())).stroke(Stroke::new(1.0,red())).corner_radius(6).inner_margin(egui::Margin::symmetric(8,6)).show(ui,|ui|{
                         ui.label(bold_text(format!("Mất dịch vụ: {svc_reason} — tạm khóa thao tác mạng.")).color(red()));
@@ -6370,9 +6605,9 @@ impl Dashboard{
                     ui.label(bold_text(format!("Lỗi xem trước: {}",dlg.preview_error)).color(red()));
                     let retry_ctx=&dlg.active_preview_req;
                     let retry_serials:Vec<_>=retry_ctx.device_keys.iter().map(|k|key_to_serial(k)).collect();
-                    let date_note=retry_ctx.resolve_business_date.as_deref().map_or(String::new(),|d|format!(" • Ngày xác nhận: {d}"));
+                    let date_note=retry_ctx.resolve_business_date.as_deref().map_or(String::new(),|d|format!(" • Ngày xác nhận: {}",model::format_iso_as_vn_date(d)));
                     muted(ui,format!("Phạm vi sẽ thử lại ({} PDA): {}{date_note}",retry_ctx.device_keys.len(),retry_serials.join(", ")));
-                    let can_retry_prev=svc_ok&&srv_shift&&!dlg.loading&&!dlg.submitting&&!retry_ctx.device_keys.is_empty();
+                    let can_retry_prev=svc_ok&&srv_shift&&!dlg.loading&&!dlg.submitting&&!dlg.submit_uncertain&&!retry_ctx.device_keys.is_empty();
                     let r_retry=ui.scope(|ui|button(ui,"Xem trước lại",can_retry_prev,false));
                     #[cfg(test)] {self.test_rects.insert("shift:retry_preview".into(),r_retry.response.rect);}
                     if r_retry.inner{
@@ -6401,7 +6636,7 @@ impl Dashboard{
                     if !skip.is_empty(){
                         match dlg.preview.as_ref().ok_or("Thiếu dữ liệu lần xem trước gốc.").and_then(|p|extract_skipped_retry_keys(p,&res)){
                             Ok(retry_keys)=>{
-                                let r_skip=ui.scope(|ui|button(ui,"Xem trước lại nhóm bị bỏ qua",svc_ok&&srv_shift&&!dlg.loading&&!dlg.submitting,false));
+                                let r_skip=ui.scope(|ui|button(ui,"Xem trước lại nhóm bị bỏ qua",svc_ok&&srv_shift&&!dlg.loading&&!dlg.submitting&&!dlg.submit_uncertain,false));
                                 #[cfg(test)] {self.test_rects.insert("shift:retry_skipped".into(),r_skip.response.rect);}
                                 if r_skip.inner{
                                     send_preview=Some((retry_keys,dlg.active_resolve_date.clone()));
@@ -6412,7 +6647,7 @@ impl Dashboard{
                             }
                         }
                     }
-                }else if dlg.preview_matches_active{
+                }else if dlg.preview_matches_active||dlg.date_changed_needs_preview||dlg.submit_uncertain{
                   if let Some(prev)=dlg.preview.clone(){
                     let sum=prev.get("summary");
                     let emp_n=sum.and_then(|s|s.get("affected_employee_count")).and_then(Value::as_u64).unwrap_or(0);
@@ -6420,47 +6655,70 @@ impl Dashboard{
                     let extra_n=sum.and_then(|s|s.get("extra_affected_device_count")).and_then(Value::as_u64).unwrap_or(0);
                     let unres_n=sum.and_then(|s|s.get("unresolved_time_count")).and_then(Value::as_u64).unwrap_or(0);
                     let skip_n=sum.and_then(|s|s.get("skipped_count")).and_then(Value::as_u64).unwrap_or(0);
-                    ui.label(bold_text(format!("Phạm vi: {emp_n} người • {tot_n} máy bị ảnh hưởng ({extra_n} ngoài lựa chọn) • {unres_n} chờ xác minh ngày • {skip_n} bỏ qua")));
+                    if dlg.date_changed_needs_preview{
+                        ui.label(bold_text(format!("Đã đổi ngày xác nhận sang {} — bản xem trước cũ đã vô hiệu, hãy bấm \"Xem trước với ngày này\" trước khi áp dụng.",model::format_iso_as_vn_date(&dlg.resolve_date_input))).color(amber()));
+                    }else{
+                        ui.label(bold_text(format!("Phạm vi: {emp_n} người • {tot_n} máy bị ảnh hưởng ({extra_n} ngoài lựa chọn) • {unres_n} chờ xác minh ngày • {skip_n} bỏ qua")));
+                    }
                     if let Some(rd)=dlg.active_resolve_date.as_deref(){
-                        muted(ui,format!("Ngày xác nhận đang dùng: {rd}"));
+                        muted(ui,format!("Ngày xác nhận đang dùng: {}",model::format_iso_as_vn_date(rd)));
                     }
                     let groups=prev.get("groups").and_then(Value::as_array).cloned().unwrap_or_default();
                     let unres=prev.get("unresolved_time_devices").and_then(Value::as_array).cloned().unwrap_or_default();
                     let skipped=prev.get("skipped").and_then(Value::as_array).cloned().unwrap_or_default();
+                    let mut cal_anchor:Option<egui::Rect>=None;
                     egui::ScrollArea::vertical().id_salt("shift-prev-scroll").max_height(210.0).show(ui,|ui|{
-                        for g in &groups{
-                            let emp=string(g,"employee_code");
-                            let name=string(g,"full_name");
-                            let bd=string(g,"business_date");
-                            let cur=if string(g,"current_shift_label").is_empty(){"Chưa có Ca"}else{string(g,"current_shift_label")};
-                            let rev=number(g,"current_shift_revision");
-                            let all_n=g.get("all_device_keys").and_then(Value::as_array).map_or(0,Vec::len);
-                            let extra_keys=g.get("extra_device_keys").and_then(Value::as_array).cloned().unwrap_or_default();
-                            let unres_keys=g.get("unresolved_device_keys").and_then(Value::as_array).cloned().unwrap_or_default();
-                            let extra_txt=if extra_keys.is_empty(){String::new()}else{
-                                let ss:Vec<_>=extra_keys.iter().filter_map(Value::as_str).map(key_to_serial).collect();
-                                format!(" • Ngoài lựa chọn: {}",ss.join(", "))
-                            };
-                            let unres_txt=if unres_keys.is_empty(){String::new()}else{
-                                format!(" • Gắn ngày cho {} máy chờ xác minh",unres_keys.len())
-                            };
-                            ui.label(format!("{emp} ({name}) • Ngày {bd} • Hiện tại: {cur} (r{rev}) • {all_n} máy{extra_txt}{unres_txt}"));
+                        if dlg.preview_matches_active{
+                            for g in &groups{
+                                let emp=string(g,"employee_code");
+                                let name=string(g,"full_name");
+                                let bd=string(g,"business_date");
+                                let cur=if string(g,"current_shift_label").is_empty(){"Chưa có Ca"}else{string(g,"current_shift_label")};
+                                let rev=number(g,"current_shift_revision");
+                                let all_n=g.get("all_device_keys").and_then(Value::as_array).map_or(0,Vec::len);
+                                let extra_keys=g.get("extra_device_keys").and_then(Value::as_array).cloned().unwrap_or_default();
+                                let unres_keys=g.get("unresolved_device_keys").and_then(Value::as_array).cloned().unwrap_or_default();
+                                let extra_txt=if extra_keys.is_empty(){String::new()}else{
+                                    let ss:Vec<_>=extra_keys.iter().filter_map(Value::as_str).map(key_to_serial).collect();
+                                    format!(" • Ngoài lựa chọn: {}",ss.join(", "))
+                                };
+                                let unres_txt=if unres_keys.is_empty(){String::new()}else{
+                                    format!(" • Gắn ngày cho {} máy chờ xác minh",unres_keys.len())
+                                };
+                                ui.label(format!("{emp} ({name}) • Ngày {} • Hiện tại: {cur} (r{rev}) • {all_n} máy{extra_txt}{unres_txt}",model::format_iso_as_vn_date(bd)));
+                            }
                         }
-                        if !unres.is_empty(){
-                            ui.separator();
-                            ui.label(bold_text("Máy chờ xác minh ngày nghiệp vụ (chọn ngày rõ ràng, không tự điền):").color(amber()));
-                            for u in &unres{
-                                let dk=string(u,"device_key").to_owned();
-                                let ser=string(u,"serial");
-                                let emp=string(u,"employee_code");
-                                let mut chk=dlg.resolve_keys_selected.contains(&dk);
-                                if ui.checkbox(&mut chk,format!("{ser} • {emp} ({})",string(u,"shift_status_label"))).changed(){
-                                    if chk{dlg.resolve_keys_selected.insert(dk);}else{dlg.resolve_keys_selected.remove(&dk);}
+                        if !unres.is_empty()||dlg.active_resolve_date.is_some()||dlg.date_changed_needs_preview{
+                            if dlg.preview_matches_active&&!groups.is_empty(){ui.separator();}
+                            if !unres.is_empty(){
+                                ui.label(bold_text("Máy chờ xác minh ngày nghiệp vụ (chọn ngày rõ ràng, không tự xác nhận):").color(amber()));
+                                for u in &unres{
+                                    let dk=string(u,"device_key").to_owned();
+                                    let ser=string(u,"serial");
+                                    let emp=string(u,"employee_code");
+                                    let mut chk=dlg.resolve_keys_selected.contains(&dk);
+                                    let chk_enabled=!dlg.submit_uncertain;
+                                    let chk_resp=ui.add_enabled(chk_enabled,egui::Checkbox::new(&mut chk,format!("{ser} • {emp} ({})",string(u,"shift_status_label"))));
+                                    if chk_resp.changed()&&chk_enabled{
+                                        if chk{dlg.resolve_keys_selected.insert(dk);}else{dlg.resolve_keys_selected.remove(&dk);}
+                                    }
                                 }
                             }
                             ui.horizontal(|ui|{
-                                ui.label("Ngày xác nhận (YYYY-MM-DD):");
-                                ui.add(egui::TextEdit::singleline(&mut dlg.resolve_date_input).desired_width(110.0).hint_text("YYYY-MM-DD"));
+                                ui.label("Ngày xác nhận:");
+                                let display_date=model::format_iso_as_vn_date(&dlg.resolve_date_input);
+                                let btn_r=ui.add_enabled(!dlg.loading&&!dlg.submitting&&!dlg.submit_uncertain,egui::Button::new(format!("{display_date} ▾")).min_size(Vec2::new(118.0,26.0))).on_disabled_hover_text(if dlg.submit_uncertain{"Kết quả chưa rõ — không thể đổi ngày cho đến khi thử lại xong"}else{""});
+                                cal_anchor=Some(btn_r.rect);
+                                #[cfg(test)] {self.test_rects.insert("shift:resolve_date_btn".into(),btn_r.rect);}
+                                if btn_r.clicked(){
+                                    dlg.resolve_cal_open=!dlg.resolve_cal_open;
+                                    if dlg.resolve_cal_open{
+                                        use chrono::Datelike;
+                                        let cur_d=model::parse_iso_date(&dlg.resolve_date_input).unwrap_or_else(model::vn_today);
+                                        dlg.resolve_cal_year=cur_d.year();
+                                        dlg.resolve_cal_month=cur_d.month();
+                                    }
+                                }
                                 let date_ok=model::is_iso_business_date(&dlg.resolve_date_input);
                                 let chosen_unres:Vec<String>=if dlg.resolve_keys_selected.is_empty(){
                                     scope_keys.clone()
@@ -6468,14 +6726,14 @@ impl Dashboard{
                                     dlg.resolve_keys_selected.iter().cloned().collect()
                                 };
                                 let btn_lbl=if dlg.resolve_keys_selected.is_empty(){"Xem trước với ngày này"}else{"Xem trước nhóm đã chọn"};
-                                let r_date=ui.scope(|ui|button(ui,btn_lbl,svc_ok&&srv_shift&&date_ok&&!dlg.loading&&!dlg.submitting,false));
+                                let r_date=ui.scope(|ui|button(ui,btn_lbl,svc_ok&&srv_shift&&date_ok&&!dlg.loading&&!dlg.submitting&&!dlg.resolve_cal_open&&!dlg.submit_uncertain,false));
                                 #[cfg(test)] {self.test_rects.insert("shift:resolve_date_preview".into(),r_date.response.rect);}
                                 if r_date.inner{
                                     send_preview=Some((chosen_unres,Some(dlg.resolve_date_input.trim().to_owned())));
                                 }
                             });
                         }
-                        if !skipped.is_empty(){
+                        if dlg.preview_matches_active&&!skipped.is_empty(){
                             ui.separator();
                             ui.label(bold_text("Bỏ qua:").color(ui_muted()));
                             for sk in &skipped{
@@ -6484,24 +6742,126 @@ impl Dashboard{
                             }
                         }
                     });
+                    if dlg.resolve_cal_open&&!dlg.submit_uncertain{
+                        if let Some(anchor)=cal_anchor{
+                            let screen=ctx.screen_rect();
+                            let pop_w=272.0_f32;
+                            let pop_h=274.0_f32;
+                            let px=anchor.left().min((screen.right()-pop_w-8.0).max(screen.left()+8.0)).max(screen.left()+8.0);
+                            let py=if anchor.bottom()+pop_h+8.0<=screen.bottom(){
+                                anchor.bottom()+4.0
+                            }else{
+                                (anchor.top()-pop_h-4.0).max(screen.top()+8.0)
+                            };
+                            let today_vn=model::vn_today();
+                            let selected_d=model::parse_iso_date(&dlg.resolve_date_input).unwrap_or(today_vn);
+                            if ctx.input_mut(|i|i.consume_key(egui::Modifiers::NONE,egui::Key::Escape)){
+                                dlg.resolve_cal_open=false;
+                            }else{
+                                let area_resp=egui::Area::new(egui::Id::new("shift-resolve-date-cal"))
+                                    .order(egui::Order::Foreground)
+                                    .fixed_pos(egui::pos2(px,py))
+                                    .interactable(true)
+                                    .show(ctx,|ui|{
+                                        egui::Frame::popup(ui.style())
+                                            .fill(panel())
+                                            .stroke(Stroke::new(1.2_f32,accent()))
+                                            .corner_radius(8)
+                                            .inner_margin(egui::Margin::same(8))
+                                            .show(ui,|ui|{
+                                                ui.set_min_width(pop_w-16.0);
+                                                ui.set_max_width(pop_w-16.0);
+                                                ui.horizontal(|ui|{
+                                                    if ui.small_button("«").on_hover_text("Năm trước").clicked(){
+                                                        let (y,m)=model::shift_calendar_year(dlg.resolve_cal_year,dlg.resolve_cal_month,-1);
+                                                        dlg.resolve_cal_year=y;dlg.resolve_cal_month=m;
+                                                    }
+                                                    if ui.small_button("‹").on_hover_text("Tháng trước").clicked(){
+                                                        let (y,m)=model::shift_calendar_month(dlg.resolve_cal_year,dlg.resolve_cal_month,-1);
+                                                        dlg.resolve_cal_year=y;dlg.resolve_cal_month=m;
+                                                    }
+                                                    ui.with_layout(Layout::centered_and_justified(egui::Direction::LeftToRight),|ui|{
+                                                        ui.label(bold_text(format!("Tháng {:02} / {}",dlg.resolve_cal_month,dlg.resolve_cal_year)));
+                                                    });
+                                                    if ui.small_button("›").on_hover_text("Tháng sau").clicked(){
+                                                        let (y,m)=model::shift_calendar_month(dlg.resolve_cal_year,dlg.resolve_cal_month,1);
+                                                        dlg.resolve_cal_year=y;dlg.resolve_cal_month=m;
+                                                    }
+                                                    if ui.small_button("»").on_hover_text("Năm sau").clicked(){
+                                                        let (y,m)=model::shift_calendar_year(dlg.resolve_cal_year,dlg.resolve_cal_month,1);
+                                                        dlg.resolve_cal_year=y;dlg.resolve_cal_month=m;
+                                                    }
+                                                });
+                                                ui.add_space(4.0);
+                                                egui::Grid::new("shift-cal-grid").spacing(Vec2::new(3.0,3.0)).show(ui,|ui|{
+                                                    for wd in ["T2","T3","T4","T5","T6","T7","CN"]{
+                                                        ui.allocate_ui_with_layout(Vec2::new(32.0,20.0),Layout::centered_and_justified(egui::Direction::LeftToRight),|ui|{
+                                                            ui.label(T::new(wd).size(11.5).strong().color(if wd=="CN"{amber()}else{ui_muted()}));
+                                                        });
+                                                    }
+                                                    ui.end_row();
+                                                    let grid=model::calendar_month_grid(dlg.resolve_cal_year,dlg.resolve_cal_month);
+                                                    for week in grid.chunks(7){
+                                                        for cell in week{
+                                                            if let Some(day)=*cell{
+                                                                use chrono::Datelike;
+                                                                let is_sel=day==selected_d;
+                                                                let is_today=day==today_vn;
+                                                                let fill=if is_sel{accent()}else if is_today{status_background(accent())}else{C::TRANSPARENT};
+                                                                let stroke=if is_today&&is_sel{Stroke::new(1.5_f32,white())}else if is_today{Stroke::new(1.4_f32,accent())}else{Stroke::NONE};
+                                                                let txt_col=if is_sel{C::WHITE}else if is_today{accent()}else{white()};
+                                                                let btn=egui::Button::new(T::new(format!("{}",day.day())).size(12.0).color(txt_col).strong())
+                                                                    .fill(fill).stroke(stroke).corner_radius(4).min_size(Vec2::new(32.0,24.0));
+                                                                if ui.add(btn).clicked(){
+                                                                    dlg.select_resolve_date(day);
+                                                                }
+                                                            }else{
+                                                                ui.allocate_space(Vec2::new(32.0,24.0));
+                                                            }
+                                                        }
+                                                        ui.end_row();
+                                                    }
+                                                });
+                                                ui.add_space(6.0);
+                                                ui.horizontal(|ui|{
+                                                    if ui.small_button(format!("Hôm nay ({})",model::format_vn_date(today_vn))).clicked(){
+                                                        dlg.select_resolve_date(today_vn);
+                                                    }
+                                                    ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
+                                                        if ui.small_button("Đóng").clicked(){
+                                                            dlg.resolve_cal_open=false;
+                                                        }
+                                                    });
+                                                });
+                                            });
+                                    });
+                                let clicked_outside=ctx.input(|i|i.pointer.any_pressed())
+                                    &&ctx.input(|i|i.pointer.interact_pos().is_some_and(|p|!area_resp.response.rect.contains(p)&&!anchor.contains(p)));
+                                if clicked_outside{
+                                    dlg.resolve_cal_open=false;
+                                }
+                            }
+                        }
+                    }
+                    if dlg.preview_matches_active||dlg.submit_uncertain{
                     ui.separator();
                     ui.horizontal(|ui|{
                         ui.label(bold_text("Ca đích:"));
                         for (code,lbl) in [("CA_1","Ca 1"),("CA_2","Ca 2"),("CA_HC","Ca HC")]{
                             let sel=dlg.target_shift==code;
-                            if ui.add_enabled(!dlg.submitting,egui::SelectableLabel::new(sel,lbl)).clicked(){
+                            if ui.add_enabled(!dlg.submitting&&!dlg.submit_uncertain,egui::SelectableLabel::new(sel,lbl)).clicked(){
                                 dlg.target_shift=code.to_owned();
                             }
                         }
                     });
-                    ui.add_enabled(!dlg.submitting,egui::TextEdit::singleline(&mut dlg.reason).char_limit(300).hint_text("Lý do đổi Ca (tùy chọn)").desired_width(f32::INFINITY));
                     if !dlg.submit_error.is_empty(){
                         ui.label(bold_text(&dlg.submit_error).color(red()));
                     }
                     if dlg.submit_uncertain{
                         if let Some((sc,gr,rs,ik))=dlg.pending_retry_payload.clone(){
                             ui.label(T::new("Kết quả mạng chưa rõ — giữ nguyên khóa chống lặp để thử lại an toàn.").color(amber()));
-                            let r_ret=ui.scope(|ui|button(ui,"Thử lại cùng yêu cầu",svc_ok&&srv_shift&&!dlg.loading&&!dlg.submitting,true));
+                            ui.label(T::new("Không thể đổi ngày, phạm vi, Ca hoặc tạo xem trước mới cho đến khi kết quả được xử lý. Đóng cửa sổ sẽ mất khả năng thử lại; hệ thống không tự gửi lại.").size(11.5).color(ui_muted()));
+                            let r_ret=ui.scope(|ui|button(ui,"Thử lại cùng yêu cầu",svc_ok&&srv_shift&&!dlg.loading&&!dlg.submitting&&!dlg.resolve_cal_open,true));
                             #[cfg(test)] {self.test_rects.insert("shift:retry_change".into(),r_ret.response.rect);}
                             if r_ret.inner{
                                 send_change=Some((sc,gr,rs,ik,true));
@@ -6509,12 +6869,12 @@ impl Dashboard{
                         }
                     }else{
                         let built_groups=model::build_shift_change_groups(&groups);
-                        let can_apply=svc_ok&&srv_shift&&!dlg.loading&&!dlg.submitting&&!dlg.target_shift.is_empty()&&built_groups.is_ok();
+                        let can_apply=svc_ok&&srv_shift&&!dlg.loading&&!dlg.submitting&&!dlg.resolve_cal_open&&!dlg.target_shift.is_empty()&&built_groups.is_ok();
                         let r_app=ui.scope(|ui|button(ui,if dlg.submitting{"Đang áp dụng…"}else{"Áp dụng đổi Ca"},can_apply,true));
                         #[cfg(test)] {self.test_rects.insert("shift:apply_change".into(),r_app.response.rect);}
                         if r_app.inner{
                             if let Ok(gr)=built_groups{
-                                let reason_trim=dlg.reason.trim().to_owned();
+                                let reason_trim=String::new();
                                 let sig=format!("{}|{}|{}",dlg.target_shift,reason_trim,Value::Array(gr.clone()));
                                 let idem=if dlg.last_intent_sig==sig&&!dlg.idempotency_key.is_empty(){
                                     dlg.idempotency_key.clone()
@@ -6525,15 +6885,22 @@ impl Dashboard{
                             }
                         }
                     }
+                    }
                   }
                 }
                 ui.add_space(6.0);
                 ui.horizontal(|ui|{
-                    if button(ui,"Đóng",true,false){close=true;}
+                    let r_close=ui.scope(|ui|button(ui,"Đóng",true,false));
+                    #[cfg(test)] {self.test_rects.insert("shift:close".into(),r_close.response.rect);}
+                    if r_close.inner{close=true;}
                 });
             });
             if !open||close{
-                self.shift_change_dialog=None;
+                if dlg.request_close(explicit_discard){
+                    self.shift_change_dialog=None;
+                }else{
+                    self.shift_change_dialog=Some(dlg);
+                }
             }else{
                 // Persist non-dispatch UI edits (target_shift, reason, resolve_date_input, checkboxes)
                 // first, then dispatch through shared helpers which own loading/submitting/error state.
@@ -6614,8 +6981,6 @@ impl Dashboard{
             let mut preview_lines:Vec<(String,String,egui::Color32)>=Vec::new();
             let mut scope_changed=false;
             let mut refreshed_targets:Vec<(String,String,i64)>=Vec::new();
-            let reason_trim=self.delete_reason.trim().to_owned();
-            let reason_ok=!reason_trim.is_empty()&&reason_trim.encode_utf16().count()<=500&&!reason_trim.chars().any(|c|matches!(c as u32,0..=8|11|12|14..=31|127));
             for (key,serial,rev) in &targets{
                 let Some(row)=self.rows.iter().find(|r|string(r,"device_key")==key&&!pending(r)) else {
                     scope_changed=true;
@@ -6640,7 +7005,7 @@ impl Dashboard{
                         let emp=string(row,"employee");
                         let label=if emp.is_empty(){why.to_owned()}else{format!("{why} (MNV: {emp})")};
                         preview_lines.push((format!("{serial} ({kind_tag})"),label,amber()));
-                        emergency_items.push(DeleteBatchItem{device:key.clone(),serial:serial.clone(),revision:*rev,mode:"emergency".into(),reason:reason_trim.clone()});
+                        emergency_items.push(DeleteBatchItem{device:key.clone(),serial:serial.clone(),revision:*rev,mode:"emergency".into(),reason:AUTO_REASON_EMERGENCY_DELETE.to_owned()});
                     }
                     model::DeleteEligibility::Denied(why)=>{
                         preview_lines.push((format!("{serial} ({kind_tag})"),why.to_owned(),red()));
@@ -6648,7 +7013,7 @@ impl Dashboard{
                 }
             }
             let total_actionable=normal_items.len()+emergency_items.len();
-            let emergency_ready=emergency_items.is_empty()||(reason_ok&&self.delete_emergency_ack);
+            let emergency_ready=emergency_items.is_empty()||self.delete_emergency_ack;
             let can_submit=base_ready&&!scope_changed&&total_actionable>0&&emergency_ready&&!self.delete_proof.trim().is_empty();
             let mut open=true;let mut close=false;let mut re_preview=false;
             centered_window(ctx,"Xem trước xóa hàng loạt (OWNER)",560.0).id(egui::Id::new("v21-delete-batch")).open(&mut open).resizable(false).show(ctx,|ui|{
@@ -6672,9 +7037,8 @@ impl Dashboard{
                 if !emergency_items.is_empty(){
                     ui.add_space(6.0);
                     ui.separator();
-                    ui.label(bold_text(format!("Phần thu hồi khẩn cấp ({} thiết bị) — bắt buộc lý do & xác nhận riêng:",emergency_items.len())).color(amber()));
+                    ui.label(bold_text(format!("Phần thu hồi khẩn cấp ({} thiết bị) — cần xác nhận riêng:",emergency_items.len())).color(amber()));
                     muted(ui,"Đóng phiên mượn trên máy chủ, thu hồi credential cũ, giữ tài sản vật lý và lịch sử. Không reset Android, không gỡ APK.");
-                    ui.add(egui::TextEdit::multiline(&mut self.delete_reason).desired_rows(2).char_limit(500).hint_text("Nhập lý do thu hồi khẩn cấp (bắt buộc, tối đa 500 ký tự)").desired_width(f32::INFINITY));
                     ui.checkbox(&mut self.delete_emergency_ack,format!("Tôi xác nhận Thu hồi khẩn cấp cho {} PDA không ở trạng thái an toàn",emergency_items.len()));
                 }
                 ui.add_space(6.0);
@@ -6763,10 +7127,6 @@ impl Dashboard{
                         ui.label(format!("• {} | MNV: {} | Phiên: {}… | {}",t.serial,if t.employee.is_empty(){"—"}else{t.employee.as_str()},short_sess,flags.join(", ")));
                     }
                 });
-                let reason_required=self.recall_mode_immediate||active_count>1;
-                let reason_trimmed=self.recall_reason.trim();
-                let reason_ok=!reason_required||!reason_trimmed.is_empty();
-                ui.add(egui::TextEdit::singleline(&mut self.recall_reason).char_limit(500).hint_text(if self.recall_mode_immediate{"Lý do thoát ngay trên server (bắt buộc)"}else if reason_required{"Lý do thu hồi (bắt buộc)"}else{"Lý do thu hồi (tùy chọn)"}).desired_width(f32::INFINITY));
                 if self.recall_mode_immediate{
                     ui.checkbox(&mut self.recall_immediate_confirm,"Tôi xác nhận đóng đúng các phiên mượn trên server ngay lập tức (MNV sẽ được giải phóng hạn mức).");
                 }
@@ -6774,10 +7134,8 @@ impl Dashboard{
                     muted(ui,if self.recall_mode_immediate{"Không có PDA nào đủ điều kiện thoát ngay trên server."}else{"Không có PDA nào đủ điều kiện Thu hồi qua Launcher (các máy đang Chờ trả cần chọn Thoát ngay trên server)."});
                 }else if active_count>100{
                     muted(ui,"Thao tác hàng loạt hỗ trợ tối đa 100 PDA mỗi lượt.");
-                }else if !reason_ok{
-                    muted(ui,if self.recall_mode_immediate{"Cần nhập lý do khi Thoát ngay trên server."}else{"Cần nhập lý do khi thu hồi hàng loạt."});
                 }
-                let can_submit=self.service_ready()&&!self.busy&&active_count>0&&active_count<=100&&reason_ok&&(!self.recall_mode_immediate||(server_cap&&self.recall_immediate_confirm));
+                let can_submit=self.service_ready()&&!self.busy&&active_count>0&&active_count<=100&&(!self.recall_mode_immediate||(server_cap&&self.recall_immediate_confirm));
                 if self.service_unreachable{ui.label(T::new("Không kết nối được dịch vụ — thao tác đã bị khóa.").size(12.0).color(red()));}
                 ui.horizontal(|ui|{
                     let submit_label=if self.recall_mode_immediate{"Xác nhận thoát ngay trên server"}else{"Xác nhận thu hồi"};
@@ -6785,7 +7143,7 @@ impl Dashboard{
                     #[cfg(test)] {self.test_rects.insert("recall:confirm".into(),r_sub.response.rect);}
                     if r_sub.inner{
                         let immediate=self.recall_mode_immediate;
-                        let reason=std::mem::take(&mut self.recall_reason).trim().to_owned();
+                        self.recall_reason.clear();
                         let session_ok=self.recall_session_gen==self.cmd_queue.session_gen();
                         let targets_still_valid=if immediate{
                             !preview_targets.is_empty()&&preview_targets.iter().all(|t|{
@@ -6811,15 +7169,15 @@ impl Dashboard{
                                 state:"pending".into(),
                                 detail:String::new(),
                             }).collect();
-                            self.send(Cmd::ForceReturnImmediateBatch{batch_id,reason,items});
+                            self.send(Cmd::ForceReturnImmediateBatch{batch_id,reason:AUTO_REASON_FORCE_RETURN_IMMEDIATE.to_owned(),items});
                         }else{
                             let targets=std::mem::take(&mut self.recall_targets);
                             if targets.len()==1{
                                 let (k,sess,rev,_)=targets[0].clone();
-                                self.send(Cmd::V2RecallLoan(k,reason,sess,rev));
+                                self.send(Cmd::V2RecallLoan(k,String::new(),sess,rev));
                             }else{
                                 let keys:Vec<String>=targets.iter().map(|(k,_,_,_)|k.clone()).collect();
-                                match supra_pda_manager_core::v2_contract::recall_batch_extra(&targets,&reason){
+                                match supra_pda_manager_core::v2_contract::recall_batch_extra(&targets,AUTO_REASON_RECALL_BATCH){
                                     Ok(extra)=>{self.send(Cmd::V2Batch{op:"recall".into(),keys,extra});}
                                     Err(_)=>self.status="Không tạo được lệnh thu hồi hàng loạt: thiếu thông tin phiên mượn của PDA; hãy chọn lại.".into(),
                                 }
@@ -6827,7 +7185,9 @@ impl Dashboard{
                         }
                         close=true;
                     }
-                    if button(ui,"Hủy",true,false){close=true;}
+                    let r_can=ui.scope(|ui|button(ui,"Hủy",true,false));
+                    #[cfg(test)] {self.test_rects.insert("recall:cancel".into(),r_can.response.rect);}
+                    if r_can.inner{close=true;}
                 });
             });
             if close{
@@ -6860,14 +7220,15 @@ impl Dashboard{
                     }
                 });
                 if let Some(k)=picked_to{self.reassign_to=k;}
-                ui.add(egui::TextEdit::singleline(&mut self.reassign_reason).char_limit(500).hint_text("Lý do chuyển máy (bắt buộc)").desired_width(f32::INFINITY));
                 let to_rev=self.rows.iter().find(|r|string(r,"device_key")==self.reassign_to).map(|r|number(r,"state_rev"));
-                let valid=self.service_ready()&&!self.busy&&self.reassign_to.len()==64&&self.reassign_to!=from_key&&!self.reassign_reason.trim().is_empty();
+                let valid=self.service_ready()&&!self.busy&&self.reassign_to.len()==64&&self.reassign_to!=from_key;
                 ui.horizontal(|ui|{
-                    if button(ui,"Xác nhận chuyển máy",valid,true){
+                    let r_ok=ui.scope(|ui|button(ui,"Xác nhận chuyển máy",valid,true));
+                    #[cfg(test)] {self.test_rects.insert("reassign:confirm".into(),r_ok.response.rect);}
+                    if r_ok.inner{
                         let to=std::mem::take(&mut self.reassign_to);
-                        let reason=std::mem::take(&mut self.reassign_reason);
-                        self.send(Cmd::V2ReassignRevokeLock{from:from_key.clone(),to,reason,from_rev:Some(from_rev),to_rev});
+                        self.reassign_reason.clear();
+                        self.send(Cmd::V2ReassignRevokeLock{from:from_key.clone(),to,reason:AUTO_REASON_REASSIGN.to_owned(),from_rev:Some(from_rev),to_rev});
                         close=true;
                     }
                     if button(ui,"Hủy",true,false){close=true;}
@@ -7352,6 +7713,10 @@ pub fn run()->Result<(),String>{
                 pending_op_id:None,
                 resolve_keys_selected:BTreeSet::new(),
                 resolve_date_input:"2026-12-28".into(),
+                resolve_cal_open:false,
+                resolve_cal_year:2026,
+                resolve_cal_month:12,
+                date_changed_needs_preview:false,
                 loading:true,
                 submitting:false,
                 preview:None,
@@ -7363,6 +7728,7 @@ pub fn run()->Result<(),String>{
                 pending_retry_payload:None,
                 submit_error:String::new(),
                 submit_uncertain:false,
+                confirm_discard_retry:false,
                 result:None,
             });
             d.apply_shift_preview_update(ShiftPreviewUpdate{
@@ -7390,6 +7756,10 @@ pub fn run()->Result<(),String>{
                 pending_op_id:None,
                 resolve_keys_selected:BTreeSet::new(),
                 resolve_date_input:"2026-12-28".into(),
+                resolve_cal_open:false,
+                resolve_cal_year:2026,
+                resolve_cal_month:12,
+                date_changed_needs_preview:false,
                 loading:true,
                 submitting:false,
                 preview:None,
@@ -7401,6 +7771,7 @@ pub fn run()->Result<(),String>{
                 pending_retry_payload:None,
                 submit_error:String::new(),
                 submit_uncertain:false,
+                confirm_discard_retry:false,
                 result:None,
             });
             d.apply_shift_preview_update(ShiftPreviewUpdate{
@@ -11039,6 +11410,723 @@ mod ui_refinement_tests{
                 assert_eq!(idempotency_key,idem);
             }
             other=>panic!("expected exact ShiftChange retry"),
+        }
+    }
+
+    #[test]
+    fn pack7_3a_shift_calendar_initial_preview_date_change_invalidation_and_retry(){
+        let (tx,rx)=mpsc::channel();
+        let (_tx_u,rx_u)=mpsc::channel();
+        let mut d=Dashboard::empty();
+        d.tx=Some(tx);
+        d.rx=Some(rx_u);
+        d.authenticated=true;
+        d.online=true;
+        d.stats=Some(serde_json::json!({"shift_v1":true}));
+        let dk_a=format!("{:064x}",11);
+        let dk_b=format!("{:064x}",12);
+        let rows=vec![
+            serde_json::json!({"device_key":dk_a,"serial":"PDA-A","session":"s1"}),
+            serde_json::json!({"device_key":dk_b,"serial":"PDA-B","session":"s2"}),
+        ];
+        d.rows=rows.clone();
+        let row_refs:Vec<&Value>=rows.iter().collect();
+        assert!(d.open_shift_change_for_rows(&row_refs));
+        let sg=d.cmd_queue.session_gen();
+        let expected_today=model::format_iso_date(model::vn_today());
+        let req1=d.shift_change_dialog.as_ref().unwrap().req_id;
+        assert_eq!(d.shift_change_dialog.as_ref().unwrap().resolve_date_input,expected_today);
+        assert_eq!(d.shift_change_dialog.as_ref().unwrap().active_resolve_date,None);
+        // Initial preview wire sends None
+        match unwrap_cmd(rx.try_recv().expect("initial preview")){
+            Cmd::ShiftPreview{req_id,device_keys,resolve_business_date}=>{
+                assert_eq!(req_id,req1);
+                assert_eq!(device_keys,vec![dk_a.clone(),dk_b.clone()]);
+                assert_eq!(resolve_business_date,None);
+            }
+            _=>panic!("expected initial ShiftPreview with None date"),
+        }
+        finish_in_flight(&mut d);
+        let prev1=serde_json::json!({
+            "summary":{"affected_employee_count":1,"total_affected_device_count":1,"extra_affected_device_count":0,"unresolved_time_count":1,"skipped_count":0},
+            "groups":[{
+                "employee_code":"NV1","full_name":"A","business_date":"2026-12-28",
+                "current_shift_code":"CA_1","current_shift_label":"Ca 1","current_shift_revision":1,
+                "all_device_keys":[dk_a],"all_sessions":{dk_a.clone():"s1"}
+            }],
+            "unresolved_time_devices":[{"device_key":dk_b,"serial":"PDA-B","employee_code":"NV2","shift_status_label":"Chờ xác minh"}],
+            "skipped":[]
+        });
+        assert!(d.apply_shift_preview_update(ShiftPreviewUpdate{req_id:req1,resolve_business_date:None,result:Ok(prev1)},Some(sg)));
+        assert!(d.shift_change_dialog.as_ref().unwrap().preview_matches_active);
+
+        // Changing date via calendar invalidates old preview and blocks dispatch_shift_change
+        let picked=chrono::NaiveDate::from_ymd_opt(2026,12,27).unwrap();
+        assert!(d.shift_change_dialog.as_mut().unwrap().select_resolve_date(picked));
+        {
+            let dlg=d.shift_change_dialog.as_ref().unwrap();
+            assert_eq!(dlg.resolve_date_input,"2026-12-27");
+            assert!(!dlg.preview_matches_active,"changing date must invalidate old preview");
+            assert!(dlg.date_changed_needs_preview);
+        }
+        assert!(!d.dispatch_shift_change("CA_2".into(),vec![],String::new(),"idem-blocked".into(),false));
+
+        // Dispatch subset preview with picked ISO date
+        assert!(d.dispatch_shift_preview(vec![dk_b.clone()],Some("2026-12-27".into())));
+        let req2=d.shift_change_dialog.as_ref().unwrap().req_id;
+        assert_ne!(req2,req1);
+        match unwrap_cmd(rx.try_recv().expect("subset preview")){
+            Cmd::ShiftPreview{req_id,device_keys,resolve_business_date}=>{
+                assert_eq!(req_id,req2);
+                assert_eq!(device_keys,vec![dk_b.clone()]);
+                assert_eq!(resolve_business_date,Some("2026-12-27".into()));
+            }
+            _=>panic!("expected subset ShiftPreview with ISO date"),
+        }
+        // Stale response for req1 or mismatched date is rejected
+        assert!(!d.apply_shift_preview_update(ShiftPreviewUpdate{req_id:req1,resolve_business_date:None,result:Ok(serde_json::json!({"groups":[]}))},Some(sg)));
+        finish_in_flight(&mut d);
+        assert!(!d.apply_shift_preview_update(ShiftPreviewUpdate{req_id:req2,resolve_business_date:Some("2026-12-28".into()),result:Ok(serde_json::json!({"groups":[]}))},Some(sg)));
+        // Selected date persists through error and retry
+        assert_eq!(d.shift_change_dialog.as_ref().unwrap().resolve_date_input,"2026-12-27");
+        let retry_ctx=d.shift_change_dialog.as_ref().unwrap().active_preview_req.clone();
+        assert_eq!(retry_ctx,ShiftPreviewContext{device_keys:vec![dk_b.clone()],resolve_business_date:Some("2026-12-27".into())});
+        assert!(d.dispatch_shift_preview(retry_ctx.device_keys,retry_ctx.resolve_business_date));
+        match unwrap_cmd(rx.try_recv().expect("retry subset preview")){
+            Cmd::ShiftPreview{device_keys,resolve_business_date,..}=>{
+                assert_eq!(device_keys,vec![dk_b]);
+                assert_eq!(resolve_business_date,Some("2026-12-27".into()));
+            }
+            _=>panic!("expected exact subset+date retry"),
+        }
+    }
+
+    #[test]
+    fn pack7_4a_uncertain_blocks_date_scope_preview_and_keeps_exact_retry(){
+        let dk_a=format!("{:064x}",421);
+        let dk_b=format!("{:064x}",422);
+        let row_a=serde_json::json!({"device_key":dk_a,"serial":"PDA-UA","session":"sess-ua","employee":"040","shift_status":"ASSIGNED","shift_code":"CA_1","shift_business_date":"2026-12-28","shift_revision":2});
+        let row_b=serde_json::json!({"device_key":dk_b,"serial":"PDA-UB","session":"sess-ub","employee":"041","shift_status":"ASSIGNED","shift_code":"CA_1","shift_business_date":"2026-12-28","shift_revision":2});
+        let (mut d,rx)=setup_g4b_dashboard(vec![row_a.clone(),row_b.clone()]);
+        let sg=d.cmd_queue.session_gen();
+        assert!(d.open_shift_change_for_rows(&[&row_a,&row_b]));
+        let req=d.shift_change_dialog.as_ref().unwrap().req_id;
+        assert_eq!(d.shift_change_dialog.as_ref().unwrap().resolve_date_input,model::format_iso_date(model::vn_today()));
+        match unwrap_cmd(rx.try_recv().expect("initial preview")){
+            Cmd::ShiftPreview{req_id,device_keys,resolve_business_date:None}=>{
+                assert_eq!(req_id,req);
+                assert_eq!(device_keys,vec![dk_a.clone(),dk_b.clone()]);
+            }
+            _=>panic!("expected initial ShiftPreview with None date"),
+        }
+        finish_in_flight(&mut d);
+        let prev=serde_json::json!({
+            "summary":{"affected_employee_count":2,"total_affected_device_count":2,"extra_affected_device_count":0,"unresolved_time_count":0,"skipped_count":0},
+            "groups":[
+                {"employee_code":"040","business_date":"2026-12-28","current_shift_revision":2,"selected_device_keys":[dk_a],"all_device_keys":[dk_a],"all_sessions":{dk_a.clone():"sess-ua"},"unresolved_device_keys":[]},
+                {"employee_code":"041","business_date":"2026-12-28","current_shift_revision":2,"selected_device_keys":[dk_b],"all_device_keys":[dk_b],"all_sessions":{dk_b.clone():"sess-ub"},"unresolved_device_keys":[]}
+            ],
+            "unresolved_time_devices":[],
+            "skipped":[]
+        });
+        assert!(d.apply_shift_preview_update(ShiftPreviewUpdate{req_id:req,resolve_business_date:None,result:Ok(prev)},Some(sg)));
+        let groups=model::build_shift_change_groups(d.shift_change_dialog.as_ref().unwrap().preview.as_ref().unwrap()["groups"].as_array().unwrap()).unwrap();
+        let idem="shift-idem-4a-421".to_owned();
+        assert!(d.dispatch_shift_change("CA_HC".into(),groups.clone(),String::new(),idem.clone(),false));
+        let _=rx.try_recv().expect("change sent");
+        finish_in_flight(&mut d);
+        assert!(d.apply_shift_change_update(ShiftChangeUpdate{req_id:req,idempotency_key:idem.clone(),result:Err("timeout".into()),uncertain:true},Some(sg)));
+        let saved_ctrl=d.shift_change_dialog.as_ref().unwrap().resolve_date_input.clone();
+        let saved_active=d.shift_change_dialog.as_ref().unwrap().active_resolve_date.clone();
+        let saved_scope=d.shift_change_dialog.as_ref().unwrap().active_scope.clone();
+        let saved_preview=d.shift_change_dialog.as_ref().unwrap().preview.clone();
+        d.shift_change_dialog.as_mut().unwrap().resolve_cal_open=true;
+        let picked=chrono::NaiveDate::from_ymd_opt(2026,12,27).unwrap();
+        assert!(!d.shift_change_dialog.as_mut().unwrap().select_resolve_date(picked));
+        assert!(!d.shift_change_dialog.as_mut().unwrap().select_resolve_date(model::vn_today()));
+        {
+            let dlg=d.shift_change_dialog.as_ref().unwrap();
+            assert_eq!(dlg.resolve_date_input,saved_ctrl);
+            assert_eq!(dlg.active_resolve_date,saved_active);
+            assert_eq!(dlg.active_scope,saved_scope);
+            assert!(!dlg.resolve_cal_open,"uncertain must close the calendar popup");
+            assert!(dlg.submit_uncertain);
+            assert_eq!(dlg.idempotency_key,idem);
+            assert_eq!(dlg.pending_retry_payload,Some(("CA_HC".into(),groups.clone(),String::new(),idem.clone())));
+            assert_eq!(dlg.preview,saved_preview);
+        }
+        assert!(!d.dispatch_shift_preview(vec![dk_a.clone()],Some("2026-12-27".into())));
+        assert!(!d.dispatch_shift_preview(vec![dk_a.clone()],None));
+        assert!(rx.try_recv().is_err());
+        {
+            let dlg=d.shift_change_dialog.as_ref().unwrap();
+            assert_eq!(dlg.req_id,req);
+            assert_eq!(dlg.active_preview_req,ShiftPreviewContext{device_keys:vec![dk_a.clone(),dk_b.clone()],resolve_business_date:None});
+            assert!(dlg.submit_uncertain);
+        }
+        assert!(!d.dispatch_shift_change("CA_2".into(),groups.clone(),String::new(),idem.clone(),false));
+        assert!(!d.dispatch_shift_change("CA_HC".into(),groups.clone(),String::new(),"other-key".into(),false));
+        assert!(rx.try_recv().is_err());
+        assert!(!d.dispatch_shift_change("CA_2".into(),groups.clone(),String::new(),idem.clone(),true));
+        assert!(!d.dispatch_shift_change("CA_HC".into(),vec![],String::new(),idem.clone(),true));
+        assert!(!d.dispatch_shift_change("CA_HC".into(),groups.clone(),String::new(),"wrong-key".into(),true));
+        assert!(rx.try_recv().is_err());
+        assert!(d.shift_change_dialog.as_ref().unwrap().submit_uncertain);
+        assert_eq!(d.shift_change_dialog.as_ref().unwrap().idempotency_key,idem);
+        assert!(d.shift_change_dialog.as_ref().unwrap().pending_retry_payload.is_some());
+        assert!(!d.apply_shift_preview_update(ShiftPreviewUpdate{req_id:req,resolve_business_date:None,result:Ok(serde_json::json!({"groups":[]}))},Some(sg)));
+        assert!(!d.apply_shift_preview_update(ShiftPreviewUpdate{req_id:req,resolve_business_date:None,result:Err("late".into())},Some(sg)));
+        {
+            let dlg=d.shift_change_dialog.as_ref().unwrap();
+            assert!(dlg.submit_uncertain);
+            assert!(dlg.preview_matches_active);
+            assert_eq!(dlg.idempotency_key,idem);
+            assert_eq!(dlg.pending_retry_payload,Some(("CA_HC".into(),groups.clone(),String::new(),idem.clone())));
+        }
+        assert!(!d.apply_shift_change_update(ShiftChangeUpdate{req_id:req,idempotency_key:"stale-key".into(),result:Ok(serde_json::json!({})),uncertain:false},Some(sg)));
+        assert!(!d.apply_shift_change_update(ShiftChangeUpdate{req_id:req,idempotency_key:idem.clone(),result:Ok(serde_json::json!({})),uncertain:false},Some(sg+1)));
+        {
+            let dlg=d.shift_change_dialog.as_ref().unwrap();
+            assert!(dlg.submit_uncertain);
+            assert_eq!(dlg.pending_retry_payload,Some(("CA_HC".into(),groups.clone(),String::new(),idem.clone())));
+        }
+        let saved_tx=d.tx.take();
+        assert!(!d.dispatch_shift_change("CA_HC".into(),groups.clone(),String::new(),idem.clone(),true));
+        {
+            let dlg=d.shift_change_dialog.as_ref().unwrap();
+            assert!(!dlg.submitting);
+            assert!(dlg.submit_uncertain);
+            assert_eq!(dlg.idempotency_key,idem);
+            assert_eq!(dlg.pending_retry_payload,Some(("CA_HC".into(),groups.clone(),String::new(),idem.clone())));
+            assert!(!dlg.submit_error.is_empty());
+        }
+        assert!(rx.try_recv().is_err());
+        d.tx=saved_tx;
+        assert!(d.dispatch_shift_change("CA_HC".into(),groups.clone(),String::new(),idem.clone(),true));
+        match unwrap_cmd(rx.try_recv().expect("exact retry")){
+            Cmd::ShiftChange{shift_code,groups:sent_groups,reason,idempotency_key,..}=>{
+                assert_eq!(shift_code,"CA_HC");
+                assert_eq!(sent_groups,groups);
+                assert_eq!(reason,"");
+                assert_eq!(idempotency_key,idem);
+            }
+            _=>panic!("expected exact ShiftChange retry"),
+        }
+        finish_in_flight(&mut d);
+        assert!(d.apply_shift_change_update(ShiftChangeUpdate{req_id:req,idempotency_key:idem.clone(),result:Err("timeout-2".into()),uncertain:true},Some(sg)));
+        {
+            let dlg=d.shift_change_dialog.as_ref().unwrap();
+            assert!(dlg.submit_uncertain);
+            assert!(!dlg.submitting);
+            assert_eq!(dlg.idempotency_key,idem);
+            assert_eq!(dlg.pending_retry_payload,Some(("CA_HC".into(),groups.clone(),String::new(),idem.clone())));
+        }
+        assert!(d.dispatch_shift_change("CA_HC".into(),groups.clone(),String::new(),idem.clone(),true));
+        let _=rx.try_recv().expect("second retry");
+        finish_in_flight(&mut d);
+        assert!(d.apply_shift_change_update(ShiftChangeUpdate{req_id:req,idempotency_key:idem.clone(),result:Ok(serde_json::json!({"updated_groups":[],"noop_groups":[],"skipped_groups":[]})),uncertain:false},Some(sg)));
+        {
+            let dlg=d.shift_change_dialog.as_ref().unwrap();
+            assert!(!dlg.submit_uncertain);
+            assert!(dlg.pending_retry_payload.is_none());
+            assert!(dlg.result.is_some());
+        }
+        assert!(!d.dispatch_shift_change("CA_HC".into(),groups.clone(),String::new(),idem.clone(),true));
+        assert!(rx.try_recv().is_err());
+        // Definite rejection keeps current semantics: clears retry payload/key and needs a new preview
+        d.shift_change_dialog=None;
+        assert!(d.open_shift_change_for_rows(&[&row_a]));
+        let req2=d.shift_change_dialog.as_ref().unwrap().req_id;
+        let _=rx.try_recv().expect("second dialog preview");
+        finish_in_flight(&mut d);
+        let prev2=serde_json::json!({"summary":{"affected_employee_count":1,"total_affected_device_count":1,"extra_affected_device_count":0,"unresolved_time_count":0,"skipped_count":0},"groups":[{"employee_code":"040","business_date":"2026-12-28","current_shift_revision":2,"selected_device_keys":[dk_a],"all_device_keys":[dk_a],"all_sessions":{dk_a.clone():"sess-ua"},"unresolved_device_keys":[]}],"unresolved_time_devices":[],"skipped":[]});
+        assert!(d.apply_shift_preview_update(ShiftPreviewUpdate{req_id:req2,resolve_business_date:None,result:Ok(prev2)},Some(sg)));
+        let groups2=model::build_shift_change_groups(d.shift_change_dialog.as_ref().unwrap().preview.as_ref().unwrap()["groups"].as_array().unwrap()).unwrap();
+        let idem2="shift-idem-4a-422".to_owned();
+        assert!(d.dispatch_shift_change("CA_2".into(),groups2.clone(),String::new(),idem2.clone(),false));
+        let _=rx.try_recv().expect("second change");
+        finish_in_flight(&mut d);
+        assert!(d.apply_shift_change_update(ShiftChangeUpdate{req_id:req2,idempotency_key:idem2.clone(),result:Err("timeout".into()),uncertain:true},Some(sg)));
+        assert!(d.dispatch_shift_change("CA_2".into(),groups2.clone(),String::new(),idem2.clone(),true));
+        let _=rx.try_recv().expect("retry before definite rejection");
+        finish_in_flight(&mut d);
+        assert!(d.apply_shift_change_update(ShiftChangeUpdate{req_id:req2,idempotency_key:idem2.clone(),result:Err("server rejected".into()),uncertain:false},Some(sg)));
+        {
+            let dlg=d.shift_change_dialog.as_ref().unwrap();
+            assert!(!dlg.submit_uncertain);
+            assert!(dlg.idempotency_key.is_empty());
+            assert!(dlg.pending_retry_payload.is_none());
+        }
+        assert!(!d.dispatch_shift_change("CA_2".into(),groups2.clone(),String::new(),idem2.clone(),true));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn pack7_4a_ui_uncertain_locks_calendar_and_retries_exact_payload(){
+        let dk=format!("{:064x}",431);
+        let row=serde_json::json!({"device_key":dk,"serial":"PDA-UI","session":"sess-ui","employee":"050","shift_status":"ASSIGNED","shift_code":"CA_1","shift_business_date":"2026-12-28","shift_revision":2});
+        let (mut d,rx)=setup_g4b_dashboard(vec![row.clone()]);
+        let sg=d.cmd_queue.session_gen();
+        let ctx=egui::Context::default();configure(&ctx);
+        assert!(d.open_shift_change_for_rows(&[&row]));
+        let req=d.shift_change_dialog.as_ref().unwrap().req_id;
+        let _=rx.try_recv().expect("initial preview");
+        finish_in_flight(&mut d);
+        let prev=serde_json::json!({"summary":{"affected_employee_count":1,"total_affected_device_count":1,"extra_affected_device_count":0,"unresolved_time_count":1,"skipped_count":0},"groups":[{"employee_code":"050","business_date":"2026-12-28","current_shift_revision":2,"selected_device_keys":[dk],"all_device_keys":[dk],"all_sessions":{dk.clone():"sess-ui"},"unresolved_device_keys":[]}],"unresolved_time_devices":[{"device_key":dk,"serial":"PDA-UI","employee_code":"050","shift_status_label":"Chờ xác minh"}],"skipped":[]});
+        assert!(d.apply_shift_preview_update(ShiftPreviewUpdate{req_id:req,resolve_business_date:None,result:Ok(prev)},Some(sg)));
+        let groups=model::build_shift_change_groups(d.shift_change_dialog.as_ref().unwrap().preview.as_ref().unwrap()["groups"].as_array().unwrap()).unwrap();
+        let idem="shift-idem-4a-ui".to_owned();
+        g4b_frame(&ctx,&mut d);
+        let date_rect=d.test_rects.get("shift:resolve_date_btn").copied().expect("date button rect");
+        g4b_click(&ctx,&mut d,"shift:resolve_date_btn");
+        assert!(d.shift_change_dialog.as_ref().unwrap().resolve_cal_open,"calendar opens normally before uncertain");
+        assert!(d.dispatch_shift_change("CA_HC".into(),groups.clone(),String::new(),idem.clone(),false));
+        let _=rx.try_recv().expect("change sent");
+        finish_in_flight(&mut d);
+        assert!(d.apply_shift_change_update(ShiftChangeUpdate{req_id:req,idempotency_key:idem.clone(),result:Err("timeout".into()),uncertain:true},Some(sg)));
+        let _date_rect=date_rect;
+        d.test_rects.clear();
+        g4b_frame(&ctx,&mut d);
+        assert!(d.test_rects.contains_key("shift:retry_change"),"retry button must render while uncertain");
+        assert!(!d.test_rects.contains_key("shift:apply_change"),"fresh apply must not render while uncertain");
+        assert_eq!(d.shift_change_dialog.as_ref().unwrap().resolve_date_input,model::format_iso_date(model::vn_today()));
+        let date_before=d.shift_change_dialog.as_ref().unwrap().resolve_date_input.clone();
+        g4b_click(&ctx,&mut d,"shift:resolve_date_btn");
+        {
+            let dlg=d.shift_change_dialog.as_ref().unwrap();
+            assert!(!dlg.resolve_cal_open,"disabled date button must not open the calendar");
+            assert_eq!(dlg.resolve_date_input,date_before);
+            assert!(dlg.submit_uncertain);
+            assert_eq!(dlg.idempotency_key,idem);
+        }
+        assert!(rx.try_recv().is_err(),"no command from locked date button");
+        g4b_click(&ctx,&mut d,"shift:retry_change");
+        match unwrap_cmd(rx.try_recv().expect("UI retry sent")){
+            Cmd::ShiftChange{shift_code,groups:sent_groups,reason,idempotency_key,..}=>{
+                assert_eq!(shift_code,"CA_HC");
+                assert_eq!(sent_groups,groups);
+                assert_eq!(reason,"");
+                assert_eq!(idempotency_key,idem);
+            }
+            _=>panic!("expected exact ShiftChange retry from UI"),
+        }
+        {
+            let dlg=d.shift_change_dialog.as_ref().unwrap();
+            assert!(dlg.submitting);
+            assert_eq!(dlg.pending_retry_payload,Some(("CA_HC".into(),groups,String::new(),idem.clone())));
+        }
+        finish_in_flight(&mut d);
+        assert!(d.apply_shift_change_update(ShiftChangeUpdate{req_id:req,idempotency_key:idem,result:Ok(serde_json::json!({"updated_groups":[],"noop_groups":[],"skipped_groups":[]})),uncertain:false},Some(sg)));
+        g4b_frame(&ctx,&mut d);
+        assert!(!d.shift_change_dialog.as_ref().unwrap().submit_uncertain);
+    }
+    #[test]
+    fn pack7_4b2b_ui_uncertain_close_requires_confirmation_and_keeps_retry(){
+        let dk=format!("{:064x}",461);
+        let row=serde_json::json!({"device_key":dk,"serial":"PDA-CLOSE","session":"sess-close","employee":"060","shift_status":"ASSIGNED","shift_code":"CA_1","shift_business_date":"2026-12-28","shift_revision":2});
+        let (mut d,rx)=setup_g4b_dashboard(vec![row.clone()]);
+        let sg=d.cmd_queue.session_gen();
+        let ctx=egui::Context::default();configure(&ctx);
+        assert!(d.open_shift_change_for_rows(&[&row]));
+        let req=d.shift_change_dialog.as_ref().unwrap().req_id;
+        let _=rx.try_recv().expect("initial preview");
+        finish_in_flight(&mut d);
+        let prev=serde_json::json!({"summary":{"affected_employee_count":1,"total_affected_device_count":1,"extra_affected_device_count":0,"unresolved_time_count":0,"skipped_count":0},"groups":[{"employee_code":"060","business_date":"2026-12-28","current_shift_revision":2,"selected_device_keys":[dk],"all_device_keys":[dk],"all_sessions":{dk.clone():"sess-close"},"unresolved_device_keys":[]}],"unresolved_time_devices":[],"skipped":[]});
+        assert!(d.apply_shift_preview_update(ShiftPreviewUpdate{req_id:req,resolve_business_date:None,result:Ok(prev)},Some(sg)));
+        let groups=model::build_shift_change_groups(d.shift_change_dialog.as_ref().unwrap().preview.as_ref().unwrap()["groups"].as_array().unwrap()).unwrap();
+        let idem="shift-idem-4b2b-close".to_owned();
+        assert!(d.dispatch_shift_change("CA_HC".into(),groups.clone(),String::new(),idem.clone(),false));
+        let _=rx.try_recv().expect("change sent");
+        finish_in_flight(&mut d);
+        assert!(d.apply_shift_change_update(ShiftChangeUpdate{req_id:req,idempotency_key:idem.clone(),result:Err("timeout".into()),uncertain:true},Some(sg)));
+        // First Đóng click: keep the dialog, exact payload and key; no command is sent.
+        d.test_rects.clear();
+        g4b_frame(&ctx,&mut d);
+        g4b_click(&ctx,&mut d,"shift:close");
+        {
+            let dlg=d.shift_change_dialog.as_ref().expect("uncertain close must keep the dialog");
+            assert!(dlg.confirm_discard_retry);
+            assert!(dlg.submit_uncertain);
+            assert_eq!(dlg.idempotency_key,idem);
+            assert_eq!(dlg.pending_retry_payload,Some(("CA_HC".into(),groups.clone(),String::new(),idem.clone())));
+        }
+        assert!(rx.try_recv().is_err(),"Đóng while uncertain must not send a command");
+        d.test_rects.clear();
+        g4b_frame(&ctx,&mut d);
+        assert!(d.test_rects.contains_key("shift:discard_back"));
+        assert!(d.test_rects.contains_key("shift:discard_confirm"));
+        assert!(!d.test_rects.contains_key("shift:retry_change"),"confirm mode must block retry/apply controls");
+        assert!(!d.test_rects.contains_key("shift:resolve_date_btn"));
+        // Quay lại: only clears the confirmation, keeps payload/key, retry sends the exact request.
+        g4b_click(&ctx,&mut d,"shift:discard_back");
+        {
+            let dlg=d.shift_change_dialog.as_ref().expect("Quay lại must keep the dialog");
+            assert!(!dlg.confirm_discard_retry);
+            assert!(dlg.submit_uncertain);
+            assert_eq!(dlg.idempotency_key,idem);
+            assert_eq!(dlg.pending_retry_payload,Some(("CA_HC".into(),groups.clone(),String::new(),idem.clone())));
+        }
+        assert!(rx.try_recv().is_err(),"Quay lại must not send a command");
+        d.test_rects.clear();
+        g4b_frame(&ctx,&mut d);
+        assert!(d.test_rects.contains_key("shift:retry_change"));
+        g4b_click(&ctx,&mut d,"shift:retry_change");
+        match unwrap_cmd(rx.try_recv().expect("exact retry from UI")){
+            Cmd::ShiftChange{shift_code,groups:sent_groups,reason,idempotency_key,..}=>{
+                assert_eq!(shift_code,"CA_HC");
+                assert_eq!(sent_groups,groups);
+                assert_eq!(reason,"");
+                assert_eq!(idempotency_key,idem);
+            }
+            _=>panic!("expected exact ShiftChange retry"),
+        }
+        {
+            let dlg=d.shift_change_dialog.as_ref().unwrap();
+            assert!(dlg.submitting);
+            assert!(dlg.submit_uncertain);
+            assert_eq!(dlg.pending_retry_payload,Some(("CA_HC".into(),groups.clone(),String::new(),idem.clone())));
+        }
+        // Retry in flight: close must be refused without losing the pending exact retry.
+        d.test_rects.clear();
+        g4b_frame(&ctx,&mut d);
+        g4b_click(&ctx,&mut d,"shift:close");
+        {
+            let dlg=d.shift_change_dialog.as_ref().expect("in-flight retry must not be closed away");
+            assert!(dlg.submitting);
+            assert!(!dlg.confirm_discard_retry);
+            assert_eq!(dlg.idempotency_key,idem);
+            assert_eq!(dlg.pending_retry_payload,Some(("CA_HC".into(),groups.clone(),String::new(),idem.clone())));
+        }
+        assert!(rx.try_recv().is_err());
+        finish_in_flight(&mut d);
+        assert!(d.apply_shift_change_update(ShiftChangeUpdate{req_id:req,idempotency_key:idem.clone(),result:Err("timeout-again".into()),uncertain:true},Some(sg)));
+        {
+            let dlg=d.shift_change_dialog.as_ref().unwrap();
+            assert!(dlg.submit_uncertain);
+            assert!(!dlg.submitting);
+            assert!(!dlg.confirm_discard_retry);
+        }
+        // Title-bar X maps to open=false and the same production close helper; the X widget itself is not clicked here.
+        assert!(!d.shift_change_dialog.as_mut().unwrap().request_close(false));
+        {
+            let dlg=d.shift_change_dialog.as_ref().unwrap();
+            assert!(dlg.confirm_discard_retry);
+            assert!(dlg.submit_uncertain);
+            assert_eq!(dlg.idempotency_key,idem);
+            assert_eq!(dlg.pending_retry_payload,Some(("CA_HC".into(),groups.clone(),String::new(),idem.clone())));
+        }
+        assert!(rx.try_recv().is_err());
+        // Repeated title-bar X while confirmation is open must keep the warning and exact retry state.
+        for _ in 0..2{
+            assert!(!d.shift_change_dialog.as_mut().unwrap().request_close(false));
+            let dlg=d.shift_change_dialog.as_ref().expect("repeated X must keep the dialog");
+            assert!(dlg.confirm_discard_retry);
+            assert!(dlg.submit_uncertain);
+            assert_eq!(dlg.idempotency_key,idem);
+            assert_eq!(dlg.pending_retry_payload,Some(("CA_HC".into(),groups.clone(),String::new(),idem.clone())));
+            assert!(rx.try_recv().is_err());
+        }
+        // In-flight retry cannot be discarded even if explicit_discard=true.
+        {
+            let mut in_flight_dlg=d.shift_change_dialog.as_ref().unwrap().clone();
+            in_flight_dlg.submitting=true;
+            assert!(!in_flight_dlg.request_close(false));
+            assert!(!in_flight_dlg.request_close(true));
+            assert!(in_flight_dlg.confirm_discard_retry);
+            assert!(in_flight_dlg.submit_uncertain);
+            assert_eq!(in_flight_dlg.idempotency_key,idem);
+            assert_eq!(in_flight_dlg.pending_retry_payload,Some(("CA_HC".into(),groups.clone(),String::new(),idem.clone())));
+        }
+        d.test_rects.clear();
+        g4b_frame(&ctx,&mut d);
+        assert!(d.test_rects.contains_key("shift:discard_back"));
+        assert!(d.test_rects.contains_key("shift:discard_confirm"));
+        // Vẫn đóng: allowed to discard, sends no command.
+        g4b_click(&ctx,&mut d,"shift:discard_confirm");
+        assert!(d.shift_change_dialog.is_none());
+        assert!(rx.try_recv().is_err(),"Vẫn đóng must not send a command");
+        // Normal close still closes in one step without a confirmation step.
+        assert!(d.open_shift_change_for_rows(&[&row]));
+        let _req2=d.shift_change_dialog.as_ref().unwrap().req_id;
+        let _=rx.try_recv().expect("normal preview");
+        finish_in_flight(&mut d);
+        d.test_rects.clear();
+        g4b_frame(&ctx,&mut d);
+        assert!(d.test_rects.contains_key("shift:close"));
+        g4b_click(&ctx,&mut d,"shift:close");
+        assert!(d.shift_change_dialog.is_none(),"normal close must not require confirmation");
+        assert!(rx.try_recv().is_err());
+        // Mandatory cleanup on losing online must still discard even mid-confirmation.
+        assert!(d.open_shift_change_for_rows(&[&row]));
+        let req3=d.shift_change_dialog.as_ref().unwrap().req_id;
+        let _=rx.try_recv().expect("cleanup preview");
+        finish_in_flight(&mut d);
+        let prev3=serde_json::json!({"summary":{"affected_employee_count":1,"total_affected_device_count":1,"extra_affected_device_count":0,"unresolved_time_count":0,"skipped_count":0},"groups":[{"employee_code":"060","business_date":"2026-12-28","current_shift_revision":2,"selected_device_keys":[dk],"all_device_keys":[dk],"all_sessions":{dk.clone():"sess-close"},"unresolved_device_keys":[]}],"unresolved_time_devices":[],"skipped":[]});
+        assert!(d.apply_shift_preview_update(ShiftPreviewUpdate{req_id:req3,resolve_business_date:None,result:Ok(prev3)},Some(sg)));
+        let groups3=model::build_shift_change_groups(d.shift_change_dialog.as_ref().unwrap().preview.as_ref().unwrap()["groups"].as_array().unwrap()).unwrap();
+        let idem3="shift-idem-4b2b-cleanup".to_owned();
+        assert!(d.dispatch_shift_change("CA_2".into(),groups3,String::new(),idem3.clone(),false));
+        let _=rx.try_recv().expect("cleanup change");
+        finish_in_flight(&mut d);
+        assert!(d.apply_shift_change_update(ShiftChangeUpdate{req_id:req3,idempotency_key:idem3,result:Err("timeout-cleanup".into()),uncertain:true},Some(sg)));
+        assert!(!d.shift_change_dialog.as_mut().unwrap().request_close(false));
+        assert!(d.shift_change_dialog.as_ref().unwrap().confirm_discard_retry);
+        d.online=false;
+        g4b_frame(&ctx,&mut d);
+        assert!(d.shift_change_dialog.is_none(),"losing online must still force-close the dialog");
+    }
+    #[test]
+    fn pack7_3b_multi_column_pda_sort_priority_toggle_reset_filter_and_target_identity(){
+        let mut d=Dashboard::empty();
+        d.stats=Some(serde_json::json!({"shift_v1":true}));
+        let mk=|n:u8,serial:&str,shift:&str,ncc:&str,bat:u32,emp:&str|->Value{
+            serde_json::json!({
+                "device_key":format!("{:064x}",n),
+                "serial":serial,
+                "session":if shift.is_empty(){""}else{"s1"},
+                "shift_status":if shift.is_empty(){"IDLE"}else{"ASSIGNED"},
+                "shift_code":shift,
+                "contractor":ncc,
+                "battery":bat,
+                "employee":emp,
+                "full_name":emp,
+            })
+        };
+        // Interleaved data + duplicate (Ca, NCC) with distinct device_keys & battery
+        d.rows=vec![
+            mk(5,"PDA-05","CA_2","Zeta",20,"NV5"),
+            mk(2,"PDA-02","CA_1","Beta",80,"NV2"),
+            mk(4,"PDA-04","CA_2","Alpha",95,"NV4"),
+            mk(1,"PDA-01","CA_1","Alpha",40,"NV1"),
+            mk(6,"PDA-06","CA_1","Alpha",10,"NV6"), // duplicate Ca=CA_1, NCC=Alpha
+            mk(3,"PDA-03","CA_1","",50,"NV3"),       // empty NCC -> sorted last within CA_1
+        ];
+        for (n,pct) in [(5u8,20u8),(2,80),(4,95),(1,40),(6,10),(3,50)]{
+            d.live_batteries.insert(format!("{:064x}",n),Battery{pct,charging:false,revision:1,generation:0});
+        }
+        // Default OFF: single sort (0, true)
+        assert!(!d.multi_sort_enabled);
+        assert_eq!(d.device_sort,(0,true));
+        let vis_serials=|d:&Dashboard|->Vec<String>{
+            d.visible().into_iter().map(|i|string(&d.rows[i],"serial").to_owned()).collect()
+        };
+        assert_eq!(vis_serials(&d),vec!["PDA-01","PDA-02","PDA-03","PDA-04","PDA-05","PDA-06"]);
+
+        // Turn ON multi-sort from untouched default, click NCC (9) then Ca (7)
+        d.set_multi_sort_enabled(true);
+        assert!(d.device_sort_chain.is_empty());
+        d.click_device_sort_column(9); // NCC 1↑
+        d.click_device_sort_column(7); // Ca 1↑, NCC 2↑
+        assert_eq!(d.device_sort_chain,vec![(7,true),(9,true)]);
+        assert_eq!(d.device_sort_header_label("Ca",7),"Ca 1↑");
+        assert_eq!(d.device_sort_header_label("NCC",9),"NCC 2↑");
+        assert_eq!(d.device_sort_header_label("Nghiệp vụ",11),"Nghiệp vụ");
+        // Groups by Ca first (CA_1 then CA_2), within CA_1 by NCC (Alpha, Alpha [tie-break device_key 1<6], Beta, empty), within CA_2 (Alpha, Zeta)
+        assert_eq!(vis_serials(&d),vec!["PDA-01","PDA-06","PDA-02","PDA-03","PDA-04","PDA-05"]);
+
+        // 3rd column: click Pin (6) -> Pin 1↑, Ca 2↑, NCC 3↑ (numeric 10 < 20 < 40 < 50 < 80 < 95)
+        d.click_device_sort_column(6);
+        assert_eq!(d.device_sort_chain,vec![(6,true),(7,true),(9,true)]);
+        assert_eq!(vis_serials(&d),vec!["PDA-06","PDA-05","PDA-01","PDA-03","PDA-02","PDA-04"]);
+
+        // Re-click NCC (9) -> flips NCC to desc and promotes to priority 1, no duplicate, keeps Pin 2↑, Ca 3↑
+        d.click_device_sort_column(9);
+        assert_eq!(d.device_sort_chain,vec![(9,false),(6,true),(7,true)]);
+        assert_eq!(d.device_sort_header_label("NCC",9),"NCC 1↓");
+        assert_eq!(d.device_sort_header_label("Pin",6),"Pin 2↑");
+        assert_eq!(d.device_sort_header_label("Ca",7),"Ca 3↑");
+        // NCC desc: Zeta -> Beta -> Alpha (within Alpha: Pin 10 < 40 < 95) -> empty last
+        assert_eq!(vis_serials(&d),vec!["PDA-05","PDA-02","PDA-06","PDA-01","PDA-04","PDA-03"]);
+
+        // Filter + selection target identity by device_key survives refresh/reorder
+        let target_dk=format!("{:064x}",6);
+        d.selected.insert(target_dk.clone());
+        d.focused_device=Some(target_dk.clone());
+        d.search="Alpha".into();
+        assert_eq!(vis_serials(&d),vec!["PDA-06","PDA-01","PDA-04"]);
+        d.rows.reverse(); // simulate sync reordering rows
+        assert_eq!(vis_serials(&d),vec!["PDA-06","PDA-01","PDA-04"]);
+        assert_eq!(d.selected_rows().len(),1);
+        assert_eq!(string(d.selected_rows()[0],"device_key"),target_dk);
+        d.search.clear();
+
+        // Turn OFF multi-sort -> clears chain and resets to (0, true) once; turning ON again does NOT resurrect old chain
+        d.set_multi_sort_enabled(false);
+        assert!(d.device_sort_chain.is_empty());
+        assert_eq!(d.device_sort,(0,true));
+        d.set_multi_sort_enabled(true);
+        assert!(d.device_sort_chain.is_empty(),"re-enabling must not resurrect old chain");
+
+        // Single-sort pick preserved when turning multi-sort ON
+        d.set_multi_sort_enabled(false);
+        d.click_device_sort_column(9); // single sort NCC asc
+        assert_eq!(d.device_sort,(9,true));
+        d.set_multi_sort_enabled(true);
+        assert_eq!(d.device_sort_chain,vec![(9,true)],"enabling multi-sort preserves user single-sort criterion");
+        // app_sort remains untouched
+        assert_eq!(d.app_sort,(0,true));
+    }
+
+    #[test]
+    fn pack7_3c_confirm_without_reason_required_optional_cancel_and_guards(){
+        // 1. All transparent auto-reason constants satisfy strict valid_reason validator (validators NOT relaxed!)
+        for r in [
+            AUTO_REASON_FORCE_RETURN,
+            AUTO_REASON_FORCE_RECALL,
+            AUTO_REASON_SOFT_DELETE,
+            AUTO_REASON_LAUNCHER_HANDOVER,
+            AUTO_REASON_LAUNCHER_REVOKE,
+            AUTO_REASON_EMERGENCY_DELETE,
+            AUTO_REASON_FORCE_RETURN_IMMEDIATE,
+            AUTO_REASON_RECALL_BATCH,
+            AUTO_REASON_REASSIGN,
+            AUTO_REASON_NOTICE_REVOKE,
+        ]{
+            assert!(valid_reason(r).is_ok(),"auto reason must pass strict validator: {r}");
+            assert!(r.starts_with("[Manager tự ghi]"));
+        }
+        assert!(valid_reason("").is_err(),"validator must still reject empty reason");
+        assert!(valid_reason("   ").is_err(),"validator must still reject whitespace reason");
+        assert!(valid_reason("bad\u{0007}").is_err(),"validator must still reject control chars");
+
+        let ctx=egui::Context::default();
+        configure(&ctx);
+        apply_theme(&ctx,true);
+        let (tx,rx)=mpsc::channel();
+        let (_tx_u,rx_u)=mpsc::channel();
+        let mut d=Dashboard::empty();
+        d.tx=Some(tx);d.rx=Some(rx_u);
+        d.authenticated=true;d.online=true;d.user="tamnv2".into();d.page=Page::Pda;
+        d.server_supports_immediate_force_return=true;
+        let dk1=format!("{:064x}",21);
+        let dk2=format!("{:064x}",22);
+        d.rows=vec![
+            serde_json::json!({"device_key":dk1,"serial":"PDA-21","model":"MT90","state_rev":5,"loan_rev":2,"session":"sess-21","employee":"NV21"}),
+            serde_json::json!({"device_key":dk2,"serial":"PDA-22","model":"MT90","state_rev":3,"loan_rev":1,"session":"sess-22","employee":"NV22"}),
+        ];
+        let screen=egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1366.0,768.0));
+        let frame=|d:&mut Dashboard,events:Vec<egui::Event>|{
+            let _=ctx.run(egui::RawInput{screen_rect:Some(screen),events,..Default::default()},|ctx|{d.render(ctx);});
+        };
+        let settle=|d:&mut Dashboard|{
+            frame(d,vec![]);
+            frame(d,vec![]);
+        };
+        let click=|d:&mut Dashboard,key:&str|{
+            settle(d);
+            let pos=d.test_rects[key].center();
+            frame(d,vec![egui::Event::PointerMoved(pos),egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed:true,modifiers:egui::Modifiers::NONE}]);
+            frame(d,vec![egui::Event::PointerMoved(pos),egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed:false,modifiers:egui::Modifiers::NONE}]);
+            frame(d,vec![]);
+        };
+
+        // 2. Force-return (required reason): Cancel does NOT send; Confirm sends fixed transparent reason without typing
+        d.force_target=Some(ForceTarget{operation:"force-return",device_key:dk1.clone(),serial:"PDA-21".into(),model:"MT90".into(),revision:5,reason:"old stale draft".into(),to_actor:String::new()});
+        click(&mut d,"force:cancel");
+        assert!(d.force_target.is_none());
+        assert!(rx.try_recv().is_err(),"Cancel must not send command");
+
+        d.force_target=Some(ForceTarget{operation:"force-return",device_key:dk1.clone(),serial:"PDA-21".into(),model:"MT90".into(),revision:5,reason:"stale draft ignored".into(),to_actor:String::new()});
+        click(&mut d,"force:confirm");
+        match unwrap_cmd(rx.try_recv().expect("ForceReturn sent")){
+            Cmd::ForceReturn(k,rev,reason)=>{
+                assert_eq!(k,dk1);
+                assert_eq!(rev,5);
+                assert_eq!(reason,AUTO_REASON_FORCE_RETURN,"must use fixed transparent reason, not stale draft");
+            }
+            _=>panic!("expected Cmd::ForceReturn"),
+        }
+        finish_in_flight(&mut d);d.busy=false;
+
+        // 3. Soft-delete (OWNER required): non-OWNER still blocked even without reason input
+        d.user="normal_mgr".into();
+        d.force_target=Some(ForceTarget{operation:"soft-delete",device_key:dk1.clone(),serial:"PDA-21".into(),model:"MT90".into(),revision:5,reason:String::new(),to_actor:String::new()});
+        click(&mut d,"force:confirm");
+        assert!(rx.try_recv().is_err(),"non-OWNER must stay blocked on soft-delete");
+        d.force_target=None;
+        d.user="tamnv2".into();
+
+        // 4. Emergency delete (OWNER + proof + emergency ack): missing proof or missing ack STILL blocks!
+        d.delete_target=Some((dk1.clone(),"PDA-21".into(),5));
+        d.delete_proof.clear();
+        d.delete_emergency_ack=true;
+        click(&mut d,"delete:confirm");
+        assert!(rx.try_recv().is_err(),"missing OTP proof must stay blocked");
+
+        d.delete_proof="123456".into();
+        d.delete_emergency_ack=false;
+        click(&mut d,"delete:confirm");
+        assert!(rx.try_recv().is_err(),"missing emergency ack must stay blocked");
+
+        d.delete_emergency_ack=true;
+        d.delete_idem_key="del-pack7-3c-fixed".into();
+        click(&mut d,"delete:confirm");
+        match unwrap_cmd(rx.try_recv().expect("Emergency DeleteDevice sent")){
+            Cmd::DeleteDevice{device,mode,reason,idempotency_key,..}=>{
+                assert_eq!(device,dk1);
+                assert_eq!(mode,"emergency");
+                assert_eq!(reason,AUTO_REASON_EMERGENCY_DELETE);
+                assert_eq!(idempotency_key,"del-pack7-3c-fixed");
+            }
+            _=>panic!("expected Cmd::DeleteDevice"),
+        }
+        finish_in_flight(&mut d);d.busy=false;
+
+        // 5. Recall batch (required reason) & single recall (optional -> empty) & server-immediate (requires ack)
+        d.recall_session_gen=d.cmd_queue.session_gen();
+        d.recall_preview_targets=vec![
+            model::ForceReturnTarget{device_key:dk1.clone(),serial:"PDA-21".into(),employee:"NV21".into(),session:"sess-21".into(),loan_rev:2,state_rev:5,online:true,return_pending:false},
+            model::ForceReturnTarget{device_key:dk2.clone(),serial:"PDA-22".into(),employee:"NV22".into(),session:"sess-22".into(),loan_rev:1,state_rev:3,online:true,return_pending:false},
+        ];
+        d.recall_targets=vec![
+            (dk1.clone(),"sess-21".into(),2,5),
+            (dk2.clone(),"sess-22".into(),1,3),
+        ];
+        d.recall_mode_immediate=false;
+        click(&mut d,"recall:confirm");
+        match unwrap_cmd(rx.try_recv().expect("Recall batch sent")){
+            Cmd::V2Batch{op,keys,extra}=>{
+                assert_eq!(op,"recall");
+                assert_eq!(keys,vec![dk1.clone(),dk2.clone()]);
+                assert_eq!(extra["reason"],AUTO_REASON_RECALL_BATCH);
+            }
+            _=>panic!("expected Cmd::V2Batch recall"),
+        }
+        finish_in_flight(&mut d);d.busy=false;
+
+        // Immediate force-return: missing ack blocks; with ack sends fixed reason + keeps batch_id
+        d.recall_session_gen=d.cmd_queue.session_gen();
+        d.recall_preview_targets=vec![
+            model::ForceReturnTarget{device_key:dk1.clone(),serial:"PDA-21".into(),employee:"NV21".into(),session:"sess-21".into(),loan_rev:2,state_rev:5,online:false,return_pending:false},
+        ];
+        d.recall_targets=vec![(dk1.clone(),"sess-21".into(),2,5)];
+        d.recall_mode_immediate=true;
+        d.recall_immediate_confirm=false;
+        d.recall_batch_id="frb-pack7-3c-idem".into();
+        click(&mut d,"recall:confirm");
+        assert!(rx.try_recv().is_err(),"immediate force-return without ack must stay blocked");
+
+        d.recall_immediate_confirm=true;
+        click(&mut d,"recall:confirm");
+        match unwrap_cmd(rx.try_recv().expect("ForceReturnImmediateBatch sent")){
+            Cmd::ForceReturnImmediateBatch{batch_id,reason,items}=>{
+                assert_eq!(batch_id,"frb-pack7-3c-idem");
+                assert_eq!(reason,AUTO_REASON_FORCE_RETURN_IMMEDIATE);
+                assert_eq!(items.len(),1);
+            }
+            _=>panic!("expected Cmd::ForceReturnImmediateBatch"),
+        }
+        finish_in_flight(&mut d);d.busy=false;
+
+        // 6. Security lock (optional reason -> empty string)
+        d.sec_lock_targets=vec![dk1.clone()];
+        click(&mut d,"sec_lock:confirm");
+        match unwrap_cmd(rx.try_recv().expect("V2SecurityLock sent")){
+            Cmd::V2SecurityLock(k,reason)=>{
+                assert_eq!(k,dk1);
+                assert_eq!(reason,"");
+            }
+            _=>panic!("expected Cmd::V2SecurityLock"),
         }
     }
 }
