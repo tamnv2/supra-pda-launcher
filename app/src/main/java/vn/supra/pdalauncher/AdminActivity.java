@@ -64,9 +64,19 @@ public class AdminActivity extends Activity {
     };
     private LinearLayout uninstallList;
     private AlertDialog approvalDialog;
+    private long approvalDialogGen;
+    private final List<Runnable> approvalRowRefreshers = new ArrayList<>();
+    private final Runnable approvalUiRefresh = this::refreshApprovalRows;
+    private final android.content.SharedPreferences.OnSharedPreferenceChangeListener journalUiListener =
+        (prefs, key) -> {
+            if (isFinishing() || isDestroyed()) return;
+            leaseHandler.removeCallbacks(approvalUiRefresh);
+            leaseHandler.post(approvalUiRefresh);
+        };
     private boolean packageReceiverRegistered;
     private final android.content.BroadcastReceiver packageReceiver=new android.content.BroadcastReceiver(){
         @Override public void onReceive(Context c,Intent event){
+            ManagedApps.invalidateReport();
             if(approvalDialog!=null&&approvalDialog.isShowing()){approvalDialog.dismiss();showAppApproval();}
             refreshUninstallableApps();
         }
@@ -85,6 +95,7 @@ public class AdminActivity extends Activity {
         refreshStatus();
         leaseHandler.removeCallbacks(leaseTick);
         leaseHandler.post(leaseTick);
+        OfflineSessionJournal.prefs(this).registerOnSharedPreferenceChangeListener(journalUiListener);
         if(!packageReceiverRegistered){
             if(android.os.Build.VERSION.SDK_INT>=33)registerReceiver(packageReceiver,AndroidAppState.changes(),Context.RECEIVER_NOT_EXPORTED);
             else registerReceiver(packageReceiver,AndroidAppState.changes());
@@ -93,8 +104,11 @@ public class AdminActivity extends Activity {
     }
     @Override protected void onPause(){
         leaseHandler.removeCallbacks(leaseTick);
+        leaseHandler.removeCallbacks(approvalUiRefresh);
+        OfflineSessionJournal.prefs(this).unregisterOnSharedPreferenceChangeListener(journalUiListener);
         if(packageReceiverRegistered){unregisterReceiver(packageReceiver);packageReceiverRegistered=false;}
         if(approvalDialog!=null){approvalDialog.dismiss();approvalDialog=null;}
+        approvalRowRefreshers.clear();
         super.onPause();
     }
 
@@ -236,20 +250,48 @@ public class AdminActivity extends Activity {
     }
 
     private void showAppApproval(){
-        if(!Prefs.isAdminSession(this)){finish();return;}
+        if(!Prefs.isAdminSession(this)||isFinishing()||isDestroyed()){finish();return;}
+        final long gen = ++approvalDialogGen;
+        approvalRowRefreshers.clear();
         ScrollView scroll=new ScrollView(this);
         LinearLayout list=new LinearLayout(this);list.setOrientation(LinearLayout.VERTICAL);scroll.addView(list);
         Set<String> seen=new HashSet<>();
         for(ResolveInfo r:queryLauncherApps()){
             if(r.activityInfo==null)continue;
             String pkg=r.activityInfo.packageName;
-            if(!pkg.equals(getPackageName())&&seen.add(pkg))list.addView(appRow(r,pkg));
+            if(!pkg.equals(getPackageName())&&seen.add(pkg))list.addView(appRow(r,pkg,gen));
         }
-        approvalDialog=new AlertDialog.Builder(this).setTitle("Quản lý ứng dụng").setView(scroll)
-            .setPositiveButton("Đóng",null).show();
+        AlertDialog d=new AlertDialog.Builder(this).setTitle("Quản lý ứng dụng").setView(scroll)
+            .setPositiveButton("Đóng",null).create();
+        d.setOnDismissListener(ignored -> {
+            if(approvalDialog==d){approvalDialog=null;approvalRowRefreshers.clear();}
+        });
+        approvalDialog=d;
+        d.show();
     }
 
-    private View appRow(final ResolveInfo info, final String pkg) {
+    private void refreshApprovalRows(){
+        if(isFinishing()||isDestroyed()||approvalDialog==null||!approvalDialog.isShowing())return;
+        for(Runnable r:new ArrayList<>(approvalRowRefreshers))r.run();
+    }
+
+    private Set<String> pendingPolicyEventIds(String pkg){
+        Set<String> ids=new HashSet<>();
+        if(!OfflineSessionJournal.enrolled(this))return ids;
+        try{
+            org.json.JSONArray q=OfflineSessionJournal.pendingPolicy(this);
+            for(int i=0;i<q.length();i++){
+                org.json.JSONObject e=q.optJSONObject(i);
+                if(e!=null&&pkg.equals(e.optString("package_name",""))){
+                    String id=e.optString("event_id","");
+                    if(!id.isEmpty())ids.add(id);
+                }
+            }
+        }catch(Exception ignored){}
+        return ids;
+    }
+
+    private View appRow(final ResolveInfo info, final String pkg, final long dialogGen) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
@@ -264,13 +306,8 @@ public class AdminActivity extends Activity {
         iconLp.setMargins(0, 0, dp(12), 0);
         row.addView(icon, iconLp);
 
-        TextView name = new TextView(this);
-        boolean androidEnabled=AndroidAppState.hasEnabledLauncher(this,pkg);
-        String appStatus="";
-        if(!androidEnabled)appStatus=" • Android đã tắt";
-        else if(!AndroidAppState.launchable(this,pkg))appStatus=" • Đang bị khóa Android";
-        else if(!(OfflineSessionJournal.enrolled(this)?ManagedApps.stillMatches(this,pkg,OfflineSessionJournal.approved(this)):allowed.contains(pkg)))appStatus=" • Ẩn / chưa duyệt";
-        name.setText(String.valueOf(info.loadLabel(getPackageManager()))+appStatus);
+        final CharSequence baseLabel = info.loadLabel(getPackageManager());
+        final TextView name = new TextView(this);
         name.setTextSize(isCompactWidth() ? 13f : 14f);
         name.setTextColor(0xFF263445);
         name.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
@@ -280,36 +317,90 @@ public class AdminActivity extends Activity {
         row.addView(name, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
         final Switch toggle = new Switch(this);
-        toggle.setEnabled(androidEnabled);
-        toggle.setChecked(androidEnabled&&(OfflineSessionJournal.enrolled(this)?
-            ManagedApps.stillMatches(this,pkg,OfflineSessionJournal.approved(this)):allowed.contains(pkg)));
-        toggle.setContentDescription("Cho phép hiển thị " + info.loadLabel(getPackageManager()));
+        toggle.setContentDescription("Cho phép hiển thị " + baseLabel);
         final boolean[] restoring={false};
+        final Runnable refreshRow = () -> {
+            restoring[0]=true;
+            try{
+                boolean enrolled=OfflineSessionJournal.enrolled(AdminActivity.this);
+                boolean androidEnabled=AndroidAppState.hasEnabledLauncher(AdminActivity.this,pkg);
+                AndroidAppState.LaunchState state=AndroidAppState.launchState(AdminActivity.this,pkg);
+                boolean trackedSuspended=state==AndroidAppState.LaunchState.SUSPENDED
+                    &&EnterprisePolicy.isTrackedSuspendedByLauncher(AdminActivity.this,pkg);
+                boolean denied=enrolled&&AppAccessDecision.isDeniedPackage(pkg,OfflineSessionJournal.packageDeny(AdminActivity.this));
+                boolean pending=enrolled&&!pendingPolicyEventIds(pkg).isEmpty();
+                boolean effectiveApproved=enrolled
+                    ?ManagedApps.stillMatches(AdminActivity.this,pkg,OfflineSessionJournal.approved(AdminActivity.this))
+                    :allowed.contains(pkg);
+                String appStatus=LauncherUiDecisions.formatAdminAppStatus(
+                    androidEnabled,state.code(),trackedSuspended,enrolled,denied,pending,effectiveApproved);
+                name.setText(String.valueOf(baseLabel)+appStatus);
+                toggle.setEnabled(androidEnabled);
+                toggle.setChecked(androidEnabled&&effectiveApproved);
+            }finally{
+                restoring[0]=false;
+            }
+        };
+        approvalRowRefreshers.add(refreshRow);
+        refreshRow.run();
+
         toggle.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
             @Override public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
                 if(restoring[0])return;
                 if(!AndroidAppState.hasEnabledLauncher(AdminActivity.this,pkg)){
-                    restoring[0]=true;toggle.setChecked(false);toggle.setEnabled(false);restoring[0]=false;return;
+                    refreshRow.run();return;
                 }
                 if(!Prefs.isAdminSession(AdminActivity.this)){
-                    restoring[0]=true;toggle.setChecked(!isChecked);restoring[0]=false;finish();return;
+                    refreshRow.run();finish();return;
                 }
                 if(OfflineSessionJournal.enrolled(AdminActivity.this)){
+                    final String deviceAtClick=Prefs.getRegistryDeviceKey(AdminActivity.this);
+                    final Set<String> pendingBefore=pendingPolicyEventIds(pkg);
+                    final OfflineSessionJournal.LocalPolicyOutcomeEvent outcomeBefore=OfflineSessionJournal.lastLocalPolicyOutcome();
+                    final long seqBefore=outcomeBefore==null?0L:outcomeBefore.seq;
                     try{
                         OfflineSessionJournal.queueLocalPolicy(AdminActivity.this,pkg,isChecked);
-                        if(EnterprisePolicy.enabled(AdminActivity.this))EnterprisePolicy.sync(AdminActivity.this);
-                        ManagedSync.run(AdminActivity.this,true,null);
-                        Toast.makeText(AdminActivity.this,isChecked?"Đã phê duyệt trên PDA này":"Đã khóa trên PDA này",Toast.LENGTH_SHORT).show();
+                        final Set<String> pendingAfter=pendingPolicyEventIds(pkg);
+                        pendingAfter.removeAll(pendingBefore);
+                        final boolean newlyQueued=!pendingAfter.isEmpty();
+                        final boolean denied=AppAccessDecision.isDeniedPackage(pkg,OfflineSessionJournal.packageDeny(AdminActivity.this));
+                        final boolean effectiveAllowed=ManagedApps.stillMatches(AdminActivity.this,pkg,OfflineSessionJournal.approved(AdminActivity.this));
+                        LauncherUiDecisions.LocalToggleOutcome outcome=LauncherUiDecisions.classifyLocalToggleOutcome(
+                            isChecked,effectiveAllowed,denied,newlyQueued,false);
+                        if(EnterprisePolicy.enabled(AdminActivity.this)){
+                            try{EnterprisePolicy.sync(AdminActivity.this);}
+                            catch(RuntimeException syncErr){
+                                LauncherDiagnostics.recordOperationalEvent(AdminActivity.this,"admin_policy_sync","deferred");
+                            }
+                        }
+                        refreshRow.run();
+                        Toast.makeText(AdminActivity.this,
+                            LauncherUiDecisions.localToggleMessage(outcome,isChecked),Toast.LENGTH_LONG).show();
+                        ManagedSync.run(AdminActivity.this,true,ok->runOnUiThread(()->{
+                            if(isFinishing()||isDestroyed())return;
+                            if(!deviceAtClick.equals(Prefs.getRegistryDeviceKey(AdminActivity.this)))return;
+                            if(dialogGen==approvalDialogGen)refreshApprovalRows();
+                            OfflineSessionJournal.LocalPolicyOutcomeEvent after=OfflineSessionJournal.lastLocalPolicyOutcome();
+                            if(after!=null&&after.seq>seqBefore&&after.conflict
+                                    &&deviceAtClick.equals(after.deviceKey)&&pkg.equals(after.packageName)){
+                                Toast.makeText(AdminActivity.this,
+                                    LauncherUiDecisions.localToggleMessage(
+                                        LauncherUiDecisions.LocalToggleOutcome.CONFLICT_REVERTED,isChecked),
+                                    Toast.LENGTH_LONG).show();
+                            }else if(!ok&&newlyQueued){
+                                Toast.makeText(AdminActivity.this,
+                                    "Chưa đồng bộ được máy chủ; yêu cầu đang chờ gửi lại.",Toast.LENGTH_SHORT).show();
+                            }
+                        }));
                     }catch(Exception e){
-                        restoring[0]=true;
-                        toggle.setChecked(ManagedApps.stillMatches(AdminActivity.this,pkg,OfflineSessionJournal.approved(AdminActivity.this)));
-                        restoring[0]=false;
+                        refreshRow.run();
                         Toast.makeText(AdminActivity.this,"Không lưu được chính sách. Kiểm tra phiên quản trị.",Toast.LENGTH_LONG).show();
                     }
                     return;
                 }
                 if (isChecked) allowed.add(pkg); else allowed.remove(pkg);
                 Prefs.setAllowed(AdminActivity.this, allowed);
+                refreshRow.run();
                 if (EnterprisePolicy.enabled(AdminActivity.this)) enterpriseAction("Đồng bộ ứng dụng",()->EnterprisePolicy.approveToggle(AdminActivity.this,pkg,isChecked));
                 Toast.makeText(AdminActivity.this,
                         isChecked ? "Đã cho phép hiển thị" : "Đã ẩn ứng dụng",

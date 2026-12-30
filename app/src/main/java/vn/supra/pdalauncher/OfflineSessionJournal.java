@@ -28,6 +28,27 @@ final class OfflineSessionJournal {
     private static volatile java.util.Set<String> cachedApprovals;
     private static volatile java.util.Set<String> cachedPackageDeny;
     private static volatile boolean cachedConflict;
+    static final class LocalPolicyOutcomeEvent {
+        final String deviceKey;
+        final String packageName;
+        final String eventId;
+        final boolean conflict;
+        final long seq;
+        LocalPolicyOutcomeEvent(String deviceKey, String packageName, String eventId, boolean conflict, long seq) {
+            this.deviceKey = deviceKey == null ? "" : deviceKey;
+            this.packageName = packageName == null ? "" : packageName;
+            this.eventId = eventId == null ? "" : eventId;
+            this.conflict = conflict;
+            this.seq = seq;
+        }
+    }
+    private static final java.util.concurrent.atomic.AtomicLong LOCAL_POLICY_SEQ = new java.util.concurrent.atomic.AtomicLong();
+    private static volatile LocalPolicyOutcomeEvent lastLocalPolicyOutcome;
+    static LocalPolicyOutcomeEvent lastLocalPolicyOutcome() { return lastLocalPolicyOutcome; }
+    static boolean hasConflict(Context c) {
+        if (!enrolled(c)) return false;
+        try { current(c); return cachedConflict; } catch (Exception e) { return false; }
+    }
     private OfflineSessionJournal() {}
 
     static SharedPreferences prefs(Context c) {
@@ -453,6 +474,25 @@ final class OfflineSessionJournal {
             .put("device_policy_revision",devRev).put("package_deny",new JSONArray(deny))
             .put("approved",new JSONArray(ManagedApps.approved(j.getString("device"),policyWithLocal(j,policy),apps,deny)));
         save(c,j,state(j));
+        lastLocalPolicyOutcome = new LocalPolicyOutcomeEvent(
+                j.getString("device"),
+                event.optString("package_name",""),
+                event.optString("event_id",""),
+                conflict,
+                LOCAL_POLICY_SEQ.incrementAndGet());
+    }
+    /** Re-evaluates local approved cache against the currently stored policy and installed apps.
+     * Never changes revisions, pending queue, conflict flags, cert checks, or package_deny. */
+    static synchronized boolean recomputeApprovedFromStoredPolicy(Context c,JSONArray apps)throws Exception{
+        if(!enrolled(c)||revoked(c))return false;
+        JSONObject j=read(c);
+        java.util.Set<String> deny=packageDenySet(j);
+        JSONArray effective=policyWithLocal(j,j.getJSONArray("policy"));
+        java.util.Set<String> allowed=ManagedApps.approved(j.getString("device"),effective,apps,deny);
+        if(allowed.equals(approvalSet(j)))return false;
+        j.put("approved",new JSONArray(allowed));
+        save(c,j,state(j));
+        return true;
     }
     static synchronized void applyPolicy(Context c,JSONObject response,JSONArray apps)throws Exception{
         JSONObject j=read(c);long rev=response.getLong("policy_rev");

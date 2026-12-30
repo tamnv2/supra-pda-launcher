@@ -23,6 +23,16 @@ public class GuardService extends AccessibilityService {
     private android.database.ContentObserver settingsContentObserver;
     private boolean lastOverlayGranted;
     private String lastMeaningfulPackage,lastMeaningfulClass="";
+    private long ownerScopeGen=-1L;
+    private boolean ownerScopeConfirmed;
+    private long ownerScopeUnverifiedSince;
+    private String ownerScopeLastPkg="";
+    private void resetOwnerScopeTracking(){
+        ownerScopeGen=-1L;
+        ownerScopeConfirmed=false;
+        ownerScopeUnverifiedSince=0L;
+        ownerScopeLastPkg="";
+    }
     private final android.os.Handler maintenanceHandler=new android.os.Handler(android.os.Looper.getMainLooper());
     private final Runnable activeSync=new Runnable(){public void run(){
         if(!connected)return;
@@ -42,6 +52,13 @@ public class GuardService extends AccessibilityService {
                 NoticeOverlayService.refresh(GuardService.this);
             }
             lastOverlayGranted=overlayNow;
+        }
+        if(EnterprisePolicy.isOwner(GuardService.this)&&ownerScopeGen>=0L&&!Prefs.isPermissionFixSession()){
+            String leftPkg=ownerScopeLastPkg;
+            resetOwnerScopeTracking();
+            if(leftPkg!=null&&!leftPkg.isEmpty()&&!leftPkg.equals(getPackageName())){
+                performGlobalAction(GLOBAL_ACTION_HOME);
+            }
         }
         maintenanceHandler.postDelayed(this,5000L);
     }};
@@ -137,6 +154,7 @@ public class GuardService extends AccessibilityService {
 
     @Override public void onDestroy() {
         connected=false;if(active==this)active=null;
+        resetOwnerScopeTracking();
         maintenanceHandler.removeCallbacks(maintenanceExpiry);maintenanceHandler.removeCallbacks(activeSync);
         if(settingsContentObserver!=null){try{getContentResolver().unregisterContentObserver(settingsContentObserver);}catch(RuntimeException ignored){ }settingsContentObserver=null;}
         if(settingsPolicyReceiver!=null){try{unregisterReceiver(settingsPolicyReceiver);}catch(RuntimeException ignored){ }settingsPolicyReceiver=null;}
@@ -158,6 +176,44 @@ public class GuardService extends AccessibilityService {
         try{org.json.JSONObject m=OfflineSessionJournal.maintenance(this);return m!=null&&m.optBoolean("policy_released")&&!EnterprisePolicy.ownerPresentVerified(this);}
         catch(Exception e){return false;}
     }
+    private boolean handleOwnerScopeNoise(boolean isWindowStateChanged, String pkg, String className) {
+        PermissionChecklist.ScopeSession scope = Prefs.permissionScopeSession();
+        if (scope == null) return false;
+        if (scope.dialogGeneration != ownerScopeGen) {
+            ownerScopeGen = scope.dialogGeneration;
+            ownerScopeConfirmed = false;
+            ownerScopeUnverifiedSince = 0L;
+            ownerScopeLastPkg = "";
+        }
+        boolean locked = LockController.gate(this) || TimedLock.active(this);
+        long nowElapsed = android.os.SystemClock.elapsedRealtime();
+        LauncherUiDecisions.ScopeEventVerdict verdict = scope.evaluateEvent(
+                nowElapsed,
+                Prefs.getRegistryDeviceKey(this),
+                OfflineSessionJournal.revoked(this),
+                OfflineSessionJournal.maintenanceLocked(this),
+                locked,
+                connected,
+                isWindowStateChanged,
+                pkg,
+                className,
+                ownerScopeConfirmed,
+                ownerScopeUnverifiedSince);
+        if (verdict == LauncherUiDecisions.ScopeEventVerdict.ALLOW_CONFIRMED) {
+            ownerScopeConfirmed = true;
+            ownerScopeUnverifiedSince = 0L;
+            ownerScopeLastPkg = pkg;
+            return false;
+        }
+        if (verdict == LauncherUiDecisions.ScopeEventVerdict.IGNORE_NOISE) {
+            if (isWindowStateChanged && ownerScopeUnverifiedSince <= 0L) {
+                ownerScopeUnverifiedSince = nowElapsed;
+            }
+            return true;
+        }
+        return false;
+    }
+
     @Override public void onAccessibilityEvent(AccessibilityEvent event) {
         if(releaseRequested()){disableSelf();return;}
         if (event == null || event.getPackageName() == null) return;
@@ -167,8 +223,17 @@ public class GuardService extends AccessibilityService {
         // Dedicated strict check for an active Owner permission-fix session BEFORE the early Owner return.
         // Outside a scoped permission session, Owner continues returning early unchanged.
         if (EnterprisePolicy.isOwner(this)) {
+            if (pkg.equals(getPackageName())) {
+                resetOwnerScopeTracking();
+                return;
+            }
             if (Prefs.isPermissionFixSession() && !pkg.equals(getPackageName()) && !isAlwaysAllowedSystem(pkg)) {
+                boolean isWindowStateChanged = event.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED;
+                if (handleOwnerScopeNoise(isWindowStateChanged, pkg, className)) {
+                    return;
+                }
                 if (!Prefs.allowsScopedSettingsScreen(this, pkg, className)) {
+                    resetOwnerScopeTracking();
                     Prefs.clearPermissionFixSession();
                     performGlobalAction(GLOBAL_ACTION_HOME);
                 }
@@ -270,6 +335,7 @@ public class GuardService extends AccessibilityService {
 
     @Override public boolean onUnbind(android.content.Intent intent) {
         connected=false;if(active==this)active=null;
+        resetOwnerScopeTracking();
         return super.onUnbind(intent);
     }
 

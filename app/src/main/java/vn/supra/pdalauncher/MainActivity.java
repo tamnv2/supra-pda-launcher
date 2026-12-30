@@ -72,12 +72,15 @@ public class MainActivity extends Activity {
     private static final int REQ_BT_CONNECT = 4306;
     private final Runnable permissionScopeExpiry = () -> {
         Prefs.clearPermissionFixSession();
+        if (isFinishing() || isDestroyed()) return;
         try { finishActivity(REQ_PERMISSION_SETTINGS); } catch (RuntimeException ignored) { }
         if (permissionDialog != null && permissionDialog.isShowing()) {
             permissionDialog.dismiss();
             permissionDialog = null;
         }
     };
+    private final NetworkDiagnostics.RateLimiter launchBlockLogLimiter =
+            new NetworkDiagnostics.RateLimiter(30_000L, 12);
     private TextView developerIcon;
     private LinearLayout deviceIdentityCard;
     private ImageView deviceBarcode;
@@ -155,6 +158,39 @@ public class MainActivity extends Activity {
     private long discoveryInterval=5000L;
     private final Runnable managedUiRefresh=()->{if(!isFinishing()&&!isDestroyed()){refreshManagedSession();loadAllowedApps();}};
     private final android.content.SharedPreferences.OnSharedPreferenceChangeListener journalUiListener=(prefs,key)->{handler.removeCallbacks(managedUiRefresh);handler.post(managedUiRefresh);};
+    private final Runnable enterpriseUiRefresh=()->{if(!isFinishing()&&!isDestroyed()){lastAllowedKey="";loadAllowedApps();}};
+    private final android.content.SharedPreferences.OnSharedPreferenceChangeListener enterprisePolicyListener=(prefs,key)->{handler.removeCallbacks(enterpriseUiRefresh);handler.post(enterpriseUiRefresh);};
+    private final java.util.concurrent.atomic.AtomicBoolean packageRecomputeQueued=new java.util.concurrent.atomic.AtomicBoolean();
+    private final java.util.concurrent.atomic.AtomicBoolean packageRecomputeDirty=new java.util.concurrent.atomic.AtomicBoolean();
+    private void recomputeLocalPolicyForPackageChange(){
+        packageRecomputeDirty.set(true);
+        if(!packageRecomputeQueued.compareAndSet(false,true))return;
+        final Context app=getApplicationContext();
+        MANAGED_IO.execute(()->{
+            boolean changed=false;
+            try{
+                for(int pass=0;pass<3&&packageRecomputeDirty.getAndSet(false);pass++){
+                    if(OfflineSessionJournal.enrolled(app)&&!OfflineSessionJournal.revoked(app)){
+                        org.json.JSONArray apps=ManagedApps.syncSnapshot(app);
+                        changed|=OfflineSessionJournal.recomputeApprovedFromStoredPolicy(app,apps);
+                    }
+                    if(EnterprisePolicy.enabled(app)){
+                        long before=EnterprisePolicy.stateEpoch();
+                        try{EnterprisePolicy.sync(app);}catch(RuntimeException ignored){}
+                        changed|=EnterprisePolicy.stateEpoch()!=before;
+                    }
+                }
+            }catch(Exception ignored){
+                LauncherDiagnostics.recordOperationalEvent(app,"managed_pkg_recompute","deferred");
+            }finally{
+                packageRecomputeQueued.set(false);
+            }
+            if(changed){
+                handler.removeCallbacks(enterpriseUiRefresh);
+                handler.post(enterpriseUiRefresh);
+            }
+        });
+    }
     private final Runnable managedTick=new Runnable(){public void run(){if(OfflineSessionJournal.revoked(MainActivity.this)){showRevokedScreen();return;}ManagedEvents.tick(MainActivity.this,()->handler.post(()->discoverIfNeeded(true)));syncManaged(false);updateDeviceConditionUi();showManagedNotice();if(noticeForeground&&noticeDialog==null)RemoteApkInstall.showConfirmation(MainActivity.this);discoverIfNeeded(false);if(TimedLock.reconcile(MainActivity.this)){refreshManagedSession();loadAllowedApps();}if(TimedLock.active(MainActivity.this)||(timedLockPanel!=null&&timedLockPanel.getVisibility()==View.VISIBLE)){refreshManagedSession();loadAllowedApps();}handler.postDelayed(this,5000L);}};
     private String discoveryStatus="Đang đồng bộ danh tính";
     private static final int LOCAL_MAINTENANCE=4202;
@@ -262,7 +298,10 @@ public class MainActivity extends Activity {
     private boolean packageReceiverRegistered;
     private final android.content.BroadcastReceiver packageReceiver=new android.content.BroadcastReceiver(){
         @Override public void onReceive(Context c,Intent event){
-            lastAllowedKey="";loadAllowedApps();syncManaged(false);
+            ManagedApps.invalidateReport();
+            lastAllowedKey="";loadAllowedApps();
+            recomputeLocalPolicyForPackageChange();
+            syncManaged(false);
         }
     };
 
@@ -273,6 +312,7 @@ public class MainActivity extends Activity {
         startWifiIndicator();
         noticeForeground=true;
         OfflineSessionJournal.prefs(this).registerOnSharedPreferenceChangeListener(journalUiListener);
+        EnterprisePolicy.prefs(this).registerOnSharedPreferenceChangeListener(enterprisePolicyListener);
         if(!packageReceiverRegistered){
             if(android.os.Build.VERSION.SDK_INT>=33)registerReceiver(packageReceiver,AndroidAppState.changes(),Context.RECEIVER_NOT_EXPORTED);
             else registerReceiver(packageReceiver,AndroidAppState.changes());
@@ -353,6 +393,7 @@ public class MainActivity extends Activity {
         super.onPause();
         stopWifiIndicator();
         OfflineSessionJournal.prefs(this).unregisterOnSharedPreferenceChangeListener(journalUiListener);handler.removeCallbacks(managedUiRefresh);
+        EnterprisePolicy.prefs(this).unregisterOnSharedPreferenceChangeListener(enterprisePolicyListener);handler.removeCallbacks(enterpriseUiRefresh);
         if(packageReceiverRegistered){unregisterReceiver(packageReceiver);packageReceiverRegistered=false;}
         if(ringerReceiverRegistered){try{unregisterReceiver(ringerReceiver);}catch(Exception ignored){}ringerReceiverRegistered=false;}
         LocateController.setListener(null);
@@ -368,6 +409,12 @@ public class MainActivity extends Activity {
     }
 
     @Override public void onBackPressed() { }
+    @Override protected void onDestroy() {
+        handler.removeCallbacks(permissionScopeExpiry);
+        handler.removeCallbacks(enterpriseUiRefresh);
+        handler.removeCallbacks(managedUiRefresh);
+        super.onDestroy();
+    }
 
     @Override public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
@@ -590,6 +637,16 @@ public class MainActivity extends Activity {
         timedLockCountdown=new TextView(this);timedLockCountdown.setGravity(Gravity.CENTER);
         timedLockCountdown.setTextSize(19f);timedLockCountdown.setTypeface(Typeface.DEFAULT,Typeface.BOLD);
         timedLockCountdown.setTextColor(0xFF8A4B08);timedLockPanel.addView(timedLockCountdown);
+        TextView timedLockInstruction=new TextView(this);
+        timedLockInstruction.setText(LauncherUiDecisions.LOCK_INSTRUCTION_TEXT);
+        timedLockInstruction.setGravity(Gravity.CENTER);
+        timedLockInstruction.setTextSize(15f);
+        timedLockInstruction.setTypeface(Typeface.DEFAULT,Typeface.BOLD);
+        timedLockInstruction.setTextColor(0xFF991B1B);
+        timedLockInstruction.setSingleLine(false);
+        timedLockInstruction.setPadding(dp(4),dp(4),dp(4),dp(2));
+        timedLockPanel.addView(timedLockInstruction,new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,LinearLayout.LayoutParams.WRAP_CONTENT));
         timedLockHint=new TextView(this);timedLockHint.setGravity(Gravity.CENTER);timedLockHint.setTextSize(12f);
         timedLockHint.setText("Tự động mở khóa khi hết thời gian");timedLockPanel.addView(timedLockHint);
         timedLockOtp=new EditText(this);
@@ -1527,15 +1584,27 @@ public class MainActivity extends Activity {
         Set<String> allowed = ManagedAccess.policyPackages(this);
         List<String> allowedSorted = new ArrayList<String>(allowed);
         Collections.sort(allowedSorted);
+        boolean timeInvalidNow = isSystemTimeInvalid();
+        boolean activeSessionNow = OfflineSessionJournal.enrolled(this) && OfflineSessionJournal.active(this);
         List<ResolveInfo> apps = queryLauncherApps();
         List<String> installedKeys = new ArrayList<>();
         for (ResolveInfo r : apps) {
-            if (r.activityInfo != null)
-                installedKeys.add(r.activityInfo.packageName + "/" + r.activityInfo.name + ":" + AndroidAppState.launchable(this,r.activityInfo.packageName));
+            if (r.activityInfo != null) {
+                String p = r.activityInfo.packageName;
+                AndroidAppState.LaunchState ls = AndroidAppState.launchState(this, p);
+                boolean tracked = ls == AndroidAppState.LaunchState.SUSPENDED
+                        && EnterprisePolicy.isTrackedSuspendedByLauncher(this, p);
+                LauncherUiDecisions.LaunchDecision dec = ManagedAccess.inspectLaunch(this, p, timeInvalidNow);
+                installedKeys.add(p + "/" + r.activityInfo.name + ":" + ls.code()
+                        + ":" + (tracked ? 1 : 0) + ":" + dec.code.name());
+            }
         }
         Collections.sort(installedKeys);
         boolean awaitingBorrow=!ManagedAccess.sessionAllows(this);
-        String allowedKey = (awaitingBorrow?"LOCKED|":"READY|")+TextUtils.join("|", allowedSorted) + "\\n" + TextUtils.join("|", installedKeys);
+        String allowedKey = (awaitingBorrow?"LOCKED|":"READY|")
+                + (timeInvalidNow?"T1|":"T0|")
+                + (activeSessionNow?"A1|":"A0|")
+                + TextUtils.join("|", allowedSorted) + "\\n" + TextUtils.join("|", installedKeys);
         if (allowedKey.equals(lastAllowedKey) && appArea.getChildCount() > 0) return;
         appArea.removeAllViews();
         lastAllowedKey = allowedKey;
@@ -1630,25 +1699,41 @@ public class MainActivity extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         final String pkg = info.activityInfo.packageName;
-        final boolean approved = ManagedAccess.mayLaunch(this,pkg);
+        final LauncherUiDecisions.LaunchDecision tileDecision =
+                ManagedAccess.inspectLaunch(this, pkg, isSystemTimeInvalid());
+        final boolean approved = tileDecision.allowed;
         if (!approved) {
             icon.setAlpha(0.35f);
             label.setAlpha(0.55f);
         }
         tile.setContentDescription(String.valueOf(info.loadLabel(getPackageManager()))
-                + (approved ? "" : " — chưa được phê duyệt"));
+                + (approved ? "" : tileDecision.contentSuffix));
         tile.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                // Re-read current policy at launch; an old tile cannot grant access.
-                if (!AndroidAppState.launchable(MainActivity.this,pkg) || !ManagedAccess.mayLaunch(MainActivity.this,pkg)) {
-                    Toast.makeText(MainActivity.this, "Ứng dụng đang khóa hoặc chưa được phê duyệt.", Toast.LENGTH_SHORT).show();
-                    return;
-                }
-                if (isSystemTimeInvalid() && !OfflineSessionJournal.active(MainActivity.this)) {
-                    refreshTimeState();
-                    Toast.makeText(MainActivity.this,
-                            "Ngày giờ PDA chưa đúng. Hãy đồng bộ ngày giờ trước.",
-                            Toast.LENGTH_LONG).show();
+                // Re-read current policy, session, Android state, and clock at click time;
+                // an old tile can never grant access.
+                boolean timeInvalid = isSystemTimeInvalid();
+                boolean launchableNow = AndroidAppState.launchable(MainActivity.this,pkg);
+                LauncherUiDecisions.LaunchDecision decision =
+                        ManagedAccess.inspectLaunch(MainActivity.this, pkg, timeInvalid);
+                if (!launchableNow || !decision.allowed) {
+                    if (decision.code == LauncherUiDecisions.LaunchBlockCode.SYSTEM_TIME_INVALID) {
+                        refreshTimeState();
+                    }
+                    String limitKey = decision.code.name() + ":" + (AppAccessDecision.isProtectedPackage(pkg) ? "p" : "o");
+                    if (launchBlockLogLimiter.allow(limitKey, SystemClock.elapsedRealtime())) {
+                        LauncherDiagnostics.recordOperationalEvent(
+                                MainActivity.this,
+                                "app_launch_blocked",
+                                "reason=" + decision.code.name() + ";protected=" + (AppAccessDecision.isProtectedPackage(pkg) ? "1" : "0"));
+                    }
+                    Toast.makeText(
+                            MainActivity.this,
+                            decision.userMessage.isEmpty()
+                                    ? "Không xác minh được trạng thái ứng dụng trên Android."
+                                    : decision.userMessage,
+                            decision.code == LauncherUiDecisions.LaunchBlockCode.SYSTEM_TIME_INVALID
+                                    ? Toast.LENGTH_LONG : Toast.LENGTH_SHORT).show();
                     return;
                 }
                 try {
@@ -1977,9 +2062,19 @@ public class MainActivity extends Activity {
     private final java.util.concurrent.atomic.AtomicBoolean policyQueued=new java.util.concurrent.atomic.AtomicBoolean();
     private void syncEnterprisePolicy() {
         if(DeviceControlAdapter.currentMode(this)!=DeviceControlAdapter.Mode.OWNER||!EnterprisePolicy.enabled(this)||!policyQueued.compareAndSet(false,true))return;
+        final long beforeEpoch=EnterprisePolicy.stateEpoch();
         MANAGED_IO.execute(()->{
-            try{DeviceControlAdapter.applyPackagePolicy(getApplicationContext());}
-            finally{policyQueued.set(false);}
+            boolean changed=false;
+            try{
+                DeviceControlAdapter.applyPackagePolicy(getApplicationContext());
+                changed=EnterprisePolicy.stateEpoch()!=beforeEpoch;
+            }finally{
+                policyQueued.set(false);
+            }
+            if(changed){
+                handler.removeCallbacks(enterpriseUiRefresh);
+                handler.post(enterpriseUiRefresh);
+            }
         });
     }
 
@@ -2235,9 +2330,18 @@ public class MainActivity extends Activity {
         PermissionChecklist.ScopedIntentResult scoped=
             PermissionChecklist.buildScopedSettingsIntent(this,item,isOwner,canMonitorOwner);
         if(!scoped.ok()){
-            String extra="owner_scope_unbounded".equals(scoped.blockReason)
-                ?"\n\nGiới hạn Device Owner: ROM/Android không cho khóa phạm vi riêng trang này, nên Launcher không mở danh sách Cài đặt chung."
-                :"";
+            String extra;
+            if("owner_overlay_api30_unbounded".equals(scoped.blockReason)){
+                extra="\n\nAndroid 11+ bỏ qua liên kết riêng từng ứng dụng nên mở danh sách chung rồi sang trang chi tiết (SubSettings). "
+                    +"Ở chế độ Device Owner, Launcher không thể xác minh phạm vi chỉ riêng Launcher mà không nới quyền sang Cài đặt chung, "
+                    +"nên đã chặn mở tự động để tránh lặp bật rồi bị trả về Home.\n\n"
+                    +"Hướng dẫn quản trị: cấp quyền qua quy trình thiết lập/ADB được hỗ trợ "
+                    +"(appops set vn.supra.pdalauncher SYSTEM_ALERT_WINDOW allow) hoặc kiểm tra cùng chuyên viên.";
+            }else if("owner_scope_unbounded".equals(scoped.blockReason)){
+                extra="\n\nGiới hạn Device Owner: ROM/Android không cho khóa phạm vi riêng trang này, nên Launcher không mở danh sách Cài đặt chung.";
+            }else{
+                extra="";
+            }
             new AlertDialog.Builder(this).setTitle(item.title)
                 .setMessage((item.manualGuide.isEmpty()?"ROM không có trang cấp quyền riêng hợp lệ cho mục này.":item.manualGuide)+extra)
                 .setPositiveButton("Đóng",null).show();
@@ -2306,6 +2410,7 @@ public class MainActivity extends Activity {
     private void refreshTimeState() {
         boolean autoTime = readGlobalFlag(Settings.Global.AUTO_TIME);
         boolean autoTimeZone = readGlobalFlag(Settings.Global.AUTO_TIME_ZONE);
+        boolean prevTimeInvalid = systemTimeInvalid;
         systemTimeInvalid = isSystemTimeInvalid();
         boolean tlsSkew = ManagedNetworkPolicy.isTlsSkewSuspected();
 
@@ -2315,8 +2420,13 @@ public class MainActivity extends Activity {
         if (timeWarningCard != null) {
             timeWarningCard.setVisibility(showWarning ? View.VISIBLE : View.GONE);
         }
+        boolean activeSession = OfflineSessionJournal.enrolled(this) && OfflineSessionJournal.active(this);
         if (appArea != null) {
-            appArea.setAlpha(systemTimeInvalid ? 0.55f : 1f);
+            appArea.setAlpha(LauncherUiDecisions.shouldDimAppAreaForTime(systemTimeInvalid, activeSession) ? 0.55f : 1f);
+        }
+        if (prevTimeInvalid != systemTimeInvalid) {
+            lastAllowedKey = "";
+            loadAllowedApps();
         }
         if (!showWarning || timeWarningText == null) return;
 
