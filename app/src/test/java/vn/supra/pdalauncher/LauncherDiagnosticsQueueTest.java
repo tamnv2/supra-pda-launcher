@@ -343,4 +343,22 @@ public class LauncherDiagnosticsQueueTest {
         assertEquals(1, s.verifiedInPass);
         assertFalse("Recovered verified receipt cleans local file safely", file.exists());
     }
+
+    @Test
+    public void receiptV2RequiresExactDurableArchiveBinding() {
+        String bundle = "a".repeat(64);
+        String hash = "b".repeat(64);
+        String valid = "{\"receipt_version\":2,\"status\":\"ARCHIVE_SYNCED\",\"durable\":true,\"archived\":true,\"content_verified\":true,\"bundle_id\":\"" + bundle + "\",\"content_sha256\":\"" + hash + "\",\"receipt_id\":\"r-1\",\"stored_at\":\"2027-01-01T00:00:00Z\"}";
+        assertEquals(LauncherDiagnostics.UPLOAD_ARCHIVE_SYNCED,
+                LauncherDiagnostics.parseReceiptV2Result(200, valid, bundle, hash).status);
+        assertEquals(LauncherDiagnostics.RECEIPT_UNVERIFIED,
+                LauncherDiagnostics.parseReceiptV2Result(200, valid.replace("\"durable\":true", "\"durable\":false"), bundle, hash).status);
+        assertEquals(LauncherDiagnostics.UPLOAD_BUFFERED,
+                LauncherDiagnostics.parseReceiptV2Result(200, "{\"status\":\"BUFFERED\"}", bundle, hash).status);
+        assertEquals(LauncherDiagnostics.UPLOAD_DRIVE_SYNCED,
+                LauncherDiagnostics.parseReceiptV2Result(200,
+                        "{\"status\":\"DRIVE_SYNCED\",\"archived\":true,\"content_verified\":true}", bundle, hash).status);
+        assertNotEquals(LauncherDiagnostics.UPLOAD_DRIVE_SYNCED,
+                LauncherDiagnostics.parseReceiptV2Result(200, valid.replace(bundle, "c".repeat(64)), bundle, hash).status);
+    }
 }

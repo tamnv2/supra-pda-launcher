@@ -146,7 +146,7 @@ pub fn record(
     correlation_id: &str,
 ) {
     let dir = log_dir();
-    let _ = record_in(
+    let written = record_in(
         &dir,
         now_ms(),
         action,
@@ -155,7 +155,11 @@ pub fn record(
         http_status,
         duration_ms,
         correlation_id,
-    );
+    ).unwrap_or(false);
+    if written {
+        // Best-effort local spooling must never affect Manager operations.
+        let _ = crate::manager_log_sender::spool_active_log_in(&dir, now_ms());
+    }
 }
 
 pub fn record_in(

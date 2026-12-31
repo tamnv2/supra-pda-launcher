@@ -87,6 +87,7 @@ final class LauncherDiagnostics {
     static final int UPLOAD_RATE_LIMITED = 9;
     static final int UPLOAD_SERVICE_UNAVAILABLE = 10;
     static final int RECEIPT_MISSING_STORED_HASH = 11;
+    static final int UPLOAD_ARCHIVE_SYNCED = 12;
     private static final long JOB_INTERVAL_MS = 3L * 60L * 60L * 1000L;
     private static final long RATE_LIMIT_DEFAULT_MS = 30_000L;
     private static final long RATE_LIMIT_MAX_MS = 300_000L;
@@ -1393,10 +1394,11 @@ final class LauncherDiagnostics {
             // Phase 3: Legacy migration probe (GET /status with legacy 32-hex ID + exact content_sha256 first).
             if (!legacyProbed && legacyId.matches("[0-9a-f]{32,64}")) {
                 ReceiptResult receipt = transport.checkReceipt(file, normDeviceKey, legacyId, contentSha256);
-                if (receipt.status == UPLOAD_DRIVE_SYNCED) {
+                if (receipt.status == UPLOAD_DRIVE_SYNCED || receipt.status == UPLOAD_ARCHIVE_SYNCED) {
                     deleteAfterDriveReceipt(file);
                     summary.verifiedInPass++;
-                    recorder.record(200, "DRIVE_SYNCED_LEGACY_VERIFIED");
+                    recorder.record(200, receipt.status == UPLOAD_ARCHIVE_SYNCED
+                            ? "ARCHIVE_SYNCED_LEGACY_VERIFIED" : "DRIVE_SYNCED_LEGACY_VERIFIED");
                     continue;
                 }
                 if (receipt.status == UPLOAD_BUFFERED) {
@@ -1460,10 +1462,11 @@ final class LauncherDiagnostics {
                     } else if (replay.status == UPLOAD_DRIVE_SYNCED || replay.status == UPLOAD_BUFFERED) {
                         // Never delete on POST alone: verify via GET /status with legacyId + contentSha256.
                         ReceiptResult verify = transport.checkReceipt(file, normDeviceKey, legacyId, contentSha256);
-                        if (verify.status == UPLOAD_DRIVE_SYNCED) {
+                        if (verify.status == UPLOAD_DRIVE_SYNCED || verify.status == UPLOAD_ARCHIVE_SYNCED) {
                             deleteAfterDriveReceipt(file);
                             summary.verifiedInPass++;
-                            recorder.record(200, "DRIVE_SYNCED_RECEIPT");
+                            recorder.record(200, verify.status == UPLOAD_ARCHIVE_SYNCED
+                                    ? "ARCHIVE_SYNCED_RECEIPT" : "DRIVE_SYNCED_RECEIPT");
                             continue;
                         }
                         int att = meta.optInt("attempts", 0);
@@ -1508,10 +1511,11 @@ final class LauncherDiagnostics {
             String activeBundleId = meta.optString("bundle_id", canonicalId);
             if ("BUFFERED".equals(meta.optString("state", ""))) {
                 ReceiptResult receipt = transport.checkReceipt(file, normDeviceKey, activeBundleId, contentSha256);
-                if (receipt.status == UPLOAD_DRIVE_SYNCED) {
+                if (receipt.status == UPLOAD_DRIVE_SYNCED || receipt.status == UPLOAD_ARCHIVE_SYNCED) {
                     deleteAfterDriveReceipt(file);
                     summary.verifiedInPass++;
-                    recorder.record(200, "DRIVE_SYNCED_RECEIPT");
+                    recorder.record(200, receipt.status == UPLOAD_ARCHIVE_SYNCED
+                            ? "ARCHIVE_SYNCED_RECEIPT" : "DRIVE_SYNCED_RECEIPT");
                     continue;
                 } else if (receipt.status == UPLOAD_BUFFERED) {
                     int att = meta.optInt("attempts", 0);
@@ -1577,10 +1581,11 @@ final class LauncherDiagnostics {
             } else if (result.status == UPLOAD_DRIVE_SYNCED || result.status == UPLOAD_BUFFERED) {
                 // Strict rule: POST 200 or BUFFERED alone is insufficient. Confirm via GET /status!
                 ReceiptResult verify = transport.checkReceipt(file, normDeviceKey, activeBundleId, contentSha256);
-                if (verify.status == UPLOAD_DRIVE_SYNCED) {
+                if (verify.status == UPLOAD_DRIVE_SYNCED || verify.status == UPLOAD_ARCHIVE_SYNCED) {
                     deleteAfterDriveReceipt(file);
                     summary.verifiedInPass++;
-                    recorder.record(200, "DRIVE_SYNCED_RECEIPT");
+                    recorder.record(200, verify.status == UPLOAD_ARCHIVE_SYNCED
+                            ? "ARCHIVE_SYNCED_RECEIPT" : "DRIVE_SYNCED_RECEIPT");
                 } else if (verify.status == UPLOAD_CONTENT_MISMATCH) {
                     markBlockedMeta(file, meta, "POST_RECEIPT_CONTENT_MISMATCH");
                     summary.blocked++;
@@ -1613,10 +1618,11 @@ final class LauncherDiagnostics {
             } else if (result.status == UPLOAD_TRANSPORT_ERROR) {
                 // Lost response after commit: check exact GET /status with activeBundleId + contentSha256.
                 ReceiptResult receipt = transport.checkReceipt(file, normDeviceKey, activeBundleId, contentSha256);
-                if (receipt.status == UPLOAD_DRIVE_SYNCED) {
+                if (receipt.status == UPLOAD_DRIVE_SYNCED || receipt.status == UPLOAD_ARCHIVE_SYNCED) {
                     deleteAfterDriveReceipt(file);
                     summary.verifiedInPass++;
-                    recorder.record(200, "DRIVE_SYNCED_RECOVERED");
+                    recorder.record(200, receipt.status == UPLOAD_ARCHIVE_SYNCED
+                            ? "ARCHIVE_SYNCED_RECOVERED" : "DRIVE_SYNCED_RECOVERED");
                 } else if (receipt.status == UPLOAD_BUFFERED) {
                     int att = meta.optInt("attempts", 0);
                     long delay = bufferedDelayWithJitter(att, activeBundleId);
@@ -1721,6 +1727,43 @@ final class LauncherDiagnostics {
             return new ReceiptResult(UPLOAD_FAILED, 200, hashState, driveEv);
         } catch (Throwable ignored) {
             return new ReceiptResult(UPLOAD_FAILED, 200, "", "");
+        }
+    }
+
+    /** Receipt v2 is terminal only when it binds this exact immutable bundle and Drive archive. */
+    static ReceiptResult parseReceiptV2Result(
+            int code, String bodyJson, String expectedBundleId, String expectedContentSha256) {
+        if (code == 404 || code == 409 || code == 503 || code >= 500) {
+            return parseReceiptResult(code, bodyJson);
+        }
+        if (code < 200 || code >= 300) return new ReceiptResult(UPLOAD_FAILED, code, "", "");
+        try {
+            JSONObject receipt = new JSONObject(bodyJson == null ? "" : bodyJson);
+            // Preserve the established legacy receipt parser for its only terminal status.
+            if ("DRIVE_SYNCED".equals(receipt.optString("status", ""))) {
+                return parseReceiptResult(code, bodyJson);
+            }
+            if ("BUFFERED".equals(receipt.optString("status", ""))
+                    || "CORE_STAGED".equals(receipt.optString("status", ""))
+                    || "PENDING".equals(receipt.optString("status", ""))) {
+                return new ReceiptResult(UPLOAD_BUFFERED, code, "", "");
+            }
+            if (!expectedBundleId.equals(receipt.optString("bundle_id", ""))
+                    || !expectedContentSha256.equals(receipt.optString("content_sha256", ""))) {
+                return new ReceiptResult(UPLOAD_CONTENT_MISMATCH, code, "MISMATCH", "");
+            }
+            if (receipt.optInt("receipt_version", 0) != 2
+                    || !"ARCHIVE_SYNCED".equals(receipt.optString("status", ""))
+                    || !receipt.optBoolean("durable", false)
+                    || !receipt.optBoolean("archived", false)
+                    || !receipt.optBoolean("content_verified", false)
+                    || receipt.optString("receipt_id", "").trim().isEmpty()
+                    || !receipt.optString("stored_at", "").matches("\\d{4}-\\d{2}-\\d{2}T.+")) {
+                return new ReceiptResult(RECEIPT_UNVERIFIED, code, "", "");
+            }
+            return new ReceiptResult(UPLOAD_ARCHIVE_SYNCED, code, "MATCHED", "ARCHIVE_SYNCED");
+        } catch (Throwable ignored) {
+            return new ReceiptResult(RECEIPT_UNVERIFIED, code, "", "");
         }
     }
 
@@ -2392,7 +2435,7 @@ final class LauncherDiagnostics {
                 StringBuilder raw = new StringBuilder();
                 String line;
                 while ((line = reader.readLine()) != null && raw.length() < 4096) raw.append(line);
-                return parseReceiptResult(code, raw.toString());
+                return parseReceiptV2Result(code, raw.toString(), bundleId, contentSha256);
             }
         } catch (java.io.IOException ignored) {
             return new ReceiptResult(UPLOAD_TRANSPORT_ERROR, 0, "", "");
