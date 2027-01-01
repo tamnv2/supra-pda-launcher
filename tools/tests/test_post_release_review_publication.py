@@ -158,6 +158,23 @@ class PostReleaseReviewPublicationTest(unittest.TestCase):
             if "POST_RELEASE_REVIEW" in line:
                 self.assertNotIn("-field-test", line)
 
+    def test_post_release_branch_precedes_the_legacy_branches(self):
+        body = GATE.read_text().split("def publication_status", 1)[1].split("def target_list", 1)[0]
+        post = body.index('f"POST_RELEASE_REVIEW {version}"')
+        self.assertLess(post, body.index('f"FIELD TEST {version}"'))
+        self.assertLess(post, body.index('f"FIELD PASS {version}"'))
+        self.assertLess(post, body.index('f"OFFICIAL OPTIONAL {version}"'))
+
+    def test_echo_and_release_notes_declare_rollout_enabled_false(self):
+        text = WORKFLOW.read_text()
+        stamp = text.split("- name: Stamp signed APK SHA", 1)[1].split("- uses: actions/download-artifact", 1)[0]
+        self.assertIn("rollout_enabled=false", stamp)
+        self.assertIn("Inventory ROOT", stamp)
+        notes = [line for line in text.splitlines()
+                 if "--notes" in line and "Field status:" in line]
+        self.assertEqual(len(notes), 1, notes)
+        self.assertIn("rollout_enabled=false", notes[0])
+        self.assertIn("Inventory ROOT", notes[0])
 
 if __name__ == "__main__":
     unittest.main()

@@ -54,6 +54,13 @@ def version_code(version: str) -> int:
 
 
 def publication_status(version: str, update_mode: str, confirmation: str) -> str:
+    # Owner-approved post-release acceptance: publish the signed artifact now,
+    # Owner verifies on real hardware afterwards. Distinct from FIELD PASS and
+    # the only state that may be REQUIRED without a prior field acceptance.
+    # Checked first so the post-release path can never be shadowed by a legacy
+    # branch; the legacy strings below are matched exactly and are unaffected.
+    if confirmation == f"POST_RELEASE_REVIEW {version}" and update_mode in ("OPTIONAL", "REQUIRED"):
+        return "FIELD_PENDING_OWNER"
     # The Owner may explicitly publish OPTIONAL builds before real-device
     # acceptance. Never translate approval to a fictitious FIELD PASS.
     if confirmation == f"FIELD TEST {version}" and update_mode == "OPTIONAL":
@@ -62,11 +69,6 @@ def publication_status(version: str, update_mode: str, confirmation: str) -> str
         return "FIELD_PENDING" if version == "0.4.10" else "MANUAL_FIELD_TEST"
     if confirmation == f"FIELD PASS {version}" and update_mode in ("OPTIONAL", "REQUIRED"):
         return "FIELD_PASS"
-    # Owner-approved post-release acceptance: publish the signed artifact now,
-    # Owner verifies on real hardware afterwards. Distinct from FIELD PASS and
-    # the only state that may be REQUIRED without a prior field acceptance.
-    if confirmation == f"POST_RELEASE_REVIEW {version}" and update_mode in ("OPTIONAL", "REQUIRED"):
-        return "FIELD_PENDING_OWNER"
     if confirmation == f"OFFICIAL OPTIONAL {version}" and update_mode == "OPTIONAL":
         return "FIELD_PENDING"
     raise ValueError("EXPLICIT_PUBLICATION_STATUS_REQUIRED")
