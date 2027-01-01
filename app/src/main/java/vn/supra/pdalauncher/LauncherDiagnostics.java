@@ -1394,8 +1394,8 @@ final class LauncherDiagnostics {
             // Phase 3: Legacy migration probe (GET /status with legacy 32-hex ID + exact content_sha256 first).
             if (!legacyProbed && legacyId.matches("[0-9a-f]{32,64}")) {
                 ReceiptResult receipt = transport.checkReceipt(file, normDeviceKey, legacyId, contentSha256);
-                if (receipt.status == UPLOAD_DRIVE_SYNCED || receipt.status == UPLOAD_ARCHIVE_SYNCED) {
-                    deleteAfterDriveReceipt(file);
+                if (receipt.status == UPLOAD_ARCHIVE_SYNCED) {
+                    deleteAfterArchiveReceipt(file);
                     summary.verifiedInPass++;
                     recorder.record(200, receipt.status == UPLOAD_ARCHIVE_SYNCED
                             ? "ARCHIVE_SYNCED_LEGACY_VERIFIED" : "DRIVE_SYNCED_LEGACY_VERIFIED");
@@ -1462,8 +1462,8 @@ final class LauncherDiagnostics {
                     } else if (replay.status == UPLOAD_DRIVE_SYNCED || replay.status == UPLOAD_BUFFERED) {
                         // Never delete on POST alone: verify via GET /status with legacyId + contentSha256.
                         ReceiptResult verify = transport.checkReceipt(file, normDeviceKey, legacyId, contentSha256);
-                        if (verify.status == UPLOAD_DRIVE_SYNCED || verify.status == UPLOAD_ARCHIVE_SYNCED) {
-                            deleteAfterDriveReceipt(file);
+                        if (verify.status == UPLOAD_ARCHIVE_SYNCED) {
+                            deleteAfterArchiveReceipt(file);
                             summary.verifiedInPass++;
                             recorder.record(200, verify.status == UPLOAD_ARCHIVE_SYNCED
                                     ? "ARCHIVE_SYNCED_RECEIPT" : "DRIVE_SYNCED_RECEIPT");
@@ -1511,8 +1511,8 @@ final class LauncherDiagnostics {
             String activeBundleId = meta.optString("bundle_id", canonicalId);
             if ("BUFFERED".equals(meta.optString("state", ""))) {
                 ReceiptResult receipt = transport.checkReceipt(file, normDeviceKey, activeBundleId, contentSha256);
-                if (receipt.status == UPLOAD_DRIVE_SYNCED || receipt.status == UPLOAD_ARCHIVE_SYNCED) {
-                    deleteAfterDriveReceipt(file);
+                if (receipt.status == UPLOAD_ARCHIVE_SYNCED) {
+                    deleteAfterArchiveReceipt(file);
                     summary.verifiedInPass++;
                     recorder.record(200, receipt.status == UPLOAD_ARCHIVE_SYNCED
                             ? "ARCHIVE_SYNCED_RECEIPT" : "DRIVE_SYNCED_RECEIPT");
@@ -1581,8 +1581,8 @@ final class LauncherDiagnostics {
             } else if (result.status == UPLOAD_DRIVE_SYNCED || result.status == UPLOAD_BUFFERED) {
                 // Strict rule: POST 200 or BUFFERED alone is insufficient. Confirm via GET /status!
                 ReceiptResult verify = transport.checkReceipt(file, normDeviceKey, activeBundleId, contentSha256);
-                if (verify.status == UPLOAD_DRIVE_SYNCED || verify.status == UPLOAD_ARCHIVE_SYNCED) {
-                    deleteAfterDriveReceipt(file);
+                if (verify.status == UPLOAD_ARCHIVE_SYNCED) {
+                    deleteAfterArchiveReceipt(file);
                     summary.verifiedInPass++;
                     recorder.record(200, verify.status == UPLOAD_ARCHIVE_SYNCED
                             ? "ARCHIVE_SYNCED_RECEIPT" : "DRIVE_SYNCED_RECEIPT");
@@ -1618,8 +1618,8 @@ final class LauncherDiagnostics {
             } else if (result.status == UPLOAD_TRANSPORT_ERROR) {
                 // Lost response after commit: check exact GET /status with activeBundleId + contentSha256.
                 ReceiptResult receipt = transport.checkReceipt(file, normDeviceKey, activeBundleId, contentSha256);
-                if (receipt.status == UPLOAD_DRIVE_SYNCED || receipt.status == UPLOAD_ARCHIVE_SYNCED) {
-                    deleteAfterDriveReceipt(file);
+                if (receipt.status == UPLOAD_ARCHIVE_SYNCED) {
+                    deleteAfterArchiveReceipt(file);
                     summary.verifiedInPass++;
                     recorder.record(200, receipt.status == UPLOAD_ARCHIVE_SYNCED
                             ? "ARCHIVE_SYNCED_RECOVERED" : "DRIVE_SYNCED_RECOVERED");
@@ -1739,14 +1739,13 @@ final class LauncherDiagnostics {
         if (code < 200 || code >= 300) return new ReceiptResult(UPLOAD_FAILED, code, "", "");
         try {
             JSONObject receipt = new JSONObject(bodyJson == null ? "" : bodyJson);
-            // Preserve the established legacy receipt parser for its only terminal status.
-            if ("DRIVE_SYNCED".equals(receipt.optString("status", ""))) {
-                return parseReceiptResult(code, bodyJson);
-            }
             if ("BUFFERED".equals(receipt.optString("status", ""))
                     || "CORE_STAGED".equals(receipt.optString("status", ""))
                     || "PENDING".equals(receipt.optString("status", ""))) {
                 return new ReceiptResult(UPLOAD_BUFFERED, code, "", "");
+            }
+            if (!"ARCHIVE_SYNCED".equals(receipt.optString("status", ""))) {
+                return new ReceiptResult(RECEIPT_UNVERIFIED, code, "", "");
             }
             if (!expectedBundleId.equals(receipt.optString("bundle_id", ""))
                     || !expectedContentSha256.equals(receipt.optString("content_sha256", ""))) {
@@ -1888,6 +1887,7 @@ final class LauncherDiagnostics {
                     ? bundleId : canonicalBundleId(deviceKey, date, suffix, resolvedContentSha256);
             body.put("bundle_id", resolvedBundleId);
             body.put("content_sha256", resolvedContentSha256);
+            body.put("receipt_capabilities", new JSONArray().put("archive_receipt_v2"));
             body.put("boundary_id",
                     "launcher:" + deviceKey.substring(0, 16).toLowerCase(Locale.US)
                             + ":" + date + ":" + suffix);
@@ -1908,7 +1908,7 @@ final class LauncherDiagnostics {
             connection.setDoOutput(true);
             connection.setRequestProperty("Accept", "application/json");
             connection.setRequestProperty("Content-Type", "application/json; charset=utf-8");
-            connection.setRequestProperty("x-supra-launcher-log-version", "1");
+            connection.setRequestProperty("x-supra-launcher-log-version", "2");
             connection.setRequestProperty(
                     "User-Agent", "SUPRA-PDA-Launcher/" + BuildConfig.VERSION_NAME);
             connection.setFixedLengthStreamingMode(bytes.length);
@@ -2424,7 +2424,7 @@ final class LauncherDiagnostics {
             connection.setConnectTimeout(6000);
             connection.setReadTimeout(9000);
             connection.setRequestProperty("Accept", "application/json");
-            connection.setRequestProperty("x-supra-launcher-log-version", "1");
+            connection.setRequestProperty("x-supra-launcher-log-version", "2");
             int code = connection.getResponseCode();
             if (code == 404 || code == 409 || code == 503 || code >= 500) {
                 return parseReceiptResult(code, "");
@@ -2446,7 +2446,7 @@ final class LauncherDiagnostics {
         }
     }
 
-    private static void deleteAfterDriveReceipt(File file) {
+    private static void deleteAfterArchiveReceipt(File file) {
         // Write local receipt before deletion so interruption cannot
         // accidentally cause a second full upload.
         synchronized (FILE_LOCK) {
