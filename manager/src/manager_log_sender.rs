@@ -58,8 +58,25 @@ fn atomic_write(path: &Path, record: &Value, stamp: u64) -> Result<(), String> {
     let mut file = OpenOptions::new().write(true).create_new(true).open(&temp).map_err(|e| e.to_string())?;
     file.write_all(record.to_string().as_bytes()).map_err(|e| e.to_string())?;
     file.sync_all().map_err(|e| e.to_string())?; drop(file);
-    if let Err(error) = fs::rename(&temp, path) { let _ = fs::remove_file(&temp); return Err(error.to_string()); }
+    if let Err(error) = replace_file(&temp, path) { let _ = fs::remove_file(&temp); return Err(error); }
     Ok(())
+}
+
+fn replace_file(temp: &Path, path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        if path.exists() {
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
+            let target: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            let replacement: Vec<u16> = temp.as_os_str().encode_wide().chain(Some(0)).collect();
+            if unsafe { ReplaceFileW(target.as_ptr(), replacement.as_ptr(), std::ptr::null(), 0, std::ptr::null(), std::ptr::null()) } == 0 {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+            return Ok(());
+        }
+    }
+    fs::rename(temp, path).map_err(|error| error.to_string())
 }
 
 /// Snapshot sanitized diagnostics.  Unacknowledged records are never evicted: when
@@ -143,5 +160,5 @@ mod tests {
         assert_eq!(body["content_sha256"],hash(body["payload"].to_string().as_bytes())); assert_eq!(body["bundle_id"],hash(format!("manager|{}",body["content_sha256"].as_str().unwrap()).as_bytes())); let _=fs::remove_dir_all(dir);
     }
     #[test] fn receipt_requires_complete_terminal_archive_proof() { let bundle="a".repeat(64);let hash="b".repeat(64);assert!(receipt_is_terminal(&receipt(&bundle,&hash),&bundle,&hash));let mut invalid=receipt(&bundle,&hash);invalid["content_verified"]=json!(false);assert!(!receipt_is_terminal(&invalid,&bundle,&hash)); }
-    #[test] fn retries_are_bounded_and_persisted() { let mut item=json!({"attempts":0});let dir=std::env::temp_dir().join(format!("supra-manager-retry-{}",std::process::id()));let _=fs::remove_dir_all(&dir);fs::create_dir_all(&dir).unwrap();let path=dir.join("x.json");update_retry(&path,&mut item,100).unwrap();let saved:Value=serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();assert_eq!(saved["attempts"],1);assert_eq!(saved["next_attempt_at_ms"],100+BASE_RETRY_MS);assert_eq!(retry_delay_ms(99),MAX_RETRY_MS);assert!(lower_hex_64(&"a".repeat(64)));assert!(!lower_hex_64(&"A".repeat(64)));let _=fs::remove_dir_all(dir); }
+    #[test] fn retries_replace_existing_records_and_remain_bounded() { let mut item=json!({"attempts":0});let dir=std::env::temp_dir().join(format!("supra-manager-retry-{}",std::process::id()));let _=fs::remove_dir_all(&dir);fs::create_dir_all(&dir).unwrap();let path=dir.join("x.json");atomic_write(&path,&item,99).unwrap();update_retry(&path,&mut item,100).unwrap();let saved:Value=serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();assert_eq!(saved["attempts"],1);assert_eq!(saved["next_attempt_at_ms"],100+BASE_RETRY_MS);assert_eq!(retry_delay_ms(99),MAX_RETRY_MS);assert!(lower_hex_64(&"a".repeat(64)));assert!(!lower_hex_64(&"A".repeat(64)));let _=fs::remove_dir_all(dir); }
 }
