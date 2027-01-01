@@ -14,11 +14,19 @@ manifest = Path("app/src/main/AndroidManifest.xml").read_text(encoding="utf-8")
 def require(value, source, label):
     assert value in source, f"Missing v0.3.25 contract: {label}"
 
-require('&& "DRIVE_SYNCED".equals(reply.optString("archive_status", ""))',
-        diagnostics, "APK requires explicit Drive success")
-require('&& "DRIVE_SYNCED".equals(receipt.optString("status", ""))',
-        diagnostics, "recovery uses scoped Drive receipt")
-require('deleteAfterDriveReceipt(file);', diagnostics, "archive-confirmed cleanup")
+require('body.put("receipt_capabilities", new JSONArray().put("archive_receipt_v2"));',
+        diagnostics, "upload requests archive receipt v2")
+require('return parseReceiptV2Result(code, raw.toString(), bundleId, contentSha256);',
+        diagnostics, "receipt response uses v2 parser bound to the expected bundle")
+require('if (!"ARCHIVE_SYNCED".equals(receipt.optString("status", "")))',
+        diagnostics, "only ARCHIVE_SYNCED is terminal")
+require('if (receipt.optInt("receipt_version", 0) != 2', diagnostics,
+        "terminal receipt requires v2 proof")
+require('|| !receipt.optBoolean("durable", false)', diagnostics,
+        "terminal receipt requires durable archive proof")
+require('|| !receipt.optBoolean("archived", false)', diagnostics,
+        "terminal receipt requires archived proof")
+require('deleteAfterArchiveReceipt(file);', diagnostics, "archive-confirmed cleanup")
 require('markBuffered(file, activeBundleId);', diagnostics, "retain pending logs")
 require('NEVER auto-delete an unsent JSONL', diagnostics, "no age-based data loss")
 require('if (allowUpload) uploadPendingSync(context);', diagnostics, "DT50 samples no network")
