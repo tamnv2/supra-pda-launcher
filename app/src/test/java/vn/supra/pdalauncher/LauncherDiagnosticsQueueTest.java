@@ -350,6 +350,78 @@ public class LauncherDiagnosticsQueueTest {
     }
 
     @Test
+    public void persistedReceiptEnvelopeBindsAllFutureStatusProbes() throws Exception {
+        File dir = tmp.newFolder("receiptHash");
+        File file = writeLog(dir, "launcher-log-2026-12-23-s1230.jsonl",
+                "{\"ts\":\"2026-12-23T05:30:00.000Z\",\"event\":\"receipt\",\"clock_verified\":true}\n");
+        String payload = "{\"date\":\"2026-12-23\"}";
+        String receiptHash = "70245809d437ff0ffa9e3974679e2e43b46d4b7c6664915e738cba500f8e5508";
+        String bundleId = LauncherDiagnostics.canonicalBundleId(DEVICE_KEY, "2026-12-23", "s1230", receiptHash);
+        String body = "{\"bundle_id\":\"" + bundleId + "\",\"content_sha256\":\"" + receiptHash
+                + "\",\"boundary_id\":\"launcher:" + DEVICE_KEY.substring(0, 16)
+                + ":2026-12-23:s1230\",\"device\":{\"device_key\":\"" + DEVICE_KEY
+                + "\"},\"payload\":" + payload + "}";
+        assertEquals(bundleId, LauncherDiagnostics.persistReceiptEnvelope(file, bundleId, receiptHash, body).bundleId);
+        List<String> postHashes = new ArrayList<>();
+        List<String> postBundles = new ArrayList<>();
+        List<String> receiptHashes = new ArrayList<>();
+        AtomicInteger checks = new AtomicInteger();
+
+        LauncherDiagnostics.UploadTransport transport = new LauncherDiagnostics.UploadTransport() {
+           @Override
+           public LauncherDiagnostics.PostResult postBundle(
+                    File f, String dk, String date, boolean manual, String bid, String sha) {
+                postBundles.add(bid);
+                postHashes.add(sha);
+                return new LauncherDiagnostics.PostResult(LauncherDiagnostics.UPLOAD_BUFFERED, 202, 0L, "BUFFERED");
+            }
+
+           @Override
+           public LauncherDiagnostics.ReceiptResult checkReceipt(
+                    File f, String dk, String bid, String sha) {
+                receiptHashes.add(sha);
+                return checks.getAndIncrement() < 2
+                        ? LauncherDiagnostics.ReceiptResult.of(LauncherDiagnostics.RECEIPT_MISSING)
+                        : archiveSyncedReceipt(bid, sha);
+            }
+        };
+
+        LauncherDiagnostics.processUploadQueue(
+                dir, DEVICE_KEY, TRUSTED_NOW_MS, true, true, true, transport, (c, st) -> { });
+        LauncherDiagnostics.QueueSummary retry = LauncherDiagnostics.processUploadQueue(
+                dir, DEVICE_KEY, TRUSTED_NOW_MS + 1L, true, true, true, transport, (c, st) -> { });
+
+        assertEquals(2, postHashes.size());
+        assertEquals(receiptHash, postHashes.get(0));
+        assertEquals(receiptHash, postHashes.get(1));
+       assertEquals(bundleId, postBundles.get(0));
+       assertEquals(bundleId, postBundles.get(1));
+        assertEquals(receiptHash, receiptHashes.get(0));
+        assertEquals(receiptHash, receiptHashes.get(1));
+        assertEquals(1, retry.verifiedInPass);
+        assertFalse("Terminal status probe removes the local segment", file.exists());
+    }
+
+    @Test
+    public void receiptBundleIdPreservesExisting32And64IdsAcrossPayloadHashMigration() throws Exception {
+        String payloadHash = "1".repeat(64);
+        String rawFileBundleId = LauncherDiagnostics.canonicalBundleId(
+                DEVICE_KEY, "2026-12-23", "s1230", "2".repeat(64));
+        String receiptBundleId = LauncherDiagnostics.receiptBundleId(
+                rawFileBundleId, DEVICE_KEY, "2026-12-23", "s1230", payloadHash);
+        assertEquals(rawFileBundleId, receiptBundleId);
+
+        String legacyId = "f".repeat(32);
+        assertEquals(legacyId, LauncherDiagnostics.receiptBundleId(
+                legacyId, DEVICE_KEY, "2026-12-23", "s1230", payloadHash));
+
+        String fresh = LauncherDiagnostics.receiptBundleId(
+                "", DEVICE_KEY, "2026-12-23", "s1230", payloadHash);
+        assertEquals(LauncherDiagnostics.canonicalBundleId(
+                DEVICE_KEY, "2026-12-23", "s1230", payloadHash), fresh);
+    }
+
+    @Test
     public void receiptV2RequiresExactDurableArchiveBinding() {
         String bundle = "a".repeat(64);
         String hash = "b".repeat(64);

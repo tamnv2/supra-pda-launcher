@@ -1,0 +1,11 @@
+{
+  "receipt_version": 2,
+  "status": "ARCHIVE_SYNCED",
+  "durable": true,
+  "archived": true,
+  "content_verified": true,
+  "bundle_id": "ffffffffffffffffffffffffffffffff",
+  "content_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+  "receipt_id": "launcher-r2-archive-1",
+  "stored_at": "2027-01-01T00:00:00Z"
+}

@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://supra.cc/contracts/pda-v21/schemas/launcher_log_status_v2.json",
+  "title": "launcher_log_status_v2",
+  "type": "object",
+  "request": {
+    "type": "object",
+    "properties": {
+      "device_key": { "$ref": "common.json#/$defs/device_key" },
+      "bundle_id": { "type": "string", "pattern": "^[a-f0-9]{32,64}$" },
+      "content_sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+      "header_version": { "const": "2" }
+    },
+    "required": ["device_key", "bundle_id", "content_sha256", "header_version"]
+  },
+  "response": {
+    "type": "object",
+    "anyOf": [
+      {
+        "properties": {
+          "receipt_version": { "const": 2 },
+          "status": { "const": "ARCHIVE_SYNCED" },
+          "durable": { "const": true },
+          "archived": { "const": true },
+          "content_verified": { "const": true },
+          "bundle_id": { "type": "string", "pattern": "^[a-f0-9]{32,64}$" },
+          "content_sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+          "receipt_id": { "type": "string", "minLength": 1 },
+          "stored_at": { "type": "string", "format": "date-time" }
+        },
+        "required": ["receipt_version", "status", "durable", "archived", "content_verified", "bundle_id", "content_sha256", "receipt_id", "stored_at"]
+      },
+      {
+        "properties": {
+          "status": { "const": "BUFFERED" },
+          "archived": { "type": "boolean" },
+          "content_verified": { "type": "boolean" },
+          "durable": { "type": "boolean" },
+          "archive_status": { "type": "string" },
+          "bundle_id": { "type": "string", "pattern": "^[a-f0-9]{32,64}$" },
+          "content_sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+          "client_hash_supplied": { "type": "boolean" },
+          "stored_hash_present": { "type": "boolean" },
+          "content_hash_state": { "type": "string" },
+          "r2_evidence": { "type": "string" }
+        },
+        "required": ["status", "archived", "content_verified"]
+      }
+    ]
+  },
+  "errors": [
+    { "error_code": "LAUNCHER_LOG_CONTENT_MISMATCH", "http": 409 },
+    { "error_code": "LAUNCHER_LOG_CONTENT_HASH_MISMATCH", "http": 400 },
+    { "error_code": "LAUNCHER_LOG_RECEIPT_V2_CAPABILITY_REQUIRED", "http": 400 },
+    { "error_code": "LAUNCHER_LOG_BUNDLE_CONFLICT", "http": 409 },
+    { "error_code": "INVALID_LAUNCHER_RECEIPT_QUERY", "http": 400 }
+  ]
+}

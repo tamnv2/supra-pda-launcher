@@ -1,0 +1,9 @@
+{
+  "status": "BUFFERED",
+  "archived": false,
+  "content_verified": false,
+  "client_hash_supplied": true,
+  "stored_hash_present": true,
+  "content_hash_state": "UNCHECKED_CLIENT_HASH",
+  "r2_evidence": "PENDING"
+}
