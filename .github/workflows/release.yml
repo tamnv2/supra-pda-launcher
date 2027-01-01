@@ -30,7 +30,7 @@ on:
           - OPTIONAL
           - REQUIRED
       field_confirmation:
-        description: "FIELD TEST 0.4.10 or OFFICIAL OPTIONAL 0.4.10: non-forced OTA, field pending; FIELD PASS <version> after acceptance"
+        description: "FIELD TEST 0.4.10 or OFFICIAL OPTIONAL <version>: non-forced OTA, field pending; FIELD PASS <version> when accepted before release; POST_RELEASE_REVIEW <version> when the Owner accepts on real hardware after release (REQUIRED allowed, status stays FIELD_PENDING_OWNER)"
         required: true
         type: string
       owner_confirmation:
@@ -71,6 +71,11 @@ jobs:
           if [[ "$RELEASE_VERSION" == "0.4.10" ]]; then test "$ROLLOUT_UPDATE_MODE" = OPTIONAL; fi
           if [[ "$FIELD_CONFIRMATION" == "FIELD TEST $RELEASE_VERSION" || "$FIELD_CONFIRMATION" == "OFFICIAL OPTIONAL $RELEASE_VERSION" ]]; then
             test "$ROLLOUT_UPDATE_MODE" = OPTIONAL
+          elif [[ "$FIELD_CONFIRMATION" == "POST_RELEASE_REVIEW $RELEASE_VERSION" ]]; then
+            # Owner decision D173-E564: post-release acceptance is authorized
+            # for OPTIONAL and REQUIRED alike. The receipt keeps the honest
+            # FIELD_PENDING_OWNER status; a FIELD PASS string is never minted.
+            case "$ROLLOUT_UPDATE_MODE" in OPTIONAL|REQUIRED) ;; *) exit 1 ;; esac
           else
             test "$FIELD_CONFIRMATION" = "FIELD PASS $RELEASE_VERSION"
           fi
@@ -225,7 +230,7 @@ jobs:
           sha256sum "$APK" > "$APK.sha256"
 
       - name: Stamp signed APK SHA and create privacy-safe owner receipt
-        if: ${{ inputs.field_confirmation == format('FIELD PASS {0}', inputs.version) || inputs.field_confirmation == format('OFFICIAL OPTIONAL {0}', inputs.version) || (inputs.version == '0.4.10' && inputs.field_confirmation == 'FIELD TEST 0.4.10') }}
+        if: ${{ inputs.field_confirmation == format('FIELD PASS {0}', inputs.version) || inputs.field_confirmation == format('OFFICIAL OPTIONAL {0}', inputs.version) || inputs.field_confirmation == format('POST_RELEASE_REVIEW {0}', inputs.version) || (inputs.version == '0.4.10' && inputs.field_confirmation == 'FIELD TEST 0.4.10') }}
         shell: bash
         run: |
           set -euo pipefail
@@ -272,7 +277,7 @@ jobs:
           [[ "$MANAGER_NAME" =~ ^SUPRA-PDA-Manager-v([0-9]+\.[0-9]+\.[0-9]+)\.exe$ ]]
           MANAGER_VERSION="${BASH_REMATCH[1]}"
           FIELD_STATUS="$(jq -er '.field_status' dist/launcher-rollout-receipt.json)"
-          [[ "$FIELD_STATUS" == FIELD_PASS || "$FIELD_STATUS" == FIELD_PENDING ]]
+          [[ "$FIELD_STATUS" == FIELD_PASS || "$FIELD_STATUS" == FIELD_PENDING || "$FIELD_STATUS" == FIELD_PENDING_OWNER ]]
           MANAGER_SHA="$(sha256sum "$MANAGER" | cut -d' ' -f1)"
           MANAGER_SIZE="$(stat -c %s "$MANAGER")"
           jq -n --arg tag "$TAG" --arg version "$MANAGER_VERSION" --arg asset "$MANAGER_NAME" \
