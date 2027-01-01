@@ -101,6 +101,7 @@ fn spool_events(dir: &Path, events: Vec<Value>, now_ms: u64) -> Result<Option<Pa
     let bundle_id = hash(format!("manager|{content_sha256}").as_bytes());
     let body = json!({
         "source": "MANAGER", "severity": "INFO", "reason": "pda_manager_diagnostics",
+        "app_version": env!("CARGO_PKG_VERSION"),
         "generated_at": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
         "bundle_id": bundle_id, "content_sha256": content_sha256,
         "receipt_capabilities": ["archive_receipt_v2"], "payload": payload,
@@ -204,6 +205,7 @@ mod tests {
         fs::write(dir.join("manager-1.jsonl"), "{\"ts_ms\":1,\"action\":\"sync\",\"result\":\"ok\",\"error_code\":\"\"}\n").unwrap();
         spool_active_log_in(&dir, 2).unwrap(); let path=spool_files(&spool_dir_in(&dir)).unwrap().pop().unwrap().0; let item:Value=serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap(); let body=&item["body"];
         assert_eq!(body["source"], "MANAGER"); assert_eq!(body["receipt_capabilities"],json!(["archive_receipt_v2"]));
+        assert_eq!(body["app_version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(body["content_sha256"],hash(body["payload"].to_string().as_bytes())); assert_eq!(body["bundle_id"],hash(format!("manager|{}",body["content_sha256"].as_str().unwrap()).as_bytes())); let _=fs::remove_dir_all(dir);
     }
     #[test] fn receipt_requires_complete_terminal_archive_proof() { let bundle="a".repeat(64);let hash="b".repeat(64);assert!(receipt_is_terminal(&receipt(&bundle,&hash),&bundle,&hash));let mut invalid=receipt(&bundle,&hash);invalid["content_verified"]=json!(false);assert!(!receipt_is_terminal(&invalid,&bundle,&hash)); }
