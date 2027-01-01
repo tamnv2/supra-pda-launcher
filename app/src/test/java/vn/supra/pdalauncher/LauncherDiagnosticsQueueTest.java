@@ -41,6 +41,14 @@ public class LauncherDiagnosticsQueueTest {
         }
     }
 
+    private LauncherDiagnostics.ReceiptResult archiveSyncedReceipt(String bundleId, String contentSha256) {
+        return LauncherDiagnostics.parseReceiptV2Result(200,
+                "{\"receipt_version\":2,\"status\":\"ARCHIVE_SYNCED\",\"durable\":true,\"archived\":true,\"content_verified\":true,\"bundle_id\":\""
+                        + bundleId + "\",\"content_sha256\":\"" + contentSha256
+                        + "\",\"receipt_id\":\"r-1\",\"stored_at\":\"2027-01-01T00:00:00Z\"}",
+                bundleId, contentSha256);
+    }
+
     @Test
     public void g2SyntheticHashVectorsMatchExactlyAndSeparateSameLengthContent() throws Exception {
         File dirA = tmp.newFolder("vecA");
@@ -95,8 +103,7 @@ public class LauncherDiagnosticsQueueTest {
                 if (legacyId.equals(bid)) {
                     return LauncherDiagnostics.parseReceiptResult(409, "");
                 }
-                return LauncherDiagnostics.parseReceiptResult(200,
-                        "{\"status\":\"DRIVE_SYNCED\",\"archived\":true,\"content_verified\":true,\"drive_evidence\":\"DRIVE_SYNCED\"}");
+                return archiveSyncedReceipt(bid, sha);
             }
         };
 
@@ -108,7 +115,7 @@ public class LauncherDiagnosticsQueueTest {
         assertEquals(canonicalId, postBids.get(0));
         assertEquals("Must confirm via GET /status before deleting", canonicalId, receiptBids.get(1));
         assertEquals(1, s.verifiedInPass);
-        assertFalse("File removed only after GET /status DRIVE_SYNCED+content_verified", file.exists());
+        assertFalse("File removed only after terminal archive receipt v2", file.exists());
     }
 
     @Test
@@ -200,16 +207,16 @@ public class LauncherDiagnosticsQueueTest {
 
             @Override
             public LauncherDiagnostics.ReceiptResult checkReceipt(File f, String dk, String bid, String sha) {
-                // Legacy/partial receipt missing content_verified=true
+                // A v1 DRIVE_SYNCED response cannot authorize queue deletion.
                 return LauncherDiagnostics.parseReceiptResult(200,
-                        "{\"status\":\"DRIVE_SYNCED\",\"archived\":true,\"content_verified\":false}");
+                        "{\"status\":\"DRIVE_SYNCED\",\"archived\":true,\"content_verified\":true}");
             }
         };
 
         LauncherDiagnostics.QueueSummary s = LauncherDiagnostics.processUploadQueue(
                 dir, DEVICE_KEY, TRUSTED_NOW_MS, true, false, true, transport, (c, st) -> { });
 
-        assertTrue("Raw log must survive when GET /status does not confirm content_verified=true", file.exists());
+        assertTrue("Raw log must survive a non-v2 terminal receipt", file.exists());
         assertEquals(0, s.verifiedInPass);
         assertEquals(1, s.buffered);
     }
@@ -300,8 +307,7 @@ public class LauncherDiagnosticsQueueTest {
 
             @Override
             public LauncherDiagnostics.ReceiptResult checkReceipt(File f, String dk, String bid, String sha) {
-                return LauncherDiagnostics.parseReceiptResult(200,
-                        "{\"status\":\"DRIVE_SYNCED\",\"archived\":true,\"content_verified\":true,\"drive_evidence\":\"DRIVE_SYNCED\"}");
+                return archiveSyncedReceipt(bid, sha);
             }
         };
 
@@ -332,8 +338,7 @@ public class LauncherDiagnosticsQueueTest {
 
             @Override
             public LauncherDiagnostics.ReceiptResult checkReceipt(File f, String dk, String bid, String sha) {
-                return LauncherDiagnostics.parseReceiptResult(200,
-                        "{\"status\":\"DRIVE_SYNCED\",\"archived\":true,\"content_verified\":true,\"drive_evidence\":\"DRIVE_SYNCED\"}");
+                return archiveSyncedReceipt(bid, sha);
             }
         };
 
@@ -355,10 +360,10 @@ public class LauncherDiagnosticsQueueTest {
                 LauncherDiagnostics.parseReceiptV2Result(200, valid.replace("\"durable\":true", "\"durable\":false"), bundle, hash).status);
         assertEquals(LauncherDiagnostics.UPLOAD_BUFFERED,
                 LauncherDiagnostics.parseReceiptV2Result(200, "{\"status\":\"BUFFERED\"}", bundle, hash).status);
-        assertEquals(LauncherDiagnostics.UPLOAD_DRIVE_SYNCED,
+        assertEquals(LauncherDiagnostics.RECEIPT_UNVERIFIED,
                 LauncherDiagnostics.parseReceiptV2Result(200,
                         "{\"status\":\"DRIVE_SYNCED\",\"archived\":true,\"content_verified\":true}", bundle, hash).status);
-        assertNotEquals(LauncherDiagnostics.UPLOAD_DRIVE_SYNCED,
+        assertNotEquals(LauncherDiagnostics.UPLOAD_ARCHIVE_SYNCED,
                 LauncherDiagnostics.parseReceiptV2Result(200, valid.replace(bundle, "c".repeat(64)), bundle, hash).status);
     }
 }
