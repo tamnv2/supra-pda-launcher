@@ -122,12 +122,16 @@ pub fn check()->Result<Option<Candidate>,String>{
     let c=client()?;
     check_with(env!("CARGO_PKG_VERSION"),|url,limit|read(&c,url,limit))
 }
+/// FIELD_PASS = Owner accepted before release. FIELD_PENDING_OWNER = Owner
+/// authorized publishing and accepts on real hardware afterwards (D173-E564);
+/// it is the only pending state that may carry required=true.
+fn field_status_permits_required(field:&str)->bool{matches!(field,"FIELD_PASS"|"FIELD_PENDING_OWNER")}
 fn launcher_release_eligible(v:&[u32],required:bool,field:&str)->bool{
-    if required&&(v==[0,4,9].as_slice()||v==[0,4,10].as_slice()||field!="FIELD_PASS"){return false}
+    if required&&(v==[0,4,9].as_slice()||v==[0,4,10].as_slice()||!field_status_permits_required(field)){return false}
     true
 }
 /// Explicit Setup CMD action, not a Launcher OTA channel change. Only a public
-/// ALL release (OPTIONAL, or REQUIRED with FIELD_PASS) and a matching receipt/checksum is eligible.
+/// ALL release (OPTIONAL, or REQUIRED with FIELD_PASS or FIELD_PENDING_OWNER) and a matching receipt/checksum is eligible.
 pub fn official_launcher_apk()->Result<(Vec<u8>,u64,String),String>{
     let c=client()?;
     let releases:Value=serde_json::from_slice(&read(&c,API_BASE,8*1024*1024)?).map_err(|e|e.to_string())?;
@@ -146,7 +150,7 @@ pub fn official_launcher_apk()->Result<(Vec<u8>,u64,String),String>{
         if receipt["schema"].as_str()!=Some("supra.launcher.owner_receipt.v1")||receipt["approved_by"].as_str()!=Some("tamnv2")||receipt["version"].as_str()!=tag.strip_prefix('v')||receipt["version_code"].as_u64()!=Some(code){return Err("Biên nhận phát hành Launcher không hợp lệ".into())}
         let required=receipt["required"].as_bool().unwrap_or(false);
         let field=receipt["field_status"].as_str().unwrap_or("");
-        if receipt["scope"].as_str()!=Some("ALL")||!matches!(field,"FIELD_PASS"|"FIELD_PENDING")||!launcher_release_eligible(&v,required,field){continue}
+        if receipt["scope"].as_str()!=Some("ALL")||!matches!(field,"FIELD_PASS"|"FIELD_PENDING"|"FIELD_PENDING_OWNER")||!launcher_release_eligible(&v,required,field){continue}
         let name=format!("SUPRA-PDA-Launcher-{tag}.apk");
         let apk=asset(r,tag,&name).ok_or("Thiếu APK phát hành")?;
         let checksum=format!("{name}.sha256");
@@ -162,7 +166,7 @@ pub fn official_launcher_apk()->Result<(Vec<u8>,u64,String),String>{
         if bytes.len() as u64!=size||format!("{:x}",Sha256::digest(&bytes))!=hash{return Err("SHA256/kích thước APK sai".into())}
         return Ok((bytes,code,hash.to_owned()))
     }
-    Err("Không có phát hành Launcher ALL / OPTIONAL hoặc REQUIRED đủ FIELD_PASS có biên nhận hợp lệ".into())
+    Err("Không có phát hành Launcher ALL / OPTIONAL hoặc REQUIRED có biên nhận FIELD_PASS/FIELD_PENDING_OWNER hợp lệ".into())
 }
 
 fn hash_file(path:&Path)->Result<String,String>{
@@ -260,7 +264,7 @@ mod tests{
     }
     #[test]fn only_public_newer_exact_asset(){let(mut r,mut m)=fixture();assert!(candidate(&r,&m,"1.0.5").is_some());assert!(candidate(&r,&m,"1.0.6").is_none());assert!(candidate(&r,&m,"1.1.0").is_none());r["prerelease"]=Value::Bool(true);assert!(candidate(&r,&m,"1.0.5").is_none());r["prerelease"]=Value::Bool(false);r["draft"]=Value::Bool(true);assert!(candidate(&r,&m,"1.0.5").is_none());r["draft"]=Value::Bool(false);m["asset"]=Value::String("other.exe".into());assert!(candidate(&r,&m,"1.0.5").is_none());}
     #[test]fn reject_bad_size_hash_and_tag(){let(mut r,mut m)=fixture();m["sha256"]=Value::String("bad".into());assert!(candidate(&r,&m,"1.0.5").is_none());let(_,mut m)=fixture();m["size"]=Value::from(99);assert!(candidate(&r,&m,"1.0.5").is_none());let(_,m)=fixture();r["tag_name"]=Value::String("v0.4.6-field-test".into());assert!(candidate(&r,&m,"1.0.5").is_none());}
-    #[test]fn required_launcher_accepts_only_field_pass_and_never_legacy(){assert!(launcher_release_eligible(&[0,4,11],true,"FIELD_PASS"));assert!(!launcher_release_eligible(&[0,4,11],true,"FIELD_PENDING"));assert!(!launcher_release_eligible(&[0,4,9],true,"FIELD_PASS"));assert!(!launcher_release_eligible(&[0,4,10],true,"FIELD_PASS"));assert!(launcher_release_eligible(&[0,4,9],false,"FIELD_PENDING"));}
+    #[test]fn required_launcher_accepts_only_acceptance_states_and_never_legacy(){assert!(launcher_release_eligible(&[0,4,11],true,"FIELD_PASS"));assert!(launcher_release_eligible(&[0,4,24],true,"FIELD_PENDING_OWNER"));assert!(!launcher_release_eligible(&[0,4,11],true,"FIELD_PENDING"));assert!(!launcher_release_eligible(&[0,4,11],true,""));assert!(!launcher_release_eligible(&[0,4,9],true,"FIELD_PASS"));assert!(!launcher_release_eligible(&[0,4,10],true,"FIELD_PENDING_OWNER"));assert!(launcher_release_eligible(&[0,4,9],false,"FIELD_PENDING_OWNER"));assert!(launcher_release_eligible(&[0,4,9],false,"FIELD_PENDING"));}
     #[test]fn manager_only_ota_channel_and_isolation(){
         let tag="manager-v1.0.24";
         let name="SUPRA-PDA-Manager-v1.0.24.exe";

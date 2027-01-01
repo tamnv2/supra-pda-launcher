@@ -7,6 +7,14 @@ from the official repository by the owner can pass this verifier.
 Device targeting uses existing PDA Registry's SHA-256 DeviceKey, NOT raw
 Serial/MEID/IMEI.  The signed APK itself is the same for all supported PDA;
 only the backend's explicit authorized policy enables rollout.
+
+Owner decision D173-E564 (step 2/3) adds exactly one extra publication state:
+the Owner may authorize publishing the final build and accept it on real
+hardware afterwards (field_confirmation POST_RELEASE_REVIEW <version>). That
+path keeps the honest status FIELD_PENDING_OWNER and is the only state that may
+travel together with update_mode REQUIRED. It never produces a fictitious
+FIELD PASS and it changes nothing for FIELD PASS, OPTIONAL or the historical
+field-test flows.
 """
 from __future__ import annotations
 
@@ -27,6 +35,9 @@ VERSION = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 MODEL = re.compile(r"^[A-Z0-9][A-Z0-9._-]{1,99}$")
 DEVICE_KEY = re.compile(r"^[0-9a-f]{64}$")
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
+# Honest publication states. FIELD_PASS = accepted before release;
+# FIELD_PENDING / FIELD_PENDING_OWNER = acceptance still open.
+PUBLICATION_STATUSES = ("FIELD_PASS", "FIELD_PENDING", "FIELD_PENDING_OWNER")
 
 
 def version_code(version: str) -> int:
@@ -51,6 +62,11 @@ def publication_status(version: str, update_mode: str, confirmation: str) -> str
         return "FIELD_PENDING" if version == "0.4.10" else "MANUAL_FIELD_TEST"
     if confirmation == f"FIELD PASS {version}" and update_mode in ("OPTIONAL", "REQUIRED"):
         return "FIELD_PASS"
+    # Owner-approved post-release acceptance: publish the signed artifact now,
+    # Owner verifies on real hardware afterwards. Distinct from FIELD PASS and
+    # the only state that may be REQUIRED without a prior field acceptance.
+    if confirmation == f"POST_RELEASE_REVIEW {version}" and update_mode in ("OPTIONAL", "REQUIRED"):
+        return "FIELD_PENDING_OWNER"
     if confirmation == f"OFFICIAL OPTIONAL {version}" and update_mode == "OPTIONAL":
         return "FIELD_PENDING"
     raise ValueError("EXPLICIT_PUBLICATION_STATUS_REQUIRED")
@@ -142,7 +158,12 @@ def main() -> None:
         approval = json.loads(args.finalize.read_text())
         if approval.get("schema") != "supra.launcher.owner_approval.v1":
             raise SystemExit("RELEASE_APPROVAL_SCHEMA_INVALID")
-        if approval.get("field_status") not in ("FIELD_PASS", "FIELD_PENDING") or (approval["field_status"]=="FIELD_PENDING" and approval.get("required") is not False):
+        status = approval.get("field_status")
+        if status not in PUBLICATION_STATUSES:
+            raise SystemExit("OFFICIAL_RECEIPT_REQUIRES_EXPLICIT_PUBLICATION_STATUS")
+        # FIELD_PENDING still requires a non-forced (OPTIONAL) publication.
+        # FIELD_PENDING_OWNER is the sole post-release state allowed to be REQUIRED.
+        if status == "FIELD_PENDING" and approval.get("required") is not False:
             raise SystemExit("OFFICIAL_RECEIPT_REQUIRES_EXPLICIT_PUBLICATION_STATUS")
         approval["sha256"] = hashlib.sha256(args.apk.read_bytes()).hexdigest()
         if not SHA256.fullmatch(approval["sha256"]):
