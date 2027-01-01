@@ -14,11 +14,13 @@ manifest = Path("app/src/main/AndroidManifest.xml").read_text(encoding="utf-8")
 def require(value, source, label):
     assert value in source, f"Missing v0.3.25 contract: {label}"
 
-require('&& "DRIVE_SYNCED".equals(reply.optString("archive_status", ""))',
-        diagnostics, "APK requires explicit Drive success")
-require('&& "DRIVE_SYNCED".equals(receipt.optString("status", ""))',
-        diagnostics, "recovery uses scoped Drive receipt")
-require('deleteAfterDriveReceipt(file);', diagnostics, "archive-confirmed cleanup")
+require('connection.setRequestProperty("x-supra-launcher-log-version", "2");',
+        diagnostics, "upload/status negotiate the v2 receipt contract")
+require('body.put("receipt_capabilities", new JSONArray().put("archive_receipt_v2"));',
+        diagnostics, "v2 capability is declared with the sealed body")
+require('if (!"ARCHIVE_SYNCED".equals(receipt.optString("status", "")))',
+        diagnostics, "only archive-synced receipts are terminal")
+require('deleteAfterArchiveReceipt(file);', diagnostics, "archive-confirmed cleanup")
 require('markBuffered(file, activeBundleId);', diagnostics, "retain pending logs")
 require('NEVER auto-delete an unsent JSONL', diagnostics, "no age-based data loss")
 require('if (allowUpload) uploadPendingSync(context);', diagnostics, "DT50 samples no network")

@@ -58,6 +58,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 final class LauncherDiagnostics {
     private static final String API_URL =
             "https://inventory.supra.cc.cd/api/pda/launcher/logs";
+    // Production default only; package-private so the JUnit HTTP boundary test
+    // can run the real uploadFile/status code against a local test server.
+    static volatile String apiBaseUrl = API_URL;
     private static final String PREFS = "launcher_diagnostics";
     private static final String LOG_DIR = "launcher_diagnostics";
     private static final String FILE_PREFIX = "launcher-log-";
@@ -1274,6 +1277,18 @@ final class LauncherDiagnostics {
         }
     }
 
+    static final class ReceiptEnvelope {
+        final String bundleId;
+        final String contentSha256;
+        final String body;
+
+        ReceiptEnvelope(String bundleId, String contentSha256, String body) {
+            this.bundleId = bundleId;
+            this.contentSha256 = contentSha256;
+            this.body = body;
+        }
+    }
+
     static final class QueueSummary {
         int queued;
         int buffered;
@@ -1385,17 +1400,20 @@ final class LauncherDiagnostics {
                 continue;
             }
 
-            String contentSha256 = meta.optString("content_sha256", "");
-            String canonicalId = meta.optString("bundle_id", "");
+            ReceiptEnvelope storedReceipt = readReceiptEnvelope(file);
+            String contentSha256 = storedReceipt == null
+                    ? meta.optString("content_sha256", "") : storedReceipt.contentSha256;
+            String canonicalId = storedReceipt == null
+                    ? meta.optString("bundle_id", "") : storedReceipt.bundleId;
             String legacyId = meta.optString("legacy_bundle_id", "");
             boolean legacyProbed = meta.optBoolean("legacy_probed", true);
             boolean hadLegacySent = meta.optBoolean("had_legacy_sent", false);
 
             // Phase 3: Legacy migration probe (GET /status with legacy 32-hex ID + exact content_sha256 first).
-            if (!legacyProbed && legacyId.matches("[0-9a-f]{32,64}")) {
+            if (storedReceipt == null && !legacyProbed && legacyId.matches("[0-9a-f]{32,64}")) {
                 ReceiptResult receipt = transport.checkReceipt(file, normDeviceKey, legacyId, contentSha256);
-                if (receipt.status == UPLOAD_DRIVE_SYNCED || receipt.status == UPLOAD_ARCHIVE_SYNCED) {
-                    deleteAfterDriveReceipt(file);
+                if (receipt.status == UPLOAD_ARCHIVE_SYNCED) {
+                    deleteAfterArchiveReceipt(file);
                     summary.verifiedInPass++;
                     recorder.record(200, receipt.status == UPLOAD_ARCHIVE_SYNCED
                             ? "ARCHIVE_SYNCED_LEGACY_VERIFIED" : "DRIVE_SYNCED_LEGACY_VERIFIED");
@@ -1439,6 +1457,8 @@ final class LauncherDiagnostics {
                         continue;
                     }
                     PostResult replay = transport.postBundle(file, normDeviceKey, date, manual, legacyId, contentSha256);
+                    ReceiptEnvelope postedReceipt = readReceiptEnvelope(file);
+                    if (postedReceipt != null) contentSha256 = postedReceipt.contentSha256;
                     summary.postAttempts++;
                     postConsumedInPass = true;
                     if (replay.status == UPLOAD_RATE_LIMITED) {
@@ -1459,11 +1479,12 @@ final class LauncherDiagnostics {
                         if (pace < summary.nextWakeupDelayMs) summary.nextWakeupDelayMs = pace;
                         summary.queued++;
                         continue;
-                    } else if (replay.status == UPLOAD_DRIVE_SYNCED || replay.status == UPLOAD_BUFFERED) {
+                    } else if (replay.status == UPLOAD_ARCHIVE_SYNCED || replay.status == UPLOAD_DRIVE_SYNCED || replay.status == UPLOAD_BUFFERED) {
                         // Never delete on POST alone: verify via GET /status with legacyId + contentSha256.
-                        ReceiptResult verify = transport.checkReceipt(file, normDeviceKey, legacyId, contentSha256);
-                        if (verify.status == UPLOAD_DRIVE_SYNCED || verify.status == UPLOAD_ARCHIVE_SYNCED) {
-                            deleteAfterDriveReceipt(file);
+                        String receiptBundleId = postedReceipt == null ? legacyId : postedReceipt.bundleId;
+                        ReceiptResult verify = transport.checkReceipt(file, normDeviceKey, receiptBundleId, contentSha256);
+                        if (verify.status == UPLOAD_ARCHIVE_SYNCED) {
+                            deleteAfterArchiveReceipt(file);
                             summary.verifiedInPass++;
                             recorder.record(200, verify.status == UPLOAD_ARCHIVE_SYNCED
                                     ? "ARCHIVE_SYNCED_RECEIPT" : "DRIVE_SYNCED_RECEIPT");
@@ -1508,11 +1529,12 @@ final class LauncherDiagnostics {
             }
 
             // Phase 4: Active canonical 64-hex bundle processing.
-            String activeBundleId = meta.optString("bundle_id", canonicalId);
+            String activeBundleId = storedReceipt == null
+                    ? meta.optString("bundle_id", canonicalId) : storedReceipt.bundleId;
             if ("BUFFERED".equals(meta.optString("state", ""))) {
                 ReceiptResult receipt = transport.checkReceipt(file, normDeviceKey, activeBundleId, contentSha256);
-                if (receipt.status == UPLOAD_DRIVE_SYNCED || receipt.status == UPLOAD_ARCHIVE_SYNCED) {
-                    deleteAfterDriveReceipt(file);
+                if (receipt.status == UPLOAD_ARCHIVE_SYNCED) {
+                    deleteAfterArchiveReceipt(file);
                     summary.verifiedInPass++;
                     recorder.record(200, receipt.status == UPLOAD_ARCHIVE_SYNCED
                             ? "ARCHIVE_SYNCED_RECEIPT" : "DRIVE_SYNCED_RECEIPT");
@@ -1565,6 +1587,8 @@ final class LauncherDiagnostics {
             }
 
             PostResult result = transport.postBundle(file, normDeviceKey, date, manual, activeBundleId, contentSha256);
+            ReceiptEnvelope postedReceipt = readReceiptEnvelope(file);
+            if (postedReceipt != null) contentSha256 = postedReceipt.contentSha256;
             summary.postAttempts++;
             postConsumedInPass = true;
 
@@ -1578,11 +1602,12 @@ final class LauncherDiagnostics {
                 summary.queued++;
                 recorder.record(429, "HTTP_429_LAUNCHER_LOG_RATE_LIMITED");
                 break;
-            } else if (result.status == UPLOAD_DRIVE_SYNCED || result.status == UPLOAD_BUFFERED) {
+            } else if (result.status == UPLOAD_ARCHIVE_SYNCED || result.status == UPLOAD_DRIVE_SYNCED || result.status == UPLOAD_BUFFERED) {
                 // Strict rule: POST 200 or BUFFERED alone is insufficient. Confirm via GET /status!
-                ReceiptResult verify = transport.checkReceipt(file, normDeviceKey, activeBundleId, contentSha256);
-                if (verify.status == UPLOAD_DRIVE_SYNCED || verify.status == UPLOAD_ARCHIVE_SYNCED) {
-                    deleteAfterDriveReceipt(file);
+                String receiptBundleId = postedReceipt == null ? activeBundleId : postedReceipt.bundleId;
+                ReceiptResult verify = transport.checkReceipt(file, normDeviceKey, receiptBundleId, contentSha256);
+                if (verify.status == UPLOAD_ARCHIVE_SYNCED) {
+                    deleteAfterArchiveReceipt(file);
                     summary.verifiedInPass++;
                     recorder.record(200, verify.status == UPLOAD_ARCHIVE_SYNCED
                             ? "ARCHIVE_SYNCED_RECEIPT" : "DRIVE_SYNCED_RECEIPT");
@@ -1615,11 +1640,12 @@ final class LauncherDiagnostics {
                 summary.blocked++;
                 recorder.record(409, "HTTP_409_LAUNCHER_LOG_BUNDLE_CONFLICT");
                 continue;
-            } else if (result.status == UPLOAD_TRANSPORT_ERROR) {
-                // Lost response after commit: check exact GET /status with activeBundleId + contentSha256.
-                ReceiptResult receipt = transport.checkReceipt(file, normDeviceKey, activeBundleId, contentSha256);
-                if (receipt.status == UPLOAD_DRIVE_SYNCED || receipt.status == UPLOAD_ARCHIVE_SYNCED) {
-                    deleteAfterDriveReceipt(file);
+           } else if (result.status == UPLOAD_TRANSPORT_ERROR) {
+                // Lost response after commit: check the identity persisted before POST.
+                String receiptBundleId = postedReceipt == null ? activeBundleId : postedReceipt.bundleId;
+                ReceiptResult receipt = transport.checkReceipt(file, normDeviceKey, receiptBundleId, contentSha256);
+                if (receipt.status == UPLOAD_ARCHIVE_SYNCED) {
+                    deleteAfterArchiveReceipt(file);
                     summary.verifiedInPass++;
                     recorder.record(200, receipt.status == UPLOAD_ARCHIVE_SYNCED
                             ? "ARCHIVE_SYNCED_RECOVERED" : "DRIVE_SYNCED_RECOVERED");
@@ -1739,14 +1765,13 @@ final class LauncherDiagnostics {
         if (code < 200 || code >= 300) return new ReceiptResult(UPLOAD_FAILED, code, "", "");
         try {
             JSONObject receipt = new JSONObject(bodyJson == null ? "" : bodyJson);
-            // Preserve the established legacy receipt parser for its only terminal status.
-            if ("DRIVE_SYNCED".equals(receipt.optString("status", ""))) {
-                return parseReceiptResult(code, bodyJson);
-            }
             if ("BUFFERED".equals(receipt.optString("status", ""))
                     || "CORE_STAGED".equals(receipt.optString("status", ""))
                     || "PENDING".equals(receipt.optString("status", ""))) {
                 return new ReceiptResult(UPLOAD_BUFFERED, code, "", "");
+            }
+            if (!"ARCHIVE_SYNCED".equals(receipt.optString("status", ""))) {
+                return new ReceiptResult(RECEIPT_UNVERIFIED, code, "", "");
             }
             if (!expectedBundleId.equals(receipt.optString("bundle_id", ""))
                     || !expectedContentSha256.equals(receipt.optString("content_sha256", ""))) {
@@ -1784,7 +1809,7 @@ final class LauncherDiagnostics {
         return out.toString();
     }
 
-    private static PostResult uploadFile(
+    static PostResult uploadFile(
             Context context, File file, String deviceKey, String date, boolean manual,
             String bundleId, String contentSha256) {
         HttpURLConnection connection = null;
@@ -1845,10 +1870,8 @@ final class LauncherDiagnostics {
             summary.put("first_event_at", firstTs);
             summary.put("last_event_at", lastTs);
             summary.put("local_file_bytes", file.length());
-            summary.put("dropped_sample_count",
-                    diagPrefs(context).getInt("dropped_" + date + "_sample", 0));
-            summary.put("dropped_critical_count",
-                    diagPrefs(context).getInt("dropped_" + date + "_critical", 0));
+            summary.put("dropped_sample_count", diagInt(context, "dropped_" + date + "_sample"));
+            summary.put("dropped_critical_count", diagInt(context, "dropped_" + date + "_critical"));
 
             boolean clockTrusted = allEventsClockVerified && events.length() > 0;
             JSONObject payload = new JSONObject();
@@ -1882,33 +1905,47 @@ final class LauncherDiagnostics {
                     : suffix.equals("late")
                     ? "launcher_daily_diagnostic_late"
                     : "launcher_daily_diagnostic");
-            String resolvedContentSha256 = (contentSha256 != null && contentSha256.matches("[0-9a-f]{64}"))
-                    ? contentSha256 : contentSha256For(file);
-            String resolvedBundleId = (bundleId != null && bundleId.matches("[0-9a-f]{32}|[0-9a-f]{64}"))
-                    ? bundleId : canonicalBundleId(deviceKey, date, suffix, resolvedContentSha256);
-            body.put("bundle_id", resolvedBundleId);
-            body.put("content_sha256", resolvedContentSha256);
-            body.put("boundary_id",
-                    "launcher:" + deviceKey.substring(0, 16).toLowerCase(Locale.US)
-                            + ":" + date + ":" + suffix);
-            body.put("trace_id", "launcher-" + date + "-" + suffix);
-            body.put("device", device);
-            body.put("payload", payload);
+           ReceiptEnvelope storedReceipt = readReceiptEnvelope(file);
+           String resolvedContentSha256;
+           String resolvedBundleId;
+            String serializedBody;
+           if (storedReceipt != null) {
+               body = new JSONObject(storedReceipt.body);
+               resolvedContentSha256 = storedReceipt.contentSha256;
+               resolvedBundleId = storedReceipt.bundleId;
+                serializedBody = storedReceipt.body;
+           } else {
+               resolvedContentSha256 = sha256Hex(payload.toString());
+                resolvedBundleId = receiptBundleId(bundleId, deviceKey, date, suffix, resolvedContentSha256);
+               body.put("bundle_id", resolvedBundleId);
+                body.put("content_sha256", resolvedContentSha256);
+                body.put("receipt_capabilities", new JSONArray().put("archive_receipt_v2"));
+                body.put("boundary_id",
+                        "launcher:" + deviceKey.substring(0, 16).toLowerCase(Locale.US)
+                                + ":" + date + ":" + suffix);
+               body.put("trace_id", "launcher-" + date + "-" + suffix);
+               body.put("device", device);
+               body.put("payload", payload);
+                serializedBody = body.toString();
+                if (persistReceiptEnvelope(file, resolvedBundleId, resolvedContentSha256, serializedBody) == null) {
+                   return new PostResult(UPLOAD_FAILED, 0, 0L, "RECEIPT_ENVELOPE_PERSIST_FAILED");
+               }
+           }
 
-            byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
+            byte[] bytes = serializedBody.getBytes(StandardCharsets.UTF_8);
             if (bytes.length > 155_000) {
                 noteUploadStatus(context, 0, "LOG_PAYLOAD_TOO_LARGE");
                 return new PostResult(UPLOAD_LOCAL_INVALID, 0, 0L, "LOG_PAYLOAD_TOO_LARGE");
             }
 
-            connection = (HttpURLConnection) new URL(API_URL).openConnection();
+            connection = (HttpURLConnection) new URL(apiBaseUrl).openConnection();
             connection.setRequestMethod("POST");
             connection.setConnectTimeout(8000);
             connection.setReadTimeout(15000);
             connection.setDoOutput(true);
             connection.setRequestProperty("Accept", "application/json");
             connection.setRequestProperty("Content-Type", "application/json; charset=utf-8");
-            connection.setRequestProperty("x-supra-launcher-log-version", "1");
+            connection.setRequestProperty("x-supra-launcher-log-version", "2");
             connection.setRequestProperty(
                     "User-Agent", "SUPRA-PDA-Launcher/" + BuildConfig.VERSION_NAME);
             connection.setFixedLengthStreamingMode(bytes.length);
@@ -1954,6 +1991,12 @@ final class LauncherDiagnostics {
                 while ((line = reader.readLine()) != null && data.length() < 4096) data.append(line);
                 reply = new JSONObject(data.toString());
             }
+            if (parseReceiptV2Result(code, reply.toString(), resolvedBundleId, resolvedContentSha256).status
+                    == UPLOAD_ARCHIVE_SYNCED) {
+                noteUploadStatus(context, code, "POST_ARCHIVE_SYNCED_PENDING_VERIFY");
+                return new PostResult(UPLOAD_ARCHIVE_SYNCED, code, 0L, "ARCHIVE_SYNCED");
+            }
+
             if (reply.optBoolean("archived", false)
                     && "DRIVE_SYNCED".equals(reply.optString("archive_status", ""))) {
                 noteUploadStatus(context, code, "POST_DRIVE_SYNCED_PENDING_VERIFY");
@@ -1993,6 +2036,16 @@ final class LauncherDiagnostics {
         String sha = contentSha256 == null ? "" : contentSha256.trim().toLowerCase(Locale.US);
         String seg = (segmentId == null || segmentId.trim().isEmpty()) ? "main" : segmentId.trim();
         return sha256Hex(dk + "|" + dateVn + "|" + seg + "|" + sha);
+    }
+
+    static String receiptBundleId(
+            String suppliedBundleId, String deviceKey, String dateVn, String segmentId, String payloadSha256) throws Exception {
+        // Preserve any existing 32-hex legacy UUID or 64-hex canonical id.
+        // Installed v0.4.23 clients bound 64-hex ids to the raw JSONL file hash;
+        // recomputing from the new payload hash would upload the same segment
+        // again under a second bundle id.
+        return suppliedBundleId != null && suppliedBundleId.matches("[0-9a-f]{32}|[0-9a-f]{64}")
+                ? suppliedBundleId : canonicalBundleId(deviceKey, dateVn, segmentId, payloadSha256);
     }
 
     static String bundleIdFor(File file, String deviceKey, String date) throws Exception {
@@ -2093,6 +2146,81 @@ final class LauncherDiagnostics {
                 || file.lastModified() != meta.optLong("file_mtime", -1L);
     }
 
+    static ReceiptEnvelope readReceiptEnvelope(File file) {
+        File marker = receiptEnvelopeMarker(file);
+        if (!marker.isFile()) return null;
+        try (BufferedReader reader = new BufferedReader(
+                new InputStreamReader(new FileInputStream(marker), StandardCharsets.UTF_8))) {
+            StringBuilder raw = new StringBuilder();
+            String line;
+            while ((line = reader.readLine()) != null && raw.length() < 200_000) raw.append(line);
+            JSONObject envelope = new JSONObject(raw.toString());
+            String bundleId = envelope.optString("bundle_id", "");
+            String contentSha256 = envelope.optString("content_sha256", "");
+            String body = envelope.optString("body", "");
+            if (!bundleId.matches("[0-9a-f]{32}|[0-9a-f]{64}") || !contentSha256.matches("[0-9a-f]{64}")) return null;
+           JSONObject parsedBody = new JSONObject(body);
+           if (!bundleId.equals(parsedBody.optString("bundle_id", ""))
+                   || !contentSha256.equals(parsedBody.optString("content_sha256", ""))
+                   || !contentSha256.equals(sha256Hex(parsedBody.getJSONObject("payload").toString()))) return null;
+            if (bundleId.length() == 64) {
+                JSONObject device = parsedBody.getJSONObject("device");
+                String date = parsedBody.getJSONObject("payload").optString("date", "");
+                String segment = parsedBody.optString("boundary_id", "").replaceFirst("^.*:", "");
+                // New bodies use the payload-hash canonical id. A bundle id
+                // preserved from v0.4.23 instead binds the raw JSONL file hash.
+                String payloadCanonical = canonicalBundleId(
+                        device.optString("device_key", ""), date, segment, contentSha256);
+                String fileCanonical = canonicalBundleId(
+                        device.optString("device_key", ""), date, segment, contentSha256For(file));
+                if (!payloadCanonical.equals(bundleId) && !fileCanonical.equals(bundleId)) return null;
+            }
+           return new ReceiptEnvelope(bundleId, contentSha256, body);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    static ReceiptEnvelope persistReceiptEnvelope(
+            File file, String bundleId, String contentSha256, String body) {
+        if (!bundleId.matches("[0-9a-f]{32}|[0-9a-f]{64}") || !contentSha256.matches("[0-9a-f]{64}")) return null;
+       synchronized (FILE_LOCK) {
+           ReceiptEnvelope existing = readReceiptEnvelope(file);
+           if (existing != null) return existing;
+           File marker = receiptEnvelopeMarker(file);
+            if (marker.exists() && !marker.delete()) return null;
+           File temp = new File(file.getParentFile(), marker.getName() + ".tmp");
+            try (FileOutputStream output = new FileOutputStream(temp, false);
+                 BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(output, StandardCharsets.UTF_8))) {
+                JSONObject envelope = new JSONObject();
+                envelope.put("bundle_id", bundleId);
+                envelope.put("content_sha256", contentSha256);
+                envelope.put("body", body);
+                writer.write(envelope.toString());
+                writer.flush();
+                output.getFD().sync();
+            } catch (Throwable ignored) {
+                temp.delete();
+                return null;
+            }
+           if (!temp.renameTo(marker)) {
+                try (FileOutputStream output = new FileOutputStream(marker, false)) {
+                    JSONObject envelope = new JSONObject();
+                    envelope.put("bundle_id", bundleId);
+                    envelope.put("content_sha256", contentSha256);
+                    envelope.put("body", body);
+                    output.write(envelope.toString().getBytes(StandardCharsets.UTF_8));
+                    output.getFD().sync();
+                } catch (Throwable ignored) {
+                    temp.delete();
+                    return null;
+                }
+                temp.delete();
+           }
+            return readReceiptEnvelope(file);
+        }
+    }
+
     private static String readMarkerLine(File marker) {
         if (!marker.isFile()) return "";
         try (BufferedReader r = new BufferedReader(
@@ -2111,13 +2239,14 @@ final class LauncherDiagnostics {
                 String segId = segmentIdFor(file);
                 String canonicalId = canonicalBundleId(deviceKey, date, segId, contentSha);
                 JSONObject existing = readMeta(file);
-                if (existing != null
-                        && contentSha.equals(existing.optString("content_sha256", ""))
-                        && canonicalId.equals(existing.optString("bundle_id", ""))) {
-                    return existing;
-                }
+               if (existing != null
+                       && contentSha.equals(existing.optString("content_sha256", ""))
+                       && canonicalId.equals(existing.optString("bundle_id", ""))) {
+                   return existing;
+               }
+                if (existing != null) receiptEnvelopeMarker(file).delete();
 
-                // Fresh sealed segment or migrating legacy segment after OTA.
+               // Fresh sealed segment or migrating legacy segment after OTA.
                 JSONObject meta = new JSONObject();
                 meta.put("bundle_id", canonicalId);
                 meta.put("content_sha256", contentSha);
@@ -2303,6 +2432,7 @@ final class LauncherDiagnostics {
                 conflictMarker(file).delete();
                 failedMarker(file).delete();
                 sentMarker(file).delete();
+                receiptEnvelopeMarker(file).delete();
                 metaMarker(file).delete();
                 return true;
             }
@@ -2351,6 +2481,10 @@ final class LauncherDiagnostics {
 
     private static File bufferedMarker(File file) {
         return new File(file.getParentFile(), file.getName() + ".buffered");
+    }
+
+    private static File receiptEnvelopeMarker(File file) {
+        return new File(file.getParentFile(), file.getName() + ".receipt-v2");
     }
 
     private static File conflictMarker(File file) {
@@ -2404,7 +2538,7 @@ final class LauncherDiagnostics {
         return false;
     }
 
-    private static ReceiptResult checkDriveArchiveReceipt(
+    static ReceiptResult checkDriveArchiveReceipt(
             File file, String deviceKey, String explicitBundleId, String contentSha256) {
         HttpURLConnection connection = null;
         try {
@@ -2415,7 +2549,7 @@ final class LauncherDiagnostics {
             if (bundleId == null || !bundleId.matches("[0-9a-f]{32}|[0-9a-f]{64}")) {
                 return new ReceiptResult(RECEIPT_MISSING, 404, "NOT_FOUND", "");
             }
-            String url = API_URL + "/status?device_key=" + deviceKey.toLowerCase(Locale.US)
+            String url = apiBaseUrl + "/status?device_key=" + deviceKey.toLowerCase(Locale.US)
                     + "&bundle_id=" + bundleId;
             if (contentSha256 != null && contentSha256.matches("[0-9a-f]{64}")) {
                 url += "&content_sha256=" + contentSha256;
@@ -2424,7 +2558,7 @@ final class LauncherDiagnostics {
             connection.setConnectTimeout(6000);
             connection.setReadTimeout(9000);
             connection.setRequestProperty("Accept", "application/json");
-            connection.setRequestProperty("x-supra-launcher-log-version", "1");
+            connection.setRequestProperty("x-supra-launcher-log-version", "2");
             int code = connection.getResponseCode();
             if (code == 404 || code == 409 || code == 503 || code >= 500) {
                 return parseReceiptResult(code, "");
@@ -2446,7 +2580,7 @@ final class LauncherDiagnostics {
         }
     }
 
-    private static void deleteAfterDriveReceipt(File file) {
+    private static void deleteAfterArchiveReceipt(File file) {
         // Write local receipt before deletion so interruption cannot
         // accidentally cause a second full upload.
         synchronized (FILE_LOCK) {
@@ -2459,6 +2593,7 @@ final class LauncherDiagnostics {
                 conflictMarker(file).delete();
                 failedMarker(file).delete();
                 metaMarker(file).delete();
+                receiptEnvelopeMarker(file).delete();
                 sentMarker(file).delete();
             }
         }
@@ -2632,7 +2767,12 @@ final class LauncherDiagnostics {
     }
 
     private static SharedPreferences diagPrefs(Context context) {
-        return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        return context == null ? null : context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+    }
+
+    private static int diagInt(Context context, String key) {
+        SharedPreferences prefs = diagPrefs(context);
+        return prefs == null ? 0 : prefs.getInt(key, 0);
     }
 
     private static void scheduleJob(Context context) {

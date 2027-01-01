@@ -142,6 +142,14 @@
       "sha256": "e7049c92a2bc17a528846f010ebbf17df7430982432dd654f11a63a73c515aad",
       "size_bytes": 84
     },
+    "fixtures/launcher_log_status_v2.buffered.json": {
+      "sha256": "1e05d40dcc9a5287f8f181281d7ac41fb9abd9456edcc772cde96cf39d9613cc",
+      "size_bytes": 217
+    },
+    "fixtures/launcher_log_status_v2.success.json": {
+      "sha256": "28943f271771937853f85f1449457890a208831fa7051a9cf8ccfcdc38813ad4",
+      "size_bytes": 343
+    },
     "fixtures/notice_revoke.forbidden.json": {
       "sha256": "eb201c9707318020192e4c9d4a926a11fc512192aacff91b00e5e608038f32d9",
       "size_bytes": 127
@@ -266,6 +274,10 @@
       "sha256": "c47b623a297e72c162ab443f06f80bf046092d94f3af60830ddadff834963620",
       "size_bytes": 1064
     },
+    "schemas/launcher_log_status_v2.json": {
+      "sha256": "eeb027dd38095181b605f95a99675aec7a9add4daca62d51a2c4f6f1f3caa8a7",
+      "size_bytes": 2482
+    },
     "schemas/notice_revoke.json": {
       "sha256": "10491ae6209e23ff36f34a30311ffbfab98d6fdd2f2b884b4dd5748067c290c7",
       "size_bytes": 1087
@@ -287,5 +299,5 @@
       "size_bytes": 2627
     }
   },
-  "file_count": 64
+  "file_count": 69
 }
