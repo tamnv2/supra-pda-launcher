@@ -16,7 +16,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const SPOOL_DIR: &str = "upload-spool";
 const MAX_SPOOL_ITEMS: usize = 20;
 const MAX_EVENTS_PER_BUNDLE: usize = 180;
-const MAX_ATTEMPTS: u64 = 8;
 const BASE_RETRY_MS: u64 = 30_000;
 const MAX_RETRY_MS: u64 = 60 * 60 * 1000;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -41,22 +40,38 @@ fn spool_files(dir: &Path) -> Result<Vec<(PathBuf, u64)>, String> {
     }).collect())
 }
 
-fn sanitized_events(raw: &str) -> Vec<Value> {
-    raw.lines().filter(|line| !line.trim().is_empty()).filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .rev().take(MAX_EVENTS_PER_BUNDLE).collect::<Vec<_>>().into_iter().rev().map(|value| json!({
+fn sanitized_event(value: Value) -> Value {
+    json!({
             "ts_ms": value.get("ts_ms").and_then(Value::as_u64).unwrap_or(0),
             "action": diagnostics::sanitize_field(value.get("action").and_then(Value::as_str).unwrap_or(""), 64),
             "result": diagnostics::sanitize_field(value.get("result").and_then(Value::as_str).unwrap_or(""), 32),
             "error_code": diagnostics::sanitize_field(value.get("error_code").and_then(Value::as_str).unwrap_or(""), 80),
-        })).collect()
+        })
+}
+
+fn oldest_event_bundle(raw: &str) -> (Vec<Value>, usize) {
+    let mut events = Vec::new();
+    let mut consumed = 0;
+    for line in raw.lines() {
+        consumed += 1;
+        if let Ok(value) = serde_json::from_str::<Value>(line) {
+            events.push(sanitized_event(value));
+            if events.len() == MAX_EVENTS_PER_BUNDLE { break; }
+        }
+    }
+    (events, consumed)
 }
 
 fn atomic_write(path: &Path, record: &Value, stamp: u64) -> Result<(), String> {
+    atomic_write_bytes(path, record.to_string().as_bytes(), stamp)
+}
+
+fn atomic_write_bytes(path: &Path, contents: &[u8], stamp: u64) -> Result<(), String> {
     let parent = path.parent().ok_or_else(|| "missing spool parent".to_owned())?;
     let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let temp = parent.join(format!(".{}.{}.{}.tmp", path.file_name().and_then(|x| x.to_str()).unwrap_or("spool"), stamp, sequence));
     let mut file = OpenOptions::new().write(true).create_new(true).open(&temp).map_err(|e| e.to_string())?;
-    file.write_all(record.to_string().as_bytes()).map_err(|e| e.to_string())?;
+    file.write_all(contents).map_err(|e| e.to_string())?;
     file.sync_all().map_err(|e| e.to_string())?; drop(file);
     if let Err(error) = replace_file(&temp, path) { let _ = fs::remove_file(&temp); return Err(error); }
     Ok(())
@@ -79,11 +94,8 @@ fn replace_file(temp: &Path, path: &Path) -> Result<(), String> {
     fs::rename(temp, path).map_err(|error| error.to_string())
 }
 
-/// Snapshot sanitized diagnostics.  Unacknowledged records are never evicted: when
-/// the bounded spool is full, the active log remains local until a sender can drain it.
-pub fn spool_active_log_in(log_dir: &Path, now_ms: u64) -> Result<Option<PathBuf>, String> {
-    let Ok(raw) = fs::read_to_string(diagnostics::active_log_path_in(log_dir)) else { return Ok(None); };
-    let events = sanitized_events(&raw); if events.is_empty() { return Ok(None); }
+fn spool_events(dir: &Path, events: Vec<Value>, now_ms: u64) -> Result<Option<PathBuf>, String> {
+    if events.is_empty() { return Ok(None); }
     let payload = json!({ "client_kind": "PDA_MANAGER", "events": events });
     let content_sha256 = hash(payload.to_string().as_bytes());
     let bundle_id = hash(format!("manager|{content_sha256}").as_bytes());
@@ -93,11 +105,44 @@ pub fn spool_active_log_in(log_dir: &Path, now_ms: u64) -> Result<Option<PathBuf
         "bundle_id": bundle_id, "content_sha256": content_sha256,
         "receipt_capabilities": ["archive_receipt_v2"], "payload": payload,
     });
+    let dest = dir.join(format!("{bundle_id}.json"));
+    if !dest.exists() {
+        if spool_files(dir)?.len() >= MAX_SPOOL_ITEMS { return Ok(None); }
+        let record = json!({ "created_at_ms": now_ms, "body": body, "bundle_id": bundle_id, "content_sha256": content_sha256, "attempts": 0, "next_attempt_at_ms": 0 });
+        atomic_write(&dest, &record, now_ms)?;
+    }
+    Ok(Some(dest))
+}
+
+fn spool_rotated_logs_in(log_dir: &Path, dir: &Path, now_ms: u64) -> Result<(), String> {
+    let active = diagnostics::active_log_path_in(log_dir);
+    let mut logs: Vec<PathBuf> = fs::read_dir(log_dir).map_err(|e| e.to_string())?.flatten().filter_map(|entry| {
+        let path = entry.path();
+        let name = path.file_name()?.to_str()?;
+        (path != active && entry.file_type().ok()?.is_file() && name.starts_with("manager-") && name.ends_with(".jsonl")).then_some(path)
+    }).collect();
+    logs.sort();
+    for path in logs {
+        loop {
+            if spool_files(dir)?.len() >= MAX_SPOOL_ITEMS { return Ok(()); }
+            let raw = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+            let (events, consumed) = oldest_event_bundle(&raw);
+            if events.is_empty() { fs::remove_file(&path).map_err(|e| e.to_string())?; break; }
+            if spool_events(dir, events, now_ms)?.is_none() { return Ok(()); }
+            let remainder = raw.lines().skip(consumed).collect::<Vec<_>>().join("\n");
+            if remainder.is_empty() { fs::remove_file(&path).map_err(|e| e.to_string())?; break; }
+            atomic_write_bytes(&path, format!("{remainder}\n").as_bytes(), now_ms)?;
+        }
+    }
+    Ok(())
+}
+
+/// Ingest immutable rotated diagnostics. The active file is never uploaded or rewritten:
+/// rotation is the durable boundary that prevents mutable-file duplicates.
+pub fn spool_active_log_in(log_dir: &Path, now_ms: u64) -> Result<Option<PathBuf>, String> {
     let dir = spool_dir_in(log_dir); fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let dest = dir.join(format!("{bundle_id}.json")); if dest.exists() { return Ok(Some(dest)); }
-    if spool_files(&dir)?.len() >= MAX_SPOOL_ITEMS { return Err("Manager diagnostics spool is full; awaiting archive receipt".into()); }
-    let record = json!({ "created_at_ms": now_ms, "body": body, "bundle_id": bundle_id, "content_sha256": content_sha256, "attempts": 0, "next_attempt_at_ms": 0 });
-    atomic_write(&dest, &record, now_ms)?; Ok(Some(dest))
+    spool_rotated_logs_in(log_dir, &dir, now_ms)?;
+    Ok(None)
 }
 
 fn receipt_is_terminal(receipt: &Value, bundle_id: &str, content_sha256: &str) -> bool {
@@ -132,7 +177,7 @@ pub fn drain_spool_with_manager_bearer_in(log_dir: &Path, manager_bearer: &str, 
         let Ok(mut record) = serde_json::from_str::<Value>(&raw) else { summary.retained += 1; continue; };
         let attempts = record.get("attempts").and_then(Value::as_u64).unwrap_or(0);
         let due = record.get("next_attempt_at_ms").and_then(Value::as_u64).unwrap_or(0);
-        if attempts >= MAX_ATTEMPTS || due > now { summary.deferred += 1; continue; }
+        if due > now { summary.deferred += 1; continue; }
         let body = record.get("body").cloned().unwrap_or(Value::Null);
         let bundle_id = record.get("bundle_id").and_then(Value::as_str).unwrap_or("");
         let content_sha256 = record.get("content_sha256").and_then(Value::as_str).unwrap_or("");
@@ -141,6 +186,8 @@ pub fn drain_spool_with_manager_bearer_in(log_dir: &Path, manager_bearer: &str, 
         let terminal = response.ok().filter(|r| r.status().is_success()).and_then(|r| r.json::<Value>().ok()).is_some_and(|r| receipt_is_terminal(&r, bundle_id, content_sha256));
         if terminal { fs::remove_file(&path).map_err(|e| e.to_string())?; summary.sent += 1; } else { update_retry(&path, &mut record, now)?; summary.retained += 1; }
     }
+    // A receipt may have opened space without another diagnostic record being written.
+    let _ = spool_active_log_in(log_dir, now);
     Ok(summary)
 }
 
@@ -152,13 +199,30 @@ pub fn drain_spool_with_manager_bearer(manager_bearer: &str) -> Result<DrainSumm
 mod tests {
     use super::*;
     fn receipt(bundle: &str, hash: &str) -> Value { json!({"receipt_version":2,"status":"ARCHIVE_SYNCED","durable":true,"archived":true,"content_verified":true,"bundle_id":bundle,"content_sha256":hash,"receipt_id":"local_a","stored_at":"2027-01-01T00:00:00Z"}) }
-    #[test] fn spools_manager_v2_body_with_deterministic_hashes() {
+    #[test] fn spools_rotated_manager_v2_body_with_deterministic_hashes() {
         let dir=std::env::temp_dir().join(format!("supra-manager-spool-{}",std::process::id())); let _=fs::remove_dir_all(&dir); fs::create_dir_all(&dir).unwrap();
-        fs::write(diagnostics::active_log_path_in(&dir), "{\"ts_ms\":1,\"action\":\"sync\",\"result\":\"ok\",\"error_code\":\"\"}\n").unwrap();
-        let path=spool_active_log_in(&dir, 2).unwrap().unwrap(); let item:Value=serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap(); let body=&item["body"];
+        fs::write(dir.join("manager-1.jsonl"), "{\"ts_ms\":1,\"action\":\"sync\",\"result\":\"ok\",\"error_code\":\"\"}\n").unwrap();
+        spool_active_log_in(&dir, 2).unwrap(); let path=spool_files(&spool_dir_in(&dir)).unwrap().pop().unwrap().0; let item:Value=serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap(); let body=&item["body"];
         assert_eq!(body["source"], "MANAGER"); assert_eq!(body["receipt_capabilities"],json!(["archive_receipt_v2"]));
         assert_eq!(body["content_sha256"],hash(body["payload"].to_string().as_bytes())); assert_eq!(body["bundle_id"],hash(format!("manager|{}",body["content_sha256"].as_str().unwrap()).as_bytes())); let _=fs::remove_dir_all(dir);
     }
     #[test] fn receipt_requires_complete_terminal_archive_proof() { let bundle="a".repeat(64);let hash="b".repeat(64);assert!(receipt_is_terminal(&receipt(&bundle,&hash),&bundle,&hash));let mut invalid=receipt(&bundle,&hash);invalid["content_verified"]=json!(false);assert!(!receipt_is_terminal(&invalid,&bundle,&hash)); }
-    #[test] fn retries_replace_existing_records_and_remain_bounded() { let mut item=json!({"attempts":0});let dir=std::env::temp_dir().join(format!("supra-manager-retry-{}",std::process::id()));let _=fs::remove_dir_all(&dir);fs::create_dir_all(&dir).unwrap();let path=dir.join("x.json");atomic_write(&path,&item,99).unwrap();update_retry(&path,&mut item,100).unwrap();let saved:Value=serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();assert_eq!(saved["attempts"],1);assert_eq!(saved["next_attempt_at_ms"],100+BASE_RETRY_MS);assert_eq!(retry_delay_ms(99),MAX_RETRY_MS);assert!(lower_hex_64(&"a".repeat(64)));assert!(!lower_hex_64(&"A".repeat(64)));let _=fs::remove_dir_all(dir); }
+    #[test] fn retries_replace_existing_records_beyond_eighth_attempt() { let mut item=json!({"attempts":8});let dir=std::env::temp_dir().join(format!("supra-manager-retry-{}",std::process::id()));let _=fs::remove_dir_all(&dir);fs::create_dir_all(&dir).unwrap();let path=dir.join("x.json");atomic_write(&path,&item,99).unwrap();update_retry(&path,&mut item,100).unwrap();let saved:Value=serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();assert_eq!(saved["attempts"],9);assert_eq!(saved["next_attempt_at_ms"],100+MAX_RETRY_MS);assert_eq!(retry_delay_ms(99),MAX_RETRY_MS);assert!(lower_hex_64(&"a".repeat(64)));assert!(!lower_hex_64(&"A".repeat(64)));let _=fs::remove_dir_all(dir); }
+    #[test] fn full_spool_retains_and_later_ingests_rotated_log() { let dir=std::env::temp_dir().join(format!("supra-manager-backlog-{}",std::process::id()));let _=fs::remove_dir_all(&dir);fs::create_dir_all(&dir).unwrap();let rotated=dir.join("manager-1.jsonl");fs::write(&rotated,"{\"ts_ms\":1,\"action\":\"sync\",\"result\":\"ok\",\"error_code\":\"\"}\n").unwrap();let spool=spool_dir_in(&dir);fs::create_dir_all(&spool).unwrap();for i in 0..MAX_SPOOL_ITEMS { fs::write(spool.join(format!("full-{i}.json")),"{}").unwrap(); }assert!(spool_active_log_in(&dir,2).unwrap().is_none());assert!(rotated.exists());fs::remove_file(spool.join("full-0.json")).unwrap();spool_active_log_in(&dir,3).unwrap();assert!(!rotated.exists());assert_eq!(spool_files(&spool).unwrap().len(),MAX_SPOOL_ITEMS);let _=fs::remove_dir_all(dir); }
+    #[test] fn active_log_is_never_spooled_or_rewritten() { let dir=std::env::temp_dir().join(format!("supra-manager-active-{}",std::process::id()));let _=fs::remove_dir_all(&dir);fs::create_dir_all(&dir).unwrap();let active=diagnostics::active_log_path_in(&dir);let raw="{\"ts_ms\":1,\"action\":\"sync\",\"result\":\"ok\",\"error_code\":\"\"}\n";fs::write(&active,raw).unwrap();spool_active_log_in(&dir,2).unwrap();assert_eq!(fs::read_to_string(&active).unwrap(),raw);assert!(spool_files(&spool_dir_in(&dir)).unwrap().is_empty());let _=fs::remove_dir_all(dir); }
+    #[cfg(feature="test-endpoint")]
+    #[test] fn terminal_receipt_refills_retained_rotated_backlog() {
+        use std::io::Read;
+        use std::net::TcpListener;
+        let dir=std::env::temp_dir().join(format!("supra-manager-refill-{}",std::process::id())); let _=fs::remove_dir_all(&dir); fs::create_dir_all(&dir).unwrap();
+        let spool=spool_dir_in(&dir); fs::create_dir_all(&spool).unwrap();
+        let existing=spool_events(&spool,vec![json!({"ts_ms":1,"action":"old","result":"ok","error_code":""})],1).unwrap().unwrap();
+        for i in 0..MAX_SPOOL_ITEMS - 1 { fs::write(spool.join(format!("blocked-{i}.json")), "{}").unwrap(); }
+        let record:Value=serde_json::from_str(&fs::read_to_string(existing).unwrap()).unwrap(); let receipt_body=receipt(record["bundle_id"].as_str().unwrap(),record["content_sha256"].as_str().unwrap()).to_string();
+        fs::write(dir.join("manager-2.jsonl"),"{\"ts_ms\":2,\"action\":\"new\",\"result\":\"ok\",\"error_code\":\"\"}\n").unwrap();
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap(); let url=format!("http://{}",listener.local_addr().unwrap());
+        let server=std::thread::spawn(move || { let (mut stream,_)=listener.accept().unwrap(); let mut request=[0u8;4096]; let _=stream.read(&mut request); let response=format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",receipt_body.len(),receipt_body); std::io::Write::write_all(&mut stream,response.as_bytes()).unwrap(); });
+        let _endpoint=relay::override_thread_test_base_url(&url); let summary=drain_spool_with_manager_bearer_in(&dir,&"a".repeat(64),2).unwrap(); server.join().unwrap();
+        assert_eq!(summary.sent,1); assert!(!dir.join("manager-2.jsonl").exists()); assert_eq!(spool_files(&spool).unwrap().len(),MAX_SPOOL_ITEMS); let _=fs::remove_dir_all(dir);
+    }
 }

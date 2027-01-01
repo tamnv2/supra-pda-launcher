@@ -1,7 +1,7 @@
 //! Local Manager diagnostic log (M12):
 //! - Auto-creates `%LOCALAPPDATA%\SUPRA-PDA-Manager\logs`
 //! - Rotates at 2 MB or after 4 hours with data
-//! - Bounds total stored files/size and throttles duplicate spam
+//! - Retains rotated diagnostic input until it has entered the durable upload spool
 //! - Records only allowlisted fields and strips secrets/PII before write & export
 use serde_json::json;
 use std::cell::RefCell;
@@ -228,28 +228,8 @@ pub fn record_in(
 }
 
 fn prune_rotated_in(dir: &Path) {
-    let Ok(entries) = fs::read_dir(dir) else { return };
-    let mut rotated: Vec<(PathBuf, u64)> = entries
-        .flatten()
-        .filter_map(|e| {
-            let p = e.path();
-            let name = p.file_name()?.to_str()?;
-            if name.starts_with("manager-") && name != "manager-current.jsonl" && name.ends_with(".jsonl") {
-                let len = e.metadata().ok()?.len();
-                Some((p, len))
-            } else {
-                None
-            }
-        })
-        .collect();
-    rotated.sort_by(|a, b| a.0.cmp(&b.0)); // oldest first by timestamp name
-    let mut total: u64 = rotated.iter().map(|(_, len)| *len).sum();
-    while rotated.len() > MAX_ROTATED_FILES || total > MAX_TOTAL_BYTES {
-        let Some((oldest, len)) = rotated.first().cloned() else { break };
-        let _ = fs::remove_file(&oldest);
-        total = total.saturating_sub(len);
-        rotated.remove(0);
-    }
+    let _ = dir;
+    // The sender removes a rotated file only after atomically copying each bundle to spool.
 }
 
 pub fn recent_lines(max_lines: usize) -> Vec<String> {
@@ -383,6 +363,17 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().starts_with("manager-") && e.file_name() != "manager-current.jsonl")
             .count();
         assert_eq!(rotated_count, 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pruning_keeps_rotated_input_for_sender() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("supra-diag-retain-{}-{}", std::process::id(), now_ms()));
+        let _ = fs::remove_dir_all(&dir); fs::create_dir_all(&dir).unwrap();
+        for i in 0..MAX_ROTATED_FILES + 2 { fs::write(dir.join(format!("manager-{i}.jsonl")), "{}\n").unwrap(); }
+        prune_rotated_in(&dir);
+        let retained = fs::read_dir(&dir).unwrap().flatten().filter(|entry| entry.file_name().to_string_lossy().starts_with("manager-")).count();
+        assert_eq!(retained, MAX_ROTATED_FILES + 2);
         let _ = fs::remove_dir_all(&dir);
     }
 }
