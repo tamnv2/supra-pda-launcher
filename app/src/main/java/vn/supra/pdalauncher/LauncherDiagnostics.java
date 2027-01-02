@@ -91,6 +91,7 @@ final class LauncherDiagnostics {
     static final int UPLOAD_SERVICE_UNAVAILABLE = 10;
     static final int RECEIPT_MISSING_STORED_HASH = 11;
     static final int UPLOAD_ARCHIVE_SYNCED = 12;
+    static final int UPLOAD_QUIET_HOURS = 13;
     private static final long JOB_INTERVAL_MS = 3L * 60L * 60L * 1000L;
     private static final long RATE_LIMIT_DEFAULT_MS = 30_000L;
     private static final long RATE_LIMIT_MAX_MS = 300_000L;
@@ -1461,7 +1462,15 @@ final class LauncherDiagnostics {
                     if (postedReceipt != null) contentSha256 = postedReceipt.contentSha256;
                     summary.postAttempts++;
                     postConsumedInPass = true;
-                    if (replay.status == UPLOAD_RATE_LIMITED) {
+                    if (replay.status == UPLOAD_QUIET_HOURS) {
+                        // Withheld, not failed: keep the segment byte-identical, leave
+                        // attempts/next_due_at untouched and end this pass so nothing is
+                        // replayed or flushed inside the window.
+                        postConsumedInPass = false;
+                        summary.queued++;
+                        recorder.record(0, "QUIET_HOURS_WITHHELD");
+                        break;
+                    } else if (replay.status == UPLOAD_RATE_LIMITED) {
                         long waitMs = clampRetryAfterMs(replay.retryAfterMs) + deterministicJitterMs(canonicalId, 3000);
                         meta.put("next_due_at", nowMs + waitMs);
                         meta.put("last_error", "HTTP_429_RATE_LIMITED");
@@ -1592,7 +1601,15 @@ final class LauncherDiagnostics {
             summary.postAttempts++;
             postConsumedInPass = true;
 
-            if (result.status == UPLOAD_RATE_LIMITED) {
+            if (result.status == UPLOAD_QUIET_HOURS) {
+                // Withheld, not failed: keep the segment byte-identical, leave
+                // attempts/next_due_at untouched and end this pass so nothing is
+                // replayed or flushed inside the window.
+                postConsumedInPass = false;
+                summary.queued++;
+                recorder.record(0, "QUIET_HOURS_WITHHELD");
+                break;
+            } else if (result.status == UPLOAD_RATE_LIMITED) {
                 long waitMs = clampRetryAfterMs(result.retryAfterMs) + deterministicJitterMs(activeBundleId, 3000);
                 meta.put("next_due_at", nowMs + waitMs);
                 meta.put("last_error", "HTTP_429_RATE_LIMITED");
@@ -1812,6 +1829,12 @@ final class LauncherDiagnostics {
     static PostResult uploadFile(
             Context context, File file, String deviceKey, String date, boolean manual,
             String bundleId, String contentSha256) {
+        // R3 quiet window: last responsible moment before the POST, so every trigger
+        // path is covered. The JSONL segment is already recorded on disk and the
+        // GET /status receipt below is never gated.
+        if (LogUploadQuietHours.isWithinWindow(LogUploadQuietHours.nowMs())) {
+            return new PostResult(UPLOAD_QUIET_HOURS, 0, 0L, "QUIET_HOURS");
+        }
         HttpURLConnection connection = null;
         try {
             JSONArray events = new JSONArray();

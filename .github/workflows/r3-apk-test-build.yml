@@ -1,0 +1,103 @@
+name: R3 Test-Only APK Build
+
+# TEST-ONLY build. Builds an installable test APK, hashes it and uploads it as a
+# private Actions artifact. The token is read-only and this file contains no
+# release, tag, channel, update-manifest or OTA step of any kind.
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/r3-apk-test-build.yml"
+      - "app/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: r3-apk-test-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Distinct TEST identity: never collides with the published 0.4.24 / vc424 line.
+  TEST_VERSION_NAME: "0.4.24-r3test"
+  TEST_VERSION_CODE: "4241"
+  SESSION_LINK_QA_CERT: ${{ vars.SESSION_LINK_QA_CERT }}
+
+jobs:
+  test-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Guard the test version identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          [ "$TEST_VERSION_CODE" = "4241" ] || { echo "::error::test versionCode must stay 4241"; exit 1; }
+          [ "$TEST_VERSION_NAME" = "0.4.24-r3test" ] || { echo "::error::test versionName must stay 0.4.24-r3test"; exit 1; }
+          echo "TEST_VERSION_ONLY vc=$TEST_VERSION_CODE name=$TEST_VERSION_NAME"
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Unit tests (no secrets required)
+        run: |
+          gradle :app:testDebugUnitTest --no-daemon \
+            -PVERSION_NAME=$TEST_VERSION_NAME -PVERSION_CODE=$TEST_VERSION_CODE
+
+      - name: Assemble the test APK
+        run: |
+          set -euo pipefail
+          rm -rf dist-test && mkdir -p dist-test
+          # No signing secrets are consumed here: the debug variant is the
+          # installable artifact and the release variant stays unsigned.
+          gradle :app:assembleDebug :app:assembleRelease --no-daemon \
+            -PVERSION_NAME=$TEST_VERSION_NAME -PVERSION_CODE=$TEST_VERSION_CODE
+          cp app/build/outputs/apk/debug/app-debug.apk \
+             dist-test/supra-pda-launcher-r3test-debug.apk
+          for f in app/build/outputs/apk/release/*.apk; do
+            [ -f "$f" ] && cp "$f" dist-test/supra-pda-launcher-r3test-release-unsigned.apk
+          done
+          ( cd dist-test && sha256sum -- *.apk | tee SHA256SUMS.txt )
+          ls -l dist-test
+
+      - name: Verify test APK identity and signature
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          bt="$(ls -d "$sdk"/build-tools/*/ | sort -V | tail -1)"
+          apk=dist-test/supra-pda-launcher-r3test-debug.apk
+          info="$("${bt}aapt2" dump badging "$apk" | head -3)"
+          echo "$info"
+          grep -q "name='vn.supra.pdalauncher'" <<<"$info"
+          grep -q "versionCode='4241'" <<<"$info"
+          grep -q "versionName='0.4.24-r3test'" <<<"$info"
+          grep -q "minSdkVersion:'23'" <<<"$info"
+          echo "TEST_APK_IDENTITY_PASS vc=4241 name=0.4.24-r3test minSdk=23"
+          "${bt}apksigner" verify --print-certs "$apk" | sed -n '1,4p'
+          # The quiet-hours gate must be inside the shipped dex.
+          unzip -o -q "$apk" -d /tmp/r3dex 'classes*.dex'
+          for dex in /tmp/r3dex/classes*.dex; do
+            if strings "$dex" | grep -q 'LogUploadQuietHours'; then
+              echo "QUIET_HOURS_IN_DEX_PASS $(basename "$dex")"
+              exit 0
+            fi
+          done
+          echo "::error::LogUploadQuietHours missing from dex"; exit 1
+
+      - name: Upload test APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: supra-pda-launcher-r3test-apk
+          path: dist-test/
+          if-no-files-found: error
+          retention-days: 14
