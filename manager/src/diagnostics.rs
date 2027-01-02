@@ -246,7 +246,13 @@ pub fn seal_active_log_in(dir: &Path, ts_ms: u64) -> std::io::Result<Option<Path
         return Ok(None);
     }
     let guard = map_guard.entry(dir.to_path_buf()).or_default();
-    let sealed = dir.join(format!("manager-{ts_ms}-sealed.jsonl"));
+    // Never clobber an earlier sealed file that the sender could not spool yet.
+    let mut sealed = dir.join(format!("manager-{ts_ms}-sealed.jsonl"));
+    let mut suffix = 1u32;
+    while sealed.exists() {
+        sealed = dir.join(format!("manager-{ts_ms}-sealed-{suffix}.jsonl"));
+        suffix += 1;
+    }
     fs::rename(&active, &sealed)?;
     guard.first_write_ms = None;
     Ok(Some(sealed))
