@@ -281,6 +281,7 @@ enum Cmd{
     BeginOtpPairing(String),ConfirmOtpPairing(String),RevokeOtpKey(String),
     OfflineExitOtp{device_key:String,challenge:String,employee:String},
     Login(String,Zeroizing<String>),Resume,ResumeOtp(String,Zeroizing<String>),BeginAuthenticator(bool,Zeroizing<String>),ConfirmAuthenticator(Zeroizing<String>),CancelAuthenticator,RequestCode(String),ResendCode(String),Logout,Sync,RefreshState,RealtimeWake,
+    SendManagerLogsNow,
     Otp(String,String),TimedLock(Vec<String>,u32),TimedLockIndefinite(Vec<String>),LocateStart(Vec<String>),LocateStop(Vec<String>),Return(Vec<(String,String,i64)>),Save(Vec<Edit>,i64),History(u32),
     RescueEnable,RescueDisable,RescueEnter{hwnd:usize,idle_minutes:u32},RescueIssueOtp{device_key:String,challenge_4:String,purpose:supra_pda_manager_core::offline_otp::OtpPurpose},RescueClose,
     NoticeSend(String,Vec<String>,String,u32,u64),NoticeStatus(String),NoticeList(String,u32,u32,u64),NoticeRevoke(String,Option<Vec<String>>,String,String,String,u64),
@@ -324,6 +325,7 @@ impl Cmd{
             Cmd::Guarded(_,inner)=>inner.requires_service(),
             Cmd::Login(..)|Cmd::Resume|Cmd::ResumeOtp(..)|Cmd::RequestCode(..)|Cmd::ResendCode(..)
             |Cmd::Logout|Cmd::Sync|Cmd::RefreshState|Cmd::RealtimeWake
+            |Cmd::SendManagerLogsNow
             |Cmd::WsConnected|Cmd::WsLost|Cmd::WsEvent(..)|Cmd::PresenceSweep
             |Cmd::History(..)|Cmd::Otp(..)|Cmd::OfflineExitOtp{..}|Cmd::V21OtpIssue{..}
             |Cmd::RescueEnter{..}|Cmd::RescueIssueOtp{..}|Cmd::RescueClose|Cmd::RescueDisable
@@ -486,13 +488,14 @@ struct Update{
     sync_ok:Option<bool>,
     service_unreachable:Option<bool>,
     history_incomplete:Option<bool>,
+    manager_log:Option<Value>,
     rescue_eligible:Option<bool>,
     rescue_active:Option<Option<(String,Vec<crate::offline_rescue::RescueDeviceSummary>)>>,
     snapshot_seq:u64,
 }
 impl Update{
     fn blank()->Self{
-        Self{authenticator:None,operator:None,verifier_session:None,status:String::new(),rows:None,stats:None,auth_delivery:None,policy_preview:None,manual_assets:None,audit:None,launcher_password:None,output:None,offline_exit_code:None,online:false,ws_live:false,authenticated:false,sync_changed:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None,notice:None,apk:None,apk_manifest:None,apk_last_id:None,live_batteries:None,live_presence:None,live_screen:None,live_commands:None,asset_update_result:None,asset_batch_report:None,v21_otp_outcome:None,policy_batch_update:None,pending_delete_batch:None,pending_force_return_batch:None,b2_closure_updates:Vec::new(),server_supports_immediate_force_return:None,notice_list_update:None,notice_revoke_done:None,shift_preview_update:None,shift_change_update:None,completed_op_id:None,op_session_gen:None,op_ok:true,op_refresh_failed:false,op_outcome:None,sync_ok:None,service_unreachable:None,history_incomplete:None,rescue_eligible:None,rescue_active:None,snapshot_seq:0}
+        Self{authenticator:None,operator:None,verifier_session:None,status:String::new(),rows:None,stats:None,auth_delivery:None,policy_preview:None,manual_assets:None,audit:None,launcher_password:None,output:None,offline_exit_code:None,online:false,ws_live:false,authenticated:false,sync_changed:false,policy_rev:0,history:None,saved:Vec::new(),saved_rev:None,latency:None,command_done:true,maintenance:None,notice:None,apk:None,apk_manifest:None,apk_last_id:None,live_batteries:None,live_presence:None,live_screen:None,live_commands:None,asset_update_result:None,asset_batch_report:None,v21_otp_outcome:None,policy_batch_update:None,pending_delete_batch:None,pending_force_return_batch:None,b2_closure_updates:Vec::new(),server_supports_immediate_force_return:None,notice_list_update:None,notice_revoke_done:None,shift_preview_update:None,shift_change_update:None,completed_op_id:None,op_session_gen:None,op_ok:true,op_refresh_failed:false,op_outcome:None,sync_ok:None,service_unreachable:None,history_incomplete:None,manager_log:None,rescue_eligible:None,rescue_active:None,snapshot_seq:0}
     }
 }
 type RuleKey=(String,String,String);
@@ -1472,7 +1475,7 @@ impl Worker{
         if self.service_unreachable&&cmd.requires_service(){
             return Err("Không kết nối được dịch vụ — thao tác đã bị chặn; vui lòng chờ hoặc bấm Làm mới dữ liệu để kết nối lại.".into());
         }
-        if !self.state_ready&&!matches!(&cmd,Cmd::History(..)|Cmd::Login(..)|Cmd::Resume|Cmd::ResumeOtp(..)|Cmd::RequestCode(..)|Cmd::ResendCode(..)|Cmd::Logout|Cmd::Sync|Cmd::RefreshState|Cmd::RealtimeWake|Cmd::WsConnected|Cmd::WsLost|Cmd::WsEvent(..)|Cmd::PresenceSweep|Cmd::V2PollCommands|Cmd::OfflineExitOtp{..}|Cmd::V21OtpIssue{..}|Cmd::RescueEnter{..}|Cmd::RescueIssueOtp{..}|Cmd::RescueClose|Cmd::LauncherStatus(..)|Cmd::LauncherVerify(..)|Cmd::LauncherReset(..)|Cmd::Exit){return Err("Đã xác thực nhưng chưa xác minh trạng thái PDA; vui lòng đồng bộ".into());}
+        if !self.state_ready&&!matches!(&cmd,Cmd::History(..)|Cmd::Login(..)|Cmd::Resume|Cmd::ResumeOtp(..)|Cmd::RequestCode(..)|Cmd::ResendCode(..)|Cmd::Logout|Cmd::Sync|Cmd::RefreshState|Cmd::RealtimeWake|Cmd::SendManagerLogsNow|Cmd::WsConnected|Cmd::WsLost|Cmd::WsEvent(..)|Cmd::PresenceSweep|Cmd::V2PollCommands|Cmd::OfflineExitOtp{..}|Cmd::V21OtpIssue{..}|Cmd::RescueEnter{..}|Cmd::RescueIssueOtp{..}|Cmd::RescueClose|Cmd::LauncherStatus(..)|Cmd::LauncherVerify(..)|Cmd::LauncherReset(..)|Cmd::Exit){return Err("Đã xác thực nhưng chưa xác minh trạng thái PDA; vui lòng đồng bộ".into());}
         let is_totp=matches!(&cmd,Cmd::ResumeOtp(..));
         match cmd{
             Cmd::Tracked{..}|Cmd::Guarded(..)=>unreachable!(),
@@ -2324,6 +2327,27 @@ impl Worker{
                 forget_res?;
                 Ok("Đã đăng xuất".into())
             }
+            Cmd::SendManagerLogsNow=>{
+                use supra_pda_manager_core::manager_log_sender as sender;
+                let at=now_u64();
+                let log_dir=supra_pda_manager_core::diagnostics::log_dir();
+                let Some(token)=self.relay.as_ref().and_then(|r|r.realtime_token()) else{
+                    let schedule=sender::load_schedule(&self.store);
+                    out.manager_log=Some(sender::status_json(&log_dir,&schedule,sender::SendState::Waiting));
+                    return Ok("Đã lưu log, chờ gửi (chưa có phiên đăng nhập)".into());
+                };
+                let outcome=sender::send_due_logs_in(&log_dir,&token,at).unwrap_or_default();
+                let mut schedule=sender::load_schedule(&self.store);
+                if schedule.next_due_ms==0{schedule=sender::SendSchedule::anchor(at);let _=sender::save_schedule(&self.store,&schedule);}
+                // A manual send records the success but never moves the 4-hour anchor.
+                if outcome.summary.sent>0{schedule.last_success_ms=at;let _=sender::save_schedule(&self.store,&schedule);}
+                out.manager_log=Some(sender::status_json(&log_dir,&schedule,manager_log_state(outcome)));
+                Ok(if outcome.busy{"Đang gửi log, bỏ qua yêu cầu trùng".into()}
+                    else if outcome.quiet{"Đã lưu log, chờ gửi (giờ yên tĩnh 00:00-05:00)".into()}
+                    else if !outcome.had_data{"Không có log mới để gửi".into()}
+                    else if outcome.summary.sent>0{format!("Đã gửi {} gói log",outcome.summary.sent)}
+                    else{"Đã lưu log, chờ gửi".into()})
+            }
             Cmd::Sync=>{let started=Instant::now();let res=(||{out.sync_changed=self.sync()?;out.rows=Some(self.devices()?);out.pending_delete_batch=Some(self.store.load_delete_batch().unwrap_or(None));out.pending_force_return_batch=Some(self.store.load_force_return_batch().unwrap_or(None));out.server_supports_immediate_force_return=Some(self.server_supports_immediate_force_return);let relay=self.relay()?;let fleet=relay.fleet_key().map_err(err)?;let next=FleetClock::from_reply(&fleet,relay.session_deadline())?;let operator=self.operator.clone();self.install_fleet_clock(&operator,next)?;Ok::<String,String>("Đã đồng bộ".into())})();if res.is_ok(){supra_pda_manager_core::diagnostics::record("sync","ok","",Some(200),started.elapsed().as_millis() as u64,"");if let Ok(relay)=self.relay(){if let Some(token)=relay.realtime_token(){let _=supra_pda_manager_core::manager_log_sender::drain_spool_with_manager_bearer(&token);}}}res}
             Cmd::RefreshState|Cmd::RealtimeWake=>{out.sync_changed=self.sync()?;out.rows=Some(self.devices()?);Ok("Đã làm mới trạng thái PDA".into())}
             Cmd::ResetDeviceApproval(device,rev)=>{
@@ -3001,6 +3025,34 @@ impl EventWatch{
     }
 }
 impl Drop for EventWatch{fn drop(&mut self){self.stop.store(true,std::sync::atomic::Ordering::Release);}}
+/// One 4-hour log-send turn. The durable anchor, quiet hours and the single-flight guard
+/// all live in the sender, so this never depends on a business sync or a new line.
+fn manager_log_turn(store:&Store,now:u64,bearer:&str)->Option<Value>{
+    use supra_pda_manager_core::manager_log_sender as sender;
+    let log_dir=supra_pda_manager_core::diagnostics::log_dir();
+    let mut schedule=sender::load_schedule(store);
+    if schedule.next_due_ms==0{schedule=sender::SendSchedule::anchor(now);let _=sender::save_schedule(store,&schedule);}
+    // A durable packet whose own retry time came due goes before the next anchor.
+    let retry_at=sender::pending_state_in(&log_dir).1;
+    if !schedule.due(now)&&now<retry_at{return None;}
+    let outcome=match sender::send_due_logs_in(&log_dir,bearer,now){
+        Ok(outcome)=>outcome,
+        Err(_)=>return Some(sender::status_json(&log_dir,&schedule,sender::SendState::Error)),
+    };
+    if !outcome.busy{
+        schedule.advance_past(now);
+        if outcome.summary.sent>0{schedule.last_success_ms=now;}
+        let _=sender::save_schedule(store,&schedule);
+    }
+    Some(sender::status_json(&log_dir,&schedule,manager_log_state(outcome)))
+}
+fn manager_log_state(outcome:supra_pda_manager_core::manager_log_sender::SendOutcome)->supra_pda_manager_core::manager_log_sender::SendState{
+    use supra_pda_manager_core::manager_log_sender::SendState;
+    if outcome.quiet{SendState::Waiting}
+    else if outcome.summary.retained>0{SendState::Error}
+    else if outcome.summary.sent>0{SendState::Acknowledged}
+    else{SendState::Waiting}
+}
 fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,ctx:egui::Context,fleet:FleetState,fleet_cache:Arc<FleetKeyCache<Dpapi>>,gate:Arc<SessionGate>,pairing_display:Arc<PairingDisplay>,wake:mpsc::Sender<Cmd>){
     let mut worker=match Worker::open(path,fleet.clone(),fleet_cache,gate,pairing_display){
         Ok(w)=>w,Err(e)=>{log_worker_startup_error(&e);let mut u=Update::blank();u.status=format!("{e}. Xem worker-startup.log trong %LOCALAPPDATA%\\SUPRA-PDA-Manager để biết thêm.");let _=tx.send(u);ctx.request_repaint();return;}
@@ -3009,6 +3061,7 @@ fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,ctx:egui::
     let mut planner=SyncPlanner::new(now_u64());
     let mut last_key=Instant::now();
     let mut last_cmd_poll=Instant::now();
+    let mut last_log=Instant::now();
     let mut events:Option<EventWatch>=None;
     let mut snapshot_seq:u64=0;
     let mut active_session_gen:u64=1;
@@ -3099,6 +3152,24 @@ fn worker(path:PathBuf,rx:mpsc::Receiver<Cmd>,tx:mpsc::Sender<Update>,ctx:egui::
             }
             Ok(c)=>(c,true),
             Err(mpsc::RecvTimeoutError::Timeout)=>{
+                // Independent 4-hour log send, on its own 60s tick: never waits on a business sync.
+                if last_log.elapsed()>=Duration::from_secs(60){
+                    last_log=Instant::now();
+                    if let Some(token)=worker.relay.as_ref().and_then(|r|r.realtime_token()){
+                        if let Some(status)=manager_log_turn(&worker.store,now_u64(),&token){
+                            let mut u=Update::blank();
+                            u.command_done=false;
+                            u.op_session_gen=Some(active_session_gen);
+                            u.ws_live=planner.ws_live();
+                            u.authenticated=worker.relay.as_ref().is_some_and(|r|r.session_valid());
+                            u.online=u.authenticated&&worker.state_ready;
+                            u.policy_rev=worker.policy_rev;
+                            u.manager_log=Some(status);
+                            if tx.send(u).is_err(){break;}
+                            ctx.request_repaint();
+                        }
+                    }
+                }
                 if !worker.relay.as_ref().is_some_and(|r|r.session_valid()){
                     if worker.store.setting("remembered_session_v1").ok().flatten().is_some_and(|v|!v.is_empty()){(Cmd::Resume,false)}
                     else if worker.relay.is_some(){(Cmd::Logout,false)}
@@ -4903,5 +4974,23 @@ mod pack6_g1_offline_worker_tests{
         let mut u3=Update::blank();
         assert!(w.action(Cmd::RescueEnable,&mut u3).is_err());
         assert!(w.service_unreachable);
+    }
+}
+#[cfg(test)]
+mod manager_log_state_tests{
+    use super::*;
+    use supra_pda_manager_core::manager_log_sender::{DrainSummary,SendOutcome,SendState};
+    fn outcome(sent:usize,retained:usize,deferred:usize)->SendOutcome{
+        SendOutcome{had_data:true,summary:DrainSummary{sent,retained,deferred},..Default::default()}
+    }
+    #[test]fn queued_packets_are_never_reported_as_confirmed(){
+        // Only a terminal archive receipt confirms; anything still queued waits.
+        assert_eq!(manager_log_state(outcome(0,0,3)),SendState::Waiting,"a queued packet is not a confirmation");
+        assert_eq!(manager_log_state(SendOutcome{busy:true,..Default::default()}),SendState::Waiting,"a dropped duplicate request is not a confirmation");
+        assert_eq!(manager_log_state(SendOutcome{quiet:true,had_data:true,..Default::default()}),SendState::Waiting,"a quiet-hour deferral is not a confirmation");
+        assert_eq!(manager_log_state(SendOutcome::default()),SendState::Waiting,"an empty turn is not a confirmation");
+        assert_eq!(manager_log_state(outcome(1,0,0)),SendState::Acknowledged,"a terminal receipt is a confirmation");
+        assert_eq!(manager_log_state(outcome(0,1,0)),SendState::Error,"a retained packet is an error");
+        assert_eq!(manager_log_state(outcome(1,1,0)),SendState::Error,"a partial send never reports clean success");
     }
 }
