@@ -232,6 +232,26 @@ fn prune_rotated_in(dir: &Path) {
     // The sender removes a rotated file only after atomically copying each bundle to spool.
 }
 
+/// Seal the file that is still being written so the sender can deliver its lines
+/// without waiting for another record or a business sync. The writer lock is held
+/// so no append handle stays open across the rename (Windows refuses that).
+pub fn seal_active_log_in(dir: &Path, ts_ms: u64) -> std::io::Result<Option<PathBuf>> {
+    let active = active_log_path_in(dir);
+    if fs::metadata(&active).map(|m| m.len()).unwrap_or(0) == 0 {
+        return Ok(None);
+    }
+    let mut map_guard = state().lock().unwrap_or_else(|e| e.into_inner());
+    // Re-check under the lock: a record may have landed while we waited.
+    if fs::metadata(&active).map(|m| m.len()).unwrap_or(0) == 0 {
+        return Ok(None);
+    }
+    let guard = map_guard.entry(dir.to_path_buf()).or_default();
+    let sealed = dir.join(format!("manager-{ts_ms}-sealed.jsonl"));
+    fs::rename(&active, &sealed)?;
+    guard.first_write_ms = None;
+    Ok(Some(sealed))
+}
+
 pub fn recent_lines(max_lines: usize) -> Vec<String> {
     recent_lines_in(&log_dir(), max_lines)
 }
