@@ -90,6 +90,8 @@ impl Drop for SingleFlight {
 pub fn in_flight() -> bool { IN_FLIGHT.load(Ordering::Acquire) }
 
 /// Pending packet count and the earliest durable retry time, read from the spool.
+/// A packet with `next_attempt_at_ms == 0` has never been attempted, so it is not a
+/// retry trigger: it waits for the scheduled anchor instead of polling every tick.
 pub fn pending_state_in(log_dir: &Path) -> (usize, u64) {
     let dir = spool_dir_in(log_dir);
     let Ok(entries) = fs::read_dir(&dir) else { return (0, u64::MAX); };
@@ -102,7 +104,7 @@ pub fn pending_state_in(log_dir: &Path) -> (usize, u64) {
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
             .and_then(|item| item.get("next_attempt_at_ms").and_then(Value::as_u64))
             .unwrap_or(0);
-        earliest = earliest.min(next);
+        if next > 0 { earliest = earliest.min(next); }
     }
     (count, earliest)
 }
@@ -489,6 +491,20 @@ mod tests {
         assert_eq!(after["bundle_id"], before["bundle_id"], "packet id is preserved across restart");
         assert_eq!(after["content_sha256"], before["content_sha256"], "packet hash is preserved across restart");
         assert_eq!(pending_state_in(&dir).0, 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+    #[test] fn only_a_failed_attempt_schedules_a_retry() {
+        let dir = scratch("supra-manager-retry-trigger");
+        let spool = spool_dir_in(&dir); fs::create_dir_all(&spool).unwrap();
+        let packet = spool_events(&spool, vec![json!({"ts_ms":1,"action":"a","result":"ok","error_code":""})], 1).unwrap().unwrap();
+        // Never attempted: the 4-hour anchor drives the turn, so quiet hours cannot
+        // re-seal and re-spool this packet on every idle tick.
+        assert_eq!(pending_state_in(&dir), (1, u64::MAX));
+        let mut record: Value = serde_json::from_str(&fs::read_to_string(&packet).unwrap()).unwrap();
+        update_retry(&packet, &mut record, 1_000).unwrap();
+        let (count, retry_at) = pending_state_in(&dir);
+        assert_eq!(count, 1);
+        assert!(retry_at > 1_000, "a failed attempt schedules a bounded future retry: {retry_at}");
         let _ = fs::remove_dir_all(dir);
     }
     #[test] fn retry_after_is_honoured_for_seconds_and_http_dates() {
