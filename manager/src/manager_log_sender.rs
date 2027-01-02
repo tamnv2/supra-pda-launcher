@@ -288,21 +288,55 @@ fn backoff_with_jitter(attempts: u64, at: u64) -> u64 {
     at.saturating_add(base.saturating_sub(spread).saturating_add(offset))
 }
 
-/// Honour Retry-After as delta-seconds or an HTTP-date. A request is never
-/// retried earlier than the server asked; without the header we fall back to the
-/// capped exponential backoff with jitter.
-fn retry_after_at_ms(headers: &reqwest::header::HeaderMap, attempts: u64, at: u64) -> u64 {
-    let raw = headers.get(reqwest::header::RETRY_AFTER).and_then(|value| value.to_str().ok()).map(str::trim);
-    if let Some(raw) = raw {
-        if let Ok(seconds) = raw.parse::<u64>() {
-            return at.saturating_add(seconds.saturating_mul(1000).min(MAX_RETRY_AFTER_MS));
+/// Honour Retry-After as delta-seconds or an HTTP-date, plus JSON body
+/// `retry_after_seconds`, taking the latest valid future instant. A past
+/// HTTP-date or missing directive falls back to capped exponential backoff with
+/// jitter. The wake instant is clamped outside VN quiet hours [00:00, 05:00).
+fn clamp_out_of_quiet_hours_ms(target_ms: u64) -> u64 {
+    if !is_quiet_hours(target_ms) {
+        return target_ms;
+    }
+    let vn_total_min = target_ms / 60_000 + 7 * 60;
+    let vn_day = vn_total_min / (24 * 60);
+    // Merge into the 06:00 VN slot (matching Manager's 02:00 -> 06:00 schedule).
+    let open_vn_min = vn_day * (24 * 60) + 6 * 60;
+    open_vn_min.saturating_sub(7 * 60).saturating_mul(60_000)
+}
+
+fn retry_after_at_ms(
+    headers: &reqwest::header::HeaderMap,
+    body_text: &str,
+    attempts: u64,
+    at: u64,
+) -> u64 {
+    let mut best: Option<u64> = None;
+    let mut consider = |candidate: u64| {
+        if candidate > at {
+            let capped = candidate.min(at.saturating_add(MAX_RETRY_AFTER_MS));
+            best = Some(best.map_or(capped, |cur| cur.max(capped)));
         }
-        if let Ok(date) = chrono::DateTime::parse_from_rfc2822(raw) {
+    };
+    if let Some(raw) = headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+    {
+        if let Ok(seconds) = raw.parse::<u64>() {
+            consider(at.saturating_add(seconds.saturating_mul(1000).min(MAX_RETRY_AFTER_MS)));
+        } else if let Ok(date) = chrono::DateTime::parse_from_rfc2822(raw) {
             let target = date.timestamp_millis();
-            if target > 0 { return (target as u64).max(at); }
+            if target > 0 {
+                consider(target as u64);
+            }
         }
     }
-    backoff_with_jitter(attempts.saturating_add(1), at)
+    if let Ok(json_body) = serde_json::from_str::<Value>(body_text) {
+        if let Some(seconds) = json_body.get("retry_after_seconds").and_then(Value::as_u64) {
+            consider(at.saturating_add(seconds.saturating_mul(1000).min(MAX_RETRY_AFTER_MS)));
+        }
+    }
+    let chosen = best.unwrap_or_else(|| backoff_with_jitter(attempts.saturating_add(1), at));
+    clamp_out_of_quiet_hours_ms(chosen)
 }
 fn update_retry(path: &Path, record: &mut Value, now: u64) -> Result<(), String> {
     let attempts = record.get("attempts").and_then(Value::as_u64).unwrap_or(0).saturating_add(1);
@@ -350,7 +384,9 @@ fn drain_spool_unguarded_in(log_dir: &Path, manager_bearer: &str, now: u64) -> R
         let sent = client.post(format!("{}/api/pda-manager/runtime-logs", relay::selected_base_url())).bearer_auth(manager_bearer.trim()).json(&body).send();
         match sent {
             Ok(response) if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => {
-                let halt = retry_after_at_ms(response.headers(), attempts, at);
+                let headers = response.headers().clone();
+                let body_text = response.text().unwrap_or_default();
+                let halt = retry_after_at_ms(&headers, &body_text, attempts, at);
                 record["next_attempt_at_ms"] = json!(halt);
                 atomic_write(&path, &record, at)?;
                 summary.retained += 1;
@@ -530,16 +566,22 @@ mod tests {
         let at = utc_ms("2027-01-02T03:00:00Z");
         let mut seconds = HeaderMap::new();
         seconds.insert(RETRY_AFTER, HeaderValue::from_static("120"));
-        assert_eq!(retry_after_at_ms(&seconds, 1, at), at + 120_000);
+        assert_eq!(retry_after_at_ms(&seconds, "", 1, at), at + 120_000);
         let mut date = HeaderMap::new();
         date.insert(RETRY_AFTER, HeaderValue::from_static("Sat, 02 Jan 2027 03:05:00 GMT"));
-        assert_eq!(retry_after_at_ms(&date, 1, at), at + 300_000);
-        // A date already in the past must not retry in the past.
+        assert_eq!(retry_after_at_ms(&date, "", 1, at), at + 300_000);
+        // A date already in the past must fall back to backoff with jitter, never 0ms.
         let mut past = HeaderMap::new();
         past.insert(RETRY_AFTER, HeaderValue::from_static("Sat, 02 Jan 2021 03:05:00 GMT"));
-        assert_eq!(retry_after_at_ms(&past, 1, at), at);
+        assert!(retry_after_at_ms(&past, "", 1, at) > at);
+        // JSON body retry_after_seconds wins when larger than Retry-After header.
+        assert_eq!(retry_after_at_ms(&seconds, r#"{"retry_after_seconds":240}"#, 1, at), at + 240_000);
+        // Wake inside VN quiet hours [00:00, 05:00) clamps to 06:00 VN.
+        let vn_0155 = utc_ms("2027-01-01T18:55:00Z"); // 01:55 VN
+        let vn_0600 = utc_ms("2027-01-01T23:00:00Z"); // 06:00 VN
+        assert_eq!(retry_after_at_ms(&seconds, "", 1, vn_0155), vn_0600);
         // No header: capped exponential backoff with jitter, no earlier than base - 20%.
-        let absent = retry_after_at_ms(&HeaderMap::new(), 4, at);
+        let absent = retry_after_at_ms(&HeaderMap::new(), "", 4, at);
         let base = retry_delay_ms(5);
         assert!(absent >= at + base - base / 5, "retry too early: {absent}");
         assert!(absent <= at + base + base / 5, "retry too late: {absent}");
