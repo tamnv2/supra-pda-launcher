@@ -22,8 +22,10 @@ pub const SEND_INTERVAL_MS: u64 = 4 * 60 * 60 * 1000;
 /// Quiet window is a fixed UTC+07:00 wall clock (site 1291), never the machine zone.
 const QUIET_END_MIN: u64 = 5 * 60;
 const SCHEDULE_KEY: &str = "manager_log_send_v1";
-// A server Retry-After above this is clipped so one broken header cannot pin the queue.
-const MAX_RETRY_AFTER_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+const RATE_LIMIT_STATE_FILE: &str = "rate-limit-state.json";
+// Overflow-safe upper bound (~10 years) only to guard integer/chrono overflow;
+// valid server Retry-After directives (>6h and >7d) are honoured verbatim.
+const MAX_SAFE_RETRY_AFTER_MS: u64 = 10 * 365 * 24 * 60 * 60 * 1000;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
@@ -288,21 +290,71 @@ fn backoff_with_jitter(attempts: u64, at: u64) -> u64 {
     at.saturating_add(base.saturating_sub(spread).saturating_add(offset))
 }
 
-/// Honour Retry-After as delta-seconds or an HTTP-date. A request is never
-/// retried earlier than the server asked; without the header we fall back to the
-/// capped exponential backoff with jitter.
-fn retry_after_at_ms(headers: &reqwest::header::HeaderMap, attempts: u64, at: u64) -> u64 {
-    let raw = headers.get(reqwest::header::RETRY_AFTER).and_then(|value| value.to_str().ok()).map(str::trim);
-    if let Some(raw) = raw {
-        if let Ok(seconds) = raw.parse::<u64>() {
-            return at.saturating_add(seconds.saturating_mul(1000).min(MAX_RETRY_AFTER_MS));
+/// Honour Retry-After as delta-seconds or an HTTP-date, plus JSON body
+/// `retry_after_seconds`, taking the latest valid future instant. A past
+/// HTTP-date or missing directive falls back to capped exponential backoff with
+/// jitter. The wake instant is clamped outside VN quiet hours [00:00, 05:00).
+fn clamp_out_of_quiet_hours_ms(target_ms: u64) -> u64 {
+    if !is_quiet_hours(target_ms) {
+        return target_ms;
+    }
+    let vn_total_min = target_ms / 60_000 + 7 * 60;
+    let vn_day = vn_total_min / (24 * 60);
+    // Merge into the 06:00 VN slot (matching Manager's 02:00 -> 06:00 schedule).
+    let open_vn_min = vn_day * (24 * 60) + 6 * 60;
+    open_vn_min.saturating_sub(7 * 60).saturating_mul(60_000)
+}
+
+fn rate_limit_state_path(log_dir: &Path) -> PathBuf { log_dir.join(RATE_LIMIT_STATE_FILE) }
+
+fn load_group_halt_ms(log_dir: &Path) -> u64 {
+    fs::read_to_string(rate_limit_state_path(log_dir)).ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|item| item.get("next_attempt_at_ms").and_then(Value::as_u64))
+        .unwrap_or(0)
+}
+
+fn save_group_halt_ms(log_dir: &Path, next_attempt_at_ms: u64, stamp: u64) -> Result<(), String> {
+    let path = rate_limit_state_path(log_dir);
+    let value = json!({ "next_attempt_at_ms": next_attempt_at_ms });
+    atomic_write(&path, &value, stamp)
+}
+
+fn retry_after_at_ms(
+    headers: &reqwest::header::HeaderMap,
+    body_text: &str,
+    attempts: u64,
+    at: u64,
+) -> u64 {
+    let mut best: Option<u64> = None;
+    let max_safe = at.saturating_add(MAX_SAFE_RETRY_AFTER_MS);
+    let mut consider = |candidate: u64| {
+        if candidate > at {
+            let safe = candidate.min(max_safe);
+            best = Some(best.map_or(safe, |cur| cur.max(safe)));
         }
-        if let Ok(date) = chrono::DateTime::parse_from_rfc2822(raw) {
+    };
+    if let Some(raw) = headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+    {
+        if let Ok(seconds) = raw.parse::<u64>() {
+            consider(at.saturating_add(seconds.saturating_mul(1000).min(MAX_SAFE_RETRY_AFTER_MS)));
+        } else if let Ok(date) = chrono::DateTime::parse_from_rfc2822(raw) {
             let target = date.timestamp_millis();
-            if target > 0 { return (target as u64).max(at); }
+            if target > 0 {
+                consider(target as u64);
+            }
         }
     }
-    backoff_with_jitter(attempts.saturating_add(1), at)
+    if let Ok(json_body) = serde_json::from_str::<Value>(body_text) {
+        if let Some(seconds) = json_body.get("retry_after_seconds").and_then(Value::as_u64) {
+            consider(at.saturating_add(seconds.saturating_mul(1000).min(MAX_SAFE_RETRY_AFTER_MS)));
+        }
+    }
+    let chosen = best.unwrap_or_else(|| backoff_with_jitter(attempts.saturating_add(1), at));
+    clamp_out_of_quiet_hours_ms(chosen)
 }
 fn update_retry(path: &Path, record: &mut Value, now: u64) -> Result<(), String> {
     let attempts = record.get("attempts").and_then(Value::as_u64).unwrap_or(0).saturating_add(1);
@@ -326,6 +378,11 @@ fn drain_spool_unguarded_in(log_dir: &Path, manager_bearer: &str, now: u64) -> R
     let client = Client::builder().timeout(Duration::from_secs(15)).build().map_err(|e| e.to_string())?;
     let mut summary = DrainSummary::default(); let mut files = spool_files(&dir)?; files.sort_by_key(|(_, created)| *created);
     let started = std::time::Instant::now();
+    let existing_group_halt = load_group_halt_ms(log_dir);
+    if existing_group_halt > now {
+        summary.deferred = files.len();
+        return Ok(summary);
+    }
     let mut halted_at: Option<u64> = None;
     for (path, _) in files {
         // Quiet hours are re-checked before every request, mid-batch included.
@@ -333,14 +390,18 @@ fn drain_spool_unguarded_in(log_dir: &Path, manager_bearer: &str, now: u64) -> R
         if is_quiet_hours(at) { summary.deferred += 1; continue; }
         let Ok(raw) = fs::read_to_string(&path) else { summary.retained += 1; continue; };
         let Ok(mut record) = serde_json::from_str::<Value>(&raw) else { summary.retained += 1; continue; };
+        let due = record.get("next_attempt_at_ms").and_then(Value::as_u64).unwrap_or(0);
         if let Some(halt) = halted_at {
-            // One 429 defers the whole group under the same limit instead of hammering the backlog.
-            record["next_attempt_at_ms"] = json!(halt);
-            atomic_write(&path, &record, at)?;
+            // One 429 defers the whole group under the same limit without shortening any packet
+            // that already holds a further deadline or incrementing attempts of unsent packets.
+            let next_due = due.max(halt);
+            if next_due != due {
+                record["next_attempt_at_ms"] = json!(next_due);
+                atomic_write(&path, &record, at)?;
+            }
             summary.retained += 1;
             continue;
         }
-        let due = record.get("next_attempt_at_ms").and_then(Value::as_u64).unwrap_or(0);
         if due > at { summary.deferred += 1; continue; }
         let body = record.get("body").cloned().unwrap_or(Value::Null);
         let attempts = record.get("attempts").and_then(Value::as_u64).unwrap_or(0);
@@ -350,16 +411,23 @@ fn drain_spool_unguarded_in(log_dir: &Path, manager_bearer: &str, now: u64) -> R
         let sent = client.post(format!("{}/api/pda-manager/runtime-logs", relay::selected_base_url())).bearer_auth(manager_bearer.trim()).json(&body).send();
         match sent {
             Ok(response) if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => {
-                let halt = retry_after_at_ms(response.headers(), attempts, at);
+                let headers = response.headers().clone();
+                let body_text = response.text().unwrap_or_default();
+                let halt = retry_after_at_ms(&headers, &body_text, attempts, at).max(due).max(existing_group_halt);
                 record["next_attempt_at_ms"] = json!(halt);
                 atomic_write(&path, &record, at)?;
+                save_group_halt_ms(log_dir, halt, at)?;
                 summary.retained += 1;
                 halted_at = Some(halt);
             }
             Ok(response) => {
                 let terminal = response.status().is_success()
                     && response.json::<Value>().ok().is_some_and(|r| receipt_is_terminal(&r, &bundle_id, &content_sha256));
-                if terminal { fs::remove_file(&path).map_err(|e| e.to_string())?; summary.sent += 1; }
+                if terminal {
+                    if existing_group_halt > 0 { let _ = save_group_halt_ms(log_dir, 0, at); }
+                    fs::remove_file(&path).map_err(|e| e.to_string())?;
+                    summary.sent += 1;
+                }
                 else { update_retry(&path, &mut record, at)?; summary.retained += 1; }
             }
             Err(_) => { update_retry(&path, &mut record, at)?; summary.retained += 1; }
@@ -530,16 +598,22 @@ mod tests {
         let at = utc_ms("2027-01-02T03:00:00Z");
         let mut seconds = HeaderMap::new();
         seconds.insert(RETRY_AFTER, HeaderValue::from_static("120"));
-        assert_eq!(retry_after_at_ms(&seconds, 1, at), at + 120_000);
+        assert_eq!(retry_after_at_ms(&seconds, "", 1, at), at + 120_000);
         let mut date = HeaderMap::new();
         date.insert(RETRY_AFTER, HeaderValue::from_static("Sat, 02 Jan 2027 03:05:00 GMT"));
-        assert_eq!(retry_after_at_ms(&date, 1, at), at + 300_000);
-        // A date already in the past must not retry in the past.
+        assert_eq!(retry_after_at_ms(&date, "", 1, at), at + 300_000);
+        // A date already in the past must fall back to backoff with jitter, never 0ms.
         let mut past = HeaderMap::new();
         past.insert(RETRY_AFTER, HeaderValue::from_static("Sat, 02 Jan 2021 03:05:00 GMT"));
-        assert_eq!(retry_after_at_ms(&past, 1, at), at);
+        assert!(retry_after_at_ms(&past, "", 1, at) > at);
+        // JSON body retry_after_seconds wins when larger than Retry-After header.
+        assert_eq!(retry_after_at_ms(&seconds, r#"{"retry_after_seconds":240}"#, 1, at), at + 240_000);
+        // Wake inside VN quiet hours [00:00, 05:00) clamps to 06:00 VN.
+        let vn_0155 = utc_ms("2027-01-01T18:55:00Z"); // 01:55 VN
+        let vn_0600 = utc_ms("2027-01-01T23:00:00Z"); // 06:00 VN
+        assert_eq!(retry_after_at_ms(&seconds, "", 1, vn_0155), vn_0600);
         // No header: capped exponential backoff with jitter, no earlier than base - 20%.
-        let absent = retry_after_at_ms(&HeaderMap::new(), 4, at);
+        let absent = retry_after_at_ms(&HeaderMap::new(), "", 4, at);
         let base = retry_delay_ms(5);
         assert!(absent >= at + base - base / 5, "retry too early: {absent}");
         assert!(absent <= at + base + base / 5, "retry too late: {absent}");
@@ -655,5 +729,94 @@ mod tests {
         }
         assert_eq!(turns, 18, "72 hours at a 4-hour cadence");
         assert_eq!(quiet_turns, 6, "the 00:00 and 04:00 slots fall inside the window");
+    }
+
+    #[test] fn retry_after_honors_max_of_header_and_body_without_7d_cap() {
+        use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
+        let at = utc_ms("2027-01-02T03:00:00Z"); // 10:00 VN (outside quiet hours)
+        // 120s header vs 240s body -> 240s
+        let mut h1 = HeaderMap::new();
+        h1.insert(RETRY_AFTER, HeaderValue::from_static("120"));
+        assert_eq!(retry_after_at_ms(&h1, r#"{"retry_after_seconds":240}"#, 0, at), at + 240_000);
+        // 240s header vs 120s body -> 240s
+        let mut h2 = HeaderMap::new();
+        h2.insert(RETRY_AFTER, HeaderValue::from_static("240"));
+        assert_eq!(retry_after_at_ms(&h2, r#"{"retry_after_seconds":120}"#, 0, at), at + 240_000);
+        // >7 days (8 days = 691200s) is honoured verbatim without clipping
+        let mut h3 = HeaderMap::new();
+        h3.insert(RETRY_AFTER, HeaderValue::from_static("691200"));
+        assert_eq!(retry_after_at_ms(&h3, "", 0, at), at + 691_200_000);
+        // Invalid / missing / past HTTP-date falls back to jittered backoff (> at)
+        let mut h4 = HeaderMap::new();
+        h4.insert(RETRY_AFTER, HeaderValue::from_static("Sat, 01 Jan 2000 00:00:00 GMT"));
+        let fallback = retry_after_at_ms(&h4, r#"{"retry_after_seconds":0}"#, 0, at);
+        assert!(fallback >= at + BASE_RETRY_MS * 4 / 5 && fallback <= at + BASE_RETRY_MS + BASE_RETRY_MS / 5);
+        // HTTP-date in the future is honoured
+        let mut h5 = HeaderMap::new();
+        h5.insert(RETRY_AFTER, HeaderValue::from_static("Sun, 10 Jan 2027 03:00:00 GMT"));
+        assert_eq!(retry_after_at_ms(&h5, "", 0, at), utc_ms("2027-01-10T03:00:00Z"));
+        // Quiet-hour clamp merges 02:00 VN into 06:00 VN
+        let night = utc_ms("2027-01-02T18:55:00Z"); // 01:55 VN
+        let mut h6 = HeaderMap::new();
+        h6.insert(RETRY_AFTER, HeaderValue::from_static("300")); // 02:00 VN
+        assert_eq!(retry_after_at_ms(&h6, "", 0, night), utc_ms("2027-01-02T23:00:00Z")); // 06:00 VN
+    }
+
+    #[cfg(feature="test-endpoint")]
+    #[test] fn rate_limit_429_halts_group_preserves_further_deadline_and_drains_all() {
+        let _serial = serial();
+        use std::io::Read;
+        use std::net::TcpListener;
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering as AOrd}};
+        let dir = scratch("supra-manager-429-group");
+        let spool = spool_dir_in(&dir);
+        fs::create_dir_all(&spool).unwrap();
+        let base_at = utc_ms("2027-01-02T03:00:00Z"); // 10:00 VN
+        // Create 20 packets; give packet #2 a further existing deadline (+1h)
+        let mut ids = Vec::new();
+        for i in 0..20 {
+            let p = spool_events(&spool, vec![json!({"ts_ms": i + 1, "action": format!("ev_{i}"), "result": "ok", "error_code": ""})], base_at + i as u64).unwrap().unwrap();
+            let mut rec: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+            if i == 1 {
+                rec["next_attempt_at_ms"] = json!(base_at + 3_600_000);
+                atomic_write(&p, &rec, base_at).unwrap();
+            }
+            ids.push(rec["bundle_id"].as_str().unwrap().to_owned());
+        }
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = hits.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming().take(1) {
+                let mut stream = stream.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                hits_c.fetch_add(1, AOrd::SeqCst);
+                let body = r#"{"retry_after_seconds":240}"#;
+                let resp = format!("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 120\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+            }
+        });
+        let _endpoint = relay::override_thread_test_base_url(&url);
+        let s1 = drain_spool_with_manager_bearer_in(&dir, &"a".repeat(64), base_at).unwrap();
+        server.join().unwrap();
+        assert_eq!(hits.load(AOrd::SeqCst), 1, "only 1 request may be sent before 429 halts the group");
+        assert_eq!(s1.sent, 0);
+        assert_eq!(pending_state_in(&dir).0, 20);
+        // Durable group halt persists across restart and blocks a newly added packet before deadline
+        assert_eq!(load_group_halt_ms(&dir), base_at + 240_000);
+        // Packet #2 deadline must NOT have been shortened from +1h to +240s
+        let mut preserved = false;
+        for (p, _) in spool_files(&spool).unwrap() {
+            let rec: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+            assert_eq!(rec["attempts"], 0, "429 must not increment attempts");
+            if rec["next_attempt_at_ms"].as_u64() == Some(base_at + 3_600_000) { preserved = true; }
+        }
+        assert!(preserved, "further existing deadline must never be shortened");
+        let s2 = drain_spool_with_manager_bearer_in(&dir, &"a".repeat(64), base_at + 60_000).unwrap();
+        assert_eq!(s2.sent, 0);
+        assert_eq!(s2.deferred, 20);
+        let _ = fs::remove_dir_all(dir);
     }
 }
