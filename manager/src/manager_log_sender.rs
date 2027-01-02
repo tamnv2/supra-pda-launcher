@@ -109,17 +109,24 @@ pub fn pending_state_in(log_dir: &Path) -> (usize, u64) {
     (count, earliest)
 }
 
+/// A stamp that was never recorded is reported as null, never as epoch zero or as the
+/// "no retry" sentinel, so the panel shows "—" instead of a plausible clock time.
+fn stamp_or_null(ms: u64) -> Value {
+    if ms == 0 || ms == u64::MAX { Value::Null } else { json!(ms) }
+}
+
 /// Snapshot for the Manager log panel. State comes from the caller's last attempt,
-/// and `sending` is read live from the guard.
+/// and `sending` is read live from the guard. A queued packet is only ever counted;
+/// it is never reported as a success, and no unrecorded instant is invented.
 pub fn status_json(log_dir: &Path, schedule: &SendSchedule, state: SendState) -> Value {
     let (pending, next_attempt_ms) = pending_state_in(log_dir);
     json!({
         "state": match state { SendState::Acknowledged => "acknowledged", SendState::Error => "error", SendState::Waiting => "waiting" },
         "sending": in_flight(),
         "pending": pending,
-        "last_success_ms": schedule.last_success_ms,
-        "next_due_ms": schedule.next_due_ms,
-        "next_attempt_ms": next_attempt_ms,
+        "last_success_ms": stamp_or_null(schedule.last_success_ms),
+        "next_due_ms": stamp_or_null(schedule.next_due_ms),
+        "next_attempt_ms": stamp_or_null(next_attempt_ms),
     })
 }
 
@@ -136,7 +143,7 @@ pub fn send_due_logs_in(log_dir: &Path, manager_bearer: &str, now: u64) -> Resul
     let mut outcome = SendOutcome { had_data: pending_state_in(log_dir).0 > 0, ..Default::default() };
     if !outcome.had_data { return Ok(outcome); } // never an empty packet
     if is_quiet_hours(now) { outcome.quiet = true; return Ok(outcome); }
-    outcome.summary = drain_spool_with_manager_bearer_in(log_dir, manager_bearer, now)?;
+    outcome.summary = drain_spool_unguarded_in(log_dir, manager_bearer, now)?;
     Ok(outcome)
 }
 
@@ -303,9 +310,17 @@ fn update_retry(path: &Path, record: &mut Value, now: u64) -> Result<(), String>
     atomic_write(path, record, now)
 }
 
+/// Post-sync flush entry point. It takes the same lease as the timer, the retry and the
+/// manual send, so a business sync can never overlap a scheduled send, never double-deliver
+/// a packet that is already in flight, and never starts a request inside quiet hours.
+pub fn drain_spool_with_manager_bearer_in(log_dir: &Path, manager_bearer: &str, now: u64) -> Result<DrainSummary, String> {
+    let Some(_lease) = SingleFlight::acquire() else { return Ok(DrainSummary::default()); };
+    drain_spool_unguarded_in(log_dir, manager_bearer, now)
+}
+
 /// Sends due records with a caller-provided Manager session bearer. A spool item is
 /// deleted only after the full archive_receipt_v2 terminal receipt validates.
-pub fn drain_spool_with_manager_bearer_in(log_dir: &Path, manager_bearer: &str, now: u64) -> Result<DrainSummary, String> {
+fn drain_spool_unguarded_in(log_dir: &Path, manager_bearer: &str, now: u64) -> Result<DrainSummary, String> {
     if !lower_hex_64(manager_bearer.trim()) { return Err("Valid Manager session bearer required for diagnostics upload".into()); }
     let dir = spool_dir_in(log_dir); if !dir.exists() { return Ok(DrainSummary::default()); }
     let client = Client::builder().timeout(Duration::from_secs(15)).build().map_err(|e| e.to_string())?;
@@ -377,6 +392,9 @@ mod tests {
     #[test] fn active_log_is_never_spooled_or_rewritten() { let dir=std::env::temp_dir().join(format!("supra-manager-active-{}",std::process::id()));let _=fs::remove_dir_all(&dir);fs::create_dir_all(&dir).unwrap();let active=diagnostics::active_log_path_in(&dir);let raw="{\"ts_ms\":1,\"action\":\"sync\",\"result\":\"ok\",\"error_code\":\"\"}\n";fs::write(&active,raw).unwrap();spool_active_log_in(&dir,2).unwrap();assert_eq!(fs::read_to_string(&active).unwrap(),raw);assert!(spool_files(&spool_dir_in(&dir)).unwrap().is_empty());let _=fs::remove_dir_all(dir); }
     #[cfg(feature="test-endpoint")]
     #[test] fn terminal_receipt_refills_retained_rotated_backlog() {
+        // The drain holds the process-global send lease, so this test must not overlap
+        // another test that takes it.
+        let _serial = serial();
         use std::io::Read;
         use std::net::TcpListener;
         let dir=std::env::temp_dir().join(format!("supra-manager-refill-{}",std::process::id())); let _=fs::remove_dir_all(&dir); fs::create_dir_all(&dir).unwrap();
@@ -561,5 +579,81 @@ mod tests {
         assert_eq!(request.matches("\"a\"").count(), 1, "record a exactly once");
         assert_eq!(request.matches("\"b\"").count(), 1, "record b exactly once");
         let _ = fs::remove_dir_all(dir);
+    }
+
+    // ---- panel truthfulness, quiet-hour clock and the fake 4-hour clock ----
+    #[test] fn panel_never_reports_a_fake_success_or_retry_time() {
+        let _serial = serial();
+        let dir = scratch("supra-manager-status");
+        // Nothing has ever been anchored, sent or retried yet.
+        let status = status_json(&dir, &SendSchedule::default(), SendState::Waiting);
+        assert_eq!(status["last_success_ms"], Value::Null, "no send has succeeded yet");
+        assert_eq!(status["next_due_ms"], Value::Null, "no slot is anchored yet");
+        assert_eq!(status["next_attempt_ms"], Value::Null, "no retry is scheduled");
+        assert_eq!(status["pending"], 0);
+        // A queued packet is counted, but it is still neither a success nor a retry.
+        let spool = spool_dir_in(&dir); fs::create_dir_all(&spool).unwrap();
+        spool_events(&spool, vec![json!({"ts_ms":1,"action":"a","result":"ok","error_code":""})], 1).unwrap().unwrap();
+        let status = status_json(&dir, &SendSchedule::default(), SendState::Waiting);
+        assert_eq!(status["pending"], 1);
+        assert_eq!(status["state"], "waiting", "a queued packet is never acknowledged");
+        assert_eq!(status["next_attempt_ms"], Value::Null);
+        // Real events keep their real instants.
+        let schedule = SendSchedule { next_due_ms: 1_800_000_000_000, last_success_ms: 1_700_000_123_456 };
+        let status = status_json(&dir, &schedule, SendState::Acknowledged);
+        assert_eq!(status["last_success_ms"], json!(1_700_000_123_456u64));
+        assert_eq!(status["next_due_ms"], json!(1_800_000_000_000u64));
+        let _ = fs::remove_dir_all(dir);
+    }
+    #[test] fn a_post_sync_flush_cannot_overlap_a_send_in_flight() {
+        let _serial = serial();
+        let dir = scratch("supra-manager-flush-busy");
+        let spool = spool_dir_in(&dir); fs::create_dir_all(&spool).unwrap();
+        let packet = spool.join("busy.json");
+        // Ids that fail validation keep this test off the network: the only visible effect
+        // of a flush that actually runs is a retry stamp, which must not appear here.
+        atomic_write(&packet, &json!({"created_at_ms":1,"body":{},"bundle_id":"pending","content_sha256":"pending","attempts":0,"next_attempt_at_ms":0}), 1).unwrap();
+        IN_FLIGHT.store(true, Ordering::Release);
+        let summary = drain_spool_with_manager_bearer_in(&dir, &"a".repeat(64), 2).unwrap();
+        IN_FLIGHT.store(false, Ordering::Release);
+        let record: Value = serde_json::from_str(&fs::read_to_string(&packet).unwrap()).unwrap();
+        assert_eq!(summary, DrainSummary::default(), "a flush during a send must be dropped, not run");
+        assert_eq!(record["attempts"], 0, "the dropped flush must not touch the packet");
+        assert_eq!(pending_state_in(&dir).0, 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+    #[test] fn quiet_hours_track_the_fixed_vietnam_clock_over_many_days() {
+        use chrono::{FixedOffset, Timelike};
+        let tz = FixedOffset::east_opt(7 * 3600).unwrap();
+        let start = utc_ms("2027-01-01T00:00:00Z");
+        let (mut quiet, mut open) = (0u32, 0u32);
+        for minute in 0..3 * 24 * 60u64 {
+            let at = start + minute * 60_000;
+            let local = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(at as i64).unwrap().with_timezone(&tz);
+            let expected = local.hour() < 5;
+            assert_eq!(is_quiet_hours(at), expected, "quiet window drifted at {local}");
+            if expected { quiet += 1 } else { open += 1 }
+        }
+        assert_eq!(quiet, 3 * 5 * 60, "three fixed five-hour windows");
+        assert_eq!(open, 3 * 19 * 60);
+        // A host in another zone must not move the window: 22:00 UTC is 05:00 in Vietnam.
+        assert!(!is_quiet_hours(utc_ms("2027-06-15T22:00:00Z")));
+        assert!(is_quiet_hours(utc_ms("2027-06-15T21:59:59Z")));
+    }
+    #[test] fn fake_clock_fires_one_turn_per_four_hours_and_never_inside_quiet_hours() {
+        let start = utc_ms("2027-01-02T01:00:00Z"); // 08:00 Asia/Ho_Chi_Minh
+        let mut schedule = SendSchedule::anchor(start);
+        let (mut turns, mut quiet_turns) = (0u32, 0u32);
+        for minute in 0..=3 * 24 * 60u64 {
+            let now = start + minute * 60_000;
+            if schedule.due(now) {
+                turns += 1;
+                if is_quiet_hours(now) { quiet_turns += 1; }
+                schedule.advance_past(now);
+            }
+            assert!(schedule.next_due_ms > now, "the anchor must stay ahead of the clock at {now}");
+        }
+        assert_eq!(turns, 18, "72 hours at a 4-hour cadence");
+        assert_eq!(quiet_turns, 6, "the 00:00 and 04:00 slots fall inside the window");
     }
 }

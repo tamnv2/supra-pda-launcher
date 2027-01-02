@@ -4976,3 +4976,21 @@ mod pack6_g1_offline_worker_tests{
         assert!(w.service_unreachable);
     }
 }
+#[cfg(test)]
+mod manager_log_state_tests{
+    use super::*;
+    use supra_pda_manager_core::manager_log_sender::{DrainSummary,SendOutcome,SendState};
+    fn outcome(sent:usize,retained:usize,deferred:usize)->SendOutcome{
+        SendOutcome{had_data:true,summary:DrainSummary{sent,retained,deferred},..Default::default()}
+    }
+    #[test]fn queued_packets_are_never_reported_as_confirmed(){
+        // Only a terminal archive receipt confirms; anything still queued waits.
+        assert_eq!(manager_log_state(outcome(0,0,3)),SendState::Waiting,"a queued packet is not a confirmation");
+        assert_eq!(manager_log_state(SendOutcome{busy:true,..Default::default()}),SendState::Waiting,"a dropped duplicate request is not a confirmation");
+        assert_eq!(manager_log_state(SendOutcome{quiet:true,had_data:true,..Default::default()}),SendState::Waiting,"a quiet-hour deferral is not a confirmation");
+        assert_eq!(manager_log_state(SendOutcome::default()),SendState::Waiting,"an empty turn is not a confirmation");
+        assert_eq!(manager_log_state(outcome(1,0,0)),SendState::Acknowledged,"a terminal receipt is a confirmation");
+        assert_eq!(manager_log_state(outcome(0,1,0)),SendState::Error,"a retained packet is an error");
+        assert_eq!(manager_log_state(outcome(1,1,0)),SendState::Error,"a partial send never reports clean success");
+    }
+}
